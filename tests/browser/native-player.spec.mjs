@@ -2225,6 +2225,15 @@ test('watch seek bar uses player seek lifecycle without hard-coded buffer restor
   expect(controls).toContain("document.removeEventListener('click', onPlayerDocumentClick)");
   expect(controls).toContain("document.removeEventListener('fullscreenchange', updateFsIcon)");
   expect(seekBar).toContain('if (window._playerEngine !== engine) return;');
+  expect(seekBar).toContain("seekBarContainer.classList.add('expanded')");
+  expect(seekBar).toContain("newHovered.el.classList.add('seek-segment-hover')");
+  expect(seekBar).toContain("hoveredSegment.el.classList.remove('seek-segment-hover')");
+  expect(seekBar).toContain('function renderSeekState()');
+  expect(seekBar).toContain("video.addEventListener('progress', renderSeekState)");
+  expect(seekBar).toContain('segmentFill(positionTime, segment.start, segment.end)');
+  expect(seekBar).toContain('return s.end;');
+  expect(seekBar).toContain('new ResizeObserver(_invalidateSeekRects)');
+  expect(seekBar).not.toContain("seekThumb.style.setProperty('--seek'");
   expect(seekBar).not.toContain('seekRestoreTimer');
   expect(html).not.toContain("streaming.bufferingGoal', 120");
   expect(html).not.toContain("streaming.rebufferingGoal', 0.01");
@@ -2243,6 +2252,152 @@ test('watch live badge uses player live-edge API and stats', async ({ request })
   expect(html).toContain("typeof stats.atLiveEdge === 'boolean'");
   expect(html).toContain('stats.liveLatency');
   expect(html).not.toContain('video.currentTime = range.end');
+});
+
+test('watch timeline uses rounded YouTube geometry through its hover transition', async ({ page }) => {
+  await page.setContent([
+    '<div class="player-seek-bar-container" id="seek">',
+    '<div class="seek-track-row">',
+    '<div class="seek-segment"><div class="seek-bar-played" style="width:100%"></div></div>',
+    '<div class="seek-segment"><div class="seek-bar-buffered"></div></div>',
+    '</div><div class="seek-thumb"></div></div>',
+    '<div class="player-seek-bar-container"><div class="seek-track-row">',
+    '<div class="seek-segment" id="single-segment"></div></div></div>',
+  ].join(''));
+  await page.addStyleTag({ path: 'public/style.css' });
+  await page.waitForTimeout(250);
+
+  const geometry = () => page.evaluate(() => {
+    const segments = Array.from(document.querySelectorAll('#seek .seek-segment'));
+    const first = getComputedStyle(segments[0]);
+    const last = getComputedStyle(segments[segments.length - 1]);
+    const single = getComputedStyle(document.getElementById('single-segment'));
+    const thumb = getComputedStyle(document.querySelector('.seek-thumb'));
+    return {
+      segmentHeights: [first.height, last.height],
+      segmentScales: [new DOMMatrix(first.transform).d, new DOMMatrix(last.transform).d],
+      segmentRadii: [first.borderRadius, last.borderRadius],
+      singleRadius: single.borderRadius,
+      thumbScale: new DOMMatrix(thumb.transform).a,
+      overflow: first.overflow,
+    };
+  });
+
+  expect(await geometry()).toEqual({
+    segmentHeights: ['5px', '5px'],
+    segmentScales: [1, 1],
+    segmentRadii: ['2.5px 0px 0px 2.5px', '0px 2.5px 2.5px 0px'],
+    singleRadius: '2.5px',
+    thumbScale: 1,
+    overflow: 'hidden',
+  });
+
+  await page.locator('#seek').evaluate(element => element.classList.add('expanded'));
+  await page.locator('#seek .seek-segment').first().evaluate(element => {
+    element.classList.add('seek-segment-hover');
+  });
+  await page.waitForTimeout(250);
+  const expanded = await geometry();
+  expect(expanded.segmentScales[0]).toBeCloseTo(2, 2);
+  expect(expanded.segmentScales[1]).toBeCloseTo(1, 2);
+  expect(expanded.segmentRadii).toEqual([
+    '5px 0px 0px 5px / 2.5px 0px 0px 2.5px',
+    '0px 2.5px 2.5px 0px',
+  ]);
+  expect(expanded.thumbScale).toBeCloseTo(2, 2);
+
+  await page.locator('#seek .seek-segment').evaluateAll(segments => {
+    segments[0].classList.remove('seek-segment-hover');
+    segments[1].classList.add('seek-segment-hover');
+  });
+  await page.waitForTimeout(250);
+  const nextChapter = await geometry();
+  expect(nextChapter.segmentScales[0]).toBeCloseTo(1, 2);
+  expect(nextChapter.segmentScales[1]).toBeCloseTo(2, 2);
+  expect(nextChapter.segmentRadii).toEqual([
+    '2.5px 0px 0px 2.5px',
+    '0px 5px 5px 0px / 0px 2.5px 2.5px 0px',
+  ]);
+});
+
+test('watch timeline keeps the played edge centered under the thumb across chapter and auxiliary updates', async ({ page }) => {
+  await page.goto('/auth/login');
+  await page.setContent([
+    '<nav><span id="stream-via"></span><span id="load-timer"></span></nav>',
+    '<main><div class="player-embed" id="player-container" style="width:640px;height:360px">',
+    '<div class="player-loading"><div class="player-spinner"></div></div>',
+    '<video id="player" class="player-video" muted playsinline></video></div>',
+    '<h1 class="player-title">Timeline fixture</h1>',
+    '<span class="player-channel">Fixture channel</span>',
+    '<div id="player-stats"></div><pre id="player-desc-text"></pre></main>',
+  ].join(''));
+  await page.addStyleTag({ path: 'public/style.css' });
+  await page.addScriptTag({ content: `
+    localStorage.setItem('autoplay-next', '0');
+    window.__timelineTime = 0;
+    var timelineVideo = document.getElementById('player');
+    Object.defineProperty(timelineVideo, 'duration', {
+      configurable: true,
+      get: function () { return 100; }
+    });
+    Object.defineProperty(timelineVideo, 'currentTime', {
+      configurable: true,
+      get: function () { return window.__timelineTime; },
+      set: function (value) { window.__timelineTime = Number(value) || 0; }
+    });
+    window.__playerBootstrap = {
+      videoId: 'PLAYERTEST1', streamToken: '', playerDrmServers: {},
+      liveStatus: '', title: 'Timeline fixture', channelTitle: 'Fixture channel',
+      duration: 100, startTime: 0, savedPosition: 0,
+      nativePlayerUrl: '/native-player-engine.js'
+    };
+  ` });
+  await page.addScriptTag({ path: 'public/native-player-engine.js' });
+  await page.addScriptTag({ path: 'public/player-page.js' });
+  await expect(page.locator('.seek-segment')).toHaveCount(1);
+
+  const alignment = await page.evaluate(() => {
+    const video = document.getElementById('player');
+    window._chapterList = [
+      { title: 'One', start_time: 0 },
+      { title: 'Two', start_time: 40 },
+      { title: 'Three', start_time: 70 },
+    ];
+    video.dispatchEvent(new Event('durationchange'));
+
+    function edgeDelta() {
+      const segments = Array.from(document.querySelectorAll('.seek-segment'));
+      const active = segments.find(segment => {
+        const width = parseFloat(segment.querySelector('.seek-bar-played').style.width);
+        return width > 0 && width < 100;
+      });
+      const playedRect = active.querySelector('.seek-bar-played').getBoundingClientRect();
+      const thumbRect = document.querySelector('.seek-thumb').getBoundingClientRect();
+      return Math.abs(playedRect.right - (thumbRect.left + thumbRect.width / 2));
+    }
+
+    window.__timelineTime = 55;
+    video.dispatchEvent(new Event('timeupdate'));
+    const timeupdate = edgeDelta();
+
+    window.__timelineTime = 56.25;
+    video.dispatchEvent(new Event('progress'));
+    const progress = edgeDelta();
+
+    const seek = document.querySelector('.player-seek-bar-container');
+    seek.dispatchEvent(new MouseEvent('mousemove', {
+      bubbles: true,
+      clientX: seek.getBoundingClientRect().left + 300,
+      clientY: seek.getBoundingClientRect().top + 7,
+    }));
+    const hover = edgeDelta();
+    return { segmentCount: document.querySelectorAll('.seek-segment').length, timeupdate, progress, hover };
+  });
+
+  expect(alignment.segmentCount).toBe(3);
+  expect(alignment.timeupdate).toBeLessThan(0.1);
+  expect(alignment.progress).toBeLessThan(0.1);
+  expect(alignment.hover).toBeLessThan(0.1);
 });
 
 test('watch user seek surfaces route through shared player seek lifecycle helper', async ({ request }) => {
@@ -2286,6 +2441,63 @@ test('watch playback speed controls use player adapter API', async ({ request })
   expect(html).not.toContain('video.playbackRate = Math.min(2, video.playbackRate + 0.25);');
   expect(html).not.toContain('video.playbackRate = Math.max(0.25, video.playbackRate - 0.25);');
   expect(html).not.toContain('video.playbackRate = rate;\n              });');
+});
+
+test('watch settings menus pin controls and dismiss without pausing playback', async ({ page }) => {
+  await page.goto('/auth/login');
+  await page.setContent([
+    '<nav><span id="stream-via"></span><span id="load-timer"></span></nav>',
+    '<main><div class="player-embed" id="player-container" style="width:640px;height:360px">',
+    '<div class="player-loading"><div class="player-spinner"></div></div>',
+    '<video id="player" class="player-video" muted playsinline></video></div>',
+    '<h1 class="player-title">Menu fixture</h1>',
+    '<span class="player-channel">Fixture channel</span>',
+    '<div id="player-stats"></div><pre id="player-desc-text"></pre></main>',
+  ].join(''));
+  await page.addStyleTag({ path: 'public/style.css' });
+  await page.addScriptTag({ content: `
+    localStorage.setItem('autoplay-next', '0');
+    var menuVideo = document.getElementById('player');
+    window.__menuPaused = false;
+    window.__menuPauseCalls = 0;
+    Object.defineProperty(menuVideo, 'paused', {
+      configurable: true,
+      get: function () { return window.__menuPaused; }
+    });
+    menuVideo.play = function () { window.__menuPaused = false; return Promise.resolve(); };
+    menuVideo.pause = function () { window.__menuPauseCalls++; window.__menuPaused = true; };
+    window.__playerBootstrap = {
+      videoId: 'PLAYERTEST1', streamToken: '', playerDrmServers: {},
+      liveStatus: '', title: 'Menu fixture', channelTitle: 'Fixture channel',
+      duration: 100, startTime: 0, savedPosition: 0,
+      nativePlayerUrl: '/native-player-engine.js'
+    };
+  ` });
+  await page.addScriptTag({ path: 'public/native-player-engine.js' });
+  await page.addScriptTag({ path: 'public/player-page.js' });
+  await page.locator('#player-container').evaluate(element => element.classList.add('player-ready'));
+
+  await page.locator('.player-settings-btn').click();
+  await expect(page.locator('.player-overflow-menu')).not.toHaveClass(/player-menu-hidden/);
+  await page.locator('.player-overflow-menu button').filter({ hasText: 'Quality' }).evaluate(button => button.click());
+  await expect(page.locator('.player-quality-menu')).not.toHaveClass(/player-menu-hidden/);
+  await expect(page.locator('#player-container')).toHaveClass(/player-menu-open/);
+  await page.waitForTimeout(3_200);
+  await expect(page.locator('.player-controls-container')).toHaveAttribute('shown', '');
+  await expect(page.locator('.player-video-container')).not.toHaveClass(/no-cursor/);
+
+  await page.locator('#player').evaluate(video => {
+    video.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
+  });
+  await expect(page.locator('.player-quality-menu')).toHaveClass(/player-menu-hidden/);
+  await expect(page.locator('#player-container')).not.toHaveClass(/player-menu-open/);
+  expect(await page.evaluate(() => window.__menuPauseCalls)).toBe(0);
+  expect(await page.evaluate(() => window.__menuPaused)).toBe(false);
+
+  // Closing a menu restarts the normal inactivity window; it must not retain
+  // the old 300ms almost-immediate hide behavior.
+  await page.waitForTimeout(500);
+  await expect(page.locator('.player-controls-container')).toHaveAttribute('shown', '');
 });
 
 test('watch seek preview falls back from storyboards to native I-frame metadata', async ({ request }) => {
@@ -2404,6 +2616,43 @@ test('watch page renders centralized non-blocking metadata and playlist startup'
   expect(player).toContain('scheduleSupplementalPlayerDataFallback();');
   expect(player).toContain('if (window._loadDetails) window._loadDetails();');
   expect(player).not.toContain('// Load details immediately');
+});
+
+test('watch details apply a publication date without erasing existing views or likes', async ({ page }) => {
+  await page.route('**/watch/details?v=DATEONLY001', route => route.fulfill({
+    status: 200,
+    contentType: 'application/json',
+    body: JSON.stringify({ publishedAt: '2026-08-01T12:00:00.000Z', liveStatus: 'not_live' }),
+  }));
+  await page.goto('/auth/login');
+  await page.setContent([
+    '<nav><span id="stream-via"></span><span id="load-timer"></span></nav>',
+    '<main><div id="player-container"><video id="player"></video></div>',
+    '<h1 class="player-title">Date-only fixture</h1>',
+    '<span class="player-channel">Fixture channel</span>',
+    '<span id="player-stats">',
+    '<span class="stat-item player-views" id="player-views" data-view-count="123" data-live-status="not_live">123</span>',
+    '<span class="stat-item player-likes" id="player-likes" data-like-count="45">45</span>',
+    '<span class="stat-item player-date" id="player-date" data-published=""></span>',
+    '</span><pre id="player-desc-text"></pre></main>',
+  ].join(''));
+  await page.addScriptTag({ content: `
+    localStorage.setItem('autoplay-next', '0');
+    window.timeAgo = function () { return 'date rendered'; };
+    window.__playerBootstrap = {
+      videoId: 'DATEONLY001', streamToken: '', playerDrmServers: {},
+      liveStatus: 'not_live', title: 'Date-only fixture', channelTitle: 'Fixture channel',
+      duration: 0, startTime: 0, savedPosition: 0, nativePlayerUrl: '/native-player-engine.js'
+    };
+  ` });
+  await page.addScriptTag({ path: 'public/native-player-engine.js' });
+  await page.addScriptTag({ path: 'public/player-page.js' });
+  await page.evaluate(() => window._loadDetails());
+
+  await expect(page.locator('#player-date')).toHaveAttribute('data-published', '2026-08-01T12:00:00.000Z');
+  await expect(page.locator('#player-date')).toHaveText('date rendered');
+  await expect(page.locator('#player-views')).toContainText('123');
+  await expect(page.locator('#player-likes')).toContainText('45');
 });
 
 test('native engine destroy removes owned listeners and is idempotent', async ({ page }) => {
@@ -4523,6 +4772,147 @@ test('native request cancellation reconciles an in-flight DASH period init appen
   });
 });
 
+test('native DASH reconciliation rebuilds a SourceBuffer when changeType is rejected', async ({ page }) => {
+  await page.goto('/auth/login');
+  await page.setContent('<video id="player"></video>');
+  await page.addScriptTag({ path: 'public/native-player-engine.js' });
+
+  const state = await page.evaluate(async () => {
+    const dash = window.NativeDashProviderForTest;
+    const video = document.getElementById('player');
+    Object.defineProperty(video, 'currentTime', { configurable: true, get() { return 0; } });
+
+    function sourceBuffer(rejectChangeType) {
+      const buffer = new EventTarget();
+      buffer.updating = false;
+      buffer.buffered = { length: 0, start() { return 0; }, end() { return 0; } };
+      buffer.appended = [];
+      buffer.abort = () => {};
+      buffer.changeType = () => {
+        if (rejectChangeType) throw new Error('changeType rejected');
+      };
+      buffer.appendBuffer = data => {
+        buffer.appended.push(data.byteLength);
+        buffer.updating = true;
+        queueMicrotask(() => {
+          buffer.updating = false;
+          buffer.dispatchEvent(new Event('updateend'));
+        });
+      };
+      return buffer;
+    }
+
+    const oldBuffer = sourceBuffer(true);
+    const replacement = sourceBuffer(false);
+    const removed = [];
+    const createdTypes = [];
+    const mediaSource = {
+      readyState: 'open',
+      removeSourceBuffer(buffer) { removed.push(buffer); },
+      addSourceBuffer(type) {
+        createdTypes.push(type);
+        return replacement;
+      },
+    };
+    const generationKey = 'video|v1|p0|video/mp4|avc1.42c01f|https://example.test/init|';
+    const segment = {
+      start: 0,
+      end: 2,
+      state: 'appended',
+      appended: true,
+      generationKey,
+      mimeType: 'video/mp4',
+      codecs: 'avc1.42c01f',
+      initUrl: 'https://example.test/init',
+    };
+    const rep = {
+      id: 'v1',
+      kind: 'video',
+      mimeType: 'video/mp4',
+      codecs: 'avc1.42c01f',
+      generationKey,
+      initData: new ArrayBuffer(1),
+      segments: [segment],
+      _appendedInitKey: '',
+    };
+    const provider = {
+      destroyed: false,
+      engine: {
+        _player: { config: { abr: { enabled: true }, streaming: {} }, emit() {} },
+        _telemetry: { record() {} },
+      },
+      video,
+      mediaSource,
+      videoSb: oldBuffer,
+      audioSb: null,
+      // An interrupted codec transition left the physical buffer and tracker on
+      // VP9 while the committed active representation remains AVC.
+      videoMime: 'video/mp4; codecs="vp09.00.10.08"',
+      activeVideo: rep,
+      audio: null,
+      videoReps: [rep],
+      audioReps: [],
+      requestGeneration: 0,
+      dashSourceBufferConfigUncertain: true,
+      dashSourceBufferReconcilePending: { video: { epoch: 1, reason: 'cancelled-init' } },
+      _abortRequests() { this.requestGeneration += 1; },
+      _prepareRep(value) { return Promise.resolve(value); },
+      _initDataForSegment() { return Promise.resolve(rep.initData); },
+      _changeVideoTypeIfNeeded: dash._changeVideoTypeIfNeeded,
+      _rebuildSourceBufferConfiguration: dash._rebuildSourceBufferConfiguration,
+      _reconcileSourceBufferConfiguration: dash._reconcileSourceBufferConfiguration,
+      _tryNativeRecovery() {
+        this.recoveryCalls = (this.recoveryCalls || 0) + 1;
+        return Promise.resolve(false);
+      },
+      _tick() {},
+    };
+
+    const reconciled = await provider._reconcileSourceBufferConfiguration();
+    return {
+      reconciled,
+      removedOldBuffer: removed.length === 1 && removed[0] === oldBuffer,
+      installedReplacement: provider.videoSb === replacement,
+      createdTypes,
+      replacementAppends: replacement.appended,
+      activeMime: provider.videoMime,
+      initKey: rep._appendedInitKey,
+      configUncertain: provider.dashSourceBufferConfigUncertain,
+      reconcilePending: !!provider.dashSourceBufferReconcilePending,
+      reconcileAttempts: provider.dashSourceBufferReconcileAttemptCount,
+      reconcileSuccesses: provider.dashSourceBufferReconcileSuccessCount,
+      reconcileFailures: provider.dashSourceBufferReconcileFailureCount || 0,
+      reconcileError: provider.lastDashSourceBufferReconcileError || '',
+      rebuildAttempts: provider.sourceBufferRebuildAttemptCount,
+      rebuildSuccesses: provider.sourceBufferRebuildSuccessCount,
+      periodTransitions: provider.periodTransitionCount || 0,
+      recoveryCalls: provider.recoveryCalls || 0,
+      transitionInFlight: !!provider.dashControlTransitionInFlight,
+    };
+  });
+
+  expect(state).toEqual({
+    reconciled: true,
+    removedOldBuffer: true,
+    installedReplacement: true,
+    createdTypes: ['video/mp4; codecs="avc1.42c01f"'],
+    replacementAppends: [1],
+    activeMime: 'video/mp4; codecs="avc1.42c01f"',
+    initKey: 'video|v1|p0|video/mp4|avc1.42c01f|https://example.test/init|',
+    configUncertain: false,
+    reconcilePending: false,
+    reconcileAttempts: 1,
+    reconcileSuccesses: 1,
+    reconcileFailures: 0,
+    reconcileError: '',
+    rebuildAttempts: 1,
+    rebuildSuccesses: 1,
+    periodTransitions: 0,
+    recoveryCalls: 0,
+    transitionInFlight: false,
+  });
+});
+
 test('manual native quality selection releases stale DASH control ownership after topology replacement', async ({ page }) => {
   await page.goto('/auth/login');
   await page.setContent('<video id="player"></video>');
@@ -5376,12 +5766,26 @@ test('watch page renders centralized startup playback and event-driven autoplay-
   expect(controls).toContain("ccSvg.style.opacity = (ccActive || textTracks.length > 0) ? '1' : '0.3';");
   expect(captions).toContain('// Resolve availability once during startup');
   expect(captions).toMatch(/window\._loadSubtitles = function \(\)[\s\S]*window\._loadSubtitles\(\);/);
+  expect(captions).toContain('function loadCaptionTrackCues(track)');
+  expect(captions).toContain('function transcriptOverlapLength(history, current)');
+  expect(captions).toContain('window._loadTranscript = loadTranscript;');
+  expect(captions).toContain("video.addEventListener('timeupdate', updateActiveTranscriptCue);");
+  expect(captions).not.toContain('setInterval(updateActiveTranscriptCue');
   expect(player).not.toContain("err.name === 'NotAllowedError' || err.name === 'AbortError'");
   expect(player).toContain('startupPlaybackRetryTimer = setPlayerTimeout(retry, 250);');
   expect(player).toContain('function requestStartupPlayback(reason)');
   expect(player).toContain("requestStartupPlayback('reveal');");
   expect(player).not.toContain('video.muted = true;');
   expect(player).toContain("var stored = localStorage.getItem('autoplay-next');");
+  expect(player).toContain("localStorage.getItem('player-audio-only') === '1'");
+  expect(player).toContain("player.configure('streaming.audioOnly', audioOnlyEnabled);");
+  expect(controls).toContain("makeOverflowRow(menuIconPaths.audioOnly, 'Audio only'");
+  expect(controls).toContain("audioOnly: 'M12 1a9 9 0 0 0-9 9v7");
+  expect(controls).not.toContain("audioOnly: 'M12 3v10.55");
+  expect(runtime).toContain("audioOnly: 'M12 1a9 9 0 0 0-9 9v7");
+  expect(runtime).not.toContain("audioOnly: 'M12 3v10.55");
+  expect(controls).toContain('Promise.resolve(player.setAudioOnly(audioOnlyEnabled))');
+  expect(controls).toContain("container.classList.toggle('player-audio-only', !!state.active)");
   expect(player).toContain('return playlistNextUrl || (hasTodayFeedContext ? todayNextUrl : recommendedNextUrl);');
   expect(player).toContain("var candidateVideoId = candidate && String(candidate.videoId || '');");
   expect(runtime).toContain("candidateVideoId !== '' + videoId + ''");
@@ -5432,6 +5836,106 @@ test('watch page renders centralized startup playback and event-driven autoplay-
   expect(controls).toContain("localStorage.setItem('player-muted-v2', video.muted ? '1' : '0')");
   expect(controls).toContain('autoplayNextEnabled = !autoplayNextEnabled;');
   expect(controls).not.toContain("localStorage.setItem('autoplay',");
+});
+
+test('watch transcript lazily reuses caption tracks and seeks without polling', async ({ page }) => {
+  const captionRequests = [];
+  await page.route('**/api/stream/PLAYERTEST1/subtitles**', route => {
+    const url = new URL(route.request().url());
+    captionRequests.push(url.pathname);
+    if (url.pathname.endsWith('/subtitles')) {
+      return route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify([
+          { lang: 'en', name: 'English', auto: false },
+          { lang: 'es', name: 'Spanish', auto: false },
+        ]),
+      });
+    }
+    const spanish = url.pathname.endsWith('/es.vtt');
+    return route.fulfill({
+      status: 200,
+      contentType: 'text/vtt',
+      body: spanish
+        ? 'WEBVTT\n\n00:00:00.000 --> 00:00:04.000\nHola mundo\n'
+        : [
+            'WEBVTT',
+            '',
+            '00:00:00.320 --> 00:00:03.790',
+            "We're<00:00:00.500><c> no</c><00:00:01.000><c> strangers</c><00:00:02.000><c> to</c>",
+            '',
+            '00:00:03.800 --> 00:00:07.950',
+            "We're no strangers to",
+            'love.<00:00:04.800><c> You</c><00:00:05.000><c> know</c><00:00:05.200><c> the</c><00:00:05.400><c> rules</c>',
+            '',
+            '00:00:07.960 --> 00:00:10.000',
+            'love. You know the rules',
+            'I.<00:00:08.500><c> Never</c><00:00:09.000><c> going</c>',
+            '',
+          ].join('\n'),
+    });
+  });
+  await page.route('**/watch/details?v=PLAYERTEST1', route => route.fulfill({
+    status: 200,
+    contentType: 'application/json',
+    body: '{}',
+  }));
+  await page.goto('/auth/login');
+  await page.setContent([
+    '<nav><span id="stream-via"></span><span id="load-timer"></span></nav>',
+    '<main>',
+    '<div class="player-embed" id="player-container">',
+    '<div class="player-loading"><div class="player-spinner"></div></div>',
+    '<video id="player" class="player-video" muted playsinline></video>',
+    '</div>',
+    '<div class="player-primary"><h1 class="player-title">Transcript fixture</h1>',
+    '<span class="player-channel">Fixture channel</span><div id="player-stats"></div></div>',
+    '<div class="player-supplemental">',
+    '<details class="player-description"><summary>Description</summary><pre id="player-desc-text"></pre></details>',
+    '<details class="player-transcript" id="player-transcript" hidden>',
+    '<summary>Transcript</summary>',
+    '<div class="player-transcript-controls"><label for="player-transcript-language">Language</label>',
+    '<select id="player-transcript-language"></select></div>',
+    '<p id="player-transcript-status"></p><div id="player-transcript-list"></div>',
+    '</details></div>',
+    '</main>',
+  ].join(''));
+  await page.addScriptTag({ content: `
+    localStorage.setItem('autoplay-next', '0');
+    window.timeAgo = function () { return ''; };
+    window.__playerBootstrap = {
+      videoId: 'PLAYERTEST1', streamToken: '', playerDrmServers: {},
+      liveStatus: '', title: 'Transcript fixture', channelTitle: 'Fixture channel',
+      duration: 10, startTime: 0, savedPosition: 0,
+      nativePlayerUrl: '/native-player-engine.js'
+    };
+  ` });
+  await page.addScriptTag({ path: 'public/native-player-engine.js' });
+  await page.addScriptTag({ path: 'public/player-page.js' });
+
+  await expect(page.locator('#player-transcript')).toBeVisible();
+  expect(captionRequests).toEqual(['/api/stream/PLAYERTEST1/subtitles']);
+
+  await page.locator('#player-transcript summary').click();
+  await expect(page.locator('.player-transcript-cue')).toHaveCount(3);
+  await expect(page.locator('.player-transcript-text').nth(0)).toHaveText("We're no strangers to");
+  await expect(page.locator('.player-transcript-text').nth(1)).toHaveText('love. You know the rules');
+  await expect(page.locator('.player-transcript-text').nth(2)).toHaveText('I. Never going');
+  expect(await page.locator('.player-transcript-cue').evaluateAll(cues => cues.map(cue => Number(cue.dataset.start))))
+    .toEqual([0.32, 3.8, 7.96]);
+  expect(captionRequests.filter(path => path.endsWith('/en.vtt'))).toHaveLength(1);
+
+  await page.selectOption('#player-transcript-language', 'es');
+  await expect(page.locator('.player-transcript-cue')).toHaveCount(1);
+  await expect(page.locator('.player-transcript-cue')).toContainText('Hola mundo');
+  expect(captionRequests.filter(path => path.endsWith('/es.vtt'))).toHaveLength(1);
+
+  await page.selectOption('#player-transcript-language', 'en');
+  await expect(page.locator('.player-transcript-cue')).toHaveCount(3);
+  expect(captionRequests.filter(path => path.endsWith('/en.vtt'))).toHaveLength(1);
+  await page.locator('.player-transcript-cue').nth(1).click();
+  await expect.poll(() => page.evaluate(() => document.getElementById('player').currentTime)).toBeGreaterThanOrEqual(3.79);
 });
 
 test('watch page renders centralized scheduled live reconnect without detaching player DOM', async ({ page }) => {
@@ -5700,7 +6204,17 @@ test('offline download catalog is record-based and only exposes prepared videos'
     await window.IDBHelpers.deleteAllForVideo(second);
     await window.IDBHelpers.upsertDownloadRecords([
       { video_id: first, title: 'First', channel_title: 'Channel A' },
-      { video_id: second, title: 'Second', channel_title: 'Channel B' },
+      {
+        video_id: second,
+        title: 'Second',
+        channel_title: 'Channel B',
+        channel_id: 'UCofflineChannel',
+        duration_seconds: 245,
+        live_status: 'not_live',
+        view_count_known: true,
+        view_count: 1234,
+        published_at: '2026-08-01T12:00:00.000Z',
+      },
     ]);
     await window.IDBHelpers.setDownloadPrepared(second, true);
     const prepared = await window.IDBHelpers.getPreparedDownloadRecords();
@@ -5712,6 +6226,14 @@ test('offline download catalog is record-based and only exposes prepared videos'
       preparedIds: prepared.map(item => item.video_id).filter(id => id === first || id === second),
       firstPrepared: firstRecord.prepared,
       secondPrepared: secondRecord.prepared,
+      secondMetadata: {
+        channelId: secondRecord.channel_id,
+        duration: secondRecord.duration_seconds,
+        liveStatus: secondRecord.live_status,
+        viewCountKnown: secondRecord.view_count_known,
+        viewCount: secondRecord.view_count,
+        publishedAt: secondRecord.published_at,
+      },
     };
   });
 
@@ -5719,7 +6241,55 @@ test('offline download catalog is record-based and only exposes prepared videos'
     preparedIds: ['offline-test-b'],
     firstPrepared: 0,
     secondPrepared: 1,
+    secondMetadata: {
+      channelId: 'UCofflineChannel',
+      duration: 245,
+      liveStatus: 'not_live',
+      viewCountKnown: 1,
+      viewCount: 1234,
+      publishedAt: '2026-08-01T12:00:00.000Z',
+    },
   });
+});
+
+test('offline watch fallback renders the complete persisted metadata envelope', async ({ page }) => {
+  await page.goto('/auth/login');
+  await page.addScriptTag({ path: 'public/app.js' });
+  const state = await page.evaluate(async () => {
+    var main = document.querySelector('main') || document.body.appendChild(document.createElement('main'));
+    await window.renderOfflineWatch(main, 'OFFLINE0001', {
+      video_id: 'OFFLINE0001',
+      title: 'Offline title',
+      channel_title: 'Offline channel',
+      channel_id: 'UCofflineMetadata',
+      duration_seconds: 245,
+      live_status: 'not_live',
+      view_count_known: 1,
+      view_count: 1234,
+      published_at: '2026-08-01T12:00:00.000Z',
+    });
+    var video = document.getElementById('player');
+    var date = document.getElementById('player-date');
+    return {
+      title: document.querySelector('.player-title').textContent,
+      channel: document.querySelector('.player-channel').textContent,
+      channelHref: document.querySelector('.player-channel').getAttribute('href'),
+      views: document.getElementById('player-views').textContent,
+      publishedAt: date.dataset.published,
+      publishedText: date.textContent,
+      duration: video.dataset.durationSeconds,
+      liveStatus: video.dataset.liveStatus,
+    };
+  });
+
+  expect(state.title).toBe('Offline title');
+  expect(state.channel).toBe('Offline channel');
+  expect(state.channelHref).toBe('/channel/UCofflineMetadata');
+  expect(state.views).toContain('1,234');
+  expect(state.publishedAt).toBe('2026-08-01T12:00:00.000Z');
+  expect(state.publishedText).not.toBe('');
+  expect(state.duration).toBe('245');
+  expect(state.liveStatus).toBe('not_live');
 });
 
 test('offline download catalog pages prepared records and scopes visible-card lookups', async ({ page }) => {
@@ -5906,7 +6476,11 @@ test('thumbnail metadata stream fills view counts and live viewer counts', async
     window.EventSource = FakeEventSource;
     window.IntersectionObserver = ImmediateIntersectionObserver;
     document.body.innerHTML = '<span class="video-duration" data-video-id="VIEWCOUNT01">4:00</span>'
-      + '<div class="video-views" data-video-id="VIEWCOUNT01" data-view-count-known="false"></div>';
+      + '<div class="video-time" data-video-id="VIEWCOUNT01"></div>'
+      + '<div class="video-views" data-video-id="VIEWCOUNT01" data-view-count-known="false"></div>'
+      + '<span class="video-title-name" data-video-id="VIEWCOUNT01" data-metadata-fill="true"></span>'
+      + '<span class="video-channel-name" data-video-id="VIEWCOUNT01" data-metadata-fill="true"></span>'
+      + '<span class="video-title-name authoritative" data-video-id="VIEWCOUNT01" data-metadata-fill="false">Feed title</span>';
     window.loadDurations();
     return new Promise(function (resolve) {
       setTimeout(function () {
@@ -5915,9 +6489,13 @@ test('thumbnail metadata stream fills view counts and live viewer counts', async
         });
         source.emit({
           id: 'VIEWCOUNT01', duration: 240, live_status: 'not_live',
-          view_count: 123456, view_count_known: true
+          view_count: 123456, view_count_known: true,
+          published_at: '2026-08-01T12:00:00.000Z',
+          title: 'Recovered title', channel_title: 'Recovered channel',
+          channel_id: 'UCrecoveredBrowserCard'
         });
         var vod = document.querySelector('.video-views').textContent;
+        var published = document.querySelector('.video-time');
         source.emit({
           id: 'VIEWCOUNT01', duration: 0, live_status: 'is_live',
           view_count: 4321, view_count_known: true
@@ -5925,6 +6503,12 @@ test('thumbnail metadata stream fills view counts and live viewer counts', async
         resolve({
           url: source.url,
           vod: vod,
+          publishedAt: published.dataset.published,
+          publishedText: published.textContent,
+          title: document.querySelector('.video-title-name[data-metadata-fill="false"]:not(.authoritative)').textContent,
+          channel: document.querySelector('.video-channel-name').textContent,
+          channelId: document.querySelector('.video-channel-name').dataset.channelId,
+          authoritativeTitle: document.querySelector('.authoritative').textContent,
           live: document.querySelector('.video-views').textContent,
           badge: document.querySelector('[data-video-id="VIEWCOUNT01"]').textContent
         });
@@ -5934,6 +6518,12 @@ test('thumbnail metadata stream fills view counts and live viewer counts', async
 
   expect(state.url).toContain('VIEWCOUNT01');
   expect(state.vod).toBe('123,456 views');
+  expect(state.publishedAt).toBe('2026-08-01T12:00:00.000Z');
+  expect(state.publishedText).not.toBe('');
+  expect(state.title).toBe('Recovered title');
+  expect(state.channel).toBe('Recovered channel');
+  expect(state.channelId).toBe('UCrecoveredBrowserCard');
+  expect(state.authoritativeTitle).toBe('Feed title');
   expect(state.live).toBe('4,321 watching');
   expect(state.badge).toBe('LIVE');
 });
@@ -8863,6 +9453,89 @@ test('native DASH period rebuild drains queued SourceBuffer mutations before rep
   });
 });
 
+test('native DASH period rebuild restores the prior SourceBuffer topology when replacement creation fails', async ({ page }) => {
+  await page.goto('/auth/login');
+  await page.setContent('<video id="player"></video>');
+  await page.addScriptTag({ path: 'public/native-player-engine.js' });
+
+  const state = await page.evaluate(async () => {
+    const dash = window.NativeDashProviderForTest;
+    const oldMime = 'video/mp4; codecs="avc1.42c01f"';
+    const nextMime = 'video/mp4; codecs="vp09.00.10.08"';
+    const oldBuffer = { updating: false, abort() {} };
+    const restoredBuffer = { updating: false, mode: '' };
+    const addedTypes = [];
+    const removed = [];
+    const provider = {
+      destroyed: false,
+      videoSb: oldBuffer,
+      videoMime: oldMime,
+      mediaSource: {
+        readyState: 'open',
+        removeSourceBuffer(buffer) { removed.push(buffer); },
+        addSourceBuffer(type) {
+          addedTypes.push(type);
+          if (type === nextMime) throw new Error('replacement rejected');
+          return restoredBuffer;
+        },
+      },
+      engine: { _telemetry: { record() {} } },
+      videoReps: [],
+      audioReps: [],
+    };
+    const rep = {
+      id: 'video-360',
+      kind: 'video',
+      segments: [{ start: 0, end: 2, state: 'appended', appended: true }],
+      _appendedInitKey: 'old-init',
+    };
+
+    let error = null;
+    try {
+      await dash._rebuildSourceBufferForPeriod.call(
+        provider,
+        rep,
+        oldBuffer,
+        rep.segments[0],
+        nextMime,
+        new Error('changeType rejected'),
+      );
+    } catch (err) {
+      error = err;
+    }
+    return {
+      error: error && error.message,
+      rollbackRestored: !!(error && error.rollbackRestored),
+      installedRestoredBuffer: provider.videoSb === restoredBuffer,
+      activeMime: provider.videoMime,
+      restoredMode: restoredBuffer.mode,
+      addedTypes,
+      removedOldBuffer: removed.length === 1 && removed[0] === oldBuffer,
+      rollbackCount: provider.sourceBufferRebuildRollbackCount || 0,
+      rollbackFailureCount: provider.sourceBufferRebuildRollbackFailureCount || 0,
+      segmentState: rep.segments[0].state,
+      initKey: rep._appendedInitKey,
+    };
+  });
+
+  expect(state).toEqual({
+    error: 'dash-period-sourcebuffer-rebuild-failed',
+    rollbackRestored: true,
+    installedRestoredBuffer: true,
+    activeMime: 'video/mp4; codecs="avc1.42c01f"',
+    restoredMode: 'segments',
+    addedTypes: [
+      'video/mp4; codecs="vp09.00.10.08"',
+      'video/mp4; codecs="avc1.42c01f"',
+    ],
+    removedOldBuffer: true,
+    rollbackCount: 1,
+    rollbackFailureCount: 0,
+    segmentState: 'pending',
+    initKey: '',
+  });
+});
+
 test('native HLS quota pressure releases a stuck SourceBuffer removal queue', async ({ page }) => {
   await page.goto('/auth/login');
   await page.setContent('<video id="player"></video>');
@@ -10386,6 +11059,119 @@ test('native DASH fixture plays through MSE without Shaka fallback', async ({ pa
   await expectFirstPartyNativePlayback(page, { provider: 'native-dash', mode: 'dash' });
   expect(shakaRequests).toHaveLength(0);
   expect(logs.some(line => line.includes('falling back to shaka'))).toBe(false);
+});
+
+test('native DASH audio-only mode plays without requesting video media', async ({ page }) => {
+  const mediaRequests = [];
+  page.on('request', request => {
+    const url = request.url();
+    if (url.includes('/api/stream/PLAYERTEST1/')) mediaRequests.push(url);
+  });
+
+  await page.goto('/auth/login');
+  await page.setContent('<video id="player" muted playsinline></video>');
+  await page.addScriptTag({ path: 'public/native-player-engine.min.js' });
+  await page.evaluate(() => {
+    const video = document.getElementById('player');
+    video.muted = true;
+    const engine = new window.PlayerEngine(video, { videoId: 'PLAYERTEST1', streamToken: '' });
+    window.__engine = engine;
+    window.__player = engine.getPlayer();
+    window.__player.configure({
+      streaming: { audioOnly: true, bufferingGoal: 2, startupBufferGoal: 1, maxConcurrentRequests: 2 },
+    });
+    return engine.init()
+      .then(() => engine.load('/api/stream/PLAYERTEST1/dash.mpd'))
+      .then(() => video.play());
+  });
+
+  await page.waitForFunction(() => document.getElementById('player').currentTime > 0, null, { timeout: 10_000 });
+  const state = await page.evaluate(() => ({
+    videoWidth: document.getElementById('player').videoWidth,
+    audioOnlyState: window.__player.getAudioOnlyState(),
+    stats: window.__player.getStats(),
+  }));
+
+  expect(state.videoWidth).toBe(0);
+  expect(state.audioOnlyState).toMatchObject({ enabled: true, active: true, supported: true, provider: 'native-dash' });
+  expect(state.stats.activeVariant).toBeNull();
+  expect(state.stats.audioOnly).toBe(true);
+  expect(mediaRequests.some(url => url.includes('/fmt/a64'))).toBe(true);
+  expect(mediaRequests.some(url => /\/fmt\/v(?:240|360|720)/.test(url))).toBe(false);
+});
+
+test('audio-only mode transitions preserve playback and can restore video', async ({ page }) => {
+  await page.goto('/auth/login');
+  await setPlayerContent(page, '<video id="player" muted playsinline style="width:1280px;height:720px"></video>');
+  await page.evaluate(() => {
+    const video = document.getElementById('player');
+    video.muted = true;
+    const engine = new window.PlayerEngine(video, { videoId: 'PLAYERTEST1', streamToken: '' });
+    window.__engine = engine;
+    window.__player = engine.getPlayer();
+    window.__player.configure({ streaming: { bufferingGoal: 2, startupBufferGoal: 1, maxConcurrentRequests: 2 } });
+    return engine.init()
+      .then(() => engine.load('/api/stream/PLAYERTEST1/dash.mpd'))
+      .then(() => video.play());
+  });
+  await page.waitForFunction(() => document.getElementById('player').currentTime > 0.25, null, { timeout: 10_000 });
+
+  const before = await page.evaluate(() => document.getElementById('player').currentTime);
+  const audioState = await page.evaluate(() => window.__player.setAudioOnly(true));
+  await page.waitForFunction(() => document.getElementById('player').currentTime > 0.25, null, { timeout: 10_000 });
+  const during = await page.evaluate(() => ({
+    currentTime: document.getElementById('player').currentTime,
+    paused: document.getElementById('player').paused,
+    state: window.__player.getAudioOnlyState(),
+  }));
+
+  expect(audioState).toMatchObject({ enabled: true, active: true, supported: true });
+  expect(during.currentTime).toBeGreaterThanOrEqual(before - 0.1);
+  expect(during.paused).toBe(false);
+  expect(during.state.active).toBe(true);
+
+  const videoState = await page.evaluate(() => window.__player.setAudioOnly(false));
+  await page.waitForFunction(() => document.getElementById('player').videoWidth > 0, null, { timeout: 10_000 });
+  expect(videoState).toMatchObject({ enabled: false, active: false, supported: true });
+});
+
+test('native HLS audio-only mode uses a separate audio rendition without loading video playlists', async ({ page }) => {
+  const mediaRequests = [];
+  page.on('request', request => {
+    const url = request.url();
+    if (url.includes('/api/stream/PLAYERTEST1/')) mediaRequests.push(url);
+  });
+
+  await page.goto('/auth/login');
+  await setPlayerContent(page, '<video id="player" muted playsinline></video>');
+  await page.evaluate(() => {
+    const video = document.getElementById('player');
+    video.muted = true;
+    video.canPlayType = () => '';
+    const engine = new window.PlayerEngine(video, { videoId: 'PLAYERTEST1', streamToken: '' });
+    window.__engine = engine;
+    window.__player = engine.getPlayer();
+    window.__player.configure({
+      streaming: { audioOnly: true, bufferingGoal: 2, startupBufferGoal: 1, maxConcurrentRequests: 2 },
+    });
+    return engine.init()
+      .then(() => engine.load('/api/stream/PLAYERTEST1/hls.m3u8?fixtureHls=groups'))
+      .then(() => video.play());
+  });
+
+  await page.waitForFunction(() => document.getElementById('player').currentTime > 0, null, { timeout: 10_000 });
+  const state = await page.evaluate(() => ({
+    videoWidth: document.getElementById('player').videoWidth,
+    audioOnlyState: window.__player.getAudioOnlyState(),
+    stats: window.__player.getStats(),
+  }));
+
+  expect(state.videoWidth).toBe(0);
+  expect(state.audioOnlyState).toMatchObject({ enabled: true, active: true, supported: true, provider: 'native-hls' });
+  expect(state.stats.activeVariant).toBeNull();
+  expect(mediaRequests.some(url => url.includes('/hls/a64.m3u8'))).toBe(true);
+  expect(mediaRequests.some(url => /\/hls\/v(?:240|360|720)\.m3u8/.test(url))).toBe(false);
+  expect(mediaRequests.some(url => /\/fmt\/v(?:240|360|720)/.test(url))).toBe(false);
 });
 
 test('native ABR upgrades DASH and serializes the switch before scheduling new media', async ({ page }) => {
@@ -14432,6 +15218,24 @@ test('native progressive fixture plays without Shaka fallback and exposes URL st
   expect(stats.assetUri).toContain('/api/stream/PLAYERTEST1/progressive.mp4');
   expect(stats.isLive).toBe(false);
   expect(shakaRequests).toHaveLength(0);
+});
+
+test('audio-only preference reports muxed progressive playback as unsupported', async ({ page }) => {
+  await page.goto('/auth/login');
+  await setPlayerContent(page, '<video id="player" muted playsinline></video>');
+  const state = await page.evaluate(async () => {
+    const video = document.getElementById('player');
+    video.muted = true;
+    const engine = new window.PlayerEngine(video, { videoId: 'PLAYERTEST1', streamToken: '' });
+    const player = engine.getPlayer();
+    player.configure('streaming.audioOnly', true);
+    await engine.init();
+    await engine.load('/api/stream/PLAYERTEST1/progressive.mp4');
+    return { state: player.getAudioOnlyState(), stats: player.getStats() };
+  });
+
+  expect(state.state).toEqual({ enabled: true, active: false, supported: false, provider: 'native-url' });
+  expect(state.stats).toMatchObject({ audioOnlyEnabled: true, audioOnly: false, audioOnlySupported: false });
 });
 
 test('native HLS parser supports master and fMP4 media playlists', async ({ page }) => {

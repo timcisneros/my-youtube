@@ -2,6 +2,15 @@
       window._subtitleList = [];
       window._captionCues = [];
       window._captionsVisible = false;
+      var captionCuePromises = {};
+      var transcriptPanel = document.getElementById('player-transcript');
+      var transcriptLanguage = document.getElementById('player-transcript-language');
+      var transcriptStatus = document.getElementById('player-transcript-status');
+      var transcriptList = document.getElementById('player-transcript-list');
+      var transcriptCues = [];
+      var transcriptLoadSequence = 0;
+      var activeTranscriptIndex = -1;
+      var transcriptTracking = false;
 
       function decodeCaptionText(text) {
         var el = document.createElement('textarea');
@@ -101,6 +110,36 @@
         if (!url || url.indexOf('/api/stream/') === -1 || !streamToken) return url;
         var clean = url.replace(/[?&]token=[^&]*/g, '').replace(/[?&]$/, '');
         return clean + (clean.indexOf('?') === -1 ? '?' : '&') + 'token=' + streamToken;
+      }
+
+      function captionTrackUrl(track) {
+        if (!track) return '';
+        if (track.source === 'native-dash' || track.source === 'native-hls' || track.url) {
+          return stampTextTrackUrl(track.url || '');
+        }
+        if (!track.language) return '';
+        return '/api/stream/<%= video.videoId %>/subtitles/'
+          + encodeURIComponent(track.language) + '.vtt?token=' + streamToken;
+      }
+
+      function loadCaptionTrackCues(track) {
+        var url = captionTrackUrl(track);
+        if (!url) return Promise.resolve([]);
+        var key = String(track.id || track.language || url) + ':' + url;
+        if (captionCuePromises[key]) return captionCuePromises[key];
+        captionCuePromises[key] = fetch(url)
+          .then(function (response) {
+            if (!response.ok) throw new Error('Caption request failed (' + response.status + ')');
+            return response.text();
+          })
+          .then(function (payload) {
+            return payload ? parseCaptionPayload(payload, track.mimeType, url) : [];
+          })
+          .catch(function (error) {
+            delete captionCuePromises[key];
+            throw error;
+          });
+        return captionCuePromises[key];
       }
 
       function nativeTextTracks() {
@@ -255,16 +294,13 @@
 
       window._selectCaptionTrack = function (track) {
         if (!track || track.supported === false) return Promise.resolve();
-        var isNative = track.source === 'native-dash' || !!track.url;
-        var url = isNative
-          ? stampTextTrackUrl(track.url)
-          : '/api/stream/<%= video.videoId %>/subtitles/' + track.language + '.vtt?token=' + streamToken;
+        var isNative = track.source === 'native-dash' || track.source === 'native-hls' || !!track.url;
+        var url = captionTrackUrl(track);
         if (!url) return Promise.resolve();
         track.loadState = 'loading';
-        return fetch(url)
-          .then(function (r) { return r.ok ? r.text() : ''; })
-          .then(function (payload) {
-            window._captionCues = payload ? parseCaptionPayload(payload, track.mimeType, url) : [];
+        return loadCaptionTrackCues(track)
+          .then(function (cues) {
+            window._captionCues = cues;
             window._captionsVisible = true;
             textController.visible = true;
             textController.activeTrackId = track.id;
@@ -366,6 +402,250 @@
         }
       }
 
+      function formatTranscriptTime(value) {
+        var seconds = Math.max(0, Math.floor(Number(value) || 0));
+        var hours = Math.floor(seconds / 3600);
+        var minutes = Math.floor((seconds % 3600) / 60);
+        var remainder = seconds % 60;
+        return (hours ? hours + ':' + String(minutes).padStart(2, '0') : String(minutes))
+          + ':' + String(remainder).padStart(2, '0');
+      }
+
+      function transcriptTokens(text, time) {
+        var normalized = decodeCaptionText(String(text || '').replace(/<[^>]+>/g, ''))
+          .replace(/\s+/g, ' ').trim();
+        if (!normalized) return [];
+        return normalized.split(' ').map(function (token) {
+          return { text: token, key: token.toLowerCase(), time: time };
+        });
+      }
+
+      function timedTranscriptTokens(cue) {
+        var tokens = [];
+        if (cue.words && cue.words.length) {
+          for (var i = 0; i < cue.words.length; i++) {
+            tokens = tokens.concat(transcriptTokens(cue.words[i].text, cue.words[i].time));
+          }
+        } else {
+          tokens = transcriptTokens(cue.text, cue.start);
+        }
+        return tokens;
+      }
+
+      function transcriptOverlapLength(history, current) {
+        var max = Math.min(history.length, current.length);
+        for (var size = max; size > 0; size--) {
+          var matches = true;
+          for (var i = 0; i < size; i++) {
+            if (history[history.length - size + i].key !== current[i].key) {
+              matches = false;
+              break;
+            }
+          }
+          if (matches) return size;
+        }
+        return 0;
+      }
+
+      function normalizeTranscriptCues(cues) {
+        var out = [];
+        var history = [];
+        var maxHistoryTokens = 200;
+        for (var i = 0; i < cues.length; i++) {
+          var cue = cues[i];
+          if (!isFinite(cue.start) || !isFinite(cue.end) || cue.end <= cue.start) continue;
+          var current = timedTranscriptTokens(cue);
+          if (!current.length) continue;
+
+          // Auto-generated VTT is a rolling caption display: every cue repeats
+          // the previous line before appending newly spoken words. Treating
+          // those presentation windows as transcript sections repeats text and
+          // assigns it the timestamp of the later window. Build one monotonic
+          // spoken-word timeline by removing the carried prefix first.
+          var overlap = transcriptOverlapLength(history, current);
+          if (!cue.words && overlap < 2 && overlap !== current.length) overlap = 0;
+          var added = current.slice(overlap);
+          if (!added.length) {
+            if (out.length) out[out.length - 1].end = Math.max(out[out.length - 1].end, cue.end);
+            continue;
+          }
+
+          var start = Number(added[0].time);
+          if (!isFinite(start)) start = cue.start;
+          start = Math.max(cue.start, Math.min(start, cue.end));
+          var text = added.map(function (token) { return token.text; }).join(' ');
+          var previous = out[out.length - 1];
+          if (previous && start <= previous.start) {
+            previous.text += ' ' + text;
+            previous.end = Math.max(previous.end, cue.end);
+          } else {
+            out.push({ start: start, end: cue.end, text: text });
+          }
+
+          history = history.concat(added);
+          if (history.length > maxHistoryTokens) history = history.slice(-maxHistoryTokens);
+        }
+
+        // Presentation cues may overlap, but transcript sections must not. Keep
+        // real gaps while clipping a section at the next spoken section.
+        for (var j = 0; j + 1 < out.length; j++) {
+          out[j].end = Math.min(out[j].end, out[j + 1].start);
+        }
+        return out;
+      }
+
+      function renderTranscript(cues) {
+        if (!transcriptList) return;
+        transcriptList.innerHTML = '';
+        var fragment = document.createDocumentFragment();
+        for (var i = 0; i < cues.length; i++) {
+          var button = document.createElement('button');
+          button.type = 'button';
+          button.className = 'player-transcript-cue';
+          button.dataset.start = String(cues[i].start);
+          button.dataset.end = String(cues[i].end);
+          button.dataset.index = String(i);
+          var time = document.createElement('span');
+          time.className = 'player-transcript-time';
+          time.textContent = formatTranscriptTime(cues[i].start);
+          var text = document.createElement('span');
+          text.className = 'player-transcript-text';
+          text.textContent = cues[i].text;
+          button.appendChild(time);
+          button.appendChild(text);
+          fragment.appendChild(button);
+        }
+        transcriptList.appendChild(fragment);
+        activeTranscriptIndex = -1;
+        updateActiveTranscriptCue();
+      }
+
+      function transcriptCueIndexAt(time) {
+        var low = 0;
+        var high = transcriptCues.length - 1;
+        var candidate = -1;
+        while (low <= high) {
+          var middle = (low + high) >> 1;
+          if (transcriptCues[middle].start <= time) {
+            candidate = middle;
+            low = middle + 1;
+          } else {
+            high = middle - 1;
+          }
+        }
+        return candidate >= 0 && time < transcriptCues[candidate].end ? candidate : -1;
+      }
+
+      function updateActiveTranscriptCue() {
+        if (!transcriptPanel || !transcriptPanel.open || !transcriptList) return;
+        var nextIndex = transcriptCueIndexAt(video.currentTime);
+        if (nextIndex === activeTranscriptIndex) return;
+        if (activeTranscriptIndex >= 0 && transcriptList.children[activeTranscriptIndex]) {
+          transcriptList.children[activeTranscriptIndex].classList.remove('active');
+          transcriptList.children[activeTranscriptIndex].removeAttribute('aria-current');
+        }
+        activeTranscriptIndex = nextIndex;
+        if (nextIndex >= 0 && transcriptList.children[nextIndex]) {
+          transcriptList.children[nextIndex].classList.add('active');
+          transcriptList.children[nextIndex].setAttribute('aria-current', 'true');
+        }
+      }
+
+      function transcriptTracks() {
+        return textController.getTextTracks().filter(function (track) {
+          return track && track.supported !== false && !!captionTrackUrl(track);
+        });
+      }
+
+      function refreshTranscriptLanguages() {
+        if (!transcriptPanel || !transcriptLanguage) return [];
+        var tracks = transcriptTracks();
+        var selected = transcriptLanguage.value;
+        transcriptLanguage.innerHTML = '';
+        for (var i = 0; i < tracks.length; i++) {
+          var option = document.createElement('option');
+          option.value = tracks[i].id;
+          option.textContent = tracks[i].label || tracks[i].language || ('Track ' + (i + 1));
+          transcriptLanguage.appendChild(option);
+        }
+        transcriptPanel.hidden = tracks.length === 0;
+        if (!tracks.length) return tracks;
+        var selectedTrack = tracks.find(function (track) { return track.id === selected; });
+        var activeTrack = textController.getActiveTextTrack();
+        transcriptLanguage.value = selectedTrack ? selectedTrack.id
+          : activeTrack && tracks.some(function (track) { return track.id === activeTrack.id; })
+            ? activeTrack.id : tracks[0].id;
+        transcriptLanguage.parentElement.hidden = tracks.length < 2;
+        return tracks;
+      }
+
+      function loadTranscript() {
+        if (!transcriptPanel || !transcriptLanguage || !transcriptList) return Promise.resolve([]);
+        var tracks = refreshTranscriptLanguages();
+        var track = tracks.find(function (item) { return item.id === transcriptLanguage.value; });
+        if (!track) return Promise.resolve([]);
+        var sequence = ++transcriptLoadSequence;
+        transcriptPanel.setAttribute('aria-busy', 'true');
+        transcriptStatus.textContent = 'Loading transcript…';
+        return loadCaptionTrackCues(track).then(function (cues) {
+          if (sequence !== transcriptLoadSequence) return [];
+          transcriptCues = normalizeTranscriptCues(cues);
+          renderTranscript(transcriptCues);
+          transcriptStatus.textContent = transcriptCues.length ? '' : 'Transcript unavailable.';
+          return transcriptCues;
+        }).catch(function () {
+          if (sequence !== transcriptLoadSequence) return [];
+          transcriptCues = [];
+          renderTranscript(transcriptCues);
+          transcriptStatus.textContent = 'Transcript unavailable.';
+          return [];
+        }).finally(function () {
+          if (sequence === transcriptLoadSequence) transcriptPanel.removeAttribute('aria-busy');
+        });
+      }
+      window._loadTranscript = loadTranscript;
+
+      function setTranscriptTracking(enabled) {
+        if (transcriptTracking === enabled) return;
+        transcriptTracking = enabled;
+        if (enabled) {
+          video.addEventListener('timeupdate', updateActiveTranscriptCue);
+          video.addEventListener('seeked', updateActiveTranscriptCue);
+          updateActiveTranscriptCue();
+        } else {
+          video.removeEventListener('timeupdate', updateActiveTranscriptCue);
+          video.removeEventListener('seeked', updateActiveTranscriptCue);
+        }
+      }
+      function onTranscriptToggle() {
+        setTranscriptTracking(transcriptPanel.open);
+        if (transcriptPanel.open) loadTranscript();
+      }
+      function onTranscriptLanguageChange() {
+        loadTranscript();
+      }
+      function onTranscriptClick(event) {
+        var cue = event.target.closest('.player-transcript-cue');
+        if (!cue || !transcriptList.contains(cue)) return;
+        var target = Number(cue.dataset.start);
+        if (!isFinite(target)) return;
+        playerSeekTo(target, { resumeEnded: true });
+        video.play().catch(function () {});
+      }
+      if (transcriptPanel) transcriptPanel.addEventListener('toggle', onTranscriptToggle);
+      if (transcriptLanguage) transcriptLanguage.addEventListener('change', onTranscriptLanguageChange);
+      if (transcriptList) transcriptList.addEventListener('click', onTranscriptClick);
+      addPlayerCleanup(function () {
+        transcriptLoadSequence++;
+        if (transcriptPanel) transcriptPanel.removeEventListener('toggle', onTranscriptToggle);
+        if (transcriptLanguage) transcriptLanguage.removeEventListener('change', onTranscriptLanguageChange);
+        if (transcriptList) transcriptList.removeEventListener('click', onTranscriptClick);
+        setTranscriptTracking(false);
+        captionCuePromises = {};
+        transcriptCues = [];
+        window._loadTranscript = null;
+      });
+
       var _subtitleListPromise = null;
       window._loadSubtitles = function () {
         if (_subtitleListPromise) return _subtitleListPromise;
@@ -386,10 +666,12 @@
             });
             rebuildCaptionSubmenu();
             updateCcVisual();
+            refreshTranscriptLanguages();
             return langs;
           })
           .catch(function () {
             _subtitleListPromise = null;
+            if (transcriptPanel) transcriptPanel.hidden = true;
             return [];
           });
         return _subtitleListPromise;

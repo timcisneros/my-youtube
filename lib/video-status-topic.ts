@@ -5,6 +5,10 @@ type VideoStatusMetadata = {
   duration: number;
   liveStatus: string;
   viewCount?: number | null;
+  publishedAt?: string;
+  title?: string;
+  channelTitle?: string;
+  channelId?: string;
 };
 
 function videoStatusTopic(videoId: string) {

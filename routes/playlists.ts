@@ -36,13 +36,11 @@ router.get('/continuation', ensureAuth, async (req, res) => {
   try {
     const page = await getPlaylistContinuation(playlistId, pageToken, startIndex);
     const ids = page.items.map(item => item.videoId).filter(Boolean);
-    const { durations, liveStatuses, viewCounts } = await getThumbnailMetadata(ids);
+    const cardMetadata = await getThumbnailMetadata(ids);
     res.set('Cache-Control', 'private, no-store');
     res.json({
       items: page.items,
-      durations,
-      liveStatuses,
-      viewCounts,
+      cardMetadata,
       nextPageToken: page.nextPageToken,
       nextStart: startIndex + page.items.length,
     });
@@ -169,13 +167,11 @@ router.get('/', ensureAuth, async (req, res) => {
       }) : page)
       : await getPlaylistDetails(playlistId));
     const ids = playlist.items.map((item) => item.videoId).filter(Boolean);
-    const { durations, liveStatuses, viewCounts } = await getThumbnailMetadata(ids);
+    const cardMetadata = await getThumbnailMetadata(ids);
     const saved = await Promise.resolve(db.isPlaylistSaved(req.session.userId, playlistId));
     await res.streamContent('playlist', {
       playlist,
-      durations,
-      liveStatuses,
-      viewCounts,
+      cardMetadata,
       saved,
       pageToken,
       nextStart: startIndex + playlist.items.length,

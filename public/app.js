@@ -101,14 +101,36 @@ function downloadRecordsForIds(videoIds) {
 function offlineDownloadCardHtml(download) {
   var videoId = String(download && download.video_id || '');
   if (!/^[A-Za-z0-9_-]{1,64}$/.test(videoId)) return '';
+  var liveStatus = String(download.live_status || 'not_live');
+  var durationSeconds = Number(download.duration_seconds) || 0;
+  var viewCount = Number(download.view_count);
+  var viewCountKnown = Boolean(download.view_count_known);
+  var publishedAt = String(download.published_at || '');
+  var title = String(download.title || videoId);
+  var channelTitle = String(download.channel_title || '');
+  var badge = liveStatus === 'is_live'
+    ? '<span class="video-badge live" data-video-id="' + videoId + '" data-live-status="is_live">LIVE</span>'
+    : liveStatus === 'is_upcoming'
+      ? '<span class="video-badge upcoming" data-video-id="' + videoId + '" data-live-status="is_upcoming">UPCOMING</span>'
+      : '<span class="video-duration" data-video-id="' + videoId + '" data-live-status="' + escapeHtml(liveStatus)
+        + '" data-duration-seconds="' + durationSeconds + '">' + (durationSeconds > 0 ? formatDuration(durationSeconds) : '') + '</span>';
   return '<div class="video-card download-card" data-video-id="' + videoId + '">'
     + '<a href="/watch?v=' + encodeURIComponent(videoId) + '">'
     + '<div class="video-thumb-wrap">'
     + '<img data-src="/api/stream/' + encodeURIComponent(videoId) + '/thumb" class="video-thumb lazy-thumb">'
+    + badge
     + '</div>'
     + '<div class="video-info">'
-    + '<div class="video-title">' + escapeHtml(download.title) + '</div>'
-    + '<div class="video-channel">' + escapeHtml(download.channel_title) + '</div>'
+    + '<div class="video-title"><span class="video-title-name" data-video-id="' + videoId + '" data-metadata-fill="false">' + escapeHtml(title) + '</span></div>'
+    + '<div class="video-channel"><span class="video-channel-name" data-video-id="' + videoId
+      + '" data-channel-id="' + escapeHtml(download.channel_id || '') + '" data-metadata-fill="false">' + escapeHtml(channelTitle) + '</span></div>'
+    + '<div class="video-time" data-video-id="' + videoId + '"'
+      + (publishedAt ? ' data-published="' + escapeHtml(publishedAt) + '"' : '') + '>'
+      + (publishedAt ? timeAgo(publishedAt) : '') + '</div>'
+    + '<div class="video-views" data-video-id="' + videoId + '" data-view-count-known="'
+      + (viewCountKnown ? 'true' : 'false') + '"'
+      + (viewCountKnown && Number.isFinite(viewCount) ? ' data-view-count="' + viewCount + '"' : '') + '>'
+      + (viewCountKnown && Number.isFinite(viewCount) ? _formatThumbnailViewCount(viewCount, liveStatus) : '') + '</div>'
     + '</div></a></div>';
 }
 
@@ -128,6 +150,7 @@ function renderOfflineDownloadPage(main, page, append) {
   for (var i = 0; i < items.length; i++) html += offlineDownloadCardHtml(items[i]);
   grid.insertAdjacentHTML('beforeend', html);
   loadThumbnails();
+  startTimestampRefresh();
 
   var more = main.querySelector('#offline-download-more');
   if (!more) return;
@@ -163,13 +186,55 @@ function renderDefaultFallback(main, html) {
   }
 }
 
-function renderOfflineWatch(main, videoId, title) {
+function normalizeOfflineVideoMetadata(input, videoId) {
+  var source = input && input.videoMetadata ? input.videoMetadata : (input || {});
+  var rawViewCount = source.viewCount !== undefined ? source.viewCount : source.view_count;
+  var viewCountKnown = source.viewCountKnown === true || source.view_count_known === true
+    || source.view_count_known === 1;
+  return {
+    video_id: String(videoId || source.videoId || source.video_id || ''),
+    title: String(source.title || ''),
+    channel_title: String(source.channelTitle || source.channel_title || ''),
+    channel_id: String(source.channelId || source.channel_id || ''),
+    duration_seconds: Math.max(0, Number(source.durationSeconds !== undefined
+      ? source.durationSeconds : source.duration_seconds) || 0),
+    live_status: String(source.liveStatus || source.live_status || 'not_live'),
+    view_count_known: viewCountKnown,
+    view_count: viewCountKnown && Number.isFinite(Number(rawViewCount))
+      ? Math.max(0, Math.floor(Number(rawViewCount))) : null,
+    published_at: String(source.publishedAt || source.published_at || '')
+  };
+}
+
+function renderOfflineWatch(main, videoId, input) {
+  var metadata = normalizeOfflineVideoMetadata(input, videoId);
+  var isLive = metadata.live_status === 'is_live';
+  var publishedAt = Number.isFinite(Date.parse(metadata.published_at)) ? metadata.published_at : '';
+  var channel = escapeHtml(metadata.channel_title);
+  var channelHtml = metadata.channel_id
+    ? '<a href="/channel/' + encodeURIComponent(metadata.channel_id) + '" class="player-channel">' + channel + '</a>'
+    : '<span class="player-channel">' + channel + '</span>';
+  var viewsHtml = metadata.view_count_known && metadata.view_count != null
+    ? '<span class="stat-item player-views" id="player-views" data-view-count="' + metadata.view_count
+      + '" data-live-status="' + escapeHtml(metadata.live_status) + '">'
+      + Number(metadata.view_count).toLocaleString() + (isLive ? ' watching' : '') + '</span>'
+    : '';
+  var dateText = publishedAt
+    ? (isLive ? 'Started ' : metadata.live_status === 'was_live' ? 'Streamed '
+      : metadata.live_status === 'post_live' ? 'Premiered ' : '') + timeAgo(publishedAt)
+    : '';
   setNavStreamVia('offline...');
   main.innerHTML = '<div class="player-embed" id="player-container">'
     + '<div class="player-loading"><div class="player-spinner"></div></div>'
-    + '<video id="player" class="player-video" poster="/api/stream/' + videoId + '/poster"></video>'
+    + '<video id="player" class="player-video" poster="/api/stream/' + videoId + '/poster"'
+    + ' data-duration-seconds="' + metadata.duration_seconds + '" data-live-status="'
+    + escapeHtml(metadata.live_status) + '"></video>'
     + '</div>'
-    + '<div class="player-primary"><h1 class="player-title">' + escapeHtml(title || videoId) + '</h1></div>';
+    + '<div class="player-primary"><h1 class="player-title">' + escapeHtml(metadata.title) + '</h1>'
+    + '<div class="player-channel-row"><div class="player-channel-info">' + channelHtml + '</div></div>'
+    + '<div class="player-toolbar"><span class="player-stats" id="player-stats">' + viewsHtml
+    + '<span class="stat-item player-date" id="player-date" data-published="'
+    + escapeHtml(publishedAt) + '">' + escapeHtml(dateText) + '</span></span></div></div>';
   if (window.PlayerEngine) {
     var video = document.getElementById('player');
     var engine = new PlayerEngine(video, { videoId: videoId, streamToken: '' });
@@ -215,8 +280,8 @@ function handleFallback(html) {
       ? migrateLegacyOfflineCatalog().then(function () { return IDBHelpers.getDownloadRecord(videoId); })
       : Promise.resolve(null);
     return recordPromise.then(function (record) {
-      return renderOfflineWatch(main, videoId, record && record.title || '');
-    }).catch(function () { return renderOfflineWatch(main, videoId, ''); });
+      return renderOfflineWatch(main, videoId, record || {});
+    }).catch(function () { return renderOfflineWatch(main, videoId, {}); });
   }
   renderDefaultFallback(main, html);
   return Promise.resolve();
@@ -451,7 +516,10 @@ function runOfflinePreparation(videoId) {
 
       var startDownloads = function () {
         if (typeof IDBHelpers === 'undefined') throw new Error('IndexedDB helpers unavailable');
-        return downloadOfflineFormats(videoId, bundle.formats, bundle.streamToken)
+        var metadataRecord = normalizeOfflineVideoMetadata(bundle, videoId);
+        metadataRecord.updated_at = Date.now();
+        return IDBHelpers.upsertDownloadRecords([metadataRecord])
+          .then(function () { return downloadOfflineFormats(videoId, bundle.formats, bundle.streamToken); })
           .then(function () { return cacheOfflineBundleInWorker(bundle); });
       };
 
@@ -535,20 +603,56 @@ function bindOfflinePreparationButtons(preparedRecords) {
   });
 }
 
+function downloadCardMetadataRecord(card) {
+  if (!card) return null;
+  var videoId = card.dataset.videoId;
+  if (!videoId) return null;
+  var titleEl = card.querySelector('.video-title-name');
+  var channelEl = card.querySelector('.video-channel-name');
+  var badge = card.querySelector('.video-duration[data-video-id], .video-badge[data-video-id]');
+  var views = card.querySelector('.video-views[data-video-id]');
+  var published = card.querySelector('.video-time[data-video-id]');
+  var record = {
+    video_id: videoId,
+    title: titleEl && titleEl.dataset.metadataFill !== 'true' ? titleEl.textContent : '',
+    channel_title: channelEl && channelEl.dataset.metadataFill !== 'true' ? channelEl.textContent : '',
+    channel_id: channelEl ? channelEl.dataset.channelId || '' : '',
+    live_status: badge ? badge.dataset.liveStatus || 'not_live' : 'not_live',
+    published_at: published ? published.dataset.published || '' : ''
+  };
+  var durationSeconds = Number(badge && badge.dataset.durationSeconds);
+  if (Number.isFinite(durationSeconds) && durationSeconds >= 0) {
+    record.duration_seconds = durationSeconds;
+  }
+  if (views && views.dataset.viewCountKnown === 'true') {
+    record.view_count_known = true;
+    var viewCount = Number(views.dataset.viewCount);
+    record.view_count = Number.isFinite(viewCount) && viewCount >= 0 ? Math.floor(viewCount) : null;
+  }
+  return record;
+}
+
+var _offlineMetadataTimers = {};
+function persistDownloadCardMetadata(videoId) {
+  if (window.location.pathname !== '/downloads' || typeof IDBHelpers === 'undefined'
+      || !IDBHelpers.upsertDownloadRecords) return;
+  clearTimeout(_offlineMetadataTimers[videoId]);
+  _offlineMetadataTimers[videoId] = setTimeout(function () {
+    delete _offlineMetadataTimers[videoId];
+    var card = document.querySelector('.download-card[data-video-id="' + videoId + '"]');
+    var record = downloadCardMetadataRecord(card);
+    if (record) IDBHelpers.upsertDownloadRecords([record]).catch(function () {});
+  }, 100);
+}
+
 function cacheDownloadMetadata() {
   if (window.location.pathname !== '/downloads') return;
   var cards = document.querySelectorAll('.download-card');
   if (typeof IDBHelpers === 'undefined' || !IDBHelpers.upsertDownloadRecords) return;
   var records = [];
   cards.forEach(function (card) {
-    var videoId = card.dataset.videoId;
-    var titleEl = card.querySelector('.video-title');
-    var channelEl = card.querySelector('.video-channel');
-    records.push({
-      video_id: videoId,
-      title: titleEl ? titleEl.textContent : '',
-      channel_title: channelEl ? channelEl.textContent : ''
-    });
+    var record = downloadCardMetadataRecord(card);
+    if (record) records.push(record);
   });
   migrateLegacyOfflineCatalog()
     .then(function () { return IDBHelpers.upsertDownloadRecords(records); })
@@ -562,7 +666,9 @@ function cacheDownloadMetadata() {
 
 // Relative time formatting ("8 hours ago", "3 days ago", etc.)
 function timeAgo(date) {
-  var s = Math.floor((Date.now() - new Date(date).getTime()) / 1000);
+  var timestamp = new Date(date).getTime();
+  if (!Number.isFinite(timestamp)) return '';
+  var s = Math.max(0, Math.floor((Date.now() - timestamp) / 1000));
   if (s < 60) return 'just now';
   var m = Math.floor(s / 60);
   if (m < 60) return m + (m === 1 ? ' minute ago' : ' minutes ago');
@@ -582,11 +688,13 @@ function timeAgo(date) {
 var _timestampTimer = null;
 function startTimestampRefresh() {
   if (_timestampTimer) clearInterval(_timestampTimer);
-  _timestampTimer = setInterval(function () {
+  function refreshTimestamps() {
     document.querySelectorAll('[data-published]').forEach(function (el) {
       if (el.dataset.published) el.textContent = timeAgo(el.dataset.published);
     });
-  }, 60000);
+  }
+  refreshTimestamps();
+  _timestampTimer = setInterval(refreshTimestamps, 60000);
 }
 
 // Format seconds as H:MM:SS or M:SS
@@ -634,9 +742,9 @@ function loadThumbnails() {
   }
 }
 
-// Load duration, live state, and view count for visible video cards through a
-// bounded one-shot stream. Only time-sensitive live/upcoming cards retain a
-// demand-driven status stream after this enrichment completes.
+// Load the shared metadata envelope for visible video cards through a bounded
+// one-shot stream. Display identity is requested only for cards that lack it;
+// only time-sensitive live/upcoming cards retain a demand-driven status stream.
 var _durationSources = [];
 var _durationObserver = null;
 var _videoStatusSources = [];
@@ -664,8 +772,14 @@ function _formatThumbnailViewCount(viewCount, liveStatus) {
   return Math.floor(count).toLocaleString()
     + (liveStatus === 'is_live' ? ' watching' : ' views');
 }
-function _applyThumbnailMetadata(videoId, duration, liveStatus, viewCount, viewCountKnown) {
+function _applyThumbnailMetadata(metadata) {
+  var videoId = metadata && metadata.id;
+  if (!/^[A-Za-z0-9_-]{11}$/.test(videoId || '')) return;
+  var duration = Number(metadata.duration) || 0;
+  var liveStatus = metadata.liveStatus || 'not_live';
   document.querySelectorAll('.video-duration[data-video-id="' + videoId + '"], .video-badge[data-video-id="' + videoId + '"]').forEach(function (badge) {
+    badge.dataset.liveStatus = liveStatus;
+    badge.dataset.durationSeconds = duration;
     if (liveStatus === 'is_live') {
       badge.className = 'video-badge live';
       badge.textContent = 'LIVE';
@@ -677,15 +791,40 @@ function _applyThumbnailMetadata(videoId, duration, liveStatus, viewCount, viewC
       badge.textContent = duration > 0 ? formatDuration(duration) : '';
     }
   });
-  if (viewCountKnown) {
+  if (metadata.viewCountKnown) {
     document.querySelectorAll('.video-views[data-video-id="' + videoId + '"]').forEach(function (views) {
       views.dataset.viewCountKnown = 'true';
-      views.textContent = _formatThumbnailViewCount(viewCount, liveStatus);
+      var viewCount = Number(metadata.viewCount);
+      if (Number.isFinite(viewCount) && viewCount >= 0) views.dataset.viewCount = Math.floor(viewCount);
+      else delete views.dataset.viewCount;
+      views.textContent = _formatThumbnailViewCount(metadata.viewCount, liveStatus);
     });
   }
+  var publishedAtMs = Date.parse(String(metadata.publishedAt || ''));
+  if (Number.isFinite(publishedAtMs)) {
+    var normalizedPublishedAt = new Date(publishedAtMs).toISOString();
+    document.querySelectorAll('.video-time[data-video-id="' + videoId + '"]').forEach(function (date) {
+      date.dataset.published = normalizedPublishedAt;
+      date.textContent = timeAgo(normalizedPublishedAt);
+    });
+  }
+  if (metadata.title) {
+    document.querySelectorAll('.video-title-name[data-video-id="' + videoId + '"][data-metadata-fill="true"]').forEach(function (title) {
+      title.textContent = metadata.title;
+      title.dataset.metadataFill = 'false';
+    });
+  }
+  document.querySelectorAll('.video-channel-name[data-video-id="' + videoId + '"]').forEach(function (channel) {
+    if (metadata.channelId) channel.dataset.channelId = metadata.channelId;
+    if (metadata.channelTitle && channel.dataset.metadataFill === 'true') {
+      channel.textContent = metadata.channelTitle;
+      channel.dataset.metadataFill = 'false';
+    }
+  });
+  persistDownloadCardMetadata(videoId);
 }
 function _applyVideoBadgeState(videoId, duration, liveStatus) {
-  _applyThumbnailMetadata(videoId, duration, liveStatus, null, false);
+  _applyThumbnailMetadata({ id: videoId, duration: duration, liveStatus: liveStatus });
 }
 function _openVideoStatusSources(ids) {
   if (!window.EventSource || document.hidden) return;
@@ -711,13 +850,8 @@ function _openVideoStatusSources(ids) {
         try {
           var status = JSON.parse(event.data);
           if (!entry.ids[status.id]) return;
-          _applyThumbnailMetadata(
-            status.id,
-            Number(status.duration) || 0,
-            status.liveStatus,
-            status.viewCount,
-            true
-          );
+          status.viewCountKnown = status.viewCountKnown !== false;
+          _applyThumbnailMetadata(status);
           if (status.liveStatus !== 'is_live' && status.liveStatus !== 'is_upcoming') {
             delete entry.ids[status.id];
             delete _videoStatusIds[status.id];
@@ -835,7 +969,15 @@ function loadDurations(refreshAll) {
 }
 
 function _fetchDurations(ids, badgeMap) {
-  var es = new EventSource('/api/stream/durations-live?ids=' + ids.join(','));
+  var identityIds = ids.filter(function (id) {
+    return Boolean(document.querySelector(
+      '.video-title-name[data-video-id="' + id + '"][data-metadata-fill="true"], '
+      + '.video-channel-name[data-video-id="' + id + '"][data-metadata-fill="true"]'
+    ));
+  });
+  var url = '/api/stream/durations-live?ids=' + ids.join(',');
+  if (identityIds.length) url += '&identity=' + identityIds.join(',');
+  var es = new EventSource(url);
   _durationSources.push(es);
   function removeSource() {
     var index = _durationSources.indexOf(es);
@@ -844,13 +986,17 @@ function _fetchDurations(ids, badgeMap) {
   es.onmessage = function (e) {
     try {
       var d = JSON.parse(e.data);
-      _applyThumbnailMetadata(
-        d.id,
-        Number(d.duration) || 0,
-        d.live_status || 'not_live',
-        d.view_count,
-        d.view_count_known === true || d.view_count !== undefined
-      );
+      _applyThumbnailMetadata({
+        id: d.id,
+        duration: Number(d.duration) || 0,
+        liveStatus: d.live_status || 'not_live',
+        viewCount: d.view_count,
+        viewCountKnown: d.view_count_known === true || d.view_count !== undefined,
+        publishedAt: d.published_at,
+        title: d.title,
+        channelTitle: d.channel_title,
+        channelId: d.channel_id
+      });
       if (d.live_status === 'is_live' || d.live_status === 'is_upcoming') _monitorVideoStatuses();
     } catch (err) {}
   };
@@ -1219,6 +1365,7 @@ function initPageRefresh() {
       loadWatchProgress();
       initPageRefresh();
       startTimestampRefresh();
+      cacheDownloadMetadata();
       var scripts = document.querySelectorAll('main script');
       scripts.forEach(function (s) {
         var ns = document.createElement('script');

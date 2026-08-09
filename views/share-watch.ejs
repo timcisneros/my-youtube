@@ -1,0 +1,57 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title><%= share.title %> - my-youtube</title>
+  <meta name="description" content="<%= share.description %>">
+  <link rel="canonical" href="<%= share.canonicalUrl %>">
+  <link rel="alternate" type="application/json+oembed" href="<%= share.oembedUrl %>" title="<%= share.title %>">
+
+  <meta property="og:site_name" content="my-youtube">
+  <meta property="og:url" content="<%= share.canonicalUrl %>">
+  <meta property="og:title" content="<%= share.title %>">
+  <meta property="og:description" content="<%= share.description %>">
+  <meta property="og:type" content="video.other">
+  <meta property="og:image" content="<%= share.imageUrl %>">
+<% if (share.secure) { %>  <meta property="og:image:secure_url" content="<%= share.imageUrl %>">
+<% } %>  <meta property="og:image:width" content="1280">
+  <meta property="og:image:height" content="720">
+  <meta property="og:video" content="<%= share.videoUrl %>">
+  <meta property="og:video:url" content="<%= share.videoUrl %>">
+<% if (share.secure) { %>  <meta property="og:video:secure_url" content="<%= share.videoUrl %>">
+<% } %>  <meta property="og:video:type" content="video/mp4">
+  <meta property="og:video:width" content="1280">
+  <meta property="og:video:height" content="720">
+
+  <meta name="twitter:card" content="player">
+  <meta name="twitter:title" content="<%= share.title %>">
+  <meta name="twitter:description" content="<%= share.description %>">
+  <meta name="twitter:image" content="<%= share.imageUrl %>">
+  <meta name="twitter:player" content="<%= share.embedUrl %>">
+  <meta name="twitter:player:stream" content="<%= share.videoUrl %>">
+  <meta name="twitter:player:stream:content_type" content="video/mp4">
+  <meta name="twitter:player:width" content="1280">
+  <meta name="twitter:player:height" content="720">
+
+  <link rel="stylesheet" href="<%= shareStylesUrl %>">
+</head>
+<body class="share-body">
+  <main class="share-page">
+    <div class="share-frame-wrap">
+      <iframe
+        class="share-frame"
+        src="/embed/<%= share.videoId %>"
+        title="<%= share.title %>"
+        allow="autoplay; fullscreen; picture-in-picture"
+        allowfullscreen
+      ></iframe>
+    </div>
+    <h1><%= share.title %></h1>
+<% if (share.channelTitle) { %>
+    <% if (share.channelPath) { %><a class="share-channel" href="<%= share.channelPath %>"><%= share.channelTitle %></a><% } else { %><p class="share-channel"><%= share.channelTitle %></p><% } %>
+<% } %>
+    <a class="share-login" href="/auth/login">Open my-youtube</a>
+  </main>
+</body>
+</html>

@@ -83,7 +83,7 @@ async function fetchViaYtdlp(videoId, timeoutMs, signal) {
   throwIfAborted(signal);
   const { stdout } = await withYtdlpSlot(() => execFileAsync(YTDLP_BIN, [
       ...ytdlpArgs(),
-      '--print', '%(duration)s\t%(live_status)s\t%(view_count)s\t%(concurrent_view_count)s',
+      '--print', '%(duration)s\t%(live_status)s\t%(view_count)s\t%(concurrent_view_count)s\t%(release_timestamp)s\t%(timestamp)s\t%(upload_date)s\t%(title)j\t%(uploader)j\t%(channel_id)j',
       '--', videoId,
     ], { timeout: timeoutMs, signal }), { priority: 'background', signal });
   const parts = stdout.trim().split('\t');
@@ -91,6 +91,30 @@ async function fetchViaYtdlp(videoId, timeoutMs, signal) {
   const liveStatus = parts[1] || 'not_live';
   const viewCount = parts[2] ? Number(parts[2]) : NaN;
   const concurrentViewCount = parts[3] ? Number(parts[3]) : NaN;
+  const releaseTimestamp = Number(parts[4]);
+  const timestamp = Number(parts[5]);
+  const uploadDate = /^\d{8}$/.test(parts[6] || '') ? parts[6] : '';
+  const isBroadcast = liveStatus === 'is_live' || liveStatus === 'was_live' || liveStatus === 'post_live';
+  const publicationSeconds = isBroadcast && Number.isFinite(releaseTimestamp)
+    ? releaseTimestamp
+    : Number.isFinite(timestamp)
+      ? timestamp
+      : Number.isFinite(releaseTimestamp)
+        ? releaseTimestamp
+        : NaN;
+  const publishedAt = Number.isFinite(publicationSeconds) && publicationSeconds > 0
+    ? new Date(publicationSeconds * 1000).toISOString()
+    : uploadDate
+      ? `${uploadDate.slice(0, 4)}-${uploadDate.slice(4, 6)}-${uploadDate.slice(6, 8)}`
+      : '';
+  const jsonString = (value: string | undefined) => {
+    try {
+      const parsed = JSON.parse(value || 'null');
+      return typeof parsed === 'string' ? parsed : '';
+    } catch {
+      return '';
+    }
+  };
   return {
     lengthSeconds: isNaN(duration) ? '0' : String(Math.floor(duration)),
     isLive: liveStatus === 'is_live' || undefined,
@@ -100,6 +124,10 @@ async function fetchViaYtdlp(videoId, timeoutMs, signal) {
     concurrentViewCount: Number.isFinite(concurrentViewCount) && concurrentViewCount >= 0
       ? String(concurrentViewCount)
       : undefined,
+    publishedAt,
+    title: jsonString(parts[7]),
+    author: jsonString(parts[8]),
+    channelId: jsonString(parts[9]),
   };
 }
 
@@ -132,7 +160,26 @@ function parseVideoMetadataResponse(videoId, response) {
   const viewCount = Number.isFinite(parsedViewCount) && parsedViewCount >= 0
     ? Math.floor(parsedViewCount)
     : null;
-  return { id: videoId, duration, liveStatus, viewCount };
+  const microformat = response.microformat?.playerMicroformatRenderer || {};
+  const rawPublishedAt = response.publishedAt
+    || microformat.publishDate
+    || microformat.uploadDate
+    || (liveStatus !== 'is_upcoming' ? broadcast.startTimestamp : '');
+  const publishedAtMs = Date.parse(String(rawPublishedAt || ''));
+  const publishedAt = Number.isFinite(publishedAtMs)
+    ? new Date(publishedAtMs).toISOString()
+    : '';
+  const title = typeof details.title === 'string' ? details.title : '';
+  const channelTitle = typeof details.author === 'string'
+    ? details.author
+    : typeof microformat.ownerChannelName === 'string' ? microformat.ownerChannelName : '';
+  const channelId = typeof details.channelId === 'string'
+    ? details.channelId
+    : typeof microformat.externalChannelId === 'string' ? microformat.externalChannelId : '';
+  return {
+    id: videoId, duration, liveStatus, viewCount, publishedAt,
+    title, channelTitle, channelId,
+  };
 }
 
 // ---------------------------------------------------------------------------

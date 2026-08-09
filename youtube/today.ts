@@ -90,14 +90,26 @@ async function _buildTodayPageFromDb(userId, requestedCursor) {
     token ? { publishedAt: token.publishedAt, videoId: token.videoId } : null,
     direction,
   );
+  const durationSeconds: Record<string, number> = {};
   const durations: Record<string, string> = {};
   const liveStatuses: Record<string, string> = {};
   const viewCounts: Record<string, number> = {};
+  const publishedAt: Record<string, string> = {};
+  const titles: Record<string, string> = {};
+  const channelTitles: Record<string, string> = {};
+  const channelIds: Record<string, string> = {};
   const videos = page.items.map(row => {
     const duration = Number(row.duration) || 0;
-    if (duration > 0) durations[row.video_id] = formatDuration(duration);
+    if (duration > 0) {
+      durationSeconds[row.video_id] = duration;
+      durations[row.video_id] = formatDuration(duration);
+    }
     liveStatuses[row.video_id] = row.live_status || 'not_live';
     if (row.view_count != null) viewCounts[row.video_id] = Number(row.view_count);
+    if (row.published_at) publishedAt[row.video_id] = row.published_at;
+    if (row.title) titles[row.video_id] = row.title;
+    if (row.sub_title) channelTitles[row.video_id] = row.sub_title;
+    if (row.channel_id) channelIds[row.video_id] = row.channel_id;
     return {
       videoId: row.video_id,
       title: row.title,
@@ -117,9 +129,10 @@ async function _buildTodayPageFromDb(userId, requestedCursor) {
   ) ? encodeTodayCursor({ publishedAt: lastRow.published_at, videoId: lastRow.video_id }, 'older') : null;
   return {
     videos,
-    durations,
-    liveStatuses,
-    viewCounts,
+    cardMetadata: {
+      durationSeconds, durations, liveStatuses, viewCounts, publishedAt,
+      titles, channelTitles, channelIds,
+    },
     pageSize: TODAY_PAGE_SIZE,
     prevCursor,
     nextCursor,

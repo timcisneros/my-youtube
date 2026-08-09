@@ -14,12 +14,12 @@ router.get('/', async (req, res) => {
   const direction = token?.direction || 'next';
   const page = await db.getDownloadsCursorPage(DOWNLOADS_PAGE_SIZE, token, direction);
   const downloads = page.items;
-  const { durations, liveStatuses, viewCounts } = await getThumbnailMetadata(
+  const cardMetadata = await getThumbnailMetadata(
     downloads.map(d => d.video_id),
   );
   const navigation = buildCursorNavigation(downloads, page.hasMore, token !== null, direction,
     (item, nextDirection) => encodeTimestampCursor(item.created_at, item.video_id, nextDirection));
-  await res.streamContent('downloads', { downloads, durations, liveStatuses, viewCounts, ...navigation });
+  await res.streamContent('downloads', { downloads, cardMetadata, ...navigation });
 });
 
 // DELETE /downloads/:videoId — delete files + DB row

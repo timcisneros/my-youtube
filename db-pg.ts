@@ -21,6 +21,10 @@ import {
   POSTGRES_TODAY_PAGE_SQL,
   POSTGRES_TODAY_ROWS_SQL,
 } from './lib/postgres-performance-queries.js';
+import {
+  normalizeSubscriptionActivity,
+  subscriptionActivityContentHash,
+} from './lib/subscription-activity.js';
 
 /**
  * PostgreSQL database backend — used when DATABASE_URL is set.
@@ -124,6 +128,7 @@ const initSQL = `
     handle TEXT NOT NULL DEFAULT '',
     title TEXT NOT NULL DEFAULT '',
     thumbnail TEXT NOT NULL DEFAULT '',
+    description TEXT NOT NULL DEFAULT '',
     updated_at TIMESTAMPTZ DEFAULT NOW()
   );
 
@@ -140,6 +145,8 @@ const initSQL = `
     video_id TEXT NOT NULL,
     title TEXT NOT NULL DEFAULT '',
     published_at TEXT NOT NULL DEFAULT '',
+    content_kind TEXT NOT NULL DEFAULT 'video',
+    source_url TEXT NOT NULL DEFAULT '',
     channel_rank INTEGER NOT NULL DEFAULT 0,
     updated_at TIMESTAMPTZ DEFAULT NOW(),
     PRIMARY KEY(channel_id, video_id)
@@ -159,12 +166,48 @@ const initSQL = `
     updated_at TIMESTAMPTZ DEFAULT NOW()
   );
 
+  CREATE TABLE IF NOT EXISTS subscription_activities (
+    channel_id TEXT NOT NULL,
+    activity_id TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    status TEXT NOT NULL,
+    video_id TEXT NOT NULL DEFAULT '',
+    playlist_id TEXT NOT NULL DEFAULT '',
+    post_id TEXT NOT NULL DEFAULT '',
+    title TEXT NOT NULL DEFAULT '',
+    description TEXT NOT NULL DEFAULT '',
+    thumbnail TEXT NOT NULL DEFAULT '',
+    canonical_path TEXT NOT NULL DEFAULT '',
+    occurred_at TEXT NOT NULL DEFAULT '',
+    source TEXT NOT NULL,
+    source_updated_at TEXT NOT NULL DEFAULT '',
+    metadata JSONB NOT NULL DEFAULT '{}'::jsonb,
+    content_hash TEXT NOT NULL,
+    discovered_at TIMESTAMPTZ DEFAULT NOW(),
+    updated_at TIMESTAMPTZ DEFAULT NOW(),
+    PRIMARY KEY(channel_id, activity_id)
+  );
+  CREATE INDEX IF NOT EXISTS idx_subscription_activities_channel_time
+    ON subscription_activities(channel_id, occurred_at DESC, activity_id);
+  CREATE INDEX IF NOT EXISTS idx_subscription_activities_video
+    ON subscription_activities(video_id) WHERE video_id != '';
+  CREATE TABLE IF NOT EXISTS subscription_activity_sync (
+    channel_id TEXT PRIMARY KEY,
+    fetched_at TIMESTAMPTZ DEFAULT NOW()
+  );
+
   CREATE TABLE IF NOT EXISTS video_durations (
     video_id TEXT PRIMARY KEY,
     duration DOUBLE PRECISION NOT NULL,
     live_status TEXT NOT NULL DEFAULT 'not_live',
     view_count BIGINT,
     view_count_updated_at TIMESTAMPTZ,
+    published_at TEXT NOT NULL DEFAULT '',
+    published_at_checked_at TIMESTAMPTZ,
+    title TEXT NOT NULL DEFAULT '',
+    channel_title TEXT NOT NULL DEFAULT '',
+    channel_id TEXT NOT NULL DEFAULT '',
+    identity_checked_at TIMESTAMPTZ,
     tags TEXT NOT NULL DEFAULT '',
     description TEXT NOT NULL DEFAULT ''
   );
@@ -544,8 +587,11 @@ const _ready = (process.env.SKIP_DATABASE_MIGRATIONS === '1' ? Promise.resolve()
   await pool.query(exploreRollupTriggerSQL);
   await pool.query("ALTER TABLE rss_cache ADD COLUMN IF NOT EXISTS etag TEXT NOT NULL DEFAULT ''").catch(() => {});
   await pool.query("ALTER TABLE channels ADD COLUMN IF NOT EXISTS handle TEXT NOT NULL DEFAULT ''").catch(() => {});
+  await pool.query("ALTER TABLE channels ADD COLUMN IF NOT EXISTS description TEXT NOT NULL DEFAULT ''").catch(() => {});
   await pool.query("ALTER TABLE rss_cache ADD COLUMN IF NOT EXISTS last_modified TEXT NOT NULL DEFAULT ''").catch(() => {});
   await pool.query('ALTER TABLE rss_videos ADD COLUMN IF NOT EXISTS channel_rank INTEGER NOT NULL DEFAULT 0').catch(() => {});
+  await pool.query("ALTER TABLE rss_videos ADD COLUMN IF NOT EXISTS content_kind TEXT NOT NULL DEFAULT 'video'").catch(() => {});
+  await pool.query("ALTER TABLE rss_videos ADD COLUMN IF NOT EXISTS source_url TEXT NOT NULL DEFAULT ''").catch(() => {});
   await pool.query(`CREATE INDEX IF NOT EXISTS idx_rss_videos_channel_rank
     ON rss_videos(channel_id, channel_rank, published_at DESC)`).catch(() => {});
   // Migrate: add position column to explore_events if missing
@@ -553,6 +599,12 @@ const _ready = (process.env.SKIP_DATABASE_MIGRATIONS === '1' ? Promise.resolve()
   await pool.query("ALTER TABLE saved_playlists ADD COLUMN IF NOT EXISTS playlist_type TEXT NOT NULL DEFAULT 'youtube'").catch(() => {});
   await pool.query('ALTER TABLE video_durations ADD COLUMN IF NOT EXISTS view_count BIGINT').catch(() => {});
   await pool.query('ALTER TABLE video_durations ADD COLUMN IF NOT EXISTS view_count_updated_at TIMESTAMPTZ').catch(() => {});
+  await pool.query("ALTER TABLE video_durations ADD COLUMN IF NOT EXISTS published_at TEXT NOT NULL DEFAULT ''").catch(() => {});
+  await pool.query('ALTER TABLE video_durations ADD COLUMN IF NOT EXISTS published_at_checked_at TIMESTAMPTZ').catch(() => {});
+  await pool.query("ALTER TABLE video_durations ADD COLUMN IF NOT EXISTS title TEXT NOT NULL DEFAULT ''").catch(() => {});
+  await pool.query("ALTER TABLE video_durations ADD COLUMN IF NOT EXISTS channel_title TEXT NOT NULL DEFAULT ''").catch(() => {});
+  await pool.query("ALTER TABLE video_durations ADD COLUMN IF NOT EXISTS channel_id TEXT NOT NULL DEFAULT ''").catch(() => {});
+  await pool.query('ALTER TABLE video_durations ADD COLUMN IF NOT EXISTS identity_checked_at TIMESTAMPTZ').catch(() => {});
   await pool.query("CREATE INDEX IF NOT EXISTS idx_saved_playlists_youtube_refresh ON saved_playlists(user_id, updated_at DESC) WHERE playlist_type = 'youtube'").catch(() => {});
   await runPostgresSchemaMigration('watch-queue-to-watch-later-v1', async client => {
     const { rows } = await client.query("SELECT to_regclass('public.watch_queue') AS relation");
@@ -700,6 +752,21 @@ const _ready = (process.env.SKIP_DATABASE_MIGRATIONS === '1' ? Promise.resolve()
       FROM ranked
       WHERE rv.channel_id = ranked.channel_id AND rv.video_id = ranked.video_id
     `);
+  });
+  await runPostgresSchemaMigration('subscription-activities-from-rss-v1', async client => {
+    await client.query(`INSERT INTO subscription_activities (
+        channel_id, activity_id, kind, status, video_id, title, thumbnail,
+        canonical_path, occurred_at, source, content_hash, discovered_at, updated_at
+      )
+      SELECT channel_id, 'video:' || video_id,
+        CASE WHEN content_kind IN ('video', 'short', 'stream', 'premiere')
+          THEN content_kind ELSE 'video' END,
+        'published', video_id, title, '/api/stream/' || video_id || '/thumb',
+        '/watch?v=' || video_id, published_at, 'rss',
+        md5(channel_id || ':' || video_id || ':' || published_at),
+        COALESCE(updated_at, NOW()), COALESCE(updated_at, NOW())
+      FROM rss_videos
+      ON CONFLICT(channel_id, activity_id) DO NOTHING`);
   });
   await runPostgresSchemaMigration('rss-channel-stats-from-cache-v1', async client => {
     const { rows: statRows } = await client.query('SELECT EXISTS(SELECT 1 FROM rss_channel_stats) AS exists');
@@ -997,22 +1064,33 @@ const api: DatabaseAPI = {
     return result;
   },
 
-  async upsertChannel(channelId, title, thumbnail, channelHandle = '') {
-    await q(
-      `INSERT INTO channels (channel_id, title, thumbnail, handle, updated_at)
-       VALUES ($1, $2, $3, $4, NOW())
+  async upsertChannel(channelId, title, thumbnail, channelHandle = '', description = '') {
+    const normalizedDescription = String(description || '').slice(0, 20_000);
+    await api.runInSavepoint(async () => {
+      await q(
+      `INSERT INTO channels (channel_id, title, thumbnail, handle, description, updated_at)
+       VALUES ($1, $2, $3, $4, $5, NOW())
        ON CONFLICT (channel_id) DO UPDATE SET
          title = CASE WHEN EXCLUDED.title != '' THEN EXCLUDED.title ELSE channels.title END,
          thumbnail = CASE WHEN EXCLUDED.thumbnail != '' THEN EXCLUDED.thumbnail ELSE channels.thumbnail END,
          handle = CASE WHEN EXCLUDED.handle != '' THEN EXCLUDED.handle ELSE channels.handle END,
+         description = CASE WHEN EXCLUDED.description != '' THEN EXCLUDED.description ELSE channels.description END,
          updated_at = NOW()`,
-      [channelId, title || '', normalizeThumbnail(thumbnail), channelHandle || '']
-    );
+      [channelId, title || '', normalizeThumbnail(thumbnail), channelHandle || '', normalizedDescription]
+      );
+      if (normalizedDescription) {
+        await q(
+          `UPDATE subscriptions SET description = $1, updated_at = NOW()
+           WHERE channel_id = $2 AND description IS DISTINCT FROM $1`,
+          [normalizedDescription, channelId],
+        );
+      }
+    });
   },
 
   async getChannel(channelId) {
     const { rows } = await q(
-      `SELECT channel_id AS "channelId", handle AS "channelHandle", title, thumbnail
+      `SELECT channel_id AS "channelId", handle AS "channelHandle", title, thumbnail, description
        FROM channels WHERE channel_id = $1`,
       [channelId]
     );
@@ -1058,27 +1136,58 @@ const api: DatabaseAPI = {
       const items = rankedRssItems(data);
       if (items.length > 0) {
         await q(
-          `INSERT INTO rss_videos (channel_id, video_id, title, published_at, channel_rank)
-           SELECT * FROM UNNEST($1::text[], $2::text[], $3::text[], $4::text[], $5::integer[])
+          `INSERT INTO rss_videos (
+             channel_id, video_id, title, published_at, content_kind, source_url, channel_rank
+           )
+           SELECT * FROM UNNEST(
+             $1::text[], $2::text[], $3::text[], $4::text[],
+             $5::text[], $6::text[], $7::integer[]
+           )
            ON CONFLICT (channel_id, video_id) DO UPDATE SET
              title = EXCLUDED.title, published_at = EXCLUDED.published_at,
+             content_kind = EXCLUDED.content_kind, source_url = EXCLUDED.source_url,
              channel_rank = EXCLUDED.channel_rank, updated_at = NOW()
            WHERE rss_videos.title IS DISTINCT FROM EXCLUDED.title
              OR rss_videos.published_at IS DISTINCT FROM EXCLUDED.published_at
+             OR rss_videos.content_kind IS DISTINCT FROM EXCLUDED.content_kind
+             OR rss_videos.source_url IS DISTINCT FROM EXCLUDED.source_url
              OR rss_videos.channel_rank IS DISTINCT FROM EXCLUDED.channel_rank`,
           [
             items.map(() => channelId),
             items.map(item => item.videoId),
             items.map(item => item.title || ''),
             items.map(item => item.publishedAt || ''),
+            items.map(item => item.kind || 'video'),
+            items.map(item => item.canonicalPath || `/watch?v=${encodeURIComponent(item.videoId)}`),
             items.map((_item, index) => index + 1),
           ]
         );
       }
       await q(
-        'DELETE FROM rss_videos WHERE channel_id = $1 AND video_id <> ALL($2::text[])',
-        [channelId, items.map(item => item.videoId)],
+        `WITH ranked AS (
+           SELECT channel_id, video_id,
+             (ROW_NUMBER() OVER (ORDER BY published_at DESC, video_id))::integer AS next_rank
+           FROM rss_videos WHERE channel_id = $1
+         )
+         UPDATE rss_videos target SET channel_rank = ranked.next_rank
+         FROM ranked
+         WHERE target.channel_id = ranked.channel_id AND target.video_id = ranked.video_id`,
+        [channelId],
       );
+      await api.upsertSubscriptionActivities(items.map(item => ({
+        activityId: `video:${item.videoId}`,
+        channelId,
+        kind: item.kind || 'video',
+        status: 'published',
+        videoId: item.videoId,
+        title: item.title || '',
+        description: item.description || '',
+        thumbnail: item.thumbnail || `/api/stream/${item.videoId}/thumb`,
+        canonicalPath: item.canonicalPath || `/watch?v=${encodeURIComponent(item.videoId)}`,
+        occurredAt: item.publishedAt || '',
+        sourceUpdatedAt: item.updatedAt || '',
+        source: 'rss',
+      })));
       const stats = calculateRssChannelStats(channelId, data);
       await q(
         `INSERT INTO rss_channel_stats
@@ -1229,6 +1338,119 @@ const api: DatabaseAPI = {
     return rows;
   },
 
+  async upsertSubscriptionActivities(activities) {
+    const normalized = activities
+      .map(activity => normalizeSubscriptionActivity(activity))
+      .filter(activity => activity.channelId && activity.activityId);
+    if (normalized.length === 0) return { changed: 0 };
+    const { rowCount } = await q(
+      `INSERT INTO subscription_activities (
+         channel_id, activity_id, kind, status, video_id, playlist_id, post_id,
+         title, description, thumbnail, canonical_path, occurred_at, source,
+         source_updated_at, metadata, content_hash, discovered_at, updated_at
+       )
+       SELECT input.channel_id, input.activity_id, input.kind, input.status,
+         input.video_id, input.playlist_id, input.post_id, input.title,
+         input.description, input.thumbnail, input.canonical_path,
+         input.occurred_at, input.source, input.source_updated_at,
+         input.metadata_text::jsonb, input.content_hash, NOW(), NOW()
+       FROM UNNEST(
+         $1::text[], $2::text[], $3::text[], $4::text[],
+         $5::text[], $6::text[], $7::text[], $8::text[],
+         $9::text[], $10::text[], $11::text[], $12::text[],
+         $13::text[], $14::text[], $15::text[], $16::text[]
+       ) AS input(
+         channel_id, activity_id, kind, status, video_id, playlist_id, post_id,
+         title, description, thumbnail, canonical_path, occurred_at, source,
+         source_updated_at, metadata_text, content_hash
+       )
+       ON CONFLICT (channel_id, activity_id) DO UPDATE SET
+         kind = EXCLUDED.kind, status = EXCLUDED.status,
+         video_id = EXCLUDED.video_id, playlist_id = EXCLUDED.playlist_id,
+         post_id = EXCLUDED.post_id, title = EXCLUDED.title,
+         description = EXCLUDED.description, thumbnail = EXCLUDED.thumbnail,
+         canonical_path = EXCLUDED.canonical_path,
+         occurred_at = CASE
+           WHEN subscription_activities.occurred_at = '' AND EXCLUDED.occurred_at != ''
+             THEN EXCLUDED.occurred_at
+           ELSE subscription_activities.occurred_at
+         END,
+         source = EXCLUDED.source,
+         source_updated_at = CASE WHEN EXCLUDED.source_updated_at != ''
+           THEN EXCLUDED.source_updated_at ELSE subscription_activities.source_updated_at END,
+         metadata = EXCLUDED.metadata, content_hash = EXCLUDED.content_hash,
+         updated_at = NOW()
+       WHERE subscription_activities.content_hash IS DISTINCT FROM EXCLUDED.content_hash`,
+      [
+        normalized.map(activity => activity.channelId),
+        normalized.map(activity => activity.activityId),
+        normalized.map(activity => activity.kind),
+        normalized.map(activity => activity.status),
+        normalized.map(activity => activity.videoId || ''),
+        normalized.map(activity => activity.playlistId || ''),
+        normalized.map(activity => activity.postId || ''),
+        normalized.map(activity => activity.title),
+        normalized.map(activity => activity.description || ''),
+        normalized.map(activity => activity.thumbnail || ''),
+        normalized.map(activity => activity.canonicalPath),
+        normalized.map(activity => activity.occurredAt || ''),
+        normalized.map(activity => activity.source),
+        normalized.map(activity => activity.sourceUpdatedAt || ''),
+        normalized.map(activity => JSON.stringify(activity.metadata || {})),
+        normalized.map(activity => subscriptionActivityContentHash(activity)),
+      ],
+    );
+    return { changed: rowCount || 0 };
+  },
+
+  async getSubscriptionActivitiesForUser(userId, publishedAfter, limit) {
+    const after = publishedAfter && Number.isFinite(Date.parse(publishedAfter)) ? publishedAfter : null;
+    const boundedLimit = Math.min(500, Math.max(1, Number(limit) || 100));
+    const { rows } = await q(
+      `SELECT activity.activity_id AS "activityId", activity.channel_id AS "channelId",
+         activity.kind, activity.status, activity.video_id AS "videoId",
+         activity.playlist_id AS "playlistId", activity.post_id AS "postId",
+         activity.title, activity.description, activity.thumbnail,
+         activity.canonical_path AS "canonicalPath", activity.occurred_at AS "occurredAt",
+         activity.source, activity.source_updated_at AS "sourceUpdatedAt",
+         activity.discovered_at AS "discoveredAt", activity.updated_at AS "updatedAt",
+         COALESCE(NULLIF(subscription.title, ''), NULLIF(channel.title, ''), '') AS "channelTitle",
+         activity.metadata
+       FROM subscription_activities activity
+       JOIN subscriptions subscription
+         ON subscription.channel_id = activity.channel_id AND subscription.user_id = $1
+       LEFT JOIN channels channel ON channel.channel_id = activity.channel_id
+       WHERE ($2::timestamptz IS NULL OR
+         COALESCE(NULLIF(activity.occurred_at, '')::timestamptz, activity.discovered_at) >= $2)
+       ORDER BY COALESCE(NULLIF(activity.occurred_at, '')::timestamptz, activity.discovered_at) DESC,
+         activity.activity_id ASC LIMIT $3`,
+      [userId, after, boundedLimit],
+    );
+    return rows;
+  },
+
+  async getStaleSubscriptionActivityCandidatesForUser(userId, staleBefore, limit) {
+    const { rows } = await q(
+      `SELECT subscription.channel_id AS "channelId", sync.fetched_at AS "fetchedAt"
+       FROM subscriptions subscription
+       LEFT JOIN subscription_activity_sync sync ON sync.channel_id = subscription.channel_id
+       WHERE subscription.user_id = $1
+         AND (sync.fetched_at IS NULL OR sync.fetched_at <= $2::timestamptz)
+       ORDER BY CASE WHEN sync.fetched_at IS NULL THEN 0 ELSE 1 END,
+         sync.fetched_at ASC, subscription.channel_id ASC LIMIT $3`,
+      [userId, staleBefore, Math.min(100, Math.max(1, Number(limit) || 10))],
+    );
+    return rows;
+  },
+
+  async touchSubscriptionActivitySync(channelId) {
+    await q(
+      `INSERT INTO subscription_activity_sync(channel_id, fetched_at) VALUES ($1, NOW())
+       ON CONFLICT(channel_id) DO UPDATE SET fetched_at = NOW()`,
+      [channelId],
+    );
+  },
+
   async upsertDownload(videoId, title, channelTitle, thumbnail) {
     await q(
       `INSERT INTO downloads (video_id, title, channel_title, thumbnail, status, total_bytes, downloaded_bytes)
@@ -1338,24 +1560,68 @@ const api: DatabaseAPI = {
   },
 
   async setDuration(videoId, duration, liveStatus) {
+    const status = liveStatus || 'not_live';
     await q(
       `INSERT INTO video_durations (video_id, duration, live_status) VALUES ($1, $2, $3)
        ON CONFLICT (video_id) DO UPDATE SET duration = EXCLUDED.duration, live_status = EXCLUDED.live_status`,
-      [videoId, duration, liveStatus || 'not_live']
+      [videoId, duration, status]
+    );
+    await q(
+      `UPDATE subscription_activities SET
+         kind = CASE WHEN $2 IN ('is_live', 'is_upcoming', 'was_live') THEN 'stream' ELSE kind END,
+         status = CASE WHEN $2 = 'is_live' THEN 'live'
+           WHEN $2 = 'is_upcoming' THEN 'upcoming'
+           WHEN $2 = 'was_live' THEN 'ended' ELSE 'published' END,
+         updated_at = NOW()
+       WHERE video_id = $1`,
+      [videoId, status],
     );
   },
 
-  async setVideoMetadata(videoId, duration, liveStatus, viewCount) {
+  async setVideoMetadata(videoId, duration, liveStatus, viewCount, publishedAt = '', identity) {
+    const status = liveStatus || 'not_live';
+    const publishedAtMs = Date.parse(String(publishedAt || ''));
+    const normalizedPublishedAt = Number.isFinite(publishedAtMs)
+      ? new Date(publishedAtMs).toISOString()
+      : '';
+    const title = String(identity?.title || '').trim().slice(0, 500);
+    const channelTitle = String(identity?.channelTitle || '').trim().slice(0, 300);
+    const channelId = String(identity?.channelId || '').trim().slice(0, 128);
     await q(
       `INSERT INTO video_durations (
-         video_id, duration, live_status, view_count, view_count_updated_at
-       ) VALUES ($1, $2, $3, $4, NOW())
+         video_id, duration, live_status, view_count, view_count_updated_at,
+         published_at, published_at_checked_at,
+         title, channel_title, channel_id, identity_checked_at
+       ) VALUES ($1, $2, $3, $4, NOW(), $5, NOW(), $6, $7, $8,
+         CASE WHEN $9::boolean THEN NOW() ELSE NULL END)
        ON CONFLICT (video_id) DO UPDATE SET
          duration = EXCLUDED.duration,
          live_status = EXCLUDED.live_status,
          view_count = EXCLUDED.view_count,
-         view_count_updated_at = NOW()`,
-      [videoId, duration, liveStatus || 'not_live', viewCount],
+         view_count_updated_at = NOW(),
+         published_at = CASE WHEN EXCLUDED.published_at != ''
+           THEN EXCLUDED.published_at ELSE video_durations.published_at END,
+         published_at_checked_at = NOW(),
+         title = CASE WHEN EXCLUDED.title != '' THEN EXCLUDED.title ELSE video_durations.title END,
+         channel_title = CASE WHEN EXCLUDED.channel_title != ''
+           THEN EXCLUDED.channel_title ELSE video_durations.channel_title END,
+         channel_id = CASE WHEN EXCLUDED.channel_id != ''
+           THEN EXCLUDED.channel_id ELSE video_durations.channel_id END,
+         identity_checked_at = COALESCE(EXCLUDED.identity_checked_at, video_durations.identity_checked_at)`,
+      [
+        videoId, duration, status, viewCount, normalizedPublishedAt,
+        title, channelTitle, channelId, Boolean(identity),
+      ],
+    );
+    await q(
+      `UPDATE subscription_activities SET
+         kind = CASE WHEN $2 IN ('is_live', 'is_upcoming', 'was_live') THEN 'stream' ELSE kind END,
+         status = CASE WHEN $2 = 'is_live' THEN 'live'
+           WHEN $2 = 'is_upcoming' THEN 'upcoming'
+           WHEN $2 = 'was_live' THEN 'ended' ELSE 'published' END,
+         updated_at = NOW()
+       WHERE video_id = $1`,
+      [videoId, status],
     );
   },
 
@@ -1395,10 +1661,15 @@ const api: DatabaseAPI = {
 
   async getPlayerBootstrapData(userId, videoId, includeWatchTime) {
     const { rows } = await q(
-      `SELECT display.title AS display_title,
-         display.channel_id AS display_channel_id,
-         display.channel_handle AS display_channel_handle,
-         display.channel_title AS display_channel_title,
+      `SELECT COALESCE(NULLIF(display.title, ''), NULLIF(duration.title, '')) AS display_title,
+         COALESCE(NULLIF(display.channel_id, ''), NULLIF(duration.channel_id, '')) AS display_channel_id,
+         COALESCE(NULLIF(display.channel_handle, ''), NULLIF(duration_channel.handle, '')) AS display_channel_handle,
+         COALESCE(
+           NULLIF(display.channel_title, ''),
+           NULLIF(duration.channel_title, ''),
+           NULLIF(duration_channel.title, ''),
+           ''
+         ) AS display_channel_title,
          download.video_id AS download_video_id,
          download.title AS download_title,
          download.channel_title AS download_channel_title,
@@ -1430,6 +1701,7 @@ const api: DatabaseAPI = {
        LEFT JOIN video_ratings rating ON rating.user_id = $1 AND rating.video_id = $2
        LEFT JOIN watch_time watch ON watch.user_id = $1 AND watch.video_id = $2
        LEFT JOIN video_durations duration ON duration.video_id = $2
+       LEFT JOIN channels duration_channel ON duration_channel.channel_id = duration.channel_id
        LEFT JOIN LATERAL (
          SELECT array_agg(tag ORDER BY created_at) AS tags
          FROM tags WHERE user_id = $1 AND video_id = $2
@@ -1494,27 +1766,67 @@ const api: DatabaseAPI = {
   },
 
   async getThumbnailMetadata(videoIds) {
-    if (!videoIds.length) return { durations: {}, liveStatuses: {}, viewCounts: {}, viewCountUpdatedAt: {} };
+    if (!videoIds.length) return {
+      durations: {}, liveStatuses: {}, viewCounts: {}, viewCountUpdatedAt: {},
+      publishedAt: {}, publishedAtCheckedAt: {}, titles: {}, channelTitles: {},
+      channelIds: {}, identityCheckedAt: {},
+    };
     const { rows } = await q(
-      `SELECT video_id, duration, live_status, view_count, view_count_updated_at
-       FROM video_durations WHERE video_id = ANY($1::text[])`,
+      `SELECT requested.video_id, metadata.video_id AS metadata_id,
+         metadata.duration, metadata.live_status, metadata.view_count,
+         metadata.view_count_updated_at,
+         COALESCE(NULLIF(metadata.published_at, ''), (
+           SELECT MAX(NULLIF(rss.published_at, '')) FROM rss_videos rss
+           WHERE rss.video_id = requested.video_id
+         ), '') AS published_at,
+         metadata.published_at_checked_at,
+         metadata.title, metadata.channel_title, metadata.channel_id,
+         metadata.identity_checked_at
+       FROM UNNEST($1::text[]) AS requested(video_id)
+       LEFT JOIN video_durations metadata ON metadata.video_id = requested.video_id`,
       [videoIds]
     );
     const durations = {};
     const liveStatuses = {};
     const viewCounts = {};
     const viewCountUpdatedAt = {};
+    const publishedAt = {};
+    const publishedAtCheckedAt = {};
+    const titles = {};
+    const channelTitles = {};
+    const channelIds = {};
+    const identityCheckedAt = {};
     for (const r of rows) {
-      durations[r.video_id] = r.duration;
-      liveStatuses[r.video_id] = r.live_status || 'not_live';
+      if (r.metadata_id) {
+        durations[r.video_id] = r.duration;
+        liveStatuses[r.video_id] = r.live_status || 'not_live';
+      }
       if (r.view_count != null) viewCounts[r.video_id] = Number(r.view_count);
       if (r.view_count_updated_at) {
         viewCountUpdatedAt[r.video_id] = r.view_count_updated_at instanceof Date
           ? r.view_count_updated_at.toISOString()
           : String(r.view_count_updated_at);
       }
+      if (r.published_at) publishedAt[r.video_id] = String(r.published_at);
+      if (r.published_at_checked_at) {
+        publishedAtCheckedAt[r.video_id] = r.published_at_checked_at instanceof Date
+          ? r.published_at_checked_at.toISOString()
+          : String(r.published_at_checked_at);
+      }
+      if (r.title) titles[r.video_id] = String(r.title);
+      if (r.channel_title) channelTitles[r.video_id] = String(r.channel_title);
+      if (r.channel_id) channelIds[r.video_id] = String(r.channel_id);
+      if (r.identity_checked_at) {
+        identityCheckedAt[r.video_id] = r.identity_checked_at instanceof Date
+          ? r.identity_checked_at.toISOString()
+          : String(r.identity_checked_at);
+      }
     }
-    return { durations, liveStatuses, viewCounts, viewCountUpdatedAt };
+    return {
+      durations, liveStatuses, viewCounts, viewCountUpdatedAt,
+      publishedAt, publishedAtCheckedAt, titles, channelTitles, channelIds,
+      identityCheckedAt,
+    };
   },
 
   async setWatchTime(userId, videoId, position, duration) {

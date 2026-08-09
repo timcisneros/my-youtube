@@ -4,6 +4,7 @@ import db from '../db.js';
 import { cache } from '../youtube/shared.js';
 import { formatDuration, getExploreVideos, getThumbnailMetadata } from '../youtube/index.js';
 import { startSubscriptionFeedRefreshIfDue } from '../youtube/feed-refresh.js';
+import type { VideoCardMetadata } from '../types.js';
 
 const router = Router();
 
@@ -32,21 +33,37 @@ router.get('/', ensureAuth, async (req, res) => {
     const sessionId = sidParam || Date.now().toString(36);
     void Promise.resolve(db.startExploreSession(req.session.userId, sessionId)).catch(() => {});
     const allIds = videos.map(v => v.videoId);
-    let durations: Record<string, string>;
-    let liveStatuses: Record<string, string>;
-    let viewCounts: Record<string, number>;
+    let cardMetadata: VideoCardMetadata;
     if (durationSeconds && rankedLiveStatuses) {
-      durations = {};
+      const durations: Record<string, string> = {};
+      const publishedAt: Record<string, string> = {};
+      const titles: Record<string, string> = {};
+      const channelTitles: Record<string, string> = {};
+      const channelIds: Record<string, string> = {};
       for (const id of allIds) {
         const duration = durationSeconds[id];
         if (duration > 0) durations[id] = formatDuration(duration);
       }
-      liveStatuses = rankedLiveStatuses;
-      viewCounts = rankedViewCounts || {};
+      for (const video of videos) {
+        if (video.publishedAt) publishedAt[video.videoId] = video.publishedAt;
+        if (video.title) titles[video.videoId] = video.title;
+        if (video.channelTitle) channelTitles[video.videoId] = video.channelTitle;
+        if (video.channelId) channelIds[video.videoId] = video.channelId;
+      }
+      cardMetadata = {
+        durationSeconds,
+        durations,
+        liveStatuses: rankedLiveStatuses,
+        viewCounts: rankedViewCounts || {},
+        publishedAt,
+        titles,
+        channelTitles,
+        channelIds,
+      };
     } else {
       // Compatibility for snapshots produced by an older worker during a
       // rolling deployment. New snapshots already carry render metadata.
-      ({ durations, liveStatuses, viewCounts } = await getThumbnailMetadata(allIds));
+      cardMetadata = await getThumbnailMetadata(allIds);
     }
     const boostedSet = new Set(boostedChannelIds);
     const watchLaterSet = new Set(watchLaterVideoIds);
@@ -54,7 +71,7 @@ router.get('/', ensureAuth, async (req, res) => {
     const ratedMap = new Map(ratings.map(r => [r.video_id, r.rating]));
     const newSet = new Set(newVideoIds);
     await res.streamContent('explore', {
-      videos, durations, liveStatuses, viewCounts, boostedSet, watchLaterSet, mutedSet, ratedMap,
+      videos, cardMetadata, boostedSet, watchLaterSet, mutedSet, ratedMap,
       newSet, topicFilters, sessionId, refreshing: feedRefresh.status === 'pending',
     });
   } catch (err) {

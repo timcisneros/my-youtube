@@ -119,14 +119,25 @@ async function cacheVideoDetailsFromInfo(videoId, info) {
   const persistedDuration = duration != null ? duration : 0;
   const numericViewCount = viewCount === null ? null : Number(viewCount);
   const hasViewCount = numericViewCount !== null && Number.isFinite(numericViewCount) && numericViewCount >= 0;
-  if (duration != null || liveStatus !== 'not_live' || hasViewCount) {
+  if (duration != null || liveStatus !== 'not_live' || hasViewCount || publishedAt) {
     const metadataViewCount = hasViewCount ? Math.floor(numericViewCount) : null;
-    void Promise.resolve(db.setVideoMetadata(videoId, persistedDuration, liveStatus, metadataViewCount))
+    void Promise.resolve(db.setVideoMetadata(
+      videoId,
+      persistedDuration,
+      liveStatus,
+      metadataViewCount,
+      publishedAt,
+      { title, channelTitle, channelId },
+    ))
       .then(() => publishVideoStatus({
         id: videoId,
         duration: persistedDuration,
         liveStatus,
         viewCount: metadataViewCount,
+        publishedAt,
+        title,
+        channelTitle,
+        channelId,
       }))
       .catch(() => {});
   }

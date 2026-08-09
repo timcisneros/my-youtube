@@ -251,7 +251,17 @@ if (!process.env.DATABASE_URL) {
         await db.touchRssCache(TEST_CHANNEL, { etag: '"pg-feed-v1"' });
         const rssRows = await db.getRssVideosForUser(TEST_USER, null, 6, 20);
         assert.ok(rssRows.some(row => row.video_id === TEST_VIDEO));
-        await db.setDuration(TEST_VIDEO, 654, 'not_live');
+        await db.setVideoMetadata(TEST_VIDEO, 654, 'not_live', 1234, new Date().toISOString(), {
+          title: 'PG extracted card title',
+          channelTitle: 'PG extracted channel',
+          channelId: TEST_CHANNEL,
+        });
+        const thumbnailMetadata = await db.getThumbnailMetadata([TEST_VIDEO]);
+        assert.ok(Number.isFinite(Date.parse(thumbnailMetadata.publishedAt[TEST_VIDEO])));
+        assert.strictEqual(thumbnailMetadata.titles[TEST_VIDEO], 'PG extracted card title');
+        assert.strictEqual(thumbnailMetadata.channelTitles[TEST_VIDEO], 'PG extracted channel');
+        assert.strictEqual(thumbnailMetadata.channelIds[TEST_VIDEO], TEST_CHANNEL);
+        assert.ok(Number.isFinite(Date.parse(thumbnailMetadata.identityCheckedAt[TEST_VIDEO])));
         const todayPage = await db.getRssVideosPageForUser(TEST_USER, null, 6, 20, 0);
         assert.ok(todayPage.totalResults >= 1);
         const todayVideo = todayPage.items.find(row => row.video_id === TEST_VIDEO);
@@ -262,10 +272,24 @@ if (!process.env.DATABASE_URL) {
           title: 'PG Explore Video',
           channelTitle: 'PG Explore Channel',
           channelId: TEST_CHANNEL,
+          channelHandle: '',
         });
         assert.deepStrictEqual(bootstrap.tags, []);
         assert.strictEqual(bootstrap.rating, 0);
         assert.strictEqual(bootstrap.liveStatus, 'not_live');
+        const metadataOnlyVideoId = 'PGMetaOnly1';
+        await db.setVideoMetadata(metadataOnlyVideoId, 120, 'not_live', null, '', {
+          title: 'PG metadata-only video',
+          channelTitle: 'PG metadata-only channel',
+          channelId: TEST_CHANNEL,
+        });
+        const metadataBootstrap = await db.getPlayerBootstrapData(TEST_USER, metadataOnlyVideoId, true);
+        assert.deepStrictEqual(metadataBootstrap.display, {
+          title: 'PG metadata-only video',
+          channelTitle: 'PG metadata-only channel',
+          channelId: TEST_CHANNEL,
+          channelHandle: '',
+        });
         const todayCursorPage = await db.getRssVideosCursorPageForUser(
           TEST_USER, null, 6, 20, null, 'older',
         );

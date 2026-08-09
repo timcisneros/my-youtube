@@ -374,12 +374,16 @@ function mountBatchRoutes(router) {
     res.json(result);
   });
 
-  // One-shot SSE endpoint for visible-card duration, live state, and view count.
-  // It closes after cached values and any bounded stale enrichment are sent.
+  // One-shot SSE endpoint for the visible-card metadata envelope. It closes
+  // after cached values and any bounded stale or explicitly-needed identity
+  // enrichment are sent.
   router.get('/durations-live', async (req, res) => {
     const raw = (req.query.ids || '').toString();
     const ids = raw.split(',').filter(id => /^[A-Za-z0-9_-]{11}$/.test(id)).slice(0, 20);
     if (!ids.length) return res.status(400).end();
+    const requestedSet = new Set(ids);
+    const identityIds = new Set(String(req.query.identity || '').split(',')
+      .filter(id => requestedSet.has(id)));
 
     // Do the bounded database lookup before reserving a long-lived connection.
     // Fully cached batches can complete immediately without consuming SSE
@@ -389,12 +393,34 @@ function mountBatchRoutes(router) {
     const dbStatuses = stored.liveStatuses;
     const dbViewCounts = stored.viewCounts;
     const viewCountUpdatedAt = stored.viewCountUpdatedAt;
+    const dbPublishedAt = stored.publishedAt;
+    const publishedAtCheckedAt = stored.publishedAtCheckedAt;
+    const dbTitles = stored.titles;
+    const dbChannelTitles = stored.channelTitles;
+    const dbChannelIds = stored.channelIds;
+    const identityCheckedAt = stored.identityCheckedAt;
     const viewCountMaxAgeMs = Math.max(60_000,
       Number(process.env.THUMBNAIL_VIEW_COUNT_TTL_MS) || 6 * 60 * 60_000);
+    const publicationRetryMs = Math.max(60 * 60_000,
+      Number(process.env.THUMBNAIL_PUBLICATION_RETRY_MS) || 24 * 60 * 60_000);
+    const identityRetryMs = Math.max(60 * 60_000,
+      Number(process.env.THUMBNAIL_IDENTITY_RETRY_MS) || 24 * 60 * 60_000);
     const refreshIds = ids.filter(id => {
       if (dbDurations[id] === undefined) return true;
-      const updatedAt = Date.parse(viewCountUpdatedAt[id] || '');
-      return !Number.isFinite(updatedAt) || Date.now() - updatedAt >= viewCountMaxAgeMs;
+      const viewUpdatedAt = Date.parse(viewCountUpdatedAt[id] || '');
+      if (!Number.isFinite(viewUpdatedAt) || Date.now() - viewUpdatedAt >= viewCountMaxAgeMs) {
+        return true;
+      }
+      if (!dbPublishedAt[id]) {
+        const publicationCheckedAt = Date.parse(publishedAtCheckedAt[id] || '');
+        if (!Number.isFinite(publicationCheckedAt)
+          || Date.now() - publicationCheckedAt >= publicationRetryMs) return true;
+      }
+      if (identityIds.has(id) && (!dbTitles[id] || !dbChannelTitles[id])) {
+        const checkedAt = Date.parse(identityCheckedAt[id] || '');
+        if (!Number.isFinite(checkedAt) || Date.now() - checkedAt >= identityRetryMs) return true;
+      }
+      return false;
     });
     const releaseConnection = refreshIds.length > 0
       ? acquireStatusConnection(req.ip, 'duration_sse')
@@ -438,14 +464,22 @@ function mountBatchRoutes(router) {
 
     // Immediately send durations already in DB.
     for (const id of ids) {
-      if (dbDurations[id] !== undefined) {
-        const msg: { id: string; duration: number; live_status?: string; view_count?: number; view_count_known?: boolean } = {
+      if (dbDurations[id] !== undefined || dbPublishedAt[id] || dbTitles[id] || dbChannelTitles[id]) {
+        const msg: {
+          id: string; duration: number; live_status?: string; view_count?: number;
+          view_count_known?: boolean; published_at?: string; title?: string;
+          channel_title?: string; channel_id?: string;
+        } = {
           id,
-          duration: dbDurations[id],
+          duration: dbDurations[id] || 0,
         };
         if (dbStatuses[id] && dbStatuses[id] !== 'not_live') msg.live_status = dbStatuses[id];
         if (dbViewCounts[id] !== undefined) msg.view_count = dbViewCounts[id];
         if (viewCountUpdatedAt[id]) msg.view_count_known = true;
+        if (dbPublishedAt[id]) msg.published_at = dbPublishedAt[id];
+        if (dbTitles[id]) msg.title = dbTitles[id];
+        if (dbChannelTitles[id]) msg.channel_title = dbChannelTitles[id];
+        if (dbChannelIds[id]) msg.channel_id = dbChannelIds[id];
         if (!writeEvent(`data: ${JSON.stringify(msg)}\n\n`)) return;
       }
     }
@@ -479,13 +513,21 @@ function mountBatchRoutes(router) {
           if (closed) return;
           const meta = results.get(id);
           if (meta) {
-            const msg: { id: string; duration: number; live_status?: string; view_count?: number; view_count_known: boolean } = {
+            const msg: {
+              id: string; duration: number; live_status?: string; view_count?: number;
+              view_count_known: boolean; published_at?: string; title?: string;
+              channel_title?: string; channel_id?: string;
+            } = {
               id,
               duration: meta.duration,
               view_count_known: true,
             };
             if (meta.liveStatus !== 'not_live') msg.live_status = meta.liveStatus;
             if (meta.viewCount !== null) msg.view_count = meta.viewCount;
+            if (meta.publishedAt) msg.published_at = meta.publishedAt;
+            if (meta.title) msg.title = meta.title;
+            if (meta.channelTitle) msg.channel_title = meta.channelTitle;
+            if (meta.channelId) msg.channel_id = meta.channelId;
             if (!writeEvent(`data: ${JSON.stringify(msg)}\n\n`)) return;
           }
         }

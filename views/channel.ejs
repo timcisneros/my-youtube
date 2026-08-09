@@ -3,7 +3,15 @@
       <% if (channelInfo.thumbnail) { %>
         <img src="/channel/<%= channelInfo.channelId %>/avatar" alt="" class="channel-avatar" loading="lazy" width="72" height="72">
       <% } %>
-      <h1><%= channelInfo.title %></h1>
+      <div class="channel-heading">
+        <h1><%= channelInfo.title %></h1>
+        <% if (channelInfo.description) { %>
+          <details class="channel-description">
+            <summary>About this channel</summary>
+            <p><%= channelInfo.description %></p>
+          </details>
+        <% } %>
+      </div>
     </div>
     <% if (channelInfo.displayId && channelInfo.displayId.startsWith('@')) { %>
       <script>
@@ -17,28 +25,79 @@
     <% } %>
     <div class="channel-tabs">
       <a href="<%= channelPath %>" class="channel-tab<%= tab === 'videos' ? ' active' : '' %>">Videos</a>
-      <% if ((availableTabs || []).includes('shorts')) { %><a href="<%= channelPath %>?tab=shorts" class="channel-tab<%= tab === 'shorts' ? ' active' : '' %>">Shorts</a><% } %>
-      <% if ((availableTabs || []).includes('live')) { %><a href="<%= channelPath %>?tab=live" class="channel-tab<%= tab === 'live' ? ' active' : '' %>">Live</a><% } %>
+      <a href="<%= channelPath %>?tab=shorts" class="channel-tab<%= tab === 'shorts' ? ' active' : '' %>">Shorts</a>
+      <a href="<%= channelPath %>?tab=live" class="channel-tab<%= tab === 'live' ? ' active' : '' %>">Live</a>
+      <a href="<%= channelPath %>?tab=posts" class="channel-tab<%= tab === 'posts' ? ' active' : '' %>">Posts</a>
+      <a href="<%= channelPath %>?tab=playlists" class="channel-tab<%= tab === 'playlists' ? ' active' : '' %>">Playlists</a>
     </div>
     <% if (typeof error !== 'undefined' && error) { %>
       <p class="error"><%= error %></p>
+    <% } else if (loadState === 'unavailable') { %>
+      <p class="error">Could not load this channel's <%= tab %>.</p>
     <% } else if (items.length === 0) { %>
       <p class="empty">No <%= tab %> found for this channel.</p>
+    <% } else if (tab === 'posts') { %>
+      <div class="activity-list channel-post-list">
+        <% for (const post of items) { %>
+          <article class="activity-card channel-post" id="post-<%= post.postId.replace(/[^A-Za-z0-9_-]/g, '-') %>">
+            <div class="activity-card-header">
+              <span class="activity-kind">post</span>
+              <% if (post.publishedAt) { %><span class="video-time" data-published="<%= post.publishedAt %>"></span><% } else if (post.publishedText) { %><span class="video-time"><%= post.publishedText %></span><% } %>
+            </div>
+            <p class="activity-description channel-post-text"><%= post.description || post.title %></p>
+            <% if (post.voteCount) { %><div class="channel-post-votes"><%= post.voteCount %> likes</div><% } %>
+            <% if (post.attachmentVideoId) { %>
+              <div class="channel-post-attachment">
+                <%- include('partials/video-card', {
+                  vid: post.attachmentVideoId,
+                  title: '',
+                  channel: channelInfo.title,
+                  published: ''
+                }) %>
+              </div>
+            <% } %>
+          </article>
+        <% } %>
+      </div>
+    <% } else if (tab === 'playlists') { %>
+      <div class="playlist-library channel-playlist-list">
+        <% for (const playlist of items) { %>
+          <div class="playlist-library-card channel-playlist-card">
+            <a href="<%= playlist.canonicalPath %>">
+              <div class="channel-playlist-stack">
+                <div class="channel-playlist-front">
+                  <div class="video-thumb-wrap channel-playlist-thumb">
+                    <% if (playlist.thumbnailVideoId) { %>
+                      <img data-src="/api/stream/<%= playlist.thumbnailVideoId %>/thumb" alt="" class="video-thumb lazy-thumb" width="320" height="180">
+                    <% } %>
+                  </div>
+                  <div class="video-info">
+                    <div class="video-title"><%= playlist.title %></div>
+                    <% if (playlist.itemCountText) { %><div class="video-time"><%= playlist.itemCountText %></div><% } %>
+                  </div>
+                </div>
+              </div>
+            </a>
+          </div>
+        <% } %>
+      </div>
     <% } else { %>
       <div class="video-grid">
         <% for (const v of items) { %>
-          <%- include('partials/video-card', { vid: v.videoId, title: v.title, published: v.publishedAt }) %>
+          <%- include('partials/video-card', { vid: v.videoId, title: v.title, channel: channelInfo.title, published: v.publishedAt, watchHref: v.canonicalPath }) %>
         <% } %>
       </div>
     <% } %>
-    <div class="pagination">
-      <% if (prevPageToken) { %>
-        <a href="<%= channelPath %>?tab=<%= tab %><%= prevPageToken ? '&pageToken=' + prevPageToken : '' %>">&larr; Previous</a>
+    <% if (hasPreviousPage || nextPageToken) { %>
+      <nav class="pagination" aria-label="Channel content pages">
+      <% if (hasPreviousPage) { %>
+        <a href="<%= channelPath %><%= tab === 'videos' ? '' : '?tab=' + encodeURIComponent(tab) %>">&larr; Back to start</a>
       <% } %>
       <% if (nextPageToken) { %>
-        <a href="<%= channelPath %>?tab=<%= tab %><%= nextPageToken ? '&pageToken=' + nextPageToken : '' %>">Next &rarr;</a>
+        <a href="<%= channelPath %>?tab=<%= encodeURIComponent(tab) %>&amp;pageToken=<%= encodeURIComponent(nextPageToken) %>">Next &rarr;</a>
       <% } %>
-    </div>
+      </nav>
+    <% } %>
     <script>document.querySelectorAll('[data-published]').forEach(function(el) {
       if (!el.dataset.published) return;
       var d = new Date(el.dataset.published);

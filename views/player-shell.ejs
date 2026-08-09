@@ -14,7 +14,7 @@ window.__playerBootstrap = <%- JSON.stringify({
   playlistNextUrl: typeof playlist !== 'undefined' && playlist ? playlist.nextUrl : '',
   requestedPlaylistId: typeof requestedPlaylistId !== 'undefined' ? requestedPlaylistId : '',
   requestedPlaylistIndex: typeof requestedPlaylistIndex !== 'undefined' ? requestedPlaylistIndex : 0,
-  title: video.title || video.videoId,
+  title: video.title || '',
   channelTitle: video.channelTitle || '',
   inlineVia: typeof inlineVia !== 'undefined' ? inlineVia : '',
   duration: video.duration || 0,
@@ -22,5 +22,35 @@ window.__playerBootstrap = <%- JSON.stringify({
   savedPosition: typeof savedPosition !== 'undefined' ? savedPosition : 0,
   nativePlayerUrl: runtimeAssetUrl('native-player-engine.min.js'),
 }).replace(/</g, '\\u003c') %>;
+(function resolveInitialPlayerIdentity(bootstrap) {
+  function applyIdentity(identity) {
+    if (!identity) return;
+    var title = String(identity.title || '').trim();
+    if (title && title !== bootstrap.videoId) {
+      bootstrap.title = title;
+      var titleEl = document.querySelector('.player-title');
+      if (titleEl) titleEl.textContent = title;
+    }
+    var channelTitle = String(identity.channelTitle || '').trim();
+    if (channelTitle) {
+      bootstrap.channelTitle = channelTitle;
+      var channelEl = document.querySelector('.player-channel');
+      if (channelEl && !channelEl.textContent.trim()) channelEl.textContent = channelTitle;
+    }
+  }
+  window.__applyPlayerIdentity = applyIdentity;
+  if (bootstrap.title) return;
+  fetch('/watch/identity?v=' + encodeURIComponent(bootstrap.videoId), {
+    headers: { Accept: 'application/json' }
+  })
+    .then(function (response) {
+      if (!response.ok) throw new Error('Identity unavailable');
+      return response.json();
+    })
+    .then(applyIdentity)
+    .catch(function (err) {
+      console.warn('[player-identity]', err.message || err);
+    });
+})(window.__playerBootstrap);
 </script>
 </main>

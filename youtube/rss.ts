@@ -161,9 +161,37 @@ function rssDataEqual(left: RSSData | undefined, right: RSSData) {
     const a = leftItems[index];
     const b = rightItems[index];
     if (a.videoId !== b.videoId || a.title !== b.title
-      || a.publishedAt !== b.publishedAt || a.channelId !== b.channelId) return false;
+      || a.publishedAt !== b.publishedAt || a.updatedAt !== b.updatedAt
+      || a.channelId !== b.channelId || a.kind !== b.kind
+      || a.canonicalPath !== b.canonicalPath || a.description !== b.description
+      || a.thumbnail !== b.thumbnail) return false;
   }
   return true;
+}
+
+function rssAlternateHref(entry: Record<string, unknown>): string {
+  const links = Array.isArray(entry.link) ? entry.link : entry.link ? [entry.link] : [];
+  for (const value of links) {
+    if (!value || typeof value !== 'object') continue;
+    const link = value as Record<string, unknown>;
+    if ((link['@_rel'] === 'alternate' || !link['@_rel']) && typeof link['@_href'] === 'string') {
+      return link['@_href'];
+    }
+  }
+  return '';
+}
+
+function rssMediaValue(entry: Record<string, unknown>, key: string): unknown {
+  const group = entry['media:group'];
+  return group && typeof group === 'object' ? (group as Record<string, unknown>)[key] : undefined;
+}
+
+function rssThumbnail(entry: Record<string, unknown>): string {
+  const value = rssMediaValue(entry, 'media:thumbnail');
+  const first = Array.isArray(value) ? value[0] : value;
+  return first && typeof first === 'object' && typeof (first as Record<string, unknown>)['@_url'] === 'string'
+    ? String((first as Record<string, unknown>)['@_url'])
+    : '';
 }
 
 function refreshChannelRSS(channelId, staleData?) {
@@ -254,14 +282,25 @@ async function fetchChannelRSSFromYouTube(channelId, staleData?) {
         const entries = parsed?.feed?.entry;
         const items = entries ? (Array.isArray(entries) ? entries : [entries]) : [];
         const data: RSSData = {
-          items: items.map(entry => {
+          items: items.map((rawEntry) => {
+            const entry = rawEntry && typeof rawEntry === 'object'
+              ? rawEntry as Record<string, unknown>
+              : {};
             const pub = entry.published || '';
             const upd = entry.updated || '';
+            const videoId = (entry['yt:videoId'] || '').toString();
+            const alternateHref = rssAlternateHref(entry);
+            const kind = /\/shorts\//.test(alternateHref) ? 'short' as const : 'video' as const;
             return {
-              videoId: (entry['yt:videoId'] || '').toString(),
-              title: entry.title || '',
-              publishedAt: pub || upd,
-              channelId
+              videoId,
+              title: String(entry.title || ''),
+              publishedAt: String(pub || upd),
+              updatedAt: String(upd || ''),
+              channelId,
+              kind,
+              canonicalPath: `/watch?v=${encodeURIComponent(videoId)}`,
+              description: String(rssMediaValue(entry, 'media:description') || ''),
+              thumbnail: rssThumbnail(entry),
             };
           }),
           channelTitle

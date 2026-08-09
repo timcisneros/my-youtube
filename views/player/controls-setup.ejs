@@ -243,6 +243,9 @@
         loop: 'M7 7h10v3l4-4-4-4v3H5v6h2V7zm10 10H7v-3l-4 4 4 4v-3h12v-6h-2v4z',
         autoplayOff: 'M21 3L3 3v18h18V3zM9 16V8l8 4-8 4z',
         autoplayOn: 'M21 1H3v18h18V1zM9 14V6l8 4-8 4zm12 8H3v2h18v-2z',
+        // Material headphones glyph: a recognizable audio-only control at the
+        // same 24-unit size and visual weight as the other menu icons.
+        audioOnly: 'M12 1a9 9 0 0 0-9 9v7c0 1.66 1.34 3 3 3h3v-8H5v-2c0-3.87 3.13-7 7-7s7 3.13 7 7v2h-4v8h3c1.66 0 3-1.34 3-3v-7c0-4.97-4.03-9-9-9z',
         download: 'M12 2a1 1 0 00-1 1v11.586l-4.293-4.293a1 1 0 10-1.414 1.414L12 18.414l6.707-6.707a1 1 0 10-1.414-1.414L13 14.586V3a1 1 0 00-1-1Zm7 18H5a1 1 0 000 2h14a1 1 0 000-2Z'
       };
 
@@ -311,6 +314,62 @@
       });
       overflowMenu.appendChild(autoplayRow.button);
 
+      // Audio-only playback uses the provider's audio representation rather
+      // than hiding a still-downloading video track.
+      var audioOnlyRow = makeOverflowRow(menuIconPaths.audioOnly, 'Audio only', audioOnlyEnabled ? 'On' : 'Off', false);
+      var audioOnlyTransitionPending = false;
+      function currentAudioOnlyState() {
+        if (!player.getAudioOnlyState) {
+          return { enabled: audioOnlyEnabled, active: false, supported: false };
+        }
+        try { return player.getAudioOnlyState(); } catch (e) {
+          return { enabled: audioOnlyEnabled, active: false, supported: null };
+        }
+      }
+      function syncAudioOnlyState(state) {
+        state = state || currentAudioOnlyState();
+        audioOnlyEnabled = !!state.enabled;
+        var unavailable = audioOnlyEnabled && state.supported === false;
+        audioOnlyRow.stateSpan.textContent = unavailable ? 'Unavailable' : (audioOnlyEnabled ? 'On' : 'Off');
+        audioOnlyRow.button.setAttribute('aria-pressed', audioOnlyEnabled ? 'true' : 'false');
+        audioOnlyRow.button.title = unavailable
+          ? 'This source combines audio and video, so it cannot save bandwidth in audio-only mode'
+          : 'Play audio without downloading the video track';
+        container.classList.toggle('player-audio-only', !!state.active);
+        if (window._updateQualityState) window._updateQualityState();
+      }
+      audioOnlyRow.button.setAttribute('aria-pressed', audioOnlyEnabled ? 'true' : 'false');
+      audioOnlyRow.button.title = 'Play audio without downloading the video track';
+      audioOnlyRow.button.addEventListener('click', function () {
+        if (audioOnlyTransitionPending || !player.setAudioOnly) return;
+        audioOnlyEnabled = !audioOnlyEnabled;
+        persistAudioOnlyPreference(audioOnlyEnabled);
+        syncAudioOnlyState({ enabled: audioOnlyEnabled, active: false, supported: null });
+        audioOnlyTransitionPending = true;
+        Promise.resolve(player.setAudioOnly(audioOnlyEnabled)).then(function (state) {
+          persistAudioOnlyPreference(!!state.enabled);
+          syncAudioOnlyState(state);
+        }).catch(function (err) {
+          var state = err && err.audioOnlyState ? err.audioOnlyState : currentAudioOnlyState();
+          persistAudioOnlyPreference(!!state.enabled);
+          syncAudioOnlyState(state);
+        }).then(function () {
+          audioOnlyTransitionPending = false;
+        });
+      });
+      function onAudioOnlyChanged(event) {
+        syncAudioOnlyState(event && event.detail ? event.detail : currentAudioOnlyState());
+      }
+      if (player.addEventListener) {
+        player.addEventListener('audioonlychanged', onAudioOnlyChanged);
+        player.addEventListener('loaded', onAudioOnlyChanged);
+        addPlayerCleanup(function () {
+          player.removeEventListener('audioonlychanged', onAudioOnlyChanged);
+          player.removeEventListener('loaded', onAudioOnlyChanged);
+        });
+      }
+      overflowMenu.appendChild(audioOnlyRow.button);
+
       // Download row
       var downloadRow = makeOverflowRow(menuIconPaths.download, 'Download', '', false);
       downloadRow.button.id = 'download-btn';
@@ -345,8 +404,7 @@
       captionBackSpan.textContent = 'Subtitles/CC';
       captionBackBtn.appendChild(captionBackSpan);
       captionBackBtn.addEventListener('click', function () {
-        captionMenu.classList.add('player-menu-hidden');
-        overflowMenu.classList.remove('player-menu-hidden');
+        showPlayerMenu(overflowMenu);
       });
       captionMenu.appendChild(captionBackBtn);
       container.appendChild(captionMenu);
@@ -355,47 +413,77 @@
 
       // Helper to close all menus
       var allMenus = [overflowMenu, qualityMenu, rateMenu, captionMenu];
-      function closeAllMenus() {
-        var wasOpen = isAnyMenuOpen();
-        for (var i = 0; i < allMenus.length; i++) allMenus[i].classList.add('player-menu-hidden');
-        if (wasOpen && !video.paused) {
-          if (hideTimer) clearPlayerTimeout(hideTimer);
-          hideTimer = setPlayerTimeout(function () {
-            hideTimer = 0;
-            hideControls();
-          }, 300);
-        }
-      }
       function isAnyMenuOpen() {
         for (var i = 0; i < allMenus.length; i++) {
           if (!allMenus[i].classList.contains('player-menu-hidden')) return true;
         }
         return false;
       }
+      function syncPlayerMenuState() {
+        var menuOpen = isAnyMenuOpen();
+        container.classList.toggle('player-menu-open', menuOpen);
+        if (!menuOpen) return;
+        if (hideTimer) {
+          clearPlayerTimeout(hideTimer);
+          hideTimer = 0;
+        }
+        controlsContainer.setAttribute('shown', '');
+        container.classList.add('controls-visible');
+        videoContainer.classList.remove('no-cursor');
+      }
+      function showPlayerMenu(menu) {
+        for (var i = 0; i < allMenus.length; i++) allMenus[i].classList.add('player-menu-hidden');
+        menu.classList.remove('player-menu-hidden');
+        syncPlayerMenuState();
+      }
+      function closeAllMenus() {
+        var wasOpen = isAnyMenuOpen();
+        for (var i = 0; i < allMenus.length; i++) allMenus[i].classList.add('player-menu-hidden');
+        container.classList.remove('player-menu-open');
+        // Dismissing a menu is itself player interaction. Keep the controls
+        // visible for the normal inactivity window instead of hiding them
+        // almost immediately after the menu closes.
+        if (wasOpen) showControls();
+      }
 
       settingsBtn.addEventListener('click', function () {
         if (!overflowMenu.classList.contains('player-menu-hidden')) {
           closeAllMenus();
         } else {
-          closeAllMenus();
-          overflowMenu.classList.remove('player-menu-hidden');
+          showPlayerMenu(overflowMenu);
         }
       });
 
       qualityRow.button.addEventListener('click', function () {
-        overflowMenu.classList.add('player-menu-hidden');
-        qualityMenu.classList.remove('player-menu-hidden');
+        showPlayerMenu(qualityMenu);
       });
 
       speedRow.button.addEventListener('click', function () {
-        overflowMenu.classList.add('player-menu-hidden');
-        rateMenu.classList.remove('player-menu-hidden');
+        showPlayerMenu(rateMenu);
       });
 
       captionRow.button.addEventListener('click', function () {
-        overflowMenu.classList.add('player-menu-hidden');
-        captionMenu.classList.remove('player-menu-hidden');
+        showPlayerMenu(captionMenu);
         if (window._loadSubtitles) window._loadSubtitles();
+      });
+
+      // Menus behave as a popover layer. The first click elsewhere inside the
+      // player dismisses the menu and must not fall through to play/pause,
+      // seeking, fullscreen, or another underlying control.
+      function onPlayerMenuDismissClick(e) {
+        if (!isAnyMenuOpen()) return;
+        for (var i = 0; i < allMenus.length; i++) {
+          if (e.target.closest('.' + allMenus[i].className.split(' ')[0])) return;
+        }
+        // Explicit menu toggles manage their own close/switch behavior.
+        if (e.target.closest('.player-settings-btn') || e.target.closest('.current-chapter')) return;
+        closeAllMenus();
+        e.preventDefault();
+        e.stopPropagation();
+      }
+      container.addEventListener('click', onPlayerMenuDismissClick, true);
+      addPlayerCleanup(function () {
+        container.removeEventListener('click', onPlayerMenuDismissClick, true);
       });
 
       // Close menus on click outside
@@ -404,6 +492,7 @@
         for (var i = 0; i < allMenus.length; i++) {
           if (e.target.closest('.' + allMenus[i].className.split(' ')[0])) return;
         }
+        // These controls may have opened a menu earlier in this bubbling click.
         if (e.target.closest('.player-settings-btn') || e.target.closest('.current-chapter')) return;
         closeAllMenus();
       }

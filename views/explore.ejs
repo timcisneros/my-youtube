@@ -1,4 +1,14 @@
     <h1>Explore</h1>
+    <%
+      var durations = cardMetadata.durations || {};
+      var durationSeconds = cardMetadata.durationSeconds || {};
+      var liveStatuses = cardMetadata.liveStatuses || {};
+      var viewCounts = cardMetadata.viewCounts || {};
+      var publishedAt = cardMetadata.publishedAt || {};
+      var metadataTitles = cardMetadata.titles || {};
+      var metadataChannelTitles = cardMetadata.channelTitles || {};
+      var metadataChannelIds = cardMetadata.channelIds || {};
+    %>
     <% if (typeof refreshing !== 'undefined' && refreshing) { %>
       <span data-page-refresh-events="/api/events/subscription-feed" hidden></span>
     <% } %>
@@ -30,10 +40,14 @@
     <% } else { %>
       <div class="video-grid" data-session-id="<%= typeof sessionId !== 'undefined' ? sessionId : '' %>">
         <% for (let _ei = 0; _ei < videos.length; _ei++) { const v = videos[_ei]; %>
+          <%
+            var sourceTitle = v.title && v.title !== v.videoId && v.title !== 'Untitled video' ? v.title : '';
+            var sourceChannel = v.channelTitle || '';
+          %>
           <a href="/watch?v=<%= v.videoId %>" class="video-card" data-channel-id="<%= v.channelId %>" data-explore-pos="<%= _ei %>">
             <div class="video-thumb-wrap">
               <img data-src="/api/stream/<%= v.videoId %>/thumb" alt="" class="video-thumb lazy-thumb" width="320" height="180">
-              <% if (liveStatuses[v.videoId] === 'is_live') { %><span class="video-badge live" data-video-id="<%= v.videoId %>">LIVE</span><% } else if (liveStatuses[v.videoId] === 'is_upcoming') { %><span class="video-badge upcoming" data-video-id="<%= v.videoId %>">UPCOMING</span><% } else if (durations[v.videoId]) { %><span class="video-duration" data-video-id="<%= v.videoId %>"><%= durations[v.videoId] %></span><% } else { %><span class="video-duration" data-video-id="<%= v.videoId %>"></span><% } %>
+              <% if (liveStatuses[v.videoId] === 'is_live') { %><span class="video-badge live" data-video-id="<%= v.videoId %>" data-live-status="is_live">LIVE</span><% } else if (liveStatuses[v.videoId] === 'is_upcoming') { %><span class="video-badge upcoming" data-video-id="<%= v.videoId %>" data-live-status="is_upcoming">UPCOMING</span><% } else { %><span class="video-duration" data-video-id="<%= v.videoId %>" data-live-status="<%= liveStatuses[v.videoId] || 'not_live' %>"<% if (durationSeconds[v.videoId]) { %> data-duration-seconds="<%= durationSeconds[v.videoId] %>"<% } %>><%= durations[v.videoId] || '' %></span><% } %>
               <div class="watch-progress" data-progress-id="<%= v.videoId %>"></div>
               <button class="dismiss-btn" data-dismiss-id="<%= v.videoId %>" title="Not interested">&times;</button>
               <button class="boost-btn<%= boostedSet && boostedSet.has(v.channelId) ? ' boosted' : '' %>" data-boost-channel="<%= v.channelId %>" title="Boost this channel">&#x2B06;</button>
@@ -43,10 +57,10 @@
             </div>
             <div class="video-info">
               <% if (newSet && newSet.has(v.videoId)) { %><span class="new-badge">NEW</span><% } %><% if (v.reason) { %><span class="reason-badge reason-<%= v.reason.replace(/\s+/g, '-') %>"><%= v.reason %></span><% } %>
-              <div class="video-title"><%= v.title %></div>
-              <div class="video-channel"><%= v.channelTitle %> <button class="mute-btn<%= mutedSet && mutedSet.has(v.channelId) ? ' muted' : '' %>" data-mute-channel="<%= v.channelId %>" title="Mute this channel">&#x1F507;</button></div>
-              <div class="video-time" data-published="<%= v.publishedAt %>"></div>
-              <div class="video-views" data-video-id="<%= v.videoId %>" data-view-count-known="<%= Object.prototype.hasOwnProperty.call(viewCounts, v.videoId) ? 'true' : 'false' %>"><% if (Object.prototype.hasOwnProperty.call(viewCounts, v.videoId)) { %><%= Number(viewCounts[v.videoId]).toLocaleString() %> <%= liveStatuses[v.videoId] === 'is_live' ? 'watching' : 'views' %><% } %></div>
+              <div class="video-title"><span class="video-title-name" data-video-id="<%= v.videoId %>" data-metadata-fill="<%= sourceTitle || metadataTitles[v.videoId] ? 'false' : 'true' %>"><%= sourceTitle || metadataTitles[v.videoId] || v.videoId %></span></div>
+              <div class="video-channel"><span class="video-channel-name" data-video-id="<%= v.videoId %>" data-channel-id="<%= v.channelId || metadataChannelIds[v.videoId] || '' %>" data-metadata-fill="<%= sourceChannel || metadataChannelTitles[v.videoId] ? 'false' : 'true' %>"><%= sourceChannel || metadataChannelTitles[v.videoId] || '' %></span> <button class="mute-btn<%= mutedSet && mutedSet.has(v.channelId) ? ' muted' : '' %>" data-mute-channel="<%= v.channelId %>" title="Mute this channel">&#x1F507;</button></div>
+              <div class="video-time" data-video-id="<%= v.videoId %>"<% if (publishedAt[v.videoId] || v.publishedAt) { %> data-published="<%= publishedAt[v.videoId] || v.publishedAt %>"<% } %>></div>
+              <div class="video-views" data-video-id="<%= v.videoId %>" data-view-count-known="<%= Object.prototype.hasOwnProperty.call(viewCounts, v.videoId) ? 'true' : 'false' %>"<% if (Object.prototype.hasOwnProperty.call(viewCounts, v.videoId)) { %> data-view-count="<%= viewCounts[v.videoId] %>"<% } %>><% if (Object.prototype.hasOwnProperty.call(viewCounts, v.videoId)) { %><%= Number(viewCounts[v.videoId]).toLocaleString() %> <%= liveStatuses[v.videoId] === 'is_live' ? 'watching' : 'views' %><% } %></div>
             </div>
           </a>
         <% } %>

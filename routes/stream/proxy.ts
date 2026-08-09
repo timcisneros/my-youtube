@@ -43,38 +43,126 @@ function parseRange(rangeHeader) {
   return { start: parseInt(m[1], 10), end: m[2] ? parseInt(m[2], 10) : -1 };
 }
 
+function isDirectFormat(format) {
+  return Boolean(format.url && (!format.protocol || format.protocol === 'https' || format.protocol === 'http'));
+}
+
+function isMuxedFormat(format) {
+  return Boolean(
+    format.vcodec && format.vcodec !== 'none'
+    && format.acodec && format.acodec !== 'none',
+  );
+}
+
+function isMp4Format(format) {
+  return format.ext === 'mp4' || String(format.container || '').startsWith('mp4');
+}
+
+function isDiscordCompatibleFormat(format) {
+  return isDirectFormat(format)
+    && isMuxedFormat(format)
+    && isMp4Format(format)
+    && /^(?:avc|h264)/i.test(String(format.vcodec))
+    && /^(?:mp4a|aac)/i.test(String(format.acodec));
+}
+
+function compareProgressiveFormats(a, b) {
+  return (b.height || 0) - (a.height || 0)
+    || (b.width || 0) - (a.width || 0)
+    || (b.tbr || 0) - (a.tbr || 0);
+}
+
+function selectProgressiveFormat(formats, { strictCompatibility = false } = {}) {
+  const muxed = formats.filter(format => isDirectFormat(format) && isMuxedFormat(format));
+  const compatible = muxed.filter(isDiscordCompatibleFormat).sort(compareProgressiveFormats);
+  if (strictCompatibility) {
+    // YouTube's muxed MP4s top out at a modest resolution in normal cases. Cap
+    // at 720p where possible so link unfurlers do not fetch an unnecessarily
+    // large file, while retaining a lower-resolution fallback.
+    return compatible.find(format => (format.height || 0) <= 720) || compatible.at(-1) || null;
+  }
+  const mp4 = muxed.filter(isMp4Format).sort(compareProgressiveFormats);
+  return compatible[0] || mp4[0] || muxed.sort(compareProgressiveFormats)[0] || null;
+}
+
+async function serveProgressiveVideo(req, res, options: {
+  strictCompatibility?: boolean;
+  publicShare?: boolean;
+} = {}) {
+  const { videoId } = req.params;
+  const resolveSelectedFormat = async (forceRefresh = false) => {
+    const info = await extractFormats(videoId, { priority: 'playback', forceRefresh });
+    return selectProgressiveFormat(info.formats || [], options);
+  };
+
+  let fmt = await resolveSelectedFormat();
+  if (!fmt || !fmt.url) {
+    const message = options.strictCompatibility
+      ? 'No H.264/AAC progressive MP4 is available for this video'
+      : 'No progressive format';
+    return res.status(404).json({ error: message });
+  }
+
+  const requestSignal = streamRequestSignal(req, res);
+  const requestUpstream = format => {
+    const headers = { ...sanitizeHeaders(format.http_headers) };
+    if (req.headers.range) headers['Range'] = req.headers.range;
+    return fetchWithConnTimeout(format.url, {
+      method: req.method === 'HEAD' ? 'HEAD' : 'GET',
+      headers,
+      signal: requestSignal,
+    });
+  };
+
+  let upstream = await requestUpstream(fmt);
+  if (upstream.status === 403 || upstream.status === 410) {
+    await upstream.body?.cancel().catch(() => {});
+    evictVideoCache(videoId, fmt.url);
+    fmt = await resolveSelectedFormat(true);
+    if (!fmt || !fmt.url) return res.status(404).json({ error: 'Progressive format unavailable after refresh' });
+    upstream = await requestUpstream(fmt);
+  }
+
+  if (upstream.status === 416) {
+    res.status(416);
+    const contentRange = upstream.headers.get('content-range');
+    if (contentRange) res.set('Content-Range', contentRange);
+    await upstream.body?.cancel().catch(() => {});
+    return res.end();
+  }
+  if (!upstream.ok) {
+    await upstream.body?.cancel().catch(() => {});
+    return res.status(502).end('Upstream media unavailable');
+  }
+
+  res.status(upstream.status);
+  const forwardedHeaders = ['content-length', 'content-range', 'accept-ranges'];
+  if (!options.strictCompatibility) forwardedHeaders.push('content-type');
+  for (const header of forwardedHeaders) {
+    const value = upstream.headers.get(header);
+    if (value) res.set(header, value);
+  }
+  res.set('Accept-Ranges', 'bytes');
+  res.set('Vary', 'Range');
+  if (options.strictCompatibility) res.type('video/mp4');
+  if (options.publicShare) {
+    res.set('Cache-Control', 'public, max-age=3600, stale-if-error=86400');
+    res.set('Content-Disposition', `inline; filename="${videoId}.mp4"`);
+  }
+
+  if (req.method === 'HEAD' || !upstream.body) {
+    await upstream.body?.cancel().catch(() => {});
+    return res.end();
+  }
+  const nodeStream = Readable.fromWeb(upstream.body);
+  await pipeline(nodeStream, res);
+}
+
 function mountProxyRoutes(router) {
   // GET /api/stream/:videoId/progressive — serve best muxed MP4 for native playback fallback
   router.get('/:videoId/progressive', async (req, res) => {
     try {
-      const { videoId } = req.params;
-      const info = await extractFormats(videoId);
-      const formats = info.formats || [];
-      const isDirect = f => f.url && (!f.protocol || f.protocol === 'https' || f.protocol === 'http');
-      // Pick best muxed MP4 (has both video + audio)
-      const muxed = formats
-        .filter(f => f.vcodec && f.vcodec !== 'none' && f.acodec && f.acodec !== 'none' && isDirect(f) && (f.ext === 'mp4' || f.ext === 'm4a' || (f.container && f.container.startsWith('mp4'))))
-        .sort((a, b) => (b.height || 0) - (a.height || 0));
-      const fmt = muxed[0] || formats.filter(f => f.vcodec && f.vcodec !== 'none' && f.acodec && f.acodec !== 'none' && isDirect(f))
-        .sort((a, b) => (b.height || 0) - (a.height || 0))[0];
-      if (!fmt || !fmt.url) return res.status(404).json({ error: 'No progressive format' });
-
-      const headers = { ...sanitizeHeaders(fmt.http_headers) };
-      if (req.headers.range) headers['Range'] = req.headers.range;
-
-      const upstream = await fetchWithConnTimeout(fmt.url, {
-        headers,
-        signal: streamRequestSignal(req, res),
-      });
-      res.status(upstream.status);
-      const fwd = ['content-type', 'content-length', 'content-range', 'accept-ranges'];
-      for (const h of fwd) {
-        const val = upstream.headers.get(h);
-        if (val) res.set(h, val);
-      }
-      res.set('Accept-Ranges', 'bytes');
-      const nodeStream = Readable.fromWeb(upstream.body);
-      await pipeline(nodeStream, res);
+      await serveProgressiveVideo(req, res);
     } catch (err) {
       if (isClientGone(err)) return;
       console.error('[progressive] error:', err.message);
@@ -186,4 +274,4 @@ function mountProxyRoutes(router) {
   });
 }
 
-export { mountProxyRoutes };
+export { mountProxyRoutes, selectProgressiveFormat, serveProgressiveVideo };

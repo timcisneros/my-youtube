@@ -192,7 +192,7 @@ try {
     }
   })();
   db.prepare("INSERT INTO topic_filters VALUES (?, 'technology', 'boost')").run(userId);
-  db.exec("INSERT INTO video_durations SELECT video_id, 300, 'not_live' FROM rss_videos");
+  db.exec("INSERT INTO video_durations (video_id, duration, live_status) SELECT video_id, 300, 'not_live' FROM rss_videos");
   const todayArgs = {
     userId,
     publishedAfter: new Date(now - 24 * 60 * 60 * 1_000).toISOString(),

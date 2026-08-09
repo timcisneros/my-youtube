@@ -12,6 +12,10 @@ import {
   querySqliteRssVideosForUser,
   querySqliteRssVideosPageForUser,
 } from './lib/sqlite-rss-videos.js';
+import {
+  normalizeSubscriptionActivity,
+  subscriptionActivityContentHash,
+} from './lib/subscription-activity.js';
 
 let api: DatabaseAPI | SyncDatabaseAPI;
 
@@ -83,6 +87,7 @@ db.exec(`
     handle TEXT NOT NULL DEFAULT '',
     title TEXT NOT NULL DEFAULT '',
     thumbnail TEXT NOT NULL DEFAULT '',
+    description TEXT NOT NULL DEFAULT '',
     updated_at TEXT DEFAULT (datetime('now'))
   );
 
@@ -99,6 +104,8 @@ db.exec(`
     video_id TEXT NOT NULL,
     title TEXT NOT NULL DEFAULT '',
     published_at TEXT NOT NULL DEFAULT '',
+    content_kind TEXT NOT NULL DEFAULT 'video',
+    source_url TEXT NOT NULL DEFAULT '',
     channel_rank INTEGER NOT NULL DEFAULT 0,
     updated_at TEXT DEFAULT (datetime('now')),
     PRIMARY KEY(channel_id, video_id)
@@ -118,12 +125,48 @@ db.exec(`
     updated_at TEXT DEFAULT (datetime('now'))
   );
 
+  CREATE TABLE IF NOT EXISTS subscription_activities (
+    channel_id TEXT NOT NULL,
+    activity_id TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    status TEXT NOT NULL,
+    video_id TEXT NOT NULL DEFAULT '',
+    playlist_id TEXT NOT NULL DEFAULT '',
+    post_id TEXT NOT NULL DEFAULT '',
+    title TEXT NOT NULL DEFAULT '',
+    description TEXT NOT NULL DEFAULT '',
+    thumbnail TEXT NOT NULL DEFAULT '',
+    canonical_path TEXT NOT NULL DEFAULT '',
+    occurred_at TEXT NOT NULL DEFAULT '',
+    source TEXT NOT NULL,
+    source_updated_at TEXT NOT NULL DEFAULT '',
+    metadata TEXT NOT NULL DEFAULT '{}',
+    content_hash TEXT NOT NULL,
+    discovered_at TEXT DEFAULT (datetime('now')),
+    updated_at TEXT DEFAULT (datetime('now')),
+    PRIMARY KEY(channel_id, activity_id)
+  );
+  CREATE INDEX IF NOT EXISTS idx_subscription_activities_channel_time
+    ON subscription_activities(channel_id, occurred_at DESC, activity_id);
+  CREATE INDEX IF NOT EXISTS idx_subscription_activities_video
+    ON subscription_activities(video_id) WHERE video_id != '';
+  CREATE TABLE IF NOT EXISTS subscription_activity_sync (
+    channel_id TEXT PRIMARY KEY,
+    fetched_at TEXT DEFAULT (datetime('now'))
+  );
+
   CREATE TABLE IF NOT EXISTS video_durations (
     video_id TEXT PRIMARY KEY,
     duration REAL NOT NULL,
     live_status TEXT NOT NULL DEFAULT 'not_live',
     view_count INTEGER,
     view_count_updated_at TEXT,
+    published_at TEXT NOT NULL DEFAULT '',
+    published_at_checked_at TEXT,
+    title TEXT NOT NULL DEFAULT '',
+    channel_title TEXT NOT NULL DEFAULT '',
+    channel_id TEXT NOT NULL DEFAULT '',
+    identity_checked_at TEXT,
     tags TEXT NOT NULL DEFAULT '',
     description TEXT NOT NULL DEFAULT ''
   );
@@ -319,6 +362,17 @@ try {
 } catch {
   db.exec('ALTER TABLE rss_videos ADD COLUMN channel_rank INTEGER NOT NULL DEFAULT 0');
 }
+try {
+  db.prepare('SELECT content_kind, source_url FROM rss_videos LIMIT 1').get();
+} catch {
+  try { db.exec("ALTER TABLE rss_videos ADD COLUMN content_kind TEXT NOT NULL DEFAULT 'video'"); } catch { /* already added */ }
+  try { db.exec("ALTER TABLE rss_videos ADD COLUMN source_url TEXT NOT NULL DEFAULT ''"); } catch { /* already added */ }
+}
+try {
+  db.prepare('SELECT description FROM channels LIMIT 1').get();
+} catch {
+  db.exec("ALTER TABLE channels ADD COLUMN description TEXT NOT NULL DEFAULT ''");
+}
 db.exec(`
   CREATE INDEX IF NOT EXISTS idx_rss_videos_channel_rank
     ON rss_videos(channel_id, channel_rank, published_at DESC);
@@ -332,6 +386,20 @@ runSqliteSchemaMigration('rss-video-channel-rank-v1', () => {
   UPDATE rss_videos
   SET channel_rank = (SELECT next_rank FROM ranked WHERE target_rowid = rss_videos.rowid)
   WHERE channel_rank = 0`);
+});
+runSqliteSchemaMigration('subscription-activities-from-rss-v1', () => {
+  db.exec(`INSERT OR IGNORE INTO subscription_activities (
+      channel_id, activity_id, kind, status, video_id, title, thumbnail,
+      canonical_path, occurred_at, source, content_hash, discovered_at, updated_at
+    )
+    SELECT channel_id, 'video:' || video_id,
+      CASE WHEN content_kind IN ('video', 'short', 'stream', 'premiere')
+        THEN content_kind ELSE 'video' END,
+      'published', video_id, title, '/api/stream/' || video_id || '/thumb',
+      '/watch?v=' || video_id, published_at, 'rss',
+      'legacy:' || channel_id || ':' || video_id || ':' || published_at,
+      COALESCE(updated_at, datetime('now')), COALESCE(updated_at, datetime('now'))
+    FROM rss_videos`);
 });
 db.exec('CREATE INDEX IF NOT EXISTS idx_related_videos_updated ON related_videos(updated_at)');
 
@@ -364,6 +432,27 @@ try {
 } catch {
   try { db.exec('ALTER TABLE video_durations ADD COLUMN view_count INTEGER'); } catch { /* already added */ }
   try { db.exec('ALTER TABLE video_durations ADD COLUMN view_count_updated_at TEXT'); } catch { /* already added */ }
+}
+
+// Publication time is part of the same thumbnail metadata snapshot, but its
+// negative freshness is independent from the frequently changing view count.
+try {
+  db.prepare("SELECT published_at, published_at_checked_at FROM video_durations LIMIT 1").get();
+} catch {
+  try { db.exec("ALTER TABLE video_durations ADD COLUMN published_at TEXT NOT NULL DEFAULT ''"); } catch { /* already added */ }
+  try { db.exec('ALTER TABLE video_durations ADD COLUMN published_at_checked_at TEXT'); } catch { /* already added */ }
+}
+
+// Display identity belongs to the same card metadata envelope. It is used as
+// a fill-only repair source when a feed, playlist, or offline snapshot omitted
+// a title or channel; authoritative non-empty source text still wins.
+try {
+  db.prepare("SELECT title, channel_title, channel_id, identity_checked_at FROM video_durations LIMIT 1").get();
+} catch {
+  try { db.exec("ALTER TABLE video_durations ADD COLUMN title TEXT NOT NULL DEFAULT ''"); } catch { /* already added */ }
+  try { db.exec("ALTER TABLE video_durations ADD COLUMN channel_title TEXT NOT NULL DEFAULT ''"); } catch { /* already added */ }
+  try { db.exec("ALTER TABLE video_durations ADD COLUMN channel_id TEXT NOT NULL DEFAULT ''"); } catch { /* already added */ }
+  try { db.exec('ALTER TABLE video_durations ADD COLUMN identity_checked_at TEXT'); } catch { /* already added */ }
 }
 
 // Migrate: add playlist_type column if missing (existing DBs)
@@ -830,14 +919,17 @@ const stmts = {
         OR (s.title COLLATE NOCASE = ? COLLATE NOCASE AND s.channel_id < ?))
     ORDER BY s.title COLLATE NOCASE DESC, s.channel_id DESC LIMIT ?`),
   deleteSub: db.prepare('DELETE FROM subscriptions WHERE user_id = ? AND channel_id = ?'),
-  upsertChannel: db.prepare(`INSERT INTO channels (channel_id, title, thumbnail, handle, updated_at)
-    VALUES (?, ?, ?, ?, datetime('now'))
+  upsertChannel: db.prepare(`INSERT INTO channels (channel_id, title, thumbnail, handle, description, updated_at)
+    VALUES (?, ?, ?, ?, ?, datetime('now'))
     ON CONFLICT(channel_id) DO UPDATE SET
       title=CASE WHEN excluded.title != '' THEN excluded.title ELSE channels.title END,
       thumbnail=CASE WHEN excluded.thumbnail != '' THEN excluded.thumbnail ELSE channels.thumbnail END,
       handle=CASE WHEN excluded.handle != '' THEN excluded.handle ELSE channels.handle END,
+      description=CASE WHEN excluded.description != '' THEN excluded.description ELSE channels.description END,
       updated_at=datetime('now')`),
-  getChannel: db.prepare('SELECT channel_id AS channelId, handle AS channelHandle, title, thumbnail FROM channels WHERE channel_id = ?'),
+  updateSubscriptionChannelDescription: db.prepare(`UPDATE subscriptions SET description = ?, updated_at = datetime('now')
+    WHERE channel_id = ? AND ? != '' AND description != ?`),
+  getChannel: db.prepare('SELECT channel_id AS channelId, handle AS channelHandle, title, thumbnail, description FROM channels WHERE channel_id = ?'),
   getSubByChannel: db.prepare('SELECT channel_id AS channelId, title, thumbnail FROM subscriptions WHERE channel_id = ? LIMIT 1'),
   getRssCache: db.prepare('SELECT data, fetched_at, etag, last_modified FROM rss_cache WHERE channel_id = ?'),
   upsertRssCache: db.prepare(`INSERT INTO rss_cache (channel_id, data, etag, last_modified, fetched_at)
@@ -848,15 +940,26 @@ const stmts = {
     etag=CASE WHEN ? != '' THEN ? ELSE etag END,
     last_modified=CASE WHEN ? != '' THEN ? ELSE last_modified END
     WHERE channel_id = ?`),
-  deleteStaleRssVideos: db.prepare(`DELETE FROM rss_videos
-    WHERE channel_id = ? AND video_id NOT IN (SELECT value FROM json_each(?))`),
-  upsertRssVideo: db.prepare(`INSERT INTO rss_videos (channel_id, video_id, title, published_at, channel_rank, updated_at)
-    VALUES (?, ?, ?, ?, ?, datetime('now'))
+  upsertRssVideo: db.prepare(`INSERT INTO rss_videos (
+      channel_id, video_id, title, published_at, content_kind, source_url, channel_rank, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, datetime('now'))
     ON CONFLICT(channel_id, video_id) DO UPDATE SET
-      title=excluded.title, published_at=excluded.published_at, channel_rank=excluded.channel_rank, updated_at=datetime('now')
+      title=excluded.title, published_at=excluded.published_at,
+      content_kind=excluded.content_kind, source_url=excluded.source_url,
+      channel_rank=excluded.channel_rank, updated_at=datetime('now')
     WHERE rss_videos.title != excluded.title
       OR rss_videos.published_at != excluded.published_at
+      OR rss_videos.content_kind != excluded.content_kind
+      OR rss_videos.source_url != excluded.source_url
       OR rss_videos.channel_rank != excluded.channel_rank`),
+  rerankRssVideosForChannel: db.prepare(`WITH ranked AS (
+      SELECT rowid AS target_rowid,
+        ROW_NUMBER() OVER (ORDER BY published_at DESC, video_id) AS next_rank
+      FROM rss_videos WHERE channel_id = ?
+    )
+    UPDATE rss_videos SET channel_rank = (
+      SELECT next_rank FROM ranked WHERE target_rowid = rss_videos.rowid
+    ) WHERE channel_id = ?`),
   upsertRssChannelStats: db.prepare(`INSERT INTO rss_channel_stats
       (channel_id, video_count, newest_published_at, median_interval_ms, updated_at)
     VALUES (?, ?, ?, ?, datetime('now'))
@@ -888,6 +991,64 @@ const stmts = {
     ORDER BY CASE WHEN rc.fetched_at IS NULL THEN 0 ELSE 1 END,
       rc.fetched_at ASC, s.channel_id ASC
     LIMIT ?`),
+  upsertSubscriptionActivity: db.prepare(`INSERT INTO subscription_activities (
+      channel_id, activity_id, kind, status, video_id, playlist_id, post_id,
+      title, description, thumbnail, canonical_path, occurred_at, source,
+      source_updated_at, metadata, content_hash, discovered_at, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'), datetime('now'))
+    ON CONFLICT(channel_id, activity_id) DO UPDATE SET
+      kind=excluded.kind, status=excluded.status, video_id=excluded.video_id,
+      playlist_id=excluded.playlist_id, post_id=excluded.post_id,
+      title=excluded.title, description=excluded.description, thumbnail=excluded.thumbnail,
+      canonical_path=excluded.canonical_path,
+      occurred_at=CASE
+        WHEN subscription_activities.occurred_at = '' AND excluded.occurred_at != '' THEN excluded.occurred_at
+        ELSE subscription_activities.occurred_at
+      END,
+      source=excluded.source,
+      source_updated_at=CASE WHEN excluded.source_updated_at != '' THEN excluded.source_updated_at ELSE subscription_activities.source_updated_at END,
+      metadata=excluded.metadata, content_hash=excluded.content_hash, updated_at=datetime('now')
+    WHERE subscription_activities.content_hash != excluded.content_hash`),
+  getSubscriptionActivitiesForUser: db.prepare(`SELECT
+      activity.activity_id AS activityId, activity.channel_id AS channelId,
+      activity.kind, activity.status, activity.video_id AS videoId,
+      activity.playlist_id AS playlistId, activity.post_id AS postId,
+      activity.title, activity.description, activity.thumbnail,
+      activity.canonical_path AS canonicalPath, activity.occurred_at AS occurredAt,
+      activity.source, activity.source_updated_at AS sourceUpdatedAt,
+      activity.discovered_at AS discoveredAt, activity.updated_at AS updatedAt,
+      COALESCE(NULLIF(subscription.title, ''), NULLIF(channel.title, ''), '') AS channelTitle,
+      activity.metadata
+    FROM subscription_activities activity
+    JOIN subscriptions subscription
+      ON subscription.channel_id = activity.channel_id AND subscription.user_id = ?
+    LEFT JOIN channels channel ON channel.channel_id = activity.channel_id
+    WHERE (? = '' OR datetime(COALESCE(NULLIF(activity.occurred_at, ''), activity.discovered_at)) >= datetime(?))
+    ORDER BY datetime(COALESCE(NULLIF(activity.occurred_at, ''), activity.discovered_at)) DESC,
+      activity.activity_id ASC LIMIT ?`),
+  getStaleSubscriptionActivityCandidates: db.prepare(`SELECT
+      subscription.channel_id AS channelId, sync.fetched_at AS fetchedAt
+    FROM subscriptions subscription
+    LEFT JOIN subscription_activity_sync sync ON sync.channel_id = subscription.channel_id
+    WHERE subscription.user_id = ?
+      AND (sync.fetched_at IS NULL OR sync.fetched_at <= datetime(?))
+    ORDER BY CASE WHEN sync.fetched_at IS NULL THEN 0 ELSE 1 END,
+      sync.fetched_at ASC, subscription.channel_id ASC LIMIT ?`),
+  touchSubscriptionActivitySync: db.prepare(`INSERT INTO subscription_activity_sync(channel_id, fetched_at)
+    VALUES (?, datetime('now')) ON CONFLICT(channel_id) DO UPDATE SET fetched_at=datetime('now')`),
+  updateVideoActivityStatus: db.prepare(`UPDATE subscription_activities SET
+      kind=CASE
+        WHEN ? IN ('is_live', 'is_upcoming', 'was_live') THEN 'stream'
+        ELSE kind
+      END,
+      status=CASE
+        WHEN ? = 'is_live' THEN 'live'
+        WHEN ? = 'is_upcoming' THEN 'upcoming'
+        WHEN ? = 'was_live' THEN 'ended'
+        ELSE 'published'
+      END,
+      updated_at=datetime('now')
+    WHERE video_id = ?`),
   upsertDownload: db.prepare(`INSERT INTO downloads (video_id, title, channel_title, thumbnail, status, total_bytes, downloaded_bytes)
     VALUES (?, ?, ?, ?, 'downloading', 0, 0)
     ON CONFLICT(video_id) DO UPDATE SET status='downloading', total_bytes=0, downloaded_bytes=0`),
@@ -916,13 +1077,24 @@ const stmts = {
   upsertDuration: db.prepare(`INSERT INTO video_durations (video_id, duration, live_status) VALUES (?, ?, ?)
     ON CONFLICT(video_id) DO UPDATE SET duration=excluded.duration, live_status=excluded.live_status`),
   upsertVideoMetadata: db.prepare(`INSERT INTO video_durations (
-      video_id, duration, live_status, view_count, view_count_updated_at
-    ) VALUES (?, ?, ?, ?, ?)
+      video_id, duration, live_status, view_count, view_count_updated_at,
+      published_at, published_at_checked_at,
+      title, channel_title, channel_id, identity_checked_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(video_id) DO UPDATE SET
       duration=excluded.duration,
       live_status=excluded.live_status,
       view_count=excluded.view_count,
-      view_count_updated_at=excluded.view_count_updated_at`),
+      view_count_updated_at=excluded.view_count_updated_at,
+      published_at=CASE WHEN excluded.published_at != ''
+        THEN excluded.published_at ELSE video_durations.published_at END,
+      published_at_checked_at=excluded.published_at_checked_at,
+      title=CASE WHEN excluded.title != '' THEN excluded.title ELSE video_durations.title END,
+      channel_title=CASE WHEN excluded.channel_title != ''
+        THEN excluded.channel_title ELSE video_durations.channel_title END,
+      channel_id=CASE WHEN excluded.channel_id != ''
+        THEN excluded.channel_id ELSE video_durations.channel_id END,
+      identity_checked_at=COALESCE(excluded.identity_checked_at, video_durations.identity_checked_at)`),
   getDuration: db.prepare('SELECT duration, live_status FROM video_durations WHERE video_id = ?'),
   getVideoDisplayMetadata: db.prepare(`SELECT rv.title, rv.channel_id AS channelId,
     c.handle AS channelHandle,
@@ -951,10 +1123,15 @@ const stmts = {
       ORDER BY rv.updated_at DESC
       LIMIT 1
     )
-    SELECT display.title AS display_title,
-      display.channel_id AS display_channel_id,
-      display.channel_handle AS display_channel_handle,
-      display.channel_title AS display_channel_title,
+    SELECT COALESCE(NULLIF(display.title, ''), NULLIF(duration.title, '')) AS display_title,
+      COALESCE(NULLIF(display.channel_id, ''), NULLIF(duration.channel_id, '')) AS display_channel_id,
+      COALESCE(NULLIF(display.channel_handle, ''), NULLIF(duration_channel.handle, '')) AS display_channel_handle,
+      COALESCE(
+        NULLIF(display.channel_title, ''),
+        NULLIF(duration.channel_title, ''),
+        NULLIF(duration_channel.title, ''),
+        ''
+      ) AS display_channel_title,
       downloads.video_id AS download_video_id,
       downloads.title AS download_title,
       downloads.channel_title AS download_channel_title,
@@ -976,7 +1153,8 @@ const stmts = {
       ON rating.user_id = input.user_id AND rating.video_id = input.video_id
     LEFT JOIN watch_time watch
       ON watch.user_id = input.user_id AND watch.video_id = input.video_id
-    LEFT JOIN video_durations duration ON duration.video_id = input.video_id`),
+    LEFT JOIN video_durations duration ON duration.video_id = input.video_id
+    LEFT JOIN channels duration_channel ON duration_channel.channel_id = duration.channel_id`),
   setVideoTags: db.prepare("UPDATE video_durations SET tags = ? WHERE video_id = ?"),
   setVideoDescription: db.prepare("UPDATE video_durations SET description = ? WHERE video_id = ?"),
   upsertWatchTime: db.prepare(`INSERT INTO watch_time (user_id, video_id, last_position, duration, updated_at)
@@ -1115,6 +1293,36 @@ const stmts = {
   getTopicFilters: db.prepare('SELECT topic, filter FROM topic_filters WHERE user_id = ?'),
 };
 
+function upsertSubscriptionActivities(
+  activities: import('./types.js').SubscriptionActivityInput[],
+) {
+  let changed = 0;
+  for (const rawActivity of activities) {
+    const activity = normalizeSubscriptionActivity(rawActivity);
+    if (!activity.channelId || !activity.activityId) continue;
+    const result = stmts.upsertSubscriptionActivity.run(
+      activity.channelId,
+      activity.activityId,
+      activity.kind,
+      activity.status,
+      activity.videoId || '',
+      activity.playlistId || '',
+      activity.postId || '',
+      activity.title,
+      activity.description || '',
+      activity.thumbnail || '',
+      activity.canonicalPath,
+      activity.occurredAt || '',
+      activity.source,
+      activity.sourceUpdatedAt || '',
+      JSON.stringify(activity.metadata || {}),
+      subscriptionActivityContentHash(activity),
+    );
+    changed += result.changes;
+  }
+  return { changed };
+}
+
 function writeNormalizedRssRows(channelId: string, data: import('./types.js').RSSData) {
   const items = rankedRssItems(data);
   for (const [index, item] of items.entries()) {
@@ -1123,10 +1331,26 @@ function writeNormalizedRssRows(channelId: string, data: import('./types.js').RS
       item.videoId,
       item.title || '',
       item.publishedAt || '',
+      item.kind || 'video',
+      item.canonicalPath || `/watch?v=${encodeURIComponent(item.videoId)}`,
       index + 1,
     );
   }
-  stmts.deleteStaleRssVideos.run(channelId, JSON.stringify(items.map(item => item.videoId)));
+  stmts.rerankRssVideosForChannel.run(channelId, channelId);
+  upsertSubscriptionActivities(items.map(item => ({
+    activityId: `video:${item.videoId}`,
+    channelId,
+    kind: item.kind || 'video',
+    status: 'published',
+    videoId: item.videoId,
+    title: item.title || '',
+    description: item.description || '',
+    thumbnail: item.thumbnail || `/api/stream/${item.videoId}/thumb`,
+    canonicalPath: item.canonicalPath || `/watch?v=${encodeURIComponent(item.videoId)}`,
+    occurredAt: item.publishedAt || '',
+    sourceUpdatedAt: item.updatedAt || '',
+    source: 'rss',
+  })));
   const stats = calculateRssChannelStats(channelId, data);
   stmts.upsertRssChannelStats.run(
     stats.channel_id, stats.video_count, stats.newest_published_at, stats.median_interval_ms,
@@ -1146,6 +1370,7 @@ const replaceRssCache = db.transaction((
   );
   writeNormalizedRssRows(channelId, data);
 });
+const replaceSubscriptionActivities = db.transaction(upsertSubscriptionActivities);
 
 const sqliteReadWorker = createSqliteReadWorker(databasePath);
 const allowSynchronousHeavyReads = sqliteReadWorker === null && process.env.NODE_ENV !== 'production';
@@ -1280,8 +1505,23 @@ api = {
     for (const row of rows) result.set(row.channel_id, row.updated_at);
     return result;
   },
-  upsertChannel(channelId, title, thumbnail, channelHandle = '') {
-    stmts.upsertChannel.run(channelId, title || '', normalizeThumbnail(thumbnail), channelHandle || '');
+  upsertChannel(channelId, title, thumbnail, channelHandle = '', description = '') {
+    const normalizedDescription = String(description || '').slice(0, 20_000);
+    stmts.upsertChannel.run(
+      channelId,
+      title || '',
+      normalizeThumbnail(thumbnail),
+      channelHandle || '',
+      normalizedDescription,
+    );
+    if (normalizedDescription) {
+      stmts.updateSubscriptionChannelDescription.run(
+        normalizedDescription,
+        channelId,
+        normalizedDescription,
+        normalizedDescription,
+      );
+    }
   },
   getChannel(channelId) {
     // eslint-disable-next-line @typescript-eslint/no-explicit-any -- better-sqlite3 returns unknown
@@ -1373,6 +1613,34 @@ api = {
       userId, staleBefore, limit
     ) as import('./types.js').RSSRefreshCandidate[];
   },
+  upsertSubscriptionActivities(activities) {
+    return replaceSubscriptionActivities(activities);
+  },
+  getSubscriptionActivitiesForUser(userId, publishedAfter, limit) {
+    const after = publishedAfter && Number.isFinite(Date.parse(publishedAfter)) ? publishedAfter : '';
+    const boundedLimit = Math.min(500, Math.max(1, Number(limit) || 100));
+    const rows = stmts.getSubscriptionActivitiesForUser.all(
+      userId,
+      after,
+      after,
+      boundedLimit,
+    ) as Array<Record<string, unknown>>;
+    return rows.map(row => {
+      let metadata: Record<string, unknown> = {};
+      try { metadata = JSON.parse(String(row.metadata || '{}')); } catch { /* malformed legacy metadata */ }
+      return { ...row, metadata } as unknown as import('./types.js').SubscriptionActivity;
+    });
+  },
+  getStaleSubscriptionActivityCandidatesForUser(userId, staleBefore, limit) {
+    return stmts.getStaleSubscriptionActivityCandidates.all(
+      userId,
+      staleBefore,
+      Math.min(100, Math.max(1, Number(limit) || 10)),
+    ) as import('./types.js').RSSRefreshCandidate[];
+  },
+  touchSubscriptionActivitySync(channelId) {
+    stmts.touchSubscriptionActivitySync.run(channelId);
+  },
   upsertDownload(videoId, title, channelTitle, thumbnail) {
     stmts.upsertDownload.run(videoId, title || '', channelTitle || '', thumbnail || '');
   },
@@ -1429,12 +1697,26 @@ api = {
     ).changes > 0;
   },
   setDuration(videoId, duration, liveStatus) {
-    stmts.upsertDuration.run(videoId, duration, liveStatus || 'not_live');
+    const status = liveStatus || 'not_live';
+    stmts.upsertDuration.run(videoId, duration, status);
+    stmts.updateVideoActivityStatus.run(status, status, status, status, videoId);
   },
-  setVideoMetadata(videoId, duration, liveStatus, viewCount) {
+  setVideoMetadata(videoId, duration, liveStatus, viewCount, publishedAt = '', identity) {
+    const status = liveStatus || 'not_live';
+    const publishedAtMs = Date.parse(String(publishedAt || ''));
+    const normalizedPublishedAt = Number.isFinite(publishedAtMs)
+      ? new Date(publishedAtMs).toISOString()
+      : '';
+    const checkedAt = new Date().toISOString();
+    const identityCheckedAt = identity ? checkedAt : null;
+    const title = String(identity?.title || '').trim().slice(0, 500);
+    const channelTitle = String(identity?.channelTitle || '').trim().slice(0, 300);
+    const channelId = String(identity?.channelId || '').trim().slice(0, 128);
     stmts.upsertVideoMetadata.run(
-      videoId, duration, liveStatus || 'not_live', viewCount, new Date().toISOString(),
+      videoId, duration, status, viewCount, checkedAt, normalizedPublishedAt, checkedAt,
+      title, channelTitle, channelId, identityCheckedAt,
     );
+    stmts.updateVideoActivityStatus.run(status, status, status, status, videoId);
   },
   getDuration(videoId) {
     // eslint-disable-next-line @typescript-eslint/no-explicit-any -- better-sqlite3 returns unknown
@@ -1528,22 +1810,55 @@ api = {
     return result;
   },
   getThumbnailMetadata(videoIds) {
-    if (!videoIds.length) return { durations: {}, liveStatuses: {}, viewCounts: {}, viewCountUpdatedAt: {} };
-    const placeholders = videoIds.map(() => '?').join(',');
+    if (!videoIds.length) return {
+      durations: {}, liveStatuses: {}, viewCounts: {}, viewCountUpdatedAt: {},
+      publishedAt: {}, publishedAtCheckedAt: {}, titles: {}, channelTitles: {},
+      channelIds: {}, identityCheckedAt: {},
+    };
+    const requestedValues = videoIds.map(() => '(?)').join(',');
     // eslint-disable-next-line @typescript-eslint/no-explicit-any -- better-sqlite3 returns unknown
-    const rows: any[] = db.prepare(`SELECT video_id, duration, live_status, view_count, view_count_updated_at
-      FROM video_durations WHERE video_id IN (${placeholders})`).all(...videoIds);
+    const rows: any[] = db.prepare(`WITH requested(video_id) AS (VALUES ${requestedValues})
+      SELECT requested.video_id, metadata.video_id AS metadata_id,
+        metadata.duration, metadata.live_status, metadata.view_count,
+        metadata.view_count_updated_at,
+        COALESCE(NULLIF(metadata.published_at, ''), (
+          SELECT MAX(NULLIF(rss.published_at, '')) FROM rss_videos rss
+          WHERE rss.video_id = requested.video_id
+        ), '') AS published_at,
+        metadata.published_at_checked_at,
+        metadata.title, metadata.channel_title, metadata.channel_id,
+        metadata.identity_checked_at
+      FROM requested
+      LEFT JOIN video_durations metadata ON metadata.video_id = requested.video_id`).all(...videoIds);
     const durations = {};
     const liveStatuses = {};
     const viewCounts = {};
     const viewCountUpdatedAt = {};
+    const publishedAt = {};
+    const publishedAtCheckedAt = {};
+    const titles = {};
+    const channelTitles = {};
+    const channelIds = {};
+    const identityCheckedAt = {};
     for (const r of rows) {
-      durations[r.video_id] = r.duration;
-      liveStatuses[r.video_id] = r.live_status || 'not_live';
+      if (r.metadata_id) {
+        durations[r.video_id] = r.duration;
+        liveStatuses[r.video_id] = r.live_status || 'not_live';
+      }
       if (r.view_count != null) viewCounts[r.video_id] = Number(r.view_count);
       if (r.view_count_updated_at) viewCountUpdatedAt[r.video_id] = String(r.view_count_updated_at);
+      if (r.published_at) publishedAt[r.video_id] = String(r.published_at);
+      if (r.published_at_checked_at) publishedAtCheckedAt[r.video_id] = String(r.published_at_checked_at);
+      if (r.title) titles[r.video_id] = String(r.title);
+      if (r.channel_title) channelTitles[r.video_id] = String(r.channel_title);
+      if (r.channel_id) channelIds[r.video_id] = String(r.channel_id);
+      if (r.identity_checked_at) identityCheckedAt[r.video_id] = String(r.identity_checked_at);
     }
-    return { durations, liveStatuses, viewCounts, viewCountUpdatedAt };
+    return {
+      durations, liveStatuses, viewCounts, viewCountUpdatedAt,
+      publishedAt, publishedAtCheckedAt, titles, channelTitles, channelIds,
+      identityCheckedAt,
+    };
   },
   setWatchTime(userId, videoId, position, duration) {
     stmts.upsertWatchTime.run(userId, videoId, position, duration);

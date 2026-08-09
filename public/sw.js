@@ -1,5 +1,5 @@
 // RUNTIME_ASSET_URLS_START
-var RUNTIME_ASSET_URLS = {"idbHelpers":"/idb-helpers.js?v=f509fbe85d8f0f5d","app":"/app.js?v=5a13dbc54a27dd45","style":"/style.css?v=bc95ac66fdc155e3","nativePlayer":"/native-player-engine.min.js?v=3271c815dc8725ce","playerTelemetry":"/player-telemetry.min.js?v=38f6d2ea55cc9638","playerPage":"/player-page.min.js?v=3486743bc5787cf1","revision":"df805ffe4a76c122"};
+var RUNTIME_ASSET_URLS = {"idbHelpers":"/idb-helpers.js?v=4524b91f47e936e5","app":"/app.js?v=536551418a8583ed","style":"/style.css?v=5a330d351c348635","nativePlayer":"/native-player-engine.min.js?v=fcd027baf1b001e8","playerTelemetry":"/player-telemetry.min.js?v=38f6d2ea55cc9638","playerPage":"/player-page.min.js?v=4914d0074f13d3d9","revision":"dc1b9322cd85fd1a"};
 // RUNTIME_ASSET_URLS_END
 importScripts(RUNTIME_ASSET_URLS.idbHelpers);
 // Service Worker — cache-first for static assets, segment caching for video proxy
@@ -400,9 +400,45 @@ self.addEventListener('message', function (event) {
   }));
 });
 
+function escapeOfflineHtml(value) {
+  return String(value == null ? '' : value)
+    .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+}
+
+function normalizeOfflineVideoMetadata(bundle) {
+  var source = bundle && bundle.videoMetadata ? bundle.videoMetadata : (bundle || {});
+  var rawViewCount = source.viewCount !== undefined ? source.viewCount : source.view_count;
+  var viewCountKnown = source.viewCountKnown === true || source.view_count_known === true
+    || source.view_count_known === 1;
+  return {
+    title: String(source.title || bundle && bundle.videoId || 'Video'),
+    channelTitle: String(source.channelTitle || source.channel_title || ''),
+    channelId: String(source.channelId || source.channel_id || ''),
+    durationSeconds: Math.max(0, Number(source.durationSeconds !== undefined
+      ? source.durationSeconds : source.duration_seconds) || 0),
+    liveStatus: String(source.liveStatus || source.live_status || 'not_live'),
+    viewCountKnown: viewCountKnown,
+    viewCount: viewCountKnown && Number.isFinite(Number(rawViewCount))
+      ? Math.max(0, Math.floor(Number(rawViewCount))) : null,
+    publishedAt: String(source.publishedAt || source.published_at || '')
+  };
+}
+
 function buildOfflineWatchPage(bundle) {
-  var title = (bundle.title || 'Video').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
-  var channelTitle = (bundle.channelTitle || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+  var metadata = normalizeOfflineVideoMetadata(bundle);
+  var title = escapeOfflineHtml(metadata.title);
+  var channelTitle = escapeOfflineHtml(metadata.channelTitle);
+  var channelHtml = metadata.channelId
+    ? '<a href="/channel/' + encodeURIComponent(metadata.channelId) + '" class="player-channel">' + channelTitle + '</a>'
+    : '<span class="player-channel">' + channelTitle + '</span>';
+  var publishedAt = Number.isFinite(Date.parse(metadata.publishedAt)) ? metadata.publishedAt : '';
+  var viewsHtml = metadata.viewCountKnown && metadata.viewCount != null
+    ? '<span class="stat-item player-views" id="player-views" data-view-count="' + metadata.viewCount
+      + '" data-live-status="' + escapeOfflineHtml(metadata.liveStatus) + '">'
+      + Number(metadata.viewCount).toLocaleString() + (metadata.liveStatus === 'is_live' ? ' watching' : '') + '</span>'
+    : '';
+  var serializedMetadata = JSON.stringify(metadata).replace(/</g, '\\u003c');
   return '<!DOCTYPE html>\n'
     + '<html lang="en">\n'
     + '<head>\n'
@@ -427,19 +463,28 @@ function buildOfflineWatchPage(bundle) {
     + '</nav>\n'
     + '<main class="player-page">\n'
     + '  <div id="player-container" class="player-container">\n'
-    + '    <video id="player" poster="/api/stream/' + bundle.videoId + '/poster"></video>\n'
+    + '    <video id="player" class="player-video" poster="/api/stream/' + bundle.videoId + '/poster" data-duration-seconds="' + metadata.durationSeconds + '" data-live-status="' + escapeOfflineHtml(metadata.liveStatus) + '"></video>\n'
     + '  </div>\n'
-    + '  <div class="video-info-section">\n'
-    + '    <h1 class="video-title">' + title + '</h1>\n'
-    + '    <div class="video-channel">' + channelTitle + '</div>\n'
+    + '  <div class="player-primary">\n'
+    + '    <h1 class="player-title">' + title + '</h1>\n'
+    + '    <div class="player-channel-row"><div class="player-channel-info">' + channelHtml + '</div></div>\n'
+    + '    <div class="player-toolbar"><span class="player-stats" id="player-stats">' + viewsHtml
+    + '<span class="stat-item player-date" id="player-date" data-published="' + escapeOfflineHtml(publishedAt) + '"></span></span></div>\n'
     + '  </div>\n'
     + '</main>\n'
+    + '<script>window.__offlineVideoMetadata = ' + serializedMetadata + ';<\/script>\n'
     + '<script src="' + RUNTIME_ASSET_URLS.playerTelemetry + '"><\/script>\n'
     + '<script src="' + RUNTIME_ASSET_URLS.nativePlayer + '"><\/script>\n'
     + '<script src="' + RUNTIME_ASSET_URLS.idbHelpers + '"><\/script>\n'
     + '<script src="' + RUNTIME_ASSET_URLS.app + '"><\/script>\n'
     + '<script>\n'
     + '(function() {\n'
+    + '  var date = document.getElementById("player-date");\n'
+    + '  var metadata = window.__offlineVideoMetadata || {};\n'
+    + '  if (date && date.dataset.published && typeof timeAgo === "function") {\n'
+    + '    var prefix = metadata.liveStatus === "is_live" ? "Started " : metadata.liveStatus === "was_live" ? "Streamed " : metadata.liveStatus === "post_live" ? "Premiered " : "";\n'
+    + '    date.textContent = prefix + timeAgo(date.dataset.published);\n'
+    + '  }\n'
     + '  var container = document.getElementById("player-container");\n'
     + '  var video = document.getElementById("player");\n'
     + '  if (!container || !video || !window.PlayerEngine) return;\n'

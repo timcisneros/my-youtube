@@ -3,6 +3,7 @@
  */
 import db from '../db.js';
 import { cache } from './shared.js';
+import type { VideoCardMetadata } from '../types.js';
 
 function getCachedDuration(videoId) {
   const cached = cache.videoDetails.get(videoId);
@@ -30,7 +31,7 @@ async function getDurationsForVideos(videoIds: string[]) {
 }
 
 // Single query returning both formatted durations and live statuses.
-async function getThumbnailMetadata(videoIds: string[]) {
+async function getThumbnailMetadata(videoIds: string[]): Promise<VideoCardMetadata> {
   const unique = [...new Set(videoIds)];
   const raw = await db.getThumbnailMetadata(unique);
   const durations: Record<string, string> = {};
@@ -38,10 +39,14 @@ async function getThumbnailMetadata(videoIds: string[]) {
     if (raw.durations[id]) durations[id] = formatDuration(raw.durations[id]);
   }
   return {
+    durationSeconds: raw.durations,
     durations,
     liveStatuses: raw.liveStatuses,
     viewCounts: raw.viewCounts,
-    viewCountUpdatedAt: raw.viewCountUpdatedAt,
+    publishedAt: raw.publishedAt,
+    titles: raw.titles,
+    channelTitles: raw.channelTitles,
+    channelIds: raw.channelIds,
   };
 }
 

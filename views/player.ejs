@@ -14,14 +14,22 @@
       if (window._cleanupPlayer) window._cleanupPlayer();
 
       // --- Stream token + Player engine ---
+      function readAudioOnlyPreference() {
+        try { return localStorage.getItem('player-audio-only') === '1'; } catch (e) { return false; }
+      }
+      function persistAudioOnlyPreference(enabled) {
+        try { localStorage.setItem('player-audio-only', enabled ? '1' : '0'); } catch (e) {}
+      }
+      var audioOnlyEnabled = readAudioOnlyPreference();
       var streamToken = '<%= streamToken %>';
       var engine = new PlayerEngine(video, { videoId: '<%= video.videoId %>', streamToken: streamToken });
       var player = engine.getPlayer();
-      var attachPromise = engine.init();
+      player.configure('streaming.audioOnly', audioOnlyEnabled);
       var playerDrmServers = <%- JSON.stringify(typeof playerDrmServers !== 'undefined' ? playerDrmServers : {}) %>;
       if (playerDrmServers && Object.keys(playerDrmServers).length) {
         player.configure({ drm: { servers: playerDrmServers } });
       }
+      var attachPromise = engine.init();
       window._player = player;
       window._playerEngine = engine;
 
@@ -184,8 +192,7 @@
         rbSpan.textContent = 'Playback speed';
         rateBackBtn.appendChild(rbSpan);
         rateBackBtn.addEventListener('click', function () {
-          rateMenu.classList.add('player-menu-hidden');
-          overflowMenu.classList.remove('player-menu-hidden');
+          showPlayerMenu(overflowMenu);
         });
         rateMenu.appendChild(rateBackBtn);
 
@@ -469,9 +476,22 @@
       });
       updateNextMediaActions();
 
+      function setResolvedPlayerTitle(value) {
+        var resolvedTitle = String(value || '').trim();
+        if (!resolvedTitle || resolvedTitle === '<%= video.videoId %>') return;
+        var titleEl = document.querySelector('.player-title');
+        if (!titleEl) return;
+        titleEl.textContent = resolvedTitle;
+        if (window.__playerBootstrap) window.__playerBootstrap.title = resolvedTitle;
+      }
+
       function renderPlaylistContext(data) {
         var slot = document.getElementById('player-playlist-slot');
         if (!slot || !data || !Array.isArray(data.items) || !data.items.length) return;
+        var currentItem = data.items.find(function (item) {
+          return item && item.videoId === '<%= video.videoId %>';
+        });
+        if (currentItem) setResolvedPlayerTitle(currentItem.title);
         playlistPrevUrl = data.prevUrl || '';
         playlistNextUrl = data.nextUrl || '';
         updateNextMediaActions();
@@ -855,7 +875,7 @@
         function renderTicks() {
           if (!video.duration) return;
           buildSegments(chapters);
-          updateSeekBars();
+          renderSeekState();
         }
 
         function renderIndicator() {
@@ -870,8 +890,8 @@
           chapterIndicator.appendChild(chapterCaret);
           chapterIndicator.addEventListener('click', function () {
             var wasOpen = !chapterMenu.classList.contains('player-menu-hidden');
-            closeAllMenus();
-            if (!wasOpen) chapterMenu.classList.remove('player-menu-hidden');
+            if (wasOpen) closeAllMenus();
+            else showPlayerMenu(chapterMenu);
           });
           controlsBar.insertBefore(chapterIndicator, timeDisplay.nextSibling);
         }
@@ -899,7 +919,7 @@
               btn.appendChild(titleSpan);
               btn.addEventListener('click', function () {
                 playerSeekTo(chapters[idx].start_time);
-                chapterMenu.classList.add('player-menu-hidden');
+                closeAllMenus();
               });
               chapterMenu.appendChild(btn);
             })(i);
@@ -1699,15 +1719,17 @@
           }
           var statsEl = document.getElementById('player-stats');
           var dateEl = document.getElementById('player-date');
+          var viewEl = document.getElementById('player-views');
+          var likesEl = document.getElementById('player-likes');
           var descEl = document.getElementById('player-desc-text');
           var titleEl = document.querySelector('.player-title');
           var channelEl = document.querySelector('.player-channel');
-          if (titleEl && d.title) titleEl.textContent = d.title;
+          if (d.title) setResolvedPlayerTitle(d.title);
           if (channelEl && d.channelTitle) channelEl.textContent = d.channelTitle;
-          if ('mediaSession' in navigator && navigator.mediaSession.metadata && typeof window.MediaMetadata === 'function' && (d.title || d.channelTitle)) {
+          if ('mediaSession' in navigator && typeof window.MediaMetadata === 'function' && (d.title || d.channelTitle)) {
             try {
               navigator.mediaSession.metadata = new MediaMetadata({
-                title: d.title || titleEl && titleEl.textContent || '<%= video.videoId %>',
+                title: d.title && d.title !== '<%= video.videoId %>' ? d.title : titleEl && titleEl.textContent || '',
                 artist: d.channelTitle || channelEl && channelEl.textContent || '',
                 artwork: [
                   { src: '/api/stream/<%= video.videoId %>/poster', sizes: '1280x720', type: 'image/jpeg' },
@@ -1717,31 +1739,57 @@
             } catch (e) {}
           }
 
-          // Stats — rebuild views + likes, preserve date from initial render if details lacks it
-          if (statsEl && (d.viewCount != null || d.likeCount != null)) {
-            var parts = [];
-            var isLive = d.liveStatus === 'is_live';
-            if (d.viewCount != null) {
-              if (isLive) {
-                parts.push('<span class="stat-item"><svg class="stat-icon" viewBox="0 0 24 24" width="16" height="16"><path d="M12 4.5C7 4.5 2.73 7.61 1 12c1.73 4.39 6 7.5 11 7.5s9.27-3.11 11-7.5c-1.73-4.39-6-7.5-11-7.5zM12 17c-2.76 0-5-2.24-5-5s2.24-5 5-5 5 2.24 5 5-2.24 5-5 5zm0-8c-1.66 0-3 1.34-3 3s1.34 3 3 3 3-1.34 3-3-1.34-3-3-3z" fill="currentColor"/></svg> ' + Number(d.viewCount).toLocaleString() + ' watching</span>');
-              } else {
-                parts.push('<span class="stat-item"><svg class="stat-icon" viewBox="0 0 24 24" width="16" height="16"><path d="M8 5v14l11-7z" fill="currentColor"/></svg> ' + Number(d.viewCount).toLocaleString() + '</span>');
-              }
-            }
-            if (d.likeCount != null) {
-              var likes = isNaN(Number(d.likeCount)) ? d.likeCount : Number(d.likeCount).toLocaleString();
-              parts.push('<span class="stat-item"><svg class="stat-icon" viewBox="0 0 24 24" width="16" height="16"><path d="M1 21h4V9H1v12zm22-11c0-1.1-.9-2-2-2h-6.31l.95-4.57.03-.32c0-.41-.17-.79-.44-1.06L14.17 1 7.59 7.59C7.22 7.95 7 8.45 7 9v10c0 1.1.9 2 2 2h9c.83 0 1.54-.5 1.84-1.22l3.02-7.05c.09-.23.14-.47.14-.73v-2z" fill="none" stroke="currentColor" stroke-width="1.5"/></svg> ' + likes + '</span>');
-            }
-            // Use details publishedAt if available, otherwise preserve server-rendered date
-            var pubDate = d.publishedAt || (dateEl && dateEl.dataset.published ? dateEl.dataset.published : '');
-            if (pubDate) {
-              var dateText = isLive ? 'Started ' + timeAgo(pubDate)
-                : d.liveStatus === 'was_live' ? 'Streamed ' + timeAgo(pubDate)
-                : d.liveStatus === 'post_live' ? 'Premiered ' + timeAgo(pubDate)
-                : timeAgo(pubDate);
-              parts.push('<span class="stat-item player-date" id="player-date" data-published="' + pubDate + '">' + dateText + '</span>');
-            }
-            statsEl.innerHTML = parts.join('');
+          // Each optional stat owns its DOM node. A response containing only a
+          // publication date must not depend on views/likes, and a partial live
+          // snapshot must not erase fields that are already authoritative.
+          function ensureStatElement(id, className, before) {
+            var el = document.getElementById(id);
+            if (el || !statsEl) return el;
+            el = document.createElement('span');
+            el.id = id;
+            el.className = 'stat-item ' + className;
+            statsEl.insertBefore(el, before && before.parentNode === statsEl ? before : null);
+            return el;
+          }
+          function setStatContents(el, icon, label) {
+            if (!el) return;
+            el.innerHTML = icon;
+            el.appendChild(document.createTextNode(' ' + label));
+          }
+          function formatStatCount(value) {
+            var number = Number(value);
+            return isNaN(number) ? String(value) : number.toLocaleString();
+          }
+          var viewIcon = '<svg class="stat-icon" viewBox="0 0 24 24" width="16" height="16"><path d="M8 5v14l11-7z" fill="currentColor"/></svg>';
+          var liveViewIcon = '<svg class="stat-icon" viewBox="0 0 24 24" width="16" height="16"><path d="M12 4.5C7 4.5 2.73 7.61 1 12c1.73 4.39 6 7.5 11 7.5s9.27-3.11 11-7.5c-1.73-4.39-6-7.5-11-7.5zM12 17c-2.76 0-5-2.24-5-5s2.24-5 5-5 5 2.24 5 5-2.24 5-5 5zm0-8c-1.66 0-3 1.34-3 3s1.34 3 3 3 3-1.34 3-3-1.34-3-3-3z" fill="currentColor"/></svg>';
+          var likeIcon = '<svg class="stat-icon" viewBox="0 0 24 24" width="16" height="16"><path d="M1 21h4V9H1v12zm22-11c0-1.1-.9-2-2-2h-6.31l.95-4.57.03-.32c0-.41-.17-.79-.44-1.06L14.17 1 7.59 7.59C7.22 7.95 7 8.45 7 9v10c0 1.1.9 2 2 2h9c.83 0 1.54-.5 1.84-1.22l3.02-7.05c.09-.23.14-.47.14-.73v-2z" fill="none" stroke="currentColor" stroke-width="1.5"/></svg>';
+          if (statsEl && d.viewCount != null) {
+            viewEl = viewEl || ensureStatElement('player-views', 'player-views', likesEl || dateEl);
+            viewEl.dataset.viewCount = String(d.viewCount);
+          }
+          var detailsLiveStatus = d.liveStatus || (viewEl && viewEl.dataset.liveStatus)
+            || (window.__playerBootstrap && window.__playerBootstrap.liveStatus) || 'not_live';
+          if (viewEl && viewEl.dataset.viewCount !== '') {
+            var isLive = detailsLiveStatus === 'is_live';
+            viewEl.dataset.liveStatus = detailsLiveStatus;
+            setStatContents(viewEl, isLive ? liveViewIcon : viewIcon,
+              formatStatCount(viewEl.dataset.viewCount) + (isLive ? ' watching' : ''));
+          }
+          if (statsEl && d.likeCount != null) {
+            likesEl = likesEl || ensureStatElement('player-likes', 'player-likes', dateEl);
+            likesEl.dataset.likeCount = String(d.likeCount);
+            setStatContents(likesEl, likeIcon, formatStatCount(d.likeCount));
+          }
+          // Use details publishedAt if available, otherwise preserve the
+          // server-rendered value and refresh its live/VOD prefix independently.
+          var pubDate = d.publishedAt || (dateEl && dateEl.dataset.published ? dateEl.dataset.published : '');
+          if (statsEl && pubDate) {
+            dateEl = dateEl || ensureStatElement('player-date', 'player-date', null);
+            dateEl.dataset.published = pubDate;
+            dateEl.textContent = detailsLiveStatus === 'is_live' ? 'Started ' + timeAgo(pubDate)
+              : detailsLiveStatus === 'was_live' ? 'Streamed ' + timeAgo(pubDate)
+              : detailsLiveStatus === 'post_live' ? 'Premiered ' + timeAgo(pubDate)
+              : timeAgo(pubDate);
           }
 
           // Live metadata arrives on the shared event stream.

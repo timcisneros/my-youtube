@@ -302,7 +302,7 @@ router.get('/', ensureAuth, async (req, res) => {
     if (!video) {
       video = {
         videoId,
-        title: videoId,
+        title: '',
         channelTitle: '',
         description: '',
         channelId: '',
@@ -312,10 +312,14 @@ router.get('/', ensureAuth, async (req, res) => {
         liveStatus: bootstrap.liveStatus || undefined,
       };
     } else if (!video.title) {
-      video = { ...video, title: videoId };
+      video = { ...video, title: '' };
     } else if (!video.liveStatus && bootstrap.liveStatus) {
       video = { ...video, liveStatus: bootstrap.liveStatus };
     }
+    // The ID is an internal routing key, not user-facing metadata. Older
+    // caches may contain it as a title fallback; keep the title pending until
+    // playlist context or authoritative details supplies a real value.
+    if (video.title === videoId) video = { ...video, title: '' };
     // Pass saved watch position so the player can seek before buffering starts
     const savedPosition = startTime === 0
       ? (bootstrap.watchTime?.last_position || 0)
@@ -376,6 +380,30 @@ router.get('/playlist-context', ensureAuth, async (req, res) => {
     return res.json(playlist);
   } catch (err) {
     return res.status(502).json({ error: err instanceof Error ? err.message : 'Playlist unavailable' });
+  }
+});
+
+// Resolve the small piece of metadata needed to identify the page immediately.
+// This is deliberately separate from the heavier details/recommendation request:
+// a title must not depend on playback starting, while views, likes, description,
+// and autoplay recommendations can remain supplemental.
+router.get('/identity', ensureAuth, async (req, res) => {
+  try {
+    const videoId = req.query.v;
+    if (typeof videoId !== 'string' || !/^[A-Za-z0-9_-]{11}$/.test(videoId)) {
+      return res.status(400).json({ error: 'Invalid video ID' });
+    }
+
+    const video = await getVideoDetails(videoId);
+    if (!video.title || video.title === videoId) await enrichFromNext(video);
+    return res.json({
+      title: video.title && video.title !== videoId ? video.title : '',
+      channelTitle: video.channelTitle || '',
+      channelId: video.channelId || '',
+      channelHandle: video.channelHandle || '',
+    });
+  } catch (err) {
+    return res.status(502).json({ error: err instanceof Error ? err.message : 'Video identity unavailable' });
   }
 });
 

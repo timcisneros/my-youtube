@@ -1,0 +1,39 @@
+    <h1>Subscription Activity</h1>
+    <% if (refreshing) { %>
+      <span data-page-refresh-events="/api/events/subscription-feed" hidden></span>
+    <% } %>
+    <% if (activities.length === 0) { %>
+      <p class="empty">No public subscription activity discovered in the last <%= lookbackDays %> days.</p>
+    <% } else { %>
+      <div class="activity-list">
+        <% for (const activity of activities) { %>
+          <% if (activity.videoId && ['video', 'short', 'stream', 'premiere'].includes(activity.kind)) { %>
+            <div class="activity-video-wrap" id="<%= activity.activityId.replace(/[^A-Za-z0-9_-]/g, '-') %>">
+              <span class="activity-kind"><%= activity.kind %></span>
+              <%- include('partials/video-card', {
+                vid: activity.videoId,
+                title: activity.title,
+                channel: activity.channelTitle,
+                published: activity.occurredAt,
+                watchHref: activity.canonicalPath
+              }) %>
+            </div>
+          <% } else { %>
+            <article class="activity-card activity-<%= activity.kind %>" id="<%= activity.activityId.replace(/[^A-Za-z0-9_-]/g, '-') %>">
+              <div class="activity-card-header">
+                <span class="activity-kind"><%= activity.kind === 'channel' ? 'channel update' : activity.kind %></span>
+                <% if (activity.occurredAt) { %><span class="video-time" data-published="<%= activity.occurredAt %>"></span><% } %>
+              </div>
+              <% if (activity.canonicalPath) { %><a href="<%= activity.canonicalPath %>" class="activity-title"><%= activity.title %></a><% } else { %><div class="activity-title"><%= activity.title %></div><% } %>
+              <% if (activity.channelTitle) { %><div class="video-channel"><%= activity.channelTitle %></div><% } %>
+              <% if (activity.description && activity.description !== activity.title) { %><p class="activity-description"><%= activity.description %></p><% } %>
+              <% if (activity.metadata && activity.metadata.attachmentVideoId) { %>
+                <a class="activity-attachment" href="/watch?v=<%= encodeURIComponent(activity.metadata.attachmentVideoId) %>">View attached video</a>
+              <% } %>
+            </article>
+          <% } %>
+        <% } %>
+      </div>
+    <% } %>
+    <script>document.querySelectorAll('[data-published]').forEach(function(el) { if (el.dataset.published) el.textContent = timeAgo(el.dataset.published); });</script>
+  </main>

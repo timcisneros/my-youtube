@@ -133,6 +133,47 @@ describe('playlist parsing', () => {
     assert.strictEqual(playlist.items[1].available, false);
   });
 
+  it('parses current playlist video lockups in source order', () => {
+    const lockup = (videoId, title, duration) => ({
+      lockupViewModel: {
+        contentId: videoId,
+        contentType: 'LOCKUP_CONTENT_TYPE_VIDEO',
+        contentImage: { thumbnailViewModel: { overlays: [{
+          thumbnailBottomOverlayViewModel: { badges: [{
+            thumbnailBadgeViewModel: { text: duration },
+          }] },
+        }] } },
+        metadata: { lockupMetadataViewModel: {
+          title: { content: title },
+          metadata: { contentMetadataViewModel: { metadataRows: [{ metadataParts: [{
+            text: {
+              content: 'Modern Channel',
+              commandRuns: [{ onTap: { innertubeCommand: {
+                browseEndpoint: { browseId: 'UCmodernPlaylistChannel' },
+              } } }],
+            },
+          }] }] } },
+        } },
+      },
+    });
+    const playlist = parsePlaylistInitialData({
+      metadata: { playlistMetadataRenderer: { title: 'Modern playlist' } },
+      contents: [
+        lockup('modernvid01', 'Modern first', '12:34'),
+        lockup('modernvid02', 'Modern second', '1:02:03'),
+      ],
+    }, 'PLmodern');
+
+    assert.strictEqual(playlist.items.length, 2);
+    assert.deepStrictEqual(playlist.items.map(item => [
+      item.videoId, item.title, item.channelTitle, item.channelId, item.lengthText, item.index,
+    ]), [
+      ['modernvid01', 'Modern first', 'Modern Channel', 'UCmodernPlaylistChannel', '12:34', 1],
+      ['modernvid02', 'Modern second', 'Modern Channel', 'UCmodernPlaylistChannel', '1:02:03', 2],
+    ]);
+    assert.strictEqual(playlist.thumbnailVideoId, 'modernvid01');
+  });
+
   it('validates playlist IDs without accepting URL-like values', () => {
     assert.strictEqual(sanitizePlaylistId('PLabc_123-xyz'), 'PLabc_123-xyz');
     assert.strictEqual(sanitizePlaylistId('https://youtube.com/playlist?list=PLabc'), '');
@@ -176,6 +217,24 @@ describe('playlist parsing', () => {
     assert.strictEqual(playlist.nextPageToken, 'NEXT_TOKEN');
   });
 
+  it('extracts current continuation item view-model tokens', () => {
+    const initialData = {
+      contents: [
+        { lockupViewModel: {
+          contentId: 'modernvid03',
+          contentType: 'LOCKUP_CONTENT_TYPE_VIDEO',
+          metadata: { lockupMetadataViewModel: { title: { content: 'Modern video' } } },
+        } },
+        { continuationItemViewModel: { continuationCommand: { innertubeCommand: {
+          continuationCommand: { token: 'MODERN_CONTINUATION' },
+        } } } },
+      ],
+    };
+    const playlist = parsePlaylistInitialData(initialData, 'PLmodern');
+    assert.strictEqual(playlist.items.length, 1);
+    assert.strictEqual(playlist.nextPageToken, 'MODERN_CONTINUATION');
+  });
+
   it('uses bounded opaque cache keys for continuation pages', () => {
     const token = 'sensitive-continuation-token'.repeat(40);
     const first = playlistContinuationCacheKey('PL123', token, 101);
@@ -194,6 +253,11 @@ describe('playlist parsing', () => {
     assert.match(playlistViewSource, /data-max-items="500"/);
     assert.match(playlistViewSource, /fetch\('\/playlist\/continuation\?'/);
     assert.match(playlistViewSource, /createDocumentFragment\(\)/);
+    assert.match(playlistRouteSource, /cardMetadata/);
+    assert.match(playlistViewSource, /data\.cardMetadata/);
+    assert.match(playlistViewSource, /metadata\.publishedAt/);
+    assert.match(playlistViewSource, /video-title-name/);
+    assert.match(playlistViewSource, /video-channel-name/);
     assert.match(playlistViewSource, /DOMContentLoaded/);
     assert.doesNotMatch(playlistViewSource, /all=1/);
   });

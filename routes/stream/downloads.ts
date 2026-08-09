@@ -8,17 +8,9 @@ import { incrementMetric, observeMetric, setMetricGauge } from '../../lib/perfor
 import {
   fetchWithConnTimeout,
   sanitizeHeaders,
-  formatCache,
   mpdCache,
-  urlLookup,
-  hlsCache,
-  vttCache,
-  storyboardUrlCache,
-  liveStoryboardCache,
-  extractionStatus,
   MAX_BG_DOWNLOADS,
   BG_MAX_AGE,
-  CACHE_TTL,
 } from './shared.js';
 import { getCached } from './extraction.js';
 import { createStreamToken } from '../../auth.js';
@@ -221,6 +213,11 @@ function startBgDownload(videoId, itag, url, headers) {
   const controller = new AbortController();
   entry.abort = () => controller.abort();
 
+  // One event-driven lifetime deadline replaces the old five-minute sweep.
+  // The stall deadline below still moves forward only when bytes arrive.
+  const lifetimeTimer = setTimeout(() => controller.abort(), BG_MAX_AGE);
+  lifetimeTimer.unref?.();
+
   // Auto-abort if download stalls for 2 minutes (no data received)
   let stallTimer: NodeJS.Timeout | null = null;
   const armStallTimer = () => {
@@ -326,6 +323,7 @@ function startBgDownload(videoId, itag, url, headers) {
       cleanupBgDownload(key);
     } finally {
       if (stallTimer) clearTimeout(stallTimer);
+      clearTimeout(lifetimeTimer);
     }
   })().catch(err => {
     console.error(`[bg-cache] ${key} unhandled error:`, err.message);
@@ -392,43 +390,6 @@ async function cleanupVideoDownloads(videoId: string) {
   if (deletedBytes > 0) await db.adjustDownloadStorageBytes(-deletedBytes);
 }
 
-// Periodic cleanup: evict stuck downloads + sweep ALL TTL-based caches
-setInterval(() => {
-  const now = Date.now();
-  for (const [key, entry] of bgDownloads) {
-    if (!entry.done && now - entry.startedAt > BG_MAX_AGE) {
-      console.log(`[bg-cache] evicting stuck ${key}`);
-      cleanupBgDownload(key);
-    }
-  }
-  // Sweep all TTL-based caches — prevents unbounded growth from one-time videos
-  for (const [key, entry] of formatCache) {
-    if (now > entry.expires) formatCache.deleteLocal(key);
-  }
-  for (const [key, entry] of mpdCache) {
-    if (now > entry.expires) mpdCache.deleteLocal(key);
-  }
-  for (const [key, entry] of urlLookup) {
-    if (now > entry.expires) urlLookup.deleteLocal(key);
-  }
-  for (const [key, entry] of hlsCache) {
-    if (now > entry.expires) hlsCache.deleteLocal(key);
-  }
-  for (const [key, entry] of vttCache) {
-    if (now > entry.expires) vttCache.deleteLocal(key);
-  }
-  for (const [key, entry] of liveStoryboardCache) {
-    if (now > entry.expires) liveStoryboardCache.deleteLocal(key);
-  }
-  for (const [key, entry] of storyboardUrlCache) {
-    if (now - entry.createdAt > CACHE_TTL) storyboardUrlCache.delete(key);
-  }
-  // extractionStatus entries should clear themselves, but sweep stale ones (>5min) as safety net
-  for (const [key, entry] of extractionStatus) {
-    if (now - entry.ts > 5 * 60 * 1000) extractionStatus.delete(key);
-  }
-}, 5 * 60 * 1000);
-
 function mountDownloadRoutes(router: import('express').Router) {
   // GET /api/stream/:videoId/offline-bundle — returns everything the SW needs for offline playback
   router.get('/:videoId/offline-bundle', async (req, res) => {
@@ -455,12 +416,27 @@ function mountDownloadRoutes(router: import('express').Router) {
       if (typeof result === 'string') mpd = result;
     } catch { /* ignore */ }
 
+    const cardMetadata = await Promise.resolve(db.getThumbnailMetadata([videoId]));
+    const viewCountKnown = Object.prototype.hasOwnProperty.call(cardMetadata.viewCounts, videoId);
+    const videoMetadata = {
+      title: cardMetadata.titles[videoId] || dl.title || videoId,
+      channelTitle: cardMetadata.channelTitles[videoId] || dl.channel_title || '',
+      channelId: cardMetadata.channelIds[videoId] || '',
+      durationSeconds: Number(cardMetadata.durations[videoId]) || 0,
+      liveStatus: cardMetadata.liveStatuses[videoId] || 'not_live',
+      viewCount: viewCountKnown ? Number(cardMetadata.viewCounts[videoId]) : null,
+      viewCountKnown,
+      publishedAt: cardMetadata.publishedAt[videoId] || '',
+    };
+
     res.json({
       videoId,
       streamToken,
       mpd,
-      title: dl.title,
-      channelTitle: dl.channel_title,
+      videoMetadata,
+      // Keep these two aliases for a rolling deploy with an older active SW.
+      title: videoMetadata.title,
+      channelTitle: videoMetadata.channelTitle,
       formats,
       formatSizes
     });

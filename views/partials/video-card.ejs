@@ -1,19 +1,32 @@
+<%
+  var _cardMetadata = typeof cardMetadata !== 'undefined' && cardMetadata ? cardMetadata : {};
+  var _durations = _cardMetadata.durations || {};
+  var _durationSeconds = _cardMetadata.durationSeconds || {};
+  var _liveStatuses = _cardMetadata.liveStatuses || {};
+  var _viewCounts = _cardMetadata.viewCounts || {};
+  var _publishedAt = _cardMetadata.publishedAt || {};
+  var _titles = _cardMetadata.titles || {};
+  var _channelTitles = _cardMetadata.channelTitles || {};
+  var _channelIds = _cardMetadata.channelIds || {};
+  var _rawTitle = typeof title !== 'undefined' ? String(title || '').trim() : '';
+  var _sourceTitle = _rawTitle && _rawTitle !== vid && _rawTitle !== 'Untitled video' ? _rawTitle : '';
+  var _sourceChannel = typeof channel !== 'undefined' ? String(channel || '').trim() : '';
+  var _cardTitle = _sourceTitle || _titles[vid] || vid;
+  var _cardChannel = _sourceChannel || _channelTitles[vid] || '';
+  var _cardPublished = _publishedAt[vid] || (typeof published !== 'undefined' ? published : '');
+%>
 <a href="<%= typeof watchHref !== 'undefined' ? watchHref : '/watch?v=' + vid %>" class="video-card"<%= typeof cardAttrs !== 'undefined' ? ' ' + cardAttrs : '' %>>
   <div class="video-thumb-wrap">
     <img data-src="/api/stream/<%= vid %>/thumb" alt="" class="video-thumb lazy-thumb" width="320" height="180">
-    <% if (typeof liveStatuses !== 'undefined' && liveStatuses[vid] === 'is_live') { %><span class="video-badge live" data-video-id="<%= vid %>">LIVE</span><% } else if (typeof liveStatuses !== 'undefined' && liveStatuses[vid] === 'is_upcoming') { %><span class="video-badge upcoming" data-video-id="<%= vid %>">UPCOMING</span><% } else if (typeof durations !== 'undefined' && durations[vid]) { %><span class="video-duration" data-video-id="<%= vid %>"><%= durations[vid] %></span><% } else { %><span class="video-duration" data-video-id="<%= vid %>"></span><% } %>
+    <% if (_liveStatuses[vid] === 'is_live') { %><span class="video-badge live" data-video-id="<%= vid %>" data-live-status="is_live">LIVE</span><% } else if (_liveStatuses[vid] === 'is_upcoming') { %><span class="video-badge upcoming" data-video-id="<%= vid %>" data-live-status="is_upcoming">UPCOMING</span><% } else { %><span class="video-duration" data-video-id="<%= vid %>" data-live-status="<%= _liveStatuses[vid] || 'not_live' %>"<% if (_durationSeconds[vid]) { %> data-duration-seconds="<%= _durationSeconds[vid] %>"<% } %>><%= _durations[vid] || '' %></span><% } %>
     <div class="watch-progress" data-progress-id="<%= vid %>"></div>
 <%- typeof thumbExtra !== 'undefined' ? thumbExtra : '' %>
   </div>
   <div class="video-info">
 <%- typeof infoPre !== 'undefined' ? infoPre : '' %>
-    <div class="video-title"><%= title %></div>
-<% if (typeof channel !== 'undefined' && channel) { %>
-    <div class="video-channel"><%= channel %><%= typeof channelExtra !== 'undefined' ? channelExtra : '' %></div>
-<% } %>
-<% if (typeof published !== 'undefined' && published) { %>
-    <div class="video-time" data-published="<%= published %>"></div>
-<% } %>
-    <div class="video-views" data-video-id="<%= vid %>" data-view-count-known="<%= typeof viewCounts !== 'undefined' && Object.prototype.hasOwnProperty.call(viewCounts, vid) ? 'true' : 'false' %>"><% if (typeof viewCounts !== 'undefined' && Object.prototype.hasOwnProperty.call(viewCounts, vid)) { %><%= Number(viewCounts[vid]).toLocaleString() %> <%= typeof liveStatuses !== 'undefined' && liveStatuses[vid] === 'is_live' ? 'watching' : 'views' %><% } %></div>
+    <div class="video-title"><span class="video-title-name" data-video-id="<%= vid %>" data-metadata-fill="<%= _sourceTitle || _titles[vid] ? 'false' : 'true' %>"><%= _cardTitle %></span></div>
+    <div class="video-channel"><span class="video-channel-name" data-video-id="<%= vid %>" data-channel-id="<%= _channelIds[vid] || '' %>" data-metadata-fill="<%= _sourceChannel || _channelTitles[vid] ? 'false' : 'true' %>"><%= _cardChannel %></span><%= typeof channelExtra !== 'undefined' ? channelExtra : '' %></div>
+    <div class="video-time" data-video-id="<%= vid %>"<% if (_cardPublished) { %> data-published="<%= _cardPublished %>"<% } %>></div>
+    <div class="video-views" data-video-id="<%= vid %>" data-view-count-known="<%= Object.prototype.hasOwnProperty.call(_viewCounts, vid) ? 'true' : 'false' %>"<% if (Object.prototype.hasOwnProperty.call(_viewCounts, vid)) { %> data-view-count="<%= _viewCounts[vid] %>"<% } %>><% if (Object.prototype.hasOwnProperty.call(_viewCounts, vid)) { %><%= Number(_viewCounts[vid]).toLocaleString() %> <%= _liveStatuses[vid] === 'is_live' ? 'watching' : 'views' %><% } %></div>
   </div>
 </a>

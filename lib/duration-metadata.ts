@@ -9,6 +9,10 @@ interface VideoMetadata {
   duration: number;
   liveStatus: string;
   viewCount: number | null;
+  publishedAt: string;
+  title: string;
+  channelTitle: string;
+  channelId: string;
 }
 
 interface ActiveMetadataRequest {
@@ -68,6 +72,10 @@ async function readStoredMetadata(videoId: string): Promise<VideoMetadata | null
     duration: duration || 0,
     liveStatus: liveStatus || 'not_live',
     viewCount: stored.viewCounts[videoId] ?? null,
+    publishedAt: stored.publishedAt[videoId] || '',
+    title: stored.titles[videoId] || '',
+    channelTitle: stored.channelTitles[videoId] || '',
+    channelId: stored.channelIds[videoId] || '',
   };
 }
 
@@ -129,7 +137,18 @@ async function resolveOwned(
       return null;
     }
     metadataNegativeCache.delete(videoId);
-    await db.setVideoMetadata(videoId, value.duration, value.liveStatus, value.viewCount);
+    await db.setVideoMetadata(
+      videoId,
+      value.duration,
+      value.liveStatus,
+      value.viewCount,
+      value.publishedAt,
+      {
+        title: value.title,
+        channelTitle: value.channelTitle,
+        channelId: value.channelId,
+      },
+    );
     await publishVideoStatus(value);
     return value;
   } finally {

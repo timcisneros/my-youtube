@@ -1,3 +1,13 @@
+    <%
+      var durations = cardMetadata.durations || {};
+      var durationSeconds = cardMetadata.durationSeconds || {};
+      var liveStatuses = cardMetadata.liveStatuses || {};
+      var viewCounts = cardMetadata.viewCounts || {};
+      var publishedAt = cardMetadata.publishedAt || {};
+      var metadataTitles = cardMetadata.titles || {};
+      var metadataChannelTitles = cardMetadata.channelTitles || {};
+      var metadataChannelIds = cardMetadata.channelIds || {};
+    %>
     <div class="playlist-header">
       <div>
         <h1><%= playlist.title %></h1>
@@ -79,6 +89,7 @@
           node.className = className;
           node.textContent = text || '';
           parent.appendChild(node);
+          return node;
         }
         function buildRow(item) {
           var playable = item.available && item.videoId;
@@ -113,6 +124,8 @@
               ? 'video-badge live'
               : liveStatus === 'is_upcoming' ? 'video-badge upcoming' : 'video-duration';
             duration.dataset.videoId = item.videoId;
+            duration.dataset.liveStatus = liveStatus;
+            if (item.durationSeconds) duration.dataset.durationSeconds = item.durationSeconds;
             duration.textContent = liveStatus === 'is_live'
               ? 'LIVE'
               : liveStatus === 'is_upcoming' ? 'UPCOMING' : (item.cachedDuration || item.lengthText || '');
@@ -126,13 +139,38 @@
 
           var info = document.createElement('div');
           info.className = 'playlist-row-info';
-          addText(info, 'video-title', item.title || 'Untitled video');
-          if (item.channelTitle) addText(info, 'video-channel', item.channelTitle);
+          var sourceTitle = item.title && item.title !== item.videoId && item.title !== 'Untitled video' ? item.title : '';
+          var titleWrap = addText(info, 'video-title', '');
+          var title = document.createElement('span');
+          title.className = 'video-title-name';
+          title.dataset.videoId = item.videoId || '';
+          title.dataset.metadataFill = sourceTitle || item.metadataTitle ? 'false' : 'true';
+          title.textContent = sourceTitle || item.metadataTitle || item.videoId || 'Untitled video';
+          titleWrap.appendChild(title);
+          var channelWrap = addText(info, 'video-channel', '');
+          var channel = document.createElement('span');
+          channel.className = 'video-channel-name';
+          channel.dataset.videoId = item.videoId || '';
+          channel.dataset.channelId = item.channelId || item.metadataChannelId || '';
+          channel.dataset.metadataFill = item.channelTitle || item.metadataChannelTitle ? 'false' : 'true';
+          channel.textContent = item.channelTitle || item.metadataChannelTitle || '';
+          channelWrap.appendChild(channel);
+          if (item.videoId) {
+            var published = document.createElement('div');
+            published.className = 'video-time';
+            published.dataset.videoId = item.videoId;
+            if (item.publishedAt) {
+              published.dataset.published = item.publishedAt;
+              published.textContent = timeAgo(item.publishedAt);
+            }
+            info.appendChild(published);
+          }
           var views = document.createElement('div');
           views.className = 'video-views';
           if (item.videoId) views.dataset.videoId = item.videoId;
           views.dataset.viewCountKnown = item.cachedViewCount == null ? 'false' : 'true';
           if (item.cachedViewCount != null) {
+            views.dataset.viewCount = item.cachedViewCount;
             views.textContent = Number(item.cachedViewCount).toLocaleString()
               + (item.liveStatus === 'is_live' ? ' watching' : ' views');
           }
@@ -163,11 +201,17 @@
           }).then(function(data) {
             var remaining = Math.max(0, maxItems - loaded);
             var items = Array.isArray(data.items) ? data.items.slice(0, remaining) : [];
+            var metadata = data.cardMetadata || {};
             var fragment = document.createDocumentFragment();
             items.forEach(function(item) {
-              item.liveStatus = data.liveStatuses && data.liveStatuses[item.videoId];
-              item.cachedDuration = data.durations && data.durations[item.videoId];
-              item.cachedViewCount = data.viewCounts && data.viewCounts[item.videoId];
+              item.liveStatus = metadata.liveStatuses && metadata.liveStatuses[item.videoId];
+              item.durationSeconds = metadata.durationSeconds && metadata.durationSeconds[item.videoId];
+              item.cachedDuration = metadata.durations && metadata.durations[item.videoId];
+              item.cachedViewCount = metadata.viewCounts && metadata.viewCounts[item.videoId];
+              item.publishedAt = metadata.publishedAt && metadata.publishedAt[item.videoId];
+              item.metadataTitle = metadata.titles && metadata.titles[item.videoId];
+              item.metadataChannelTitle = metadata.channelTitles && metadata.channelTitles[item.videoId];
+              item.metadataChannelId = metadata.channelIds && metadata.channelIds[item.videoId];
               fragment.appendChild(buildRow(item));
             });
             loadWatchProgress(fragment);
@@ -240,6 +284,11 @@
     <% } else { %>
       <div class="playlist-list">
         <% for (const v of playlist.items) { %>
+          <%
+            var sourceTitle = v.title && v.title !== v.videoId && v.title !== 'Untitled video' ? v.title : '';
+            var cardTitle = sourceTitle || metadataTitles[v.videoId] || v.videoId || 'Untitled video';
+            var cardChannel = v.channelTitle || metadataChannelTitles[v.videoId] || '';
+          %>
           <% if (v.available && v.videoId && !isLocal) { %>
             <a href="/watch?v=<%= v.videoId %>&list=<%= playlist.playlistId %>&index=<%= v.index %>" class="playlist-row">
           <% } else { %>
@@ -250,19 +299,19 @@
                 <% if (v.videoId) { %>
                   <img data-src="/api/stream/<%= v.videoId %>/thumb" alt="" class="video-thumb lazy-thumb" width="160" height="90">
                 <% } %>
-                <% if (v.videoId && typeof liveStatuses !== 'undefined' && liveStatuses[v.videoId] === 'is_live') { %><span class="video-badge live" data-video-id="<%= v.videoId %>">LIVE</span><% } else if (v.videoId && typeof liveStatuses !== 'undefined' && liveStatuses[v.videoId] === 'is_upcoming') { %><span class="video-badge upcoming" data-video-id="<%= v.videoId %>">UPCOMING</span><% } else if (v.lengthText) { %><span class="video-duration" data-video-id="<%= v.videoId %>"><%= v.lengthText %></span><% } else if (v.videoId && typeof durations !== 'undefined' && durations[v.videoId]) { %><span class="video-duration" data-video-id="<%= v.videoId %>"><%= durations[v.videoId] %></span><% } else if (v.videoId) { %><span class="video-duration" data-video-id="<%= v.videoId %>"></span><% } %>
+                <% if (v.videoId && liveStatuses[v.videoId] === 'is_live') { %><span class="video-badge live" data-video-id="<%= v.videoId %>" data-live-status="is_live">LIVE</span><% } else if (v.videoId && liveStatuses[v.videoId] === 'is_upcoming') { %><span class="video-badge upcoming" data-video-id="<%= v.videoId %>" data-live-status="is_upcoming">UPCOMING</span><% } else if (v.videoId) { %><span class="video-duration" data-video-id="<%= v.videoId %>" data-live-status="<%= liveStatuses[v.videoId] || 'not_live' %>"<% if (durationSeconds[v.videoId]) { %> data-duration-seconds="<%= durationSeconds[v.videoId] %>"<% } %>><%= v.lengthText || durations[v.videoId] || '' %></span><% } %>
                 <% if (v.videoId) { %><div class="watch-progress" data-progress-id="<%= v.videoId %>"></div><% } %>
               </div>
               <div class="playlist-row-info">
                 <div class="video-title">
                   <% if (isLocal && v.available && v.videoId) { %>
-                    <a href="/watch?v=<%= v.videoId %>&list=<%= playlist.playlistId %>&index=<%= v.index %>"><%= v.title %></a>
+                    <a href="/watch?v=<%= v.videoId %>&list=<%= playlist.playlistId %>&index=<%= v.index %>"><span class="video-title-name" data-video-id="<%= v.videoId %>" data-metadata-fill="<%= sourceTitle || metadataTitles[v.videoId] ? 'false' : 'true' %>"><%= cardTitle %></span></a>
                   <% } else { %>
-                    <%= v.title %>
+                    <span class="video-title-name" data-video-id="<%= v.videoId %>" data-metadata-fill="<%= sourceTitle || metadataTitles[v.videoId] ? 'false' : 'true' %>"><%= cardTitle %></span>
                   <% } %>
                 </div>
-                <% if (v.channelTitle) { %><div class="video-channel"><%= v.channelTitle %></div><% } %>
-                <% if (v.videoId) { %><div class="video-views" data-video-id="<%= v.videoId %>" data-view-count-known="<%= typeof viewCounts !== 'undefined' && Object.prototype.hasOwnProperty.call(viewCounts, v.videoId) ? 'true' : 'false' %>"><% if (typeof viewCounts !== 'undefined' && Object.prototype.hasOwnProperty.call(viewCounts, v.videoId)) { %><%= Number(viewCounts[v.videoId]).toLocaleString() %> <%= typeof liveStatuses !== 'undefined' && liveStatuses[v.videoId] === 'is_live' ? 'watching' : 'views' %><% } %></div><% } %>
+                <% if (v.videoId) { %><div class="video-channel"><span class="video-channel-name" data-video-id="<%= v.videoId %>" data-channel-id="<%= v.channelId || metadataChannelIds[v.videoId] || '' %>" data-metadata-fill="<%= v.channelTitle || metadataChannelTitles[v.videoId] ? 'false' : 'true' %>"><%= cardChannel %></span></div><% } %>
+                <% if (v.videoId) { %><div class="video-time" data-video-id="<%= v.videoId %>"<% if (publishedAt[v.videoId]) { %> data-published="<%= publishedAt[v.videoId] %>"<% } %>></div><div class="video-views" data-video-id="<%= v.videoId %>" data-view-count-known="<%= Object.prototype.hasOwnProperty.call(viewCounts, v.videoId) ? 'true' : 'false' %>"<% if (Object.prototype.hasOwnProperty.call(viewCounts, v.videoId)) { %> data-view-count="<%= viewCounts[v.videoId] %>"<% } %>><% if (Object.prototype.hasOwnProperty.call(viewCounts, v.videoId)) { %><%= Number(viewCounts[v.videoId]).toLocaleString() %> <%= liveStatuses[v.videoId] === 'is_live' ? 'watching' : 'views' %><% } %></div><% } %>
                 <% if (!v.available) { %><div class="video-time"><%= v.unavailableReason || 'Unavailable' %></div><% } %>
               </div>
               <% if (isLocal && v.videoId) { %>

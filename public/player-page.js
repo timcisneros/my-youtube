@@ -70,14 +70,22 @@
       if (window._cleanupPlayer) window._cleanupPlayer();
 
       // --- Stream token + Player engine ---
+      function readAudioOnlyPreference() {
+        try { return localStorage.getItem('player-audio-only') === '1'; } catch (e) { return false; }
+      }
+      function persistAudioOnlyPreference(enabled) {
+        try { localStorage.setItem('player-audio-only', enabled ? '1' : '0'); } catch (e) {}
+      }
+      var audioOnlyEnabled = readAudioOnlyPreference();
       var streamToken = '' + (bootstrap.streamToken || '') + '';
       var engine = new PlayerEngine(video, { videoId: '' + videoId + '', streamToken: streamToken });
       var player = engine.getPlayer();
-      var attachPromise = engine.init();
+      player.configure('streaming.audioOnly', audioOnlyEnabled);
       var playerDrmServers = bootstrap.playerDrmServers || {};
       if (playerDrmServers && Object.keys(playerDrmServers).length) {
         player.configure({ drm: { servers: playerDrmServers } });
       }
+      var attachPromise = engine.init();
       window._player = player;
       window._playerEngine = engine;
 
@@ -461,6 +469,9 @@
         loop: 'M7 7h10v3l4-4-4-4v3H5v6h2V7zm10 10H7v-3l-4 4 4 4v-3h12v-6h-2v4z',
         autoplayOff: 'M21 3L3 3v18h18V3zM9 16V8l8 4-8 4z',
         autoplayOn: 'M21 1H3v18h18V1zM9 14V6l8 4-8 4zm12 8H3v2h18v-2z',
+        // Material headphones glyph: a recognizable audio-only control at the
+        // same 24-unit size and visual weight as the other menu icons.
+        audioOnly: 'M12 1a9 9 0 0 0-9 9v7c0 1.66 1.34 3 3 3h3v-8H5v-2c0-3.87 3.13-7 7-7s7 3.13 7 7v2h-4v8h3c1.66 0 3-1.34 3-3v-7c0-4.97-4.03-9-9-9z',
         download: 'M12 2a1 1 0 00-1 1v11.586l-4.293-4.293a1 1 0 10-1.414 1.414L12 18.414l6.707-6.707a1 1 0 10-1.414-1.414L13 14.586V3a1 1 0 00-1-1Zm7 18H5a1 1 0 000 2h14a1 1 0 000-2Z'
       };
 
@@ -529,6 +540,62 @@
       });
       overflowMenu.appendChild(autoplayRow.button);
 
+      // Audio-only playback uses the provider's audio representation rather
+      // than hiding a still-downloading video track.
+      var audioOnlyRow = makeOverflowRow(menuIconPaths.audioOnly, 'Audio only', audioOnlyEnabled ? 'On' : 'Off', false);
+      var audioOnlyTransitionPending = false;
+      function currentAudioOnlyState() {
+        if (!player.getAudioOnlyState) {
+          return { enabled: audioOnlyEnabled, active: false, supported: false };
+        }
+        try { return player.getAudioOnlyState(); } catch (e) {
+          return { enabled: audioOnlyEnabled, active: false, supported: null };
+        }
+      }
+      function syncAudioOnlyState(state) {
+        state = state || currentAudioOnlyState();
+        audioOnlyEnabled = !!state.enabled;
+        var unavailable = audioOnlyEnabled && state.supported === false;
+        audioOnlyRow.stateSpan.textContent = unavailable ? 'Unavailable' : (audioOnlyEnabled ? 'On' : 'Off');
+        audioOnlyRow.button.setAttribute('aria-pressed', audioOnlyEnabled ? 'true' : 'false');
+        audioOnlyRow.button.title = unavailable
+          ? 'This source combines audio and video, so it cannot save bandwidth in audio-only mode'
+          : 'Play audio without downloading the video track';
+        container.classList.toggle('player-audio-only', !!state.active);
+        if (window._updateQualityState) window._updateQualityState();
+      }
+      audioOnlyRow.button.setAttribute('aria-pressed', audioOnlyEnabled ? 'true' : 'false');
+      audioOnlyRow.button.title = 'Play audio without downloading the video track';
+      audioOnlyRow.button.addEventListener('click', function () {
+        if (audioOnlyTransitionPending || !player.setAudioOnly) return;
+        audioOnlyEnabled = !audioOnlyEnabled;
+        persistAudioOnlyPreference(audioOnlyEnabled);
+        syncAudioOnlyState({ enabled: audioOnlyEnabled, active: false, supported: null });
+        audioOnlyTransitionPending = true;
+        Promise.resolve(player.setAudioOnly(audioOnlyEnabled)).then(function (state) {
+          persistAudioOnlyPreference(!!state.enabled);
+          syncAudioOnlyState(state);
+        }).catch(function (err) {
+          var state = err && err.audioOnlyState ? err.audioOnlyState : currentAudioOnlyState();
+          persistAudioOnlyPreference(!!state.enabled);
+          syncAudioOnlyState(state);
+        }).then(function () {
+          audioOnlyTransitionPending = false;
+        });
+      });
+      function onAudioOnlyChanged(event) {
+        syncAudioOnlyState(event && event.detail ? event.detail : currentAudioOnlyState());
+      }
+      if (player.addEventListener) {
+        player.addEventListener('audioonlychanged', onAudioOnlyChanged);
+        player.addEventListener('loaded', onAudioOnlyChanged);
+        addPlayerCleanup(function () {
+          player.removeEventListener('audioonlychanged', onAudioOnlyChanged);
+          player.removeEventListener('loaded', onAudioOnlyChanged);
+        });
+      }
+      overflowMenu.appendChild(audioOnlyRow.button);
+
       // Download row
       var downloadRow = makeOverflowRow(menuIconPaths.download, 'Download', '', false);
       downloadRow.button.id = 'download-btn';
@@ -563,8 +630,7 @@
       captionBackSpan.textContent = 'Subtitles/CC';
       captionBackBtn.appendChild(captionBackSpan);
       captionBackBtn.addEventListener('click', function () {
-        captionMenu.classList.add('player-menu-hidden');
-        overflowMenu.classList.remove('player-menu-hidden');
+        showPlayerMenu(overflowMenu);
       });
       captionMenu.appendChild(captionBackBtn);
       container.appendChild(captionMenu);
@@ -573,47 +639,77 @@
 
       // Helper to close all menus
       var allMenus = [overflowMenu, qualityMenu, rateMenu, captionMenu];
-      function closeAllMenus() {
-        var wasOpen = isAnyMenuOpen();
-        for (var i = 0; i < allMenus.length; i++) allMenus[i].classList.add('player-menu-hidden');
-        if (wasOpen && !video.paused) {
-          if (hideTimer) clearPlayerTimeout(hideTimer);
-          hideTimer = setPlayerTimeout(function () {
-            hideTimer = 0;
-            hideControls();
-          }, 300);
-        }
-      }
       function isAnyMenuOpen() {
         for (var i = 0; i < allMenus.length; i++) {
           if (!allMenus[i].classList.contains('player-menu-hidden')) return true;
         }
         return false;
       }
+      function syncPlayerMenuState() {
+        var menuOpen = isAnyMenuOpen();
+        container.classList.toggle('player-menu-open', menuOpen);
+        if (!menuOpen) return;
+        if (hideTimer) {
+          clearPlayerTimeout(hideTimer);
+          hideTimer = 0;
+        }
+        controlsContainer.setAttribute('shown', '');
+        container.classList.add('controls-visible');
+        videoContainer.classList.remove('no-cursor');
+      }
+      function showPlayerMenu(menu) {
+        for (var i = 0; i < allMenus.length; i++) allMenus[i].classList.add('player-menu-hidden');
+        menu.classList.remove('player-menu-hidden');
+        syncPlayerMenuState();
+      }
+      function closeAllMenus() {
+        var wasOpen = isAnyMenuOpen();
+        for (var i = 0; i < allMenus.length; i++) allMenus[i].classList.add('player-menu-hidden');
+        container.classList.remove('player-menu-open');
+        // Dismissing a menu is itself player interaction. Keep the controls
+        // visible for the normal inactivity window instead of hiding them
+        // almost immediately after the menu closes.
+        if (wasOpen) showControls();
+      }
 
       settingsBtn.addEventListener('click', function () {
         if (!overflowMenu.classList.contains('player-menu-hidden')) {
           closeAllMenus();
         } else {
-          closeAllMenus();
-          overflowMenu.classList.remove('player-menu-hidden');
+          showPlayerMenu(overflowMenu);
         }
       });
 
       qualityRow.button.addEventListener('click', function () {
-        overflowMenu.classList.add('player-menu-hidden');
-        qualityMenu.classList.remove('player-menu-hidden');
+        showPlayerMenu(qualityMenu);
       });
 
       speedRow.button.addEventListener('click', function () {
-        overflowMenu.classList.add('player-menu-hidden');
-        rateMenu.classList.remove('player-menu-hidden');
+        showPlayerMenu(rateMenu);
       });
 
       captionRow.button.addEventListener('click', function () {
-        overflowMenu.classList.add('player-menu-hidden');
-        captionMenu.classList.remove('player-menu-hidden');
+        showPlayerMenu(captionMenu);
         if (window._loadSubtitles) window._loadSubtitles();
+      });
+
+      // Menus behave as a popover layer. The first click elsewhere inside the
+      // player dismisses the menu and must not fall through to play/pause,
+      // seeking, fullscreen, or another underlying control.
+      function onPlayerMenuDismissClick(e) {
+        if (!isAnyMenuOpen()) return;
+        for (var i = 0; i < allMenus.length; i++) {
+          if (e.target.closest('.' + allMenus[i].className.split(' ')[0])) return;
+        }
+        // Explicit menu toggles manage their own close/switch behavior.
+        if (e.target.closest('.player-settings-btn') || e.target.closest('.current-chapter')) return;
+        closeAllMenus();
+        e.preventDefault();
+        e.stopPropagation();
+      }
+      container.addEventListener('click', onPlayerMenuDismissClick, true);
+      addPlayerCleanup(function () {
+        container.removeEventListener('click', onPlayerMenuDismissClick, true);
       });
 
       // Close menus on click outside
@@ -622,6 +718,7 @@
         for (var i = 0; i < allMenus.length; i++) {
           if (e.target.closest('.' + allMenus[i].className.split(' ')[0])) return;
         }
+        // These controls may have opened a menu earlier in this bubbling click.
         if (e.target.closest('.player-settings-btn') || e.target.closest('.current-chapter')) return;
         closeAllMenus();
       }
@@ -731,14 +828,24 @@
         if (time >= segEnd) return 100;
         return ((time - segStart) / (segEnd - segStart)) * 100;
       }
-      function updateSeekBars() {
+      function renderedSeekTime() {
+        if (isSeeking || isDragging) {
+          if (isLive) {
+            var range = getLiveRange();
+            return range.start + seekValue * (range.end - range.start);
+          }
+          return seekValue * (video.duration || 0);
+        }
+        return Number(video.currentTime) || 0;
+      }
+      function updateSeekBars(positionTime) {
         if (isLive) {
           // Live: single segment, use pure percentages
           var lr = getLiveRange();
           var liveEnd = lr.end;
           var liveStart = lr.start;
           var liveRange = liveEnd - liveStart || 1;
-          var playedPct = (isSeeking || isDragging) ? seekValue * 100 : ((video.currentTime - liveStart) / liveRange) * 100;
+          var playedPct = ((positionTime - liveStart) / liveRange) * 100;
           var hoverPct = seekHoverTime >= 0 ? ((seekHoverTime - liveStart) / liveRange) * 100 : -1;
           for (var i = 0; i < seekSegments.length; i++) {
             var s = seekSegments[i];
@@ -754,7 +861,6 @@
           return;
         }
         var duration = video.duration || 0;
-        var currentTime = (isSeeking || isDragging) ? seekValue * duration : video.currentTime;
         var bufferedEnd = 0;
         if (video.buffered.length > 0) {
           bufferedEnd = video.buffered.end(video.buffered.length - 1);
@@ -763,7 +869,7 @@
         }
         for (var i = 0; i < seekSegments.length; i++) {
           var s = seekSegments[i];
-          s.played.style.width = segmentFill(currentTime, s.start, s.end) + '%';
+          s.played.style.width = segmentFill(positionTime, s.start, s.end) + '%';
           s.buffered.style.width = segmentFill(bufferedEnd, s.start, s.end) + '%';
           if (seekHoverTime >= 0) {
             s.hover.style.width = segmentFill(seekHoverTime, s.start, s.end) + '%';
@@ -775,13 +881,35 @@
       }
       // Cache seek bar rects — invalidate on resize/fullscreen instead of reading on every mousemove
       var _seekRectsStale = true;
+      var _cachedContainerRect = null;
       var _cachedRowRect = null;
       var _cachedSegRects = [];
-      function _invalidateSeekRects() { _seekRectsStale = true; }
+      var _seekLayoutFrame = 0;
+      function _invalidateSeekRects() {
+        _seekRectsStale = true;
+        if (_seekLayoutFrame) return;
+        _seekLayoutFrame = requestAnimationFrame(function () {
+          _seekLayoutFrame = 0;
+          _seekRectsStale = true;
+          renderSeekState();
+        });
+      }
       window.addEventListener('resize', _invalidateSeekRects);
       document.addEventListener('fullscreenchange', _invalidateSeekRects);
+      var _seekResizeObserver = typeof ResizeObserver === 'function'
+        ? new ResizeObserver(_invalidateSeekRects)
+        : null;
+      if (_seekResizeObserver) _seekResizeObserver.observe(seekTrackRow);
+      addPlayerCleanup(function () {
+        window.removeEventListener('resize', _invalidateSeekRects);
+        document.removeEventListener('fullscreenchange', _invalidateSeekRects);
+        if (_seekResizeObserver) _seekResizeObserver.disconnect();
+        if (_seekLayoutFrame) cancelAnimationFrame(_seekLayoutFrame);
+        _seekLayoutFrame = 0;
+      });
       function _refreshSeekRects() {
         if (!_seekRectsStale) return;
+        _cachedContainerRect = seekBarContainer.getBoundingClientRect();
         _cachedRowRect = seekTrackRow.getBoundingClientRect();
         _cachedSegRects = seekSegments.map(function (s) { return s.el.getBoundingClientRect(); });
         _seekRectsStale = false;
@@ -800,6 +928,7 @@
         var duration = video.duration || 0;
         if (!duration) return 0;
         _refreshSeekRects();
+        if (!seekSegments.length) return seekPctFromMouseRaw(e) * duration;
         // Check each segment for precise time mapping
         for (var i = 0; i < seekSegments.length; i++) {
           var s = seekSegments[i];
@@ -808,35 +937,65 @@
             var localPct = (e.clientX - rect.left) / rect.width;
             return s.start + localPct * (s.end - s.start);
           }
+          // A chapter separator has no duration. Both sides represent the
+          // same boundary time, so do not reinterpret its pixels as content.
+          var nextRect = _cachedSegRects[i + 1];
+          if (nextRect && e.clientX > rect.right && e.clientX < nextRect.left) {
+            return s.end;
+          }
         }
-        // Fallback: if in a gap or outside, use nearest segment
-        return seekPctFromMouseRaw(e) * duration;
+        if (_cachedSegRects.length && e.clientX < _cachedSegRects[0].left) {
+          return seekSegments[0].start;
+        }
+        return seekSegments[seekSegments.length - 1].end;
       }
       function seekPctFromMouse(e) {
         if (isLive) return seekPctFromMouseRaw(e);
         return seekTimeFromMouse(e) / (video.duration || 1);
       }
-      function updateThumbPosition() {
-        if (isSeeking || isDragging) {
-          seekThumb.style.setProperty('--seek', seekValue);
-          return;
-        }
+      function seekTrackOffsetForTime(positionTime) {
+        _refreshSeekRects();
+        if (!_cachedRowRect || !_cachedRowRect.width) return 0;
         if (isLive) {
           var lr = getLiveRange();
           var range = lr.end - lr.start || 1;
-          seekThumb.style.setProperty('--seek', (video.currentTime - lr.start) / range);
-        } else {
-          var dur = video.duration || 0;
-          seekThumb.style.setProperty('--seek', dur ? video.currentTime / dur : 0);
+          var livePct = Math.max(0, Math.min(1, (positionTime - lr.start) / range));
+          return _cachedRowRect.width * livePct;
         }
+        if (!seekSegments.length) {
+          var duration = video.duration || 0;
+          var pct = duration ? Math.max(0, Math.min(1, positionTime / duration)) : 0;
+          return _cachedRowRect.width * pct;
+        }
+        for (var i = 0; i < seekSegments.length; i++) {
+          var segment = seekSegments[i];
+          var rect = _cachedSegRects[i];
+          if (!rect) continue;
+          if (positionTime <= segment.end || i === seekSegments.length - 1) {
+            var localPct = segmentFill(positionTime, segment.start, segment.end) / 100;
+            return (rect.left - _cachedRowRect.left) + rect.width * localPct;
+          }
+        }
+        return _cachedRowRect.width;
+      }
+      function updateThumbPosition(positionTime) {
+        _refreshSeekRects();
+        if (!_cachedContainerRect || !_cachedRowRect) return;
+        var trackLeft = _cachedRowRect.left - _cachedContainerRect.left;
+        seekThumb.style.left = (trackLeft + seekTrackOffsetForTime(positionTime)) + 'px';
+      }
+      function renderSeekState() {
+        var positionTime = renderedSeekTime();
+        updateSeekBars(positionTime);
+        updateThumbPosition(positionTime);
       }
       var hoveredSegment = null;
       seekBarContainer.addEventListener('mousemove', function (e) {
         seekHoverTime = seekTimeFromMouse(e);
-        // Find which segment the mouse is over
+        // Chapters remain independent interaction regions: only the section
+        // beneath the pointer expands, matching the segmented timeline.
         var newHovered = null;
         if (isLive) {
-          // Live: always single segment
           if (seekSegments.length) newHovered = seekSegments[0];
         } else {
           for (var i = 0; i < seekSegments.length; i++) {
@@ -845,7 +1004,6 @@
               break;
             }
           }
-          // Last segment edge case
           if (!newHovered && seekSegments.length) newHovered = seekSegments[seekSegments.length - 1];
         }
         if (newHovered !== hoveredSegment) {
@@ -854,7 +1012,7 @@
           hoveredSegment = newHovered;
         }
         seekBarContainer.classList.add('expanded');
-        updateSeekBars();
+        renderSeekState();
       });
       seekBarContainer.addEventListener('mouseleave', function () {
         seekHoverTime = -1;
@@ -863,7 +1021,7 @@
           hoveredSegment.el.classList.remove('seek-segment-hover');
           hoveredSegment = null;
         }
-        updateSeekBars();
+        renderSeekState();
       });
 
       var seekDebounce = 0;
@@ -902,8 +1060,7 @@
       function seekTo(pct) {
         seekValue = pct;
         isSeeking = true;
-        updateSeekBars();
-        updateThumbPosition();
+        renderSeekState();
         var target = seekTargetFromValue(pct);
         beginPlayerSeek(target);
         if (!isLive) {
@@ -991,24 +1148,21 @@
           var dot = timeDisplay.querySelector('.live-dot');
           if (dot) dot.style.background = behindLive ? '#888' : '#f00';
           timeDisplay.title = behindLive ? 'Go live (' + formatTime(Math.round(liveLatency)) + ' behind)' : 'Live';
-          updateSeekBars();
-          updateThumbPosition();
+          renderSeekState();
           return;
         }
         var duration = video.duration || 0;
         if (duration) seekValue = video.currentTime / duration;
         timeDisplay.textContent = formatTime(video.currentTime) + ' / ' + formatTime(duration);
-        updateSeekBars();
-        updateThumbPosition();
+        renderSeekState();
       });
-      video.addEventListener('progress', updateSeekBars);
+      video.addEventListener('progress', renderSeekState);
       video.addEventListener('loadedmetadata', function () {
         checkLive();
         if (!isLive && !engine.recoveryTransition) {
           buildSegments(null);
           timeDisplay.textContent = '0:00 / ' + formatTime(video.duration || 0);
-          updateSeekBars();
-          updateThumbPosition();
+          renderSeekState();
         }
       });
       video.addEventListener('durationchange', function () {
@@ -1016,7 +1170,7 @@
         if (!isLive && seekSegments.length > 0) {
           var chapters = window._chapterList && window._chapterList.length > 1 ? window._chapterList : null;
           buildSegments(chapters);
-          updateSeekBars();
+          renderSeekState();
         }
       });
       player.addEventListener('loaded', checkLive);
@@ -1371,8 +1525,7 @@
         qbSpan.textContent = 'Quality';
         qualityBackBtn.appendChild(qbSpan);
         qualityBackBtn.addEventListener('click', function () {
-          qualityMenu.classList.add('player-menu-hidden');
-          overflowMenu.classList.remove('player-menu-hidden');
+          showPlayerMenu(overflowMenu);
         });
         qualityMenu.appendChild(qualityBackBtn);
 
@@ -1388,10 +1541,30 @@
           return svg;
         }
 
+        function isAudioOnlyActive() {
+          try {
+            var state = player.getAudioOnlyState && player.getAudioOnlyState();
+            return !!(state && state.active);
+          } catch (e) {
+            return false;
+          }
+        }
+
         function rebuildQualityMenu() {
           // Remove all children except back button
           var children = qualityMenu.querySelectorAll('button:not(.player-back-btn)');
           for (var i = 0; i < children.length; i++) children[i].remove();
+
+          if (isAudioOnlyActive()) {
+            var audioOnlyButton = document.createElement('button');
+            var audioOnlySpan = document.createElement('span');
+            audioOnlySpan.textContent = 'Audio only';
+            audioOnlySpan.classList.add('player-chosen-item');
+            audioOnlyButton.appendChild(makeCheckmark());
+            audioOnlyButton.appendChild(audioOnlySpan);
+            qualityMenu.appendChild(audioOnlyButton);
+            return;
+          }
 
           var tracks = [];
           try { tracks = player.getVariantTracks(); } catch (e) {}
@@ -1472,6 +1645,11 @@
         window._updateQualityState = updateQualityState;
         function updateQualityState() {
           if (engine.recovering || engine.networkTrouble) return;
+          if (isAudioOnlyActive()) {
+            qualityRow.stateSpan.textContent = 'Audio only';
+            settingsBtn.classList.remove('yt-hd-active');
+            return;
+          }
           var isProgressive = false;
           safePlayerCall(function () {
             var tracks = [];
@@ -1521,7 +1699,7 @@
         // Restore saved quality preference once tracks are available
         var _qualityRestored = false;
         function restoreSavedQuality() {
-          if (_qualityRestored || !savedQuality || savedQuality === 'auto') return;
+          if (_qualityRestored || isAudioOnlyActive() || !savedQuality || savedQuality === 'auto') return;
           var tracks = [];
           try { tracks = player.getVariantTracks(); } catch (e) {}
           if (!tracks.length) return;
@@ -1552,6 +1730,10 @@
         player.addEventListener('trackschanged', scheduleQualityRebuild);
         player.addEventListener('adaptation', scheduleQualityRebuild);
         player.addEventListener('loaded', scheduleQualityRebuild);
+        player.addEventListener('audioonlychanged', function () {
+          if (!isAudioOnlyActive()) _qualityRestored = false;
+          scheduleQualityRebuild();
+        });
         video.addEventListener('loadedmetadata', scheduleQualityRebuild);
         qualityRow.button.addEventListener('click', function () {
           restoreSavedQuality();
@@ -1577,8 +1759,7 @@
         rbSpan.textContent = 'Playback speed';
         rateBackBtn.appendChild(rbSpan);
         rateBackBtn.addEventListener('click', function () {
-          rateMenu.classList.add('player-menu-hidden');
-          overflowMenu.classList.remove('player-menu-hidden');
+          showPlayerMenu(overflowMenu);
         });
         rateMenu.appendChild(rateBackBtn);
 
@@ -1862,9 +2043,22 @@
       });
       updateNextMediaActions();
 
+      function setResolvedPlayerTitle(value) {
+        var resolvedTitle = String(value || '').trim();
+        if (!resolvedTitle || resolvedTitle === '' + videoId + '') return;
+        var titleEl = document.querySelector('.player-title');
+        if (!titleEl) return;
+        titleEl.textContent = resolvedTitle;
+        if (window.__playerBootstrap) window.__playerBootstrap.title = resolvedTitle;
+      }
+
       function renderPlaylistContext(data) {
         var slot = document.getElementById('player-playlist-slot');
         if (!slot || !data || !Array.isArray(data.items) || !data.items.length) return;
+        var currentItem = data.items.find(function (item) {
+          return item && item.videoId === '' + videoId + '';
+        });
+        if (currentItem) setResolvedPlayerTitle(currentItem.title);
         playlistPrevUrl = data.prevUrl || '';
         playlistNextUrl = data.nextUrl || '';
         updateNextMediaActions();
@@ -2152,7 +2346,7 @@
         if (typeof window.MediaMetadata === 'function') {
           try {
             navigator.mediaSession.metadata = new MediaMetadata({
-              title: '' + (bootstrap.title || videoId) + '',
+              title: '' + (bootstrap.title || '') + '',
               artist: '' + (bootstrap.channelTitle || '') + '',
               artwork: [
                 { src: '/api/stream/' + videoId + '/poster', sizes: '1280x720', type: 'image/jpeg' },
@@ -2248,7 +2442,7 @@
         function renderTicks() {
           if (!video.duration) return;
           buildSegments(chapters);
-          updateSeekBars();
+          renderSeekState();
         }
 
         function renderIndicator() {
@@ -2263,8 +2457,8 @@
           chapterIndicator.appendChild(chapterCaret);
           chapterIndicator.addEventListener('click', function () {
             var wasOpen = !chapterMenu.classList.contains('player-menu-hidden');
-            closeAllMenus();
-            if (!wasOpen) chapterMenu.classList.remove('player-menu-hidden');
+            if (wasOpen) closeAllMenus();
+            else showPlayerMenu(chapterMenu);
           });
           controlsBar.insertBefore(chapterIndicator, timeDisplay.nextSibling);
         }
@@ -2292,7 +2486,7 @@
               btn.appendChild(titleSpan);
               btn.addEventListener('click', function () {
                 playerSeekTo(chapters[idx].start_time);
-                chapterMenu.classList.add('player-menu-hidden');
+                closeAllMenus();
               });
               chapterMenu.appendChild(btn);
             })(i);
@@ -2392,6 +2586,15 @@
       window._subtitleList = [];
       window._captionCues = [];
       window._captionsVisible = false;
+      var captionCuePromises = {};
+      var transcriptPanel = document.getElementById('player-transcript');
+      var transcriptLanguage = document.getElementById('player-transcript-language');
+      var transcriptStatus = document.getElementById('player-transcript-status');
+      var transcriptList = document.getElementById('player-transcript-list');
+      var transcriptCues = [];
+      var transcriptLoadSequence = 0;
+      var activeTranscriptIndex = -1;
+      var transcriptTracking = false;
 
       function decodeCaptionText(text) {
         var el = document.createElement('textarea');
@@ -2491,6 +2694,36 @@
         if (!url || url.indexOf('/api/stream/') === -1 || !streamToken) return url;
         var clean = url.replace(/[?&]token=[^&]*/g, '').replace(/[?&]$/, '');
         return clean + (clean.indexOf('?') === -1 ? '?' : '&') + 'token=' + streamToken;
+      }
+
+      function captionTrackUrl(track) {
+        if (!track) return '';
+        if (track.source === 'native-dash' || track.source === 'native-hls' || track.url) {
+          return stampTextTrackUrl(track.url || '');
+        }
+        if (!track.language) return '';
+        return '/api/stream/' + videoId + '/subtitles/'
+          + encodeURIComponent(track.language) + '.vtt?token=' + streamToken;
+      }
+
+      function loadCaptionTrackCues(track) {
+        var url = captionTrackUrl(track);
+        if (!url) return Promise.resolve([]);
+        var key = String(track.id || track.language || url) + ':' + url;
+        if (captionCuePromises[key]) return captionCuePromises[key];
+        captionCuePromises[key] = fetch(url)
+          .then(function (response) {
+            if (!response.ok) throw new Error('Caption request failed (' + response.status + ')');
+            return response.text();
+          })
+          .then(function (payload) {
+            return payload ? parseCaptionPayload(payload, track.mimeType, url) : [];
+          })
+          .catch(function (error) {
+            delete captionCuePromises[key];
+            throw error;
+          });
+        return captionCuePromises[key];
       }
 
       function nativeTextTracks() {
@@ -2645,16 +2878,13 @@
 
       window._selectCaptionTrack = function (track) {
         if (!track || track.supported === false) return Promise.resolve();
-        var isNative = track.source === 'native-dash' || !!track.url;
-        var url = isNative
-          ? stampTextTrackUrl(track.url)
-          : '/api/stream/' + videoId + '/subtitles/' + track.language + '.vtt?token=' + streamToken;
+        var isNative = track.source === 'native-dash' || track.source === 'native-hls' || !!track.url;
+        var url = captionTrackUrl(track);
         if (!url) return Promise.resolve();
         track.loadState = 'loading';
-        return fetch(url)
-          .then(function (r) { return r.ok ? r.text() : ''; })
-          .then(function (payload) {
-            window._captionCues = payload ? parseCaptionPayload(payload, track.mimeType, url) : [];
+        return loadCaptionTrackCues(track)
+          .then(function (cues) {
+            window._captionCues = cues;
             window._captionsVisible = true;
             textController.visible = true;
             textController.activeTrackId = track.id;
@@ -2756,6 +2986,250 @@
         }
       }
 
+      function formatTranscriptTime(value) {
+        var seconds = Math.max(0, Math.floor(Number(value) || 0));
+        var hours = Math.floor(seconds / 3600);
+        var minutes = Math.floor((seconds % 3600) / 60);
+        var remainder = seconds % 60;
+        return (hours ? hours + ':' + String(minutes).padStart(2, '0') : String(minutes))
+          + ':' + String(remainder).padStart(2, '0');
+      }
+
+      function transcriptTokens(text, time) {
+        var normalized = decodeCaptionText(String(text || '').replace(/<[^>]+>/g, ''))
+          .replace(/\s+/g, ' ').trim();
+        if (!normalized) return [];
+        return normalized.split(' ').map(function (token) {
+          return { text: token, key: token.toLowerCase(), time: time };
+        });
+      }
+
+      function timedTranscriptTokens(cue) {
+        var tokens = [];
+        if (cue.words && cue.words.length) {
+          for (var i = 0; i < cue.words.length; i++) {
+            tokens = tokens.concat(transcriptTokens(cue.words[i].text, cue.words[i].time));
+          }
+        } else {
+          tokens = transcriptTokens(cue.text, cue.start);
+        }
+        return tokens;
+      }
+
+      function transcriptOverlapLength(history, current) {
+        var max = Math.min(history.length, current.length);
+        for (var size = max; size > 0; size--) {
+          var matches = true;
+          for (var i = 0; i < size; i++) {
+            if (history[history.length - size + i].key !== current[i].key) {
+              matches = false;
+              break;
+            }
+          }
+          if (matches) return size;
+        }
+        return 0;
+      }
+
+      function normalizeTranscriptCues(cues) {
+        var out = [];
+        var history = [];
+        var maxHistoryTokens = 200;
+        for (var i = 0; i < cues.length; i++) {
+          var cue = cues[i];
+          if (!isFinite(cue.start) || !isFinite(cue.end) || cue.end <= cue.start) continue;
+          var current = timedTranscriptTokens(cue);
+          if (!current.length) continue;
+
+          // Auto-generated VTT is a rolling caption display: every cue repeats
+          // the previous line before appending newly spoken words. Treating
+          // those presentation windows as transcript sections repeats text and
+          // assigns it the timestamp of the later window. Build one monotonic
+          // spoken-word timeline by removing the carried prefix first.
+          var overlap = transcriptOverlapLength(history, current);
+          if (!cue.words && overlap < 2 && overlap !== current.length) overlap = 0;
+          var added = current.slice(overlap);
+          if (!added.length) {
+            if (out.length) out[out.length - 1].end = Math.max(out[out.length - 1].end, cue.end);
+            continue;
+          }
+
+          var start = Number(added[0].time);
+          if (!isFinite(start)) start = cue.start;
+          start = Math.max(cue.start, Math.min(start, cue.end));
+          var text = added.map(function (token) { return token.text; }).join(' ');
+          var previous = out[out.length - 1];
+          if (previous && start <= previous.start) {
+            previous.text += ' ' + text;
+            previous.end = Math.max(previous.end, cue.end);
+          } else {
+            out.push({ start: start, end: cue.end, text: text });
+          }
+
+          history = history.concat(added);
+          if (history.length > maxHistoryTokens) history = history.slice(-maxHistoryTokens);
+        }
+
+        // Presentation cues may overlap, but transcript sections must not. Keep
+        // real gaps while clipping a section at the next spoken section.
+        for (var j = 0; j + 1 < out.length; j++) {
+          out[j].end = Math.min(out[j].end, out[j + 1].start);
+        }
+        return out;
+      }
+
+      function renderTranscript(cues) {
+        if (!transcriptList) return;
+        transcriptList.innerHTML = '';
+        var fragment = document.createDocumentFragment();
+        for (var i = 0; i < cues.length; i++) {
+          var button = document.createElement('button');
+          button.type = 'button';
+          button.className = 'player-transcript-cue';
+          button.dataset.start = String(cues[i].start);
+          button.dataset.end = String(cues[i].end);
+          button.dataset.index = String(i);
+          var time = document.createElement('span');
+          time.className = 'player-transcript-time';
+          time.textContent = formatTranscriptTime(cues[i].start);
+          var text = document.createElement('span');
+          text.className = 'player-transcript-text';
+          text.textContent = cues[i].text;
+          button.appendChild(time);
+          button.appendChild(text);
+          fragment.appendChild(button);
+        }
+        transcriptList.appendChild(fragment);
+        activeTranscriptIndex = -1;
+        updateActiveTranscriptCue();
+      }
+
+      function transcriptCueIndexAt(time) {
+        var low = 0;
+        var high = transcriptCues.length - 1;
+        var candidate = -1;
+        while (low <= high) {
+          var middle = (low + high) >> 1;
+          if (transcriptCues[middle].start <= time) {
+            candidate = middle;
+            low = middle + 1;
+          } else {
+            high = middle - 1;
+          }
+        }
+        return candidate >= 0 && time < transcriptCues[candidate].end ? candidate : -1;
+      }
+
+      function updateActiveTranscriptCue() {
+        if (!transcriptPanel || !transcriptPanel.open || !transcriptList) return;
+        var nextIndex = transcriptCueIndexAt(video.currentTime);
+        if (nextIndex === activeTranscriptIndex) return;
+        if (activeTranscriptIndex >= 0 && transcriptList.children[activeTranscriptIndex]) {
+          transcriptList.children[activeTranscriptIndex].classList.remove('active');
+          transcriptList.children[activeTranscriptIndex].removeAttribute('aria-current');
+        }
+        activeTranscriptIndex = nextIndex;
+        if (nextIndex >= 0 && transcriptList.children[nextIndex]) {
+          transcriptList.children[nextIndex].classList.add('active');
+          transcriptList.children[nextIndex].setAttribute('aria-current', 'true');
+        }
+      }
+
+      function transcriptTracks() {
+        return textController.getTextTracks().filter(function (track) {
+          return track && track.supported !== false && !!captionTrackUrl(track);
+        });
+      }
+
+      function refreshTranscriptLanguages() {
+        if (!transcriptPanel || !transcriptLanguage) return [];
+        var tracks = transcriptTracks();
+        var selected = transcriptLanguage.value;
+        transcriptLanguage.innerHTML = '';
+        for (var i = 0; i < tracks.length; i++) {
+          var option = document.createElement('option');
+          option.value = tracks[i].id;
+          option.textContent = tracks[i].label || tracks[i].language || ('Track ' + (i + 1));
+          transcriptLanguage.appendChild(option);
+        }
+        transcriptPanel.hidden = tracks.length === 0;
+        if (!tracks.length) return tracks;
+        var selectedTrack = tracks.find(function (track) { return track.id === selected; });
+        var activeTrack = textController.getActiveTextTrack();
+        transcriptLanguage.value = selectedTrack ? selectedTrack.id
+          : activeTrack && tracks.some(function (track) { return track.id === activeTrack.id; })
+            ? activeTrack.id : tracks[0].id;
+        transcriptLanguage.parentElement.hidden = tracks.length < 2;
+        return tracks;
+      }
+
+      function loadTranscript() {
+        if (!transcriptPanel || !transcriptLanguage || !transcriptList) return Promise.resolve([]);
+        var tracks = refreshTranscriptLanguages();
+        var track = tracks.find(function (item) { return item.id === transcriptLanguage.value; });
+        if (!track) return Promise.resolve([]);
+        var sequence = ++transcriptLoadSequence;
+        transcriptPanel.setAttribute('aria-busy', 'true');
+        transcriptStatus.textContent = 'Loading transcript…';
+        return loadCaptionTrackCues(track).then(function (cues) {
+          if (sequence !== transcriptLoadSequence) return [];
+          transcriptCues = normalizeTranscriptCues(cues);
+          renderTranscript(transcriptCues);
+          transcriptStatus.textContent = transcriptCues.length ? '' : 'Transcript unavailable.';
+          return transcriptCues;
+        }).catch(function () {
+          if (sequence !== transcriptLoadSequence) return [];
+          transcriptCues = [];
+          renderTranscript(transcriptCues);
+          transcriptStatus.textContent = 'Transcript unavailable.';
+          return [];
+        }).finally(function () {
+          if (sequence === transcriptLoadSequence) transcriptPanel.removeAttribute('aria-busy');
+        });
+      }
+      window._loadTranscript = loadTranscript;
+
+      function setTranscriptTracking(enabled) {
+        if (transcriptTracking === enabled) return;
+        transcriptTracking = enabled;
+        if (enabled) {
+          video.addEventListener('timeupdate', updateActiveTranscriptCue);
+          video.addEventListener('seeked', updateActiveTranscriptCue);
+          updateActiveTranscriptCue();
+        } else {
+          video.removeEventListener('timeupdate', updateActiveTranscriptCue);
+          video.removeEventListener('seeked', updateActiveTranscriptCue);
+        }
+      }
+      function onTranscriptToggle() {
+        setTranscriptTracking(transcriptPanel.open);
+        if (transcriptPanel.open) loadTranscript();
+      }
+      function onTranscriptLanguageChange() {
+        loadTranscript();
+      }
+      function onTranscriptClick(event) {
+        var cue = event.target.closest('.player-transcript-cue');
+        if (!cue || !transcriptList.contains(cue)) return;
+        var target = Number(cue.dataset.start);
+        if (!isFinite(target)) return;
+        playerSeekTo(target, { resumeEnded: true });
+        video.play().catch(function () {});
+      }
+      if (transcriptPanel) transcriptPanel.addEventListener('toggle', onTranscriptToggle);
+      if (transcriptLanguage) transcriptLanguage.addEventListener('change', onTranscriptLanguageChange);
+      if (transcriptList) transcriptList.addEventListener('click', onTranscriptClick);
+      addPlayerCleanup(function () {
+        transcriptLoadSequence++;
+        if (transcriptPanel) transcriptPanel.removeEventListener('toggle', onTranscriptToggle);
+        if (transcriptLanguage) transcriptLanguage.removeEventListener('change', onTranscriptLanguageChange);
+        if (transcriptList) transcriptList.removeEventListener('click', onTranscriptClick);
+        setTranscriptTracking(false);
+        captionCuePromises = {};
+        transcriptCues = [];
+        window._loadTranscript = null;
+      });
+
       var _subtitleListPromise = null;
       window._loadSubtitles = function () {
         if (_subtitleListPromise) return _subtitleListPromise;
@@ -2776,10 +3250,12 @@
             });
             rebuildCaptionSubmenu();
             updateCcVisual();
+            refreshTranscriptLanguages();
             return langs;
           })
           .catch(function () {
             _subtitleListPromise = null;
+            if (transcriptPanel) transcriptPanel.hidden = true;
             return [];
           });
         return _subtitleListPromise;
@@ -3601,15 +4077,17 @@
           }
           var statsEl = document.getElementById('player-stats');
           var dateEl = document.getElementById('player-date');
+          var viewEl = document.getElementById('player-views');
+          var likesEl = document.getElementById('player-likes');
           var descEl = document.getElementById('player-desc-text');
           var titleEl = document.querySelector('.player-title');
           var channelEl = document.querySelector('.player-channel');
-          if (titleEl && d.title) titleEl.textContent = d.title;
+          if (d.title) setResolvedPlayerTitle(d.title);
           if (channelEl && d.channelTitle) channelEl.textContent = d.channelTitle;
-          if ('mediaSession' in navigator && navigator.mediaSession.metadata && typeof window.MediaMetadata === 'function' && (d.title || d.channelTitle)) {
+          if ('mediaSession' in navigator && typeof window.MediaMetadata === 'function' && (d.title || d.channelTitle)) {
             try {
               navigator.mediaSession.metadata = new MediaMetadata({
-                title: d.title || titleEl && titleEl.textContent || '' + videoId + '',
+                title: d.title && d.title !== '' + videoId + '' ? d.title : titleEl && titleEl.textContent || '',
                 artist: d.channelTitle || channelEl && channelEl.textContent || '',
                 artwork: [
                   { src: '/api/stream/' + videoId + '/poster', sizes: '1280x720', type: 'image/jpeg' },
@@ -3619,31 +4097,57 @@
             } catch (e) {}
           }
 
-          // Stats — rebuild views + likes, preserve date from initial render if details lacks it
-          if (statsEl && (d.viewCount != null || d.likeCount != null)) {
-            var parts = [];
-            var isLive = d.liveStatus === 'is_live';
-            if (d.viewCount != null) {
-              if (isLive) {
-                parts.push('<span class="stat-item"><svg class="stat-icon" viewBox="0 0 24 24" width="16" height="16"><path d="M12 4.5C7 4.5 2.73 7.61 1 12c1.73 4.39 6 7.5 11 7.5s9.27-3.11 11-7.5c-1.73-4.39-6-7.5-11-7.5zM12 17c-2.76 0-5-2.24-5-5s2.24-5 5-5 5 2.24 5 5-2.24 5-5 5zm0-8c-1.66 0-3 1.34-3 3s1.34 3 3 3 3-1.34 3-3-1.34-3-3-3z" fill="currentColor"/></svg> ' + Number(d.viewCount).toLocaleString() + ' watching</span>');
-              } else {
-                parts.push('<span class="stat-item"><svg class="stat-icon" viewBox="0 0 24 24" width="16" height="16"><path d="M8 5v14l11-7z" fill="currentColor"/></svg> ' + Number(d.viewCount).toLocaleString() + '</span>');
-              }
-            }
-            if (d.likeCount != null) {
-              var likes = isNaN(Number(d.likeCount)) ? d.likeCount : Number(d.likeCount).toLocaleString();
-              parts.push('<span class="stat-item"><svg class="stat-icon" viewBox="0 0 24 24" width="16" height="16"><path d="M1 21h4V9H1v12zm22-11c0-1.1-.9-2-2-2h-6.31l.95-4.57.03-.32c0-.41-.17-.79-.44-1.06L14.17 1 7.59 7.59C7.22 7.95 7 8.45 7 9v10c0 1.1.9 2 2 2h9c.83 0 1.54-.5 1.84-1.22l3.02-7.05c.09-.23.14-.47.14-.73v-2z" fill="none" stroke="currentColor" stroke-width="1.5"/></svg> ' + likes + '</span>');
-            }
-            // Use details publishedAt if available, otherwise preserve server-rendered date
-            var pubDate = d.publishedAt || (dateEl && dateEl.dataset.published ? dateEl.dataset.published : '');
-            if (pubDate) {
-              var dateText = isLive ? 'Started ' + timeAgo(pubDate)
-                : d.liveStatus === 'was_live' ? 'Streamed ' + timeAgo(pubDate)
-                : d.liveStatus === 'post_live' ? 'Premiered ' + timeAgo(pubDate)
-                : timeAgo(pubDate);
-              parts.push('<span class="stat-item player-date" id="player-date" data-published="' + pubDate + '">' + dateText + '</span>');
-            }
-            statsEl.innerHTML = parts.join('');
+          // Each optional stat owns its DOM node. A response containing only a
+          // publication date must not depend on views/likes, and a partial live
+          // snapshot must not erase fields that are already authoritative.
+          function ensureStatElement(id, className, before) {
+            var el = document.getElementById(id);
+            if (el || !statsEl) return el;
+            el = document.createElement('span');
+            el.id = id;
+            el.className = 'stat-item ' + className;
+            statsEl.insertBefore(el, before && before.parentNode === statsEl ? before : null);
+            return el;
+          }
+          function setStatContents(el, icon, label) {
+            if (!el) return;
+            el.innerHTML = icon;
+            el.appendChild(document.createTextNode(' ' + label));
+          }
+          function formatStatCount(value) {
+            var number = Number(value);
+            return isNaN(number) ? String(value) : number.toLocaleString();
+          }
+          var viewIcon = '<svg class="stat-icon" viewBox="0 0 24 24" width="16" height="16"><path d="M8 5v14l11-7z" fill="currentColor"/></svg>';
+          var liveViewIcon = '<svg class="stat-icon" viewBox="0 0 24 24" width="16" height="16"><path d="M12 4.5C7 4.5 2.73 7.61 1 12c1.73 4.39 6 7.5 11 7.5s9.27-3.11 11-7.5c-1.73-4.39-6-7.5-11-7.5zM12 17c-2.76 0-5-2.24-5-5s2.24-5 5-5 5 2.24 5 5-2.24 5-5 5zm0-8c-1.66 0-3 1.34-3 3s1.34 3 3 3 3-1.34 3-3-1.34-3-3-3z" fill="currentColor"/></svg>';
+          var likeIcon = '<svg class="stat-icon" viewBox="0 0 24 24" width="16" height="16"><path d="M1 21h4V9H1v12zm22-11c0-1.1-.9-2-2-2h-6.31l.95-4.57.03-.32c0-.41-.17-.79-.44-1.06L14.17 1 7.59 7.59C7.22 7.95 7 8.45 7 9v10c0 1.1.9 2 2 2h9c.83 0 1.54-.5 1.84-1.22l3.02-7.05c.09-.23.14-.47.14-.73v-2z" fill="none" stroke="currentColor" stroke-width="1.5"/></svg>';
+          if (statsEl && d.viewCount != null) {
+            viewEl = viewEl || ensureStatElement('player-views', 'player-views', likesEl || dateEl);
+            viewEl.dataset.viewCount = String(d.viewCount);
+          }
+          var detailsLiveStatus = d.liveStatus || (viewEl && viewEl.dataset.liveStatus)
+            || (window.__playerBootstrap && window.__playerBootstrap.liveStatus) || 'not_live';
+          if (viewEl && viewEl.dataset.viewCount !== '') {
+            var isLive = detailsLiveStatus === 'is_live';
+            viewEl.dataset.liveStatus = detailsLiveStatus;
+            setStatContents(viewEl, isLive ? liveViewIcon : viewIcon,
+              formatStatCount(viewEl.dataset.viewCount) + (isLive ? ' watching' : ''));
+          }
+          if (statsEl && d.likeCount != null) {
+            likesEl = likesEl || ensureStatElement('player-likes', 'player-likes', dateEl);
+            likesEl.dataset.likeCount = String(d.likeCount);
+            setStatContents(likesEl, likeIcon, formatStatCount(d.likeCount));
+          }
+          // Use details publishedAt if available, otherwise preserve the
+          // server-rendered value and refresh its live/VOD prefix independently.
+          var pubDate = d.publishedAt || (dateEl && dateEl.dataset.published ? dateEl.dataset.published : '');
+          if (statsEl && pubDate) {
+            dateEl = dateEl || ensureStatElement('player-date', 'player-date', null);
+            dateEl.dataset.published = pubDate;
+            dateEl.textContent = detailsLiveStatus === 'is_live' ? 'Started ' + timeAgo(pubDate)
+              : detailsLiveStatus === 'was_live' ? 'Streamed ' + timeAgo(pubDate)
+              : detailsLiveStatus === 'post_live' ? 'Premiered ' + timeAgo(pubDate)
+              : timeAgo(pubDate);
           }
 
           // Live metadata arrives on the shared event stream.

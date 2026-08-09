@@ -47,7 +47,8 @@ const extractBuckets = new LRUMap(10_000);
 // This keeps segment throughput independent from API abuse protection without
 // leaving every /api/stream endpoint unmetered.
 function isStreamDataPlanePath(requestPath: string) {
-  return /^\/api\/stream\/[A-Za-z0-9_-]{11}\/(?:fmt\/|proxy\/|progressive(?:\.mp4)?$|hls-proxy(?:$|\/)|hls-ts(?:-raw)?\/|hls-key\/|hls-aes\/|tmpl\/|poster$|thumb$|storyboard\/)/.test(requestPath);
+  return /^\/api\/stream\/[A-Za-z0-9_-]{11}\/(?:fmt\/|proxy\/|progressive(?:\.mp4)?$|hls-proxy(?:$|\/)|hls-ts(?:-raw)?\/|hls-key\/|hls-aes\/|tmpl\/|poster$|thumb$|storyboard\/)/.test(requestPath)
+    || /^\/share\/[A-Za-z0-9_-]{11}\/video\.mp4$/.test(requestPath);
 }
 
 function getRateBucket(ip) {
@@ -173,6 +174,8 @@ if (fixtureMode) {
   const { default: streamRouter } = await import('./routes/stream/index.js');
   app.use('/api/stream', streamRouter);
 }
+const { default: shareMediaRouter } = await import('./routes/share-media.js');
+app.use('/share', shareMediaRouter);
 
 const publicDirectory = projectPath('public');
 const precompressedPublicAssets = new Set([
@@ -294,6 +297,8 @@ app.use(express.static(publicDirectory, {
       || runtimeAsset === 'player-telemetry.min.js'
       || runtimeAsset === 'player-page.js'
       || runtimeAsset === 'player-page.min.js'
+      || runtimeAsset === 'embed-player.js'
+      || runtimeAsset === 'embed-player.css'
       || runtimeAsset === 'idb-helpers.js'
       || runtimeAsset === 'style.css') {
       setPublicAssetCacheHeaders(res, runtimeAsset, res.req?.originalUrl || '');
@@ -668,8 +673,10 @@ engine.init()
   const [
     { default: authRouter },
     { default: todayRouter },
+    { default: activityRouter },
     { default: subscriptionsRouter },
     { default: channelRouter, channelHandleRouter },
+    { default: embedRouter, oembedRoute, publicWatchRoute },
     { default: playerRouter, redirectPathVideoId },
     { default: playlistRouter },
     { default: tagsRouter },
@@ -689,8 +696,10 @@ engine.init()
   ] = await Promise.all([
     import('./auth.js'),
     import('./routes/today.js'),
+    import('./routes/activity.js'),
     import('./routes/subscriptions.js'),
     import('./routes/channel.js'),
+    import('./routes/embed.js'),
     import('./routes/player.js'),
     import('./routes/playlists.js'),
     import('./routes/tags.js'),
@@ -713,9 +722,13 @@ engine.init()
   app.use('/downloads', downloadsRouter);
   app.use('/auth', authRouter);
   app.use('/', todayRouter);
+  app.use('/activity', activityRouter);
   app.use('/explore', exploreRouter);
   app.use('/subscriptions', subscriptionsRouter);
   app.use('/', channelHandleRouter);
+  app.get('/watch', publicWatchRoute);
+  app.get('/oembed', oembedRoute);
+  app.use('/embed', embedRouter);
   app.use('/channel', channelRouter);
   app.use('/watch', playerRouter);
   // YouTube /live/:videoId share links → /watch?v=videoId

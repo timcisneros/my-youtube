@@ -52,8 +52,94 @@ export interface PageResult<T> {
   totalResults: number;
 }
 
+export const CHANNEL_CONTENT_TABS = ['videos', 'shorts', 'live', 'posts', 'playlists'] as const;
+export type ChannelContentTab = typeof CHANNEL_CONTENT_TABS[number];
+
+export interface ChannelPlayableContent {
+  kind: 'video' | 'short' | 'stream';
+  videoId: string;
+  title: string;
+  publishedAt: string;
+  canonicalPath: string;
+}
+
+export interface ChannelPostContent {
+  kind: 'post';
+  postId: string;
+  title: string;
+  description: string;
+  publishedAt: string;
+  publishedText: string;
+  voteCount: string;
+  attachmentVideoId?: string;
+}
+
+export interface ChannelPlaylistContent {
+  kind: 'playlist';
+  playlistId: string;
+  title: string;
+  itemCountText: string;
+  thumbnailVideoId?: string;
+  firstVideoId?: string;
+  firstVideoIndex?: number;
+  canonicalPath: string;
+}
+
+export type ChannelContentItem =
+  | ChannelPlayableContent
+  | ChannelPostContent
+  | ChannelPlaylistContent;
+
+export type PlayableSubscriptionKind = 'video' | 'short' | 'stream' | 'premiere';
+export type SubscriptionActivityKind = PlayableSubscriptionKind | 'post' | 'playlist' | 'channel';
+export type SubscriptionActivityStatus =
+  | 'published'
+  | 'upcoming'
+  | 'live'
+  | 'ended'
+  | 'available'
+  | 'updated';
+
+export interface SubscriptionActivityInput {
+  activityId: string;
+  channelId: string;
+  kind: SubscriptionActivityKind;
+  status: SubscriptionActivityStatus;
+  videoId?: string;
+  playlistId?: string;
+  postId?: string;
+  title: string;
+  description?: string;
+  thumbnail?: string;
+  canonicalPath: string;
+  occurredAt?: string;
+  source: 'rss' | 'public_browse';
+  sourceUpdatedAt?: string;
+  metadata?: Record<string, unknown>;
+}
+
+export interface SubscriptionActivity extends SubscriptionActivityInput {
+  description: string;
+  thumbnail: string;
+  occurredAt: string;
+  sourceUpdatedAt: string;
+  discoveredAt: string;
+  updatedAt: string;
+  channelTitle: string;
+}
+
 export interface RSSData {
-  items: Array<{ videoId: string; title: string; publishedAt: string; channelId: string }>;
+  items: Array<{
+    videoId: string;
+    title: string;
+    publishedAt: string;
+    updatedAt?: string;
+    channelId: string;
+    kind?: PlayableSubscriptionKind;
+    canonicalPath?: string;
+    description?: string;
+    thumbnail?: string;
+  }>;
   channelTitle: string;
 }
 
@@ -63,6 +149,7 @@ export interface RSSVideoRow {
   title: string;
   published_at: string;
   sub_title: string;
+  content_kind?: PlayableSubscriptionKind;
 }
 
 export interface TodayVideoRow extends RSSVideoRow {
@@ -135,6 +222,23 @@ export interface ThumbnailMetadata {
   liveStatuses: Record<string, string>;
   viewCounts: Record<string, number>;
   viewCountUpdatedAt: Record<string, string>;
+  publishedAt: Record<string, string>;
+  publishedAtCheckedAt: Record<string, string>;
+  titles: Record<string, string>;
+  channelTitles: Record<string, string>;
+  channelIds: Record<string, string>;
+  identityCheckedAt: Record<string, string>;
+}
+
+export interface VideoCardMetadata {
+  durationSeconds: Record<string, number>;
+  durations: Record<string, string>;
+  liveStatuses: Record<string, string>;
+  viewCounts: Record<string, number>;
+  publishedAt: Record<string, string>;
+  titles: Record<string, string>;
+  channelTitles: Record<string, string>;
+  channelIds: Record<string, string>;
 }
 
 export interface ExploreCandidateSignals {
@@ -206,9 +310,15 @@ export interface DatabaseAPI {
   ): MaybePromise<CursorPageResult<Subscription>>;
   deleteSubscription(userId: string, channelId: string): MaybePromise<void>;
   getRecentSubscriptionDates(userId: string, days: number): MaybePromise<Map<string, string>>;
-  upsertChannel(channelId: string, title: string, thumbnail: string, channelHandle?: string): MaybePromise<void>;
+  upsertChannel(
+    channelId: string,
+    title: string,
+    thumbnail: string,
+    channelHandle?: string,
+    description?: string,
+  ): MaybePromise<void>;
   getChannel(channelId: string): MaybePromise<{
-    channelId: string; channelHandle?: string; title: string; thumbnail: string;
+    channelId: string; channelHandle?: string; title: string; thumbnail: string; description?: string;
   } | null>;
   getSubByChannel(channelId: string): MaybePromise<{ channelId: string; title: string; thumbnail: string } | null>;
   getRssCache(channelId: string): MaybePromise<{
@@ -241,6 +351,18 @@ export interface DatabaseAPI {
     channelStats: RSSChannelStatsRow[];
   }>;
   getStaleRssRefreshCandidatesForUser(userId: string, staleBefore: string, limit: number): MaybePromise<RSSRefreshCandidate[]>;
+  upsertSubscriptionActivities(activities: SubscriptionActivityInput[]): MaybePromise<{ changed: number }>;
+  getSubscriptionActivitiesForUser(
+    userId: string,
+    publishedAfter: string | null,
+    limit: number,
+  ): MaybePromise<SubscriptionActivity[]>;
+  getStaleSubscriptionActivityCandidatesForUser(
+    userId: string,
+    staleBefore: string,
+    limit: number,
+  ): MaybePromise<RSSRefreshCandidate[]>;
+  touchSubscriptionActivitySync(channelId: string): MaybePromise<void>;
   upsertDownload(videoId: string, title: string, channelTitle: string, thumbnail: string): MaybePromise<void>;
   updateDownloadProgress(videoId: string, downloadedBytes: number, totalBytes: number): MaybePromise<void>;
   completeDownload(videoId: string): MaybePromise<void>;
@@ -254,7 +376,14 @@ export interface DatabaseAPI {
   adjustDownloadStorageBytes(deltaBytes: number): MaybePromise<number>;
   reconcileDownloadStorageBytes(storedBytes: number, expectedVersion: number): MaybePromise<boolean>;
   setDuration(videoId: string, duration: number, liveStatus?: string): MaybePromise<void>;
-  setVideoMetadata(videoId: string, duration: number, liveStatus: string, viewCount: number | null): MaybePromise<void>;
+  setVideoMetadata(
+    videoId: string,
+    duration: number,
+    liveStatus: string,
+    viewCount: number | null,
+    publishedAt?: string,
+    identity?: { title?: string; channelTitle?: string; channelId?: string },
+  ): MaybePromise<void>;
   getDuration(videoId: string): MaybePromise<number | null>;
   getLiveStatus(videoId: string): MaybePromise<string | null>;
   getDurations(videoIds: string[]): MaybePromise<Record<string, number>>;

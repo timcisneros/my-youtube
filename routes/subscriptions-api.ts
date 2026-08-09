@@ -9,7 +9,7 @@ import { randomUUID } from 'node:crypto';
 import { promises as fs } from 'fs';
 import path from 'path';
 import db from '../db.js';
-import { YTDLP_BIN, availableBrowsers } from '../ytdlp.js';
+import { YTDLP_BIN, availableBrowsers, ytdlpBaseArgs } from '../ytdlp.js';
 import { invalidateSubCaches } from '../youtube/index.js';
 import type { Subscription } from '../types.js';
 import { withYtdlpSlot } from './stream/shared.js';
@@ -26,6 +26,7 @@ function exportCookies(browser: string): Promise<string> {
   return new Promise((resolve, reject) => {
     const cookiePath = path.join(dataDir, `cookies-${randomUUID()}.txt`);
     const child = spawn(YTDLP_BIN, [
+      ...ytdlpBaseArgs(),
       '--cookies-from-browser', browser,
       '--cookies', cookiePath,
       '--skip-download', 'https://www.youtube.com/watch?v=dQw4w9WgXcQ'

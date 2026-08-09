@@ -181,7 +181,11 @@ router.get('/video-status', ensureAuth, async (req, res) => {
   };
   const sendMetadata = (videoId: string, value: unknown) => {
     if (!value || typeof value !== 'object') return false;
-    const metadata = value as { id?: unknown; duration?: unknown; liveStatus?: unknown; viewCount?: unknown };
+    const metadata = value as {
+      id?: unknown; duration?: unknown; liveStatus?: unknown;
+      viewCount?: unknown; viewCountKnown?: unknown; publishedAt?: unknown; title?: unknown;
+      channelTitle?: unknown; channelId?: unknown;
+    };
     if (metadata.id !== videoId || typeof metadata.liveStatus !== 'string') return false;
     const duration = Number(metadata.duration) || 0;
     const parsedViewCount = metadata.viewCount == null ? NaN : Number(metadata.viewCount);
@@ -193,6 +197,11 @@ router.get('/video-status', ensureAuth, async (req, res) => {
       duration,
       liveStatus: metadata.liveStatus,
       viewCount,
+      viewCountKnown: metadata.viewCountKnown !== false,
+      publishedAt: typeof metadata.publishedAt === 'string' ? metadata.publishedAt : '',
+      title: typeof metadata.title === 'string' ? metadata.title : '',
+      channelTitle: typeof metadata.channelTitle === 'string' ? metadata.channelTitle : '',
+      channelId: typeof metadata.channelId === 'string' ? metadata.channelId : '',
     });
     if (isTimeSensitiveVideoStatus(metadata.liveStatus)) ensureMonitoring(videoId);
     else stopMonitoring(videoId);
@@ -228,6 +237,11 @@ router.get('/video-status', ensureAuth, async (req, res) => {
       duration: stored.durations[videoId] || 0,
       liveStatus,
       viewCount: stored.viewCounts[videoId] ?? null,
+      viewCountKnown: Boolean(stored.viewCountUpdatedAt[videoId]),
+      publishedAt: stored.publishedAt[videoId] || '',
+      title: stored.titles[videoId] || '',
+      channelTitle: stored.channelTitles[videoId] || '',
+      channelId: stored.channelIds[videoId] || '',
     });
   }
   initializing = false;

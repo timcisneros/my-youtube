@@ -60,7 +60,7 @@ runtime = runtime.replace(
   /<% if \(typeof inlineVia[^%]+%>finalVia = '<%= inlineVia %>';<% } %>/,
   'if (bootstrap.inlineVia) finalVia = bootstrap.inlineVia;',
 );
-runtime = runtime.replace(/<%= video\.title.*?%>/g, "' + (bootstrap.title || videoId) + '");
+runtime = runtime.replace(/<%= video\.title.*?%>/g, "' + (bootstrap.title || '') + '");
 runtime = runtime.replace(/<%= \(video\.channelTitle.*?%>/g, "' + (bootstrap.channelTitle || '') + '");
 runtime = runtime.replaceAll('<%= streamToken %>', "' + (bootstrap.streamToken || '') + '");
 runtime = runtime.replaceAll('<%= video.videoId %>', "' + videoId + '");

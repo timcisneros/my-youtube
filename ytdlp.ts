@@ -18,6 +18,11 @@ try {
 
 const COOKIES_FILE = projectPath('cookies.txt');
 const BROWSER = process.env.YT_COOKIES_FROM_BROWSER || '';
+// Current yt-dlp releases require an explicitly enabled JavaScript runtime for
+// full YouTube challenge support. Node is already a runtime requirement of the
+// application, so use it by default while allowing operators to select another
+// yt-dlp-supported runtime (for example `deno`) when needed.
+const JS_RUNTIME = process.env.YTDLP_JS_RUNTIME?.trim() || 'node';
 const YTDLP_BIN = process.env.YTDLP_BIN
   || (developmentYtdlpBin && fs.existsSync(developmentYtdlpBin) ? developmentYtdlpBin : 'yt-dlp');
 const home = os.homedir();
@@ -49,8 +54,12 @@ if (fs.existsSync(COOKIES_FILE)) {
   } catch {}
 }
 
+function ytdlpBaseArgs() {
+  return ['--no-warnings', '--js-runtimes', JS_RUNTIME, '--user-agent', 'Mozilla/5.0'];
+}
+
 function ytdlpArgs() {
-  const args = ['--no-warnings', '--user-agent', 'Mozilla/5.0'];
+  const args = ytdlpBaseArgs();
   if (fs.existsSync(COOKIES_FILE)) {
     args.push('--cookies', COOKIES_FILE);
   } else if (BROWSER) {
@@ -116,10 +125,10 @@ async function availableBrowsers() {
 // Args using fresh browser cookies (bypasses stale cookies.txt).
 // Returns base args array or null if no browser is available.
 async function ytdlpBrowserArgs() {
-  if (BROWSER) return ['--no-warnings', '--user-agent', 'Mozilla/5.0', '--cookies-from-browser', BROWSER];
+  if (BROWSER) return [...ytdlpBaseArgs(), '--cookies-from-browser', BROWSER];
   const available = await availableBrowsers();
   if (available.length === 0) return null;
-  return ['--no-warnings', '--user-agent', 'Mozilla/5.0', '--cookies-from-browser', available[0]];
+  return [...ytdlpBaseArgs(), '--cookies-from-browser', available[0]];
 }
 
 // Refresh cookies.txt from the best available browser (fire-and-forget).
@@ -149,6 +158,7 @@ async function refreshCookiesFile(options: CookieRefreshOptions = {}) {
   renewTimer.unref?.();
   try {
     const task = () => execFileAsync(YTDLP_BIN, [
+        ...ytdlpBaseArgs(),
         '--cookies-from-browser', available[0],
         '--cookies', tmpPath,
         '--skip-download', '--', 'dQw4w9WgXcQ'
@@ -200,4 +210,11 @@ execFile(YTDLP_BIN, ['--version'], { timeout: 5000 }, (err, stdout) => {
   }
 });
 
-export { YTDLP_BIN, ytdlpArgs, ytdlpBrowserArgs, availableBrowsers, refreshCookiesFile };
+export {
+  YTDLP_BIN,
+  ytdlpBaseArgs,
+  ytdlpArgs,
+  ytdlpBrowserArgs,
+  availableBrowsers,
+  refreshCookiesFile,
+};

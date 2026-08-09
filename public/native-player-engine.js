@@ -44,6 +44,7 @@
     this.video = videoElement;
     this.videoId = opts.videoId;
     this.streamToken = opts.streamToken || '';
+    this.tokenRefreshUrl = opts.tokenRefreshUrl || ('/watch/token?v=' + encodeURIComponent(this.videoId));
     this.manifestUrl = '/api/stream/' + opts.videoId + '/dash.mpd?token=' + this.streamToken;
     this.isLive = false;
     this.videoUnavailable = false;
@@ -72,6 +73,10 @@
     this._terminalErrorCount = 0;
     this._loadStartedAt = 0;
     this._loadGeneration = 0;
+    this._loadedUrl = '';
+    this._loadedMimeType = '';
+    this._activeLoadPromise = null;
+    this._audioOnlyTransition = null;
     this._startupTransaction = null;
     this._startupReadyGeneration = -1;
     this._startupReadyTimeoutMs = Math.max(250, Number(opts.startupReadyTimeoutMs) || STARTUP_READY_TIMEOUT_MS);
@@ -412,6 +417,8 @@
     this._beginStartupReadiness(generation);
     this._resetInternalStallWatch();
     url = url || this.manifestUrl;
+    this._loadedUrl = url;
+    this._loadedMimeType = mimeType || '';
     this._pendingLoadStartTime = startTime != null && isFinite(Number(startTime)) && Number(startTime) >= 0
       ? Number(startTime)
       : null;
@@ -436,7 +443,7 @@
       if (!self._provider || !self._provider._usesStartupReadiness) return value;
       return self.waitForStartupReady(generation).then(function () { return value; });
     });
-    return this._withLoadDeadline(loadWork, generation).catch(function (err) {
+    var trackedLoad = this._withLoadDeadline(loadWork, generation).catch(function (err) {
       if (generation !== self._loadGeneration || err && err.name === 'AbortError') throw abortError();
       if (err && err.serverError) throw err;
       self._recordOfflineLoadFailure(err);
@@ -449,6 +456,101 @@
       return value;
     }, function (err) {
       if (generation === self._loadGeneration) self._pendingLoadStartTime = null;
+      throw err;
+    });
+    this._activeLoadPromise = trackedLoad;
+    return trackedLoad.then(function (value) {
+      if (self._activeLoadPromise === trackedLoad) self._activeLoadPromise = null;
+      return value;
+    }, function (err) {
+      if (self._activeLoadPromise === trackedLoad) self._activeLoadPromise = null;
+      throw err;
+    });
+  };
+
+  PlayerEngine.prototype.getAudioOnlyState = function () {
+    var configured = !!(
+      this._player
+      && this._player.config
+      && this._player.config.streaming
+      && this._player.config.streaming.audioOnly
+    );
+    var provider = this._provider;
+    var supported = provider && provider.supportsAudioOnly
+      ? provider.supportsAudioOnly()
+      : (provider ? false : null);
+    var active = provider && provider.isAudioOnly
+      ? provider.isAudioOnly()
+      : false;
+    return {
+      enabled: configured,
+      active: !!active,
+      supported: supported == null ? null : !!supported,
+      provider: this._providerName || ''
+    };
+  };
+
+  PlayerEngine.prototype.setAudioOnly = function (enabled) {
+    var self = this;
+    enabled = !!enabled;
+    var previousEnabled = !!this._player.config.streaming.audioOnly;
+    this._player.config.streaming.audioOnly = enabled;
+
+    if (this.destroyed) return Promise.reject(new Error('player-destroyed'));
+    if (this._audioOnlyTransition) {
+      return this._audioOnlyTransition.catch(function () {}).then(function () {
+        return self.setAudioOnly(enabled);
+      });
+    }
+    if (this._activeLoadPromise) {
+      return this._activeLoadPromise.catch(function () {}).then(function () {
+        return self.setAudioOnly(enabled);
+      });
+    }
+
+    var provider = this._provider;
+    var currentState = this.getAudioOnlyState();
+    if (!provider || currentState.active === enabled || (enabled && currentState.supported === false)) {
+      if (this._player) this._player.emit('audioonlychanged', currentState);
+      return Promise.resolve(currentState);
+    }
+
+    var loadUrl = this._loadedUrl || this.manifestUrl;
+    var loadMimeType = this._loadedMimeType || undefined;
+    var position = Number(this.video.currentTime) || Number(this.lastGoodTime) || 0;
+    var shouldResume = !this.video.paused && !this.video.ended;
+
+    function restorePlayback() {
+      if (shouldResume) return self.video.play().catch(function () {});
+    }
+
+    var transition = this.load(loadUrl, position, loadMimeType).then(function () {
+      return restorePlayback();
+    }).then(function () {
+      var state = self.getAudioOnlyState();
+      self._telemetry.record('audio-only-change', state);
+      self._player.emit('audioonlychanged', state);
+      return state;
+    }).catch(function (modeError) {
+      // Changing playback mode is transactional. If the alternate topology
+      // cannot start, restore the previous mode and playback position instead
+      // of leaving the media element in a terminal half-loaded state.
+      self._player.config.streaming.audioOnly = previousEnabled;
+      return self.load(loadUrl, position, loadMimeType).then(function () {
+        return restorePlayback();
+      }).then(function () {
+        var restoredState = self.getAudioOnlyState();
+        self._player.emit('audioonlychanged', restoredState);
+        modeError.audioOnlyState = restoredState;
+        throw modeError;
+      });
+    });
+    this._audioOnlyTransition = transition;
+    return transition.then(function (state) {
+      if (self._audioOnlyTransition === transition) self._audioOnlyTransition = null;
+      return state;
+    }, function (err) {
+      if (self._audioOnlyTransition === transition) self._audioOnlyTransition = null;
       throw err;
     });
   };
@@ -751,7 +853,7 @@
     this._refreshingToken = true;
     var self = this;
     var authFailure = false;
-    this._refreshTokenPromise = fetch('/watch/token?v=' + encodeURIComponent(this.videoId))
+    this._refreshTokenPromise = fetch(this.tokenRefreshUrl)
       .then(function (r) {
         var contentType = r.headers.get('Content-Type') || '';
         var redirectedToLogin = r.redirected && /\/auth\/login(?:\?|$)/.test(r.url || '');
@@ -1152,6 +1254,7 @@
         restrictions: {}
       },
       streaming: {
+        audioOnly: false,
         maxConcurrentRequests: MAX_CONCURRENT_MEDIA_REQUESTS,
         bufferingGoal: BUFFER_AHEAD,
         rebufferingGoal: 0.3,
@@ -1193,6 +1296,14 @@
 
   PlayerAdapter.prototype.getConfiguration = function () {
     return clonePlain(this.config);
+  };
+
+  PlayerAdapter.prototype.getAudioOnlyState = function () {
+    return this.engine.getAudioOnlyState();
+  };
+
+  PlayerAdapter.prototype.setAudioOnly = function (enabled) {
+    return this.engine.setAudioOnly(enabled);
   };
 
   PlayerAdapter.prototype.getNetworkingEngine = function () {
@@ -1314,6 +1425,10 @@
     stats.iframePreviewMissCount = this.iframePreviewMissCount || 0;
     stats.lastIFramePreviewTime = isFinite(this.lastIFramePreviewTime) ? this.lastIFramePreviewTime : -1;
     stats.lastIFramePreviewTrackId = this.lastIFramePreviewTrackId || '';
+    var audioOnlyState = this.getAudioOnlyState();
+    stats.audioOnlyEnabled = audioOnlyState.enabled;
+    stats.audioOnly = audioOnlyState.active;
+    stats.audioOnlySupported = audioOnlyState.supported;
     return stats;
   };
 
@@ -1801,6 +1916,14 @@
     return this.getAudioTracks()[0];
   };
 
+  NativeUrlProvider.prototype.supportsAudioOnly = function () {
+    return false;
+  };
+
+  NativeUrlProvider.prototype.isAudioOnly = function () {
+    return false;
+  };
+
   NativeUrlProvider.prototype.getBufferedInfo = function () {
     return getBufferedInfoFor(this.video, null, null);
   };
@@ -1812,6 +1935,8 @@
     return {
       provider: this.name,
       mode: this.mode,
+      audioOnly: false,
+      audioOnlySupported: false,
       isLive: this.isLive(),
       assetUri: this.assetUri || this.url,
       fallbackReason: this.engine ? (this.engine._fallbackReason || '') : '',
@@ -1930,6 +2055,8 @@
     this.audioRenditions = [];
     this.subtitleRenditions = [];
     this.activeAudio = null;
+    this.audioOnly = false;
+    this.audioOnlySupported = false;
     this.segments = [];
     this.initSegment = null;
     this.audioSegments = [];
@@ -2255,6 +2382,8 @@
           if (!self.activeVariant) throw nativeTerminalError(self, 'hls-no-supported-video');
           self.activeAudio = self._chooseAudioRendition(self.activeVariant);
           if (self.activeVariant.audioGroup && !self.activeAudio) throw nativeTerminalError(self, 'hls-no-supported-audio');
+          self.audioOnlySupported = !!(self.activeAudio && self.activeAudio.url);
+          self.audioOnly = !!self.engine._player.config.streaming.audioOnly && self.audioOnlySupported;
           return self._loadStartupMediaPlaylists();
         });
       }
@@ -2265,6 +2394,8 @@
       self.variants[0].audioCodecs = audioCodecsOnly(self.variants[0].rawCodecs);
       self.variants[0].codecs = videoCodecsOnly(self.variants[0].rawCodecs) || self.variants[0].codecs;
       self.activeVariant = self.variants[0];
+      self.audioOnly = false;
+      self.audioOnlySupported = false;
       self.subtitleRenditions = (parsed.subtitleRenditions || []).concat(parsed.closedCaptionRenditions || []);
       return chapterPromise.then(function () {
         return self._loadMediaPlaylist(text, self.playlistUrl);
@@ -2430,6 +2561,24 @@
     this.activeAudio.playlistUrl = url;
     this.audioSegments = this.activeAudio.segments;
     this.audioInitSegment = this.activeAudio.initSegment;
+    if (this.audioOnly && this.audioSegments.length) {
+      this.liveWindow = {
+        start: this.audioSegments[0].start,
+        end: this.audioSegments[this.audioSegments.length - 1].end
+      };
+      this.targetDuration = this.activeAudio.targetDuration || this.targetDuration || 2;
+      this.lowLatencyPlaylist = !!this.activeAudio.lowLatencyPlaylist;
+      this.partTargetDuration = this.activeAudio.partTargetDuration || 0;
+      this.preloadHints = this.activeAudio.preloadHints || [];
+      this.serverControl = this.activeAudio.serverControl || null;
+      this.partialSegmentCount = this.activeAudio.partialSegmentCount || 0;
+      this.partialSegmentGapCount = this.activeAudio.partialSegmentGapCount || 0;
+      this.manifestStartTime = manifestStartTimeFor(parsed.start, this.liveWindow, parsed.duration);
+      this._addTimelineRegions(hlsRegionsForDateRanges(parsed.dateRanges || [], this.audioSegments));
+      if (this.playlistRefreshCount === 0) this.lastPlaylistRefreshAdvanced = true;
+      this.playlistRefreshCount++;
+      this.playlistRefreshFailed = false;
+    }
     var codecs = this.activeAudio.codecs || audioCodecsOnly((this.activeVariant && this.activeVariant.codecs) || '') || 'mp4a.40.2';
     this.audioMimeType = 'audio/mp4; codecs="' + codecs + '"';
     if (!MediaSource.isTypeSupported(this.audioMimeType)) throw new Error('hls-audio-codec-unsupported');
@@ -2448,6 +2597,10 @@
   };
 
   NativeHlsProvider.prototype._syncPresentationState = function () {
+    if (this.audioOnly && this.activeAudio) {
+      applyProviderPresentationState(this, this.audioEndList !== true, this.activeAudio.duration || 0);
+      return;
+    }
     var separateAudioPendingEnd = !!(this.activeAudio && this.audioEndList === false);
     var live = !this.videoEndList || separateAudioPendingEnd;
     var duration = Math.max(
@@ -2466,6 +2619,36 @@
       attempts++;
       var selectedVariant = self.activeVariant;
       var selectedAudio = self.activeAudio;
+      if (self.audioOnly) {
+        if (!selectedAudio || !selectedAudio.url) throw nativeTerminalError(self, 'hls-audio-only-unavailable');
+        return self._fetchPlaylistText(selectedAudio.url).then(function (audioText) {
+          return self._loadAudioPlaylist(audioText, selectedAudio.url, selectedAudio);
+        }).catch(function (err) {
+          if (!isRefreshableRequestError(err)) throw err;
+          if (attempts >= maxAttempts) {
+            if (self.startupMasterReloaded) throw err;
+            self.startupMasterReloaded = true;
+            return self._reloadMasterPlaylist().then(function () {
+              attempts = 0;
+              maxAttempts = Math.max(1, (self.variants || []).length);
+              self.activeVariant = self.chooseVariant();
+              if (!self.activeVariant) throw err;
+              self.activeAudio = self._chooseAudioRendition(self.activeVariant);
+              if (!self.activeAudio || !self.activeAudio.url) throw nativeTerminalError(self, 'hls-audio-only-unavailable');
+              self.lastSwitchReason = 'startup-master-refresh';
+              return attempt();
+            });
+          }
+          if (self.activeVariant) self.blacklisted[self.activeVariant.id] = true;
+          self.lastError = err && err.message ? err.message : 'hls-audio-only-startup-failed';
+          self.lastSwitchReason = 'startup-playlist-fallback';
+          self.activeVariant = self.chooseVariant();
+          if (!self.activeVariant) throw err;
+          self.activeAudio = self._chooseAudioRendition(self.activeVariant);
+          if (!self.activeAudio || !self.activeAudio.url) throw nativeTerminalError(self, 'hls-audio-only-unavailable');
+          return attempt();
+        });
+      }
       var videoPlaylist = self._fetchPlaylistText(selectedVariant.url);
       var audioPlaylist = selectedAudio && selectedAudio.url
         ? self._fetchPlaylistText(selectedAudio.url)
@@ -2552,9 +2735,9 @@
     this.mediaSource.duration = this.live ? Infinity : (this.duration || NaN);
     var videoOnlyGaps = allSegmentsDeclaredGap(this.segments);
     var audioOnlyGaps = !!(this.activeAudio && allSegmentsDeclaredGap(this.audioSegments));
-    this.suppressedVideoGapTrack = !!(videoOnlyGaps && this.activeAudio && !audioOnlyGaps);
+    this.suppressedVideoGapTrack = !!(this.audioOnly || (videoOnlyGaps && this.activeAudio && !audioOnlyGaps));
     this.suppressedAudioGapTrack = audioOnlyGaps;
-    this.suppressedGapTrackCount = (this.suppressedVideoGapTrack ? 1 : 0) + (this.suppressedAudioGapTrack ? 1 : 0);
+    this.suppressedGapTrackCount = (!this.audioOnly && this.suppressedVideoGapTrack ? 1 : 0) + (this.suppressedAudioGapTrack ? 1 : 0);
     if (!this.suppressedVideoGapTrack) {
       this.sb = this.mediaSource.addSourceBuffer(this.mimeType);
       this.sb.mode = 'segments';
@@ -2924,7 +3107,7 @@
     }
     var videoOnlyGaps = allSegmentsDeclaredGap(this.segments);
     var audioOnlyGaps = !!(this.activeAudio && allSegmentsDeclaredGap(this.audioSegments));
-    var suppressVideo = !!(videoOnlyGaps && this.activeAudio && !audioOnlyGaps);
+    var suppressVideo = !!(this.audioOnly || (videoOnlyGaps && this.activeAudio && !audioOnlyGaps));
     var suppressAudio = audioOnlyGaps;
     var lifecycleChanged = suppressVideo !== !!this.suppressedVideoGapTrack
       || suppressAudio !== !!this.suppressedAudioGapTrack
@@ -2941,7 +3124,7 @@
       assertHlsTrackTransitionCurrent(self, generation);
       self.suppressedVideoGapTrack = !!(suppressVideo && !self.sb);
       self.suppressedAudioGapTrack = !!(suppressAudio && !self.audioSb);
-      self.suppressedGapTrackCount = (self.suppressedVideoGapTrack ? 1 : 0) + (self.suppressedAudioGapTrack ? 1 : 0);
+      self.suppressedGapTrackCount = (!self.audioOnly && self.suppressedVideoGapTrack ? 1 : 0) + (self.suppressedAudioGapTrack ? 1 : 0);
     });
   };
 
@@ -3051,7 +3234,8 @@
   };
 
   NativeHlsProvider.prototype._tick = function (force) {
-    if (this.destroyed || (!this.sb && !this.audioSb) || !this.segments.length) return;
+    var hasScheduledMedia = this.audioOnly ? this.audioSegments.length : this.segments.length;
+    if (this.destroyed || (!this.sb && !this.audioSb) || !hasScheduledMedia) return;
     if (this.playlistManifestCommitInProgress) return;
     if (this._jumpManifestGap && this._jumpManifestGap()) return;
     if (this._maybeEndVodStream && this._maybeEndVodStream()) return;
@@ -3466,8 +3650,10 @@
     }
     if (this.mediaSource.readyState !== 'open') return false;
     if (!this.vodEndOfStreamPending) {
-      if (!segmentsAppendedThroughEnd(this.segments, this.duration)) return false;
-      if (!sourceBufferCoversPlayableEnd(this.sb, playableSegmentEnd(this.segments))) return false;
+      if (!this.audioOnly) {
+        if (!segmentsAppendedThroughEnd(this.segments, this.duration)) return false;
+        if (!sourceBufferCoversPlayableEnd(this.sb, playableSegmentEnd(this.segments))) return false;
+      }
       if (
         this.activeAudio
         && this.audioSegments.length
@@ -4325,8 +4511,82 @@
     });
   };
 
+  NativeHlsProvider.prototype._refreshAudioOnlyPlaylist = function (reason) {
+    var self = this;
+    var selectedAudio = this.activeAudio;
+    if (!selectedAudio || !selectedAudio.url) return Promise.reject(new Error('hls-audio-only-refresh-unavailable'));
+    var refreshKey = 'audio-only|' + selectedAudio.url;
+    if (this.playlistRefreshPromise && this.playlistRefreshKey === refreshKey) return this.playlistRefreshPromise;
+    var refreshGeneration = (this.playlistRefreshGeneration || 0) + 1;
+    this.playlistRefreshGeneration = refreshGeneration;
+    var beforeAudio = hlsDeliveryCursor(selectedAudio);
+    var blockingRefresh = this.live && (reason === 'live' || reason === 'live-low-buffer');
+    var refreshTimeoutMs = Math.max(1500, Math.min(10000, (selectedAudio.targetDuration || this.targetDuration || 2) * 2000));
+    var refreshPromise = this._fetchReloadPlaylist(
+      selectedAudio.url,
+      selectedAudio,
+      blockingRefresh,
+      refreshTimeoutMs
+    ).then(function (text) {
+      if (
+        self.destroyed
+        || refreshGeneration !== self.playlistRefreshGeneration
+        || selectedAudio !== self.activeAudio
+      ) throw abortError();
+      var prepared = parseHlsPlaylist(text, selectedAudio.url);
+      return self._loadAudioPlaylist(text, selectedAudio.url, selectedAudio, prepared);
+    }).then(function (audioOutcome) {
+      if (
+        self.destroyed
+        || refreshGeneration !== self.playlistRefreshGeneration
+        || selectedAudio !== self.activeAudio
+      ) throw abortError();
+      self.lastPlaylistRefreshAdvanced = !!(
+        audioOutcome
+        && (audioOutcome.advanced || hlsCursorAdvanced(beforeAudio, hlsDeliveryCursor(selectedAudio)))
+      );
+      self.lastAudioPlaylistRefreshAdvanced = self.lastPlaylistRefreshAdvanced;
+      self.playlistManifestCommitGeneration = (self.playlistManifestCommitGeneration || 0) + 1;
+      self.playlistManifestCommitCount = (self.playlistManifestCommitCount || 0) + 1;
+      var reconcile = self._reconcileTrackLifecycle
+        ? self._reconcileTrackLifecycle(self.trackTransitionGeneration || 0)
+        : Promise.resolve();
+      return reconcile.then(function () {
+        if (self._tick) self._tick(true);
+        return {
+          applied: !!(audioOutcome && audioOutcome.applied),
+          stale: !!(audioOutcome && audioOutcome.stale),
+          partial: false,
+          reason: reason || 'manual',
+          video: null,
+          audio: audioOutcome
+        };
+      });
+    });
+    var trackedPromise = refreshPromise.then(function (value) {
+      if (self.playlistRefreshPromise === trackedPromise) {
+        self.playlistRefreshPromise = null;
+        self.playlistRefreshKey = '';
+        self.playlistRefreshReasonInFlight = '';
+      }
+      return value;
+    }, function (err) {
+      if (self.playlistRefreshPromise === trackedPromise) {
+        self.playlistRefreshPromise = null;
+        self.playlistRefreshKey = '';
+        self.playlistRefreshReasonInFlight = '';
+      }
+      throw err;
+    });
+    this.playlistRefreshKey = refreshKey;
+    this.playlistRefreshReasonInFlight = reason || 'manual';
+    this.playlistRefreshPromise = trackedPromise;
+    return trackedPromise;
+  };
+
   NativeHlsProvider.prototype._refreshMediaPlaylist = function (reason, recoveryTrackKind) {
     var self = this;
+    if (this.audioOnly) return this._refreshAudioOnlyPlaylist(reason, recoveryTrackKind);
     if (!this.activeVariant || !this.activeVariant.url) return Promise.reject(new Error('hls-refresh-unavailable'));
     var refreshKey = this.activeVariant.url + '|' + (this.activeAudio && this.activeAudio.url ? this.activeAudio.url : '');
     if (this.playlistRefreshPromise && this.playlistRefreshKey === refreshKey) {
@@ -4687,7 +4947,8 @@
       return this.lastPlaylistRefreshAdvanced ? 0 : Math.max(500, targetMs / 2);
     }
     if (!this.lastPlaylistRefreshAdvanced) return Math.max(500, targetMs / 2);
-    var tail = this.segments && this.segments.length ? this.segments[this.segments.length - 1] : null;
+    var refreshSegments = this.audioOnly ? this.audioSegments : this.segments;
+    var tail = refreshSegments && refreshSegments.length ? refreshSegments[refreshSegments.length - 1] : null;
     var tailMs = tail && tail.duration > 0 ? tail.duration * 1000 : targetMs;
     return Math.max(250, Math.min(targetMs, tailMs));
   };
@@ -4958,14 +5219,14 @@
       this._tick(true);
       return;
     }
-    if (this.stallRecoveryStage === 1 && this.activeVariant) {
+    if (this.stallRecoveryStage === 1 && (this.activeVariant || this.audioOnly)) {
       this.nativeRecoveryReasons = this.nativeRecoveryReasons || {};
       if (this._tryNativeRecovery && !this.nativeRecoveryReasons['hls-stall']) {
         this.stallRecoveryStage = 2;
         this._tryNativeRecovery('hls-stall').then(function () {}).catch(function () {});
         return;
       }
-      var lower = this._lowerVariant();
+      var lower = this.audioOnly ? null : this._lowerVariant();
       if (lower) {
         this.stallRecoveryStage = 3;
         this.blacklisted[this.activeVariant.id] = true;
@@ -5409,7 +5670,7 @@
   };
 
   NativeHlsProvider.prototype._maybeSwitchAuto = function () {
-    if (this.suppressedVideoGapTrack || this.qualityReplacementInFlight || !this.engine._player.config.abr.enabled || this.variantSwitchInFlight || this.trackTransitionInFlight || this.variants.length < 2 || !this.activeVariant) return;
+    if (this.audioOnly || this.suppressedVideoGapTrack || this.qualityReplacementInFlight || !this.engine._player.config.abr.enabled || this.variantSwitchInFlight || this.trackTransitionInFlight || this.variants.length < 2 || !this.activeVariant) return;
     var now = performance.now();
     if (sampleFramePressure(this, now)) {
       var smootherVariant = this._lowerVariant();
@@ -5448,7 +5709,7 @@
   };
 
   NativeHlsProvider.prototype.selectVariantTrack = function (track, clearBuffer) {
-    if (this.suppressedVideoGapTrack) return;
+    if (this.audioOnly || this.suppressedVideoGapTrack) return;
     var variant = this.variants.find(function (item) { return item.id === track.id || item.height === track.height; });
     if (!variant || !variantSelectable(this, variant)) return;
     // Viewer intent takes effect immediately even when the media transition
@@ -5476,6 +5737,14 @@
     if (!this.manualTrackId) this._maybeSwitchAuto();
   };
 
+  NativeHlsProvider.prototype.supportsAudioOnly = function () {
+    return !!this.audioOnlySupported;
+  };
+
+  NativeHlsProvider.prototype.isAudioOnly = function () {
+    return !!this.audioOnly;
+  };
+
   NativeHlsProvider.prototype.getVariantTracks = function () {
     var self = this;
     return this.variants.map(function (variant) {
@@ -5494,12 +5763,13 @@
         selectable: capabilityAllowed(self, variant) && !restricted,
         smooth: !(variant.capability && variant.capability.smooth === false),
         powerEfficient: !!(variant.capability && variant.capability.powerEfficient === true),
-        active: !!variant.active
+        active: !self.audioOnly && !!variant.active
       };
     });
   };
 
   NativeHlsProvider.prototype.getActiveVariantTrack = function () {
+    if (this.audioOnly) return null;
     var tracks = this.getVariantTracks();
     for (var i = 0; i < tracks.length; i++) if (tracks[i].active) return tracks[i];
     return tracks[0] || null;
@@ -5810,6 +6080,8 @@
     return {
       provider: this.name,
       mode: 'hls',
+      audioOnly: !!this.audioOnly,
+      audioOnlySupported: !!this.audioOnlySupported,
       isLive: this.isLive(),
       assetUri: this.playlistUrl,
       bandwidthEstimate: Math.round(this.bandwidth || 0),
@@ -6134,6 +6406,7 @@
     this.audioReps = [];
     this.videoReps = [];
     this.activeVideo = null;
+    this.audioOnly = false;
     this.blacklisted = {};
     this.abortController = null;
     this.destroyed = false;
@@ -6236,6 +6509,9 @@
     this.dashSourceBufferReconcileAttemptCount = 0;
     this.dashSourceBufferReconcileSuccessCount = 0;
     this.dashSourceBufferReconcileFailureCount = 0;
+    this.lastDashSourceBufferReconcileError = '';
+    this.lastDashSourceBufferRecoveryError = '';
+    this.lastDashSourceBufferRebuildError = '';
     this.dashSegmentLedgerReconcileCount = 0;
     this.dashSegmentLedgerInvalidationCount = 0;
     this.videoBufferQualities = [];
@@ -6280,6 +6556,8 @@
     this.periodTransitionCount = 0;
     this.sourceBufferRebuildAttemptCount = 0;
     this.sourceBufferRebuildSuccessCount = 0;
+    this.sourceBufferRebuildRollbackCount = 0;
+    this.sourceBufferRebuildRollbackFailureCount = 0;
     this.lastPeriodTransitionReason = '';
     this.lastPeriodTransitionError = '';
     this.drmInfo = null;
@@ -6337,12 +6615,17 @@
     }
     self.audioReps.sort(function (a, b) { return compareAudioReps(a, b); });
     self.audio = self.audioReps[0] || null;
-    if (!self.videoReps.length) throw nativeTerminalError(self, 'dash-no-supported-video');
     if (!self.audio) throw nativeTerminalError(self, 'dash-no-supported-audio');
+    self.audioOnly = !!self.engine._player.config.streaming.audioOnly;
+    if (!self.audioOnly && !self.videoReps.length) throw nativeTerminalError(self, 'dash-no-supported-video');
     self.videoReps.sort(function (a, b) { return compareVideoReps(a, b); });
-    self.activeVideo = self.chooseVideoRep();
+    self.activeVideo = self.audioOnly ? null : self.chooseVideoRep();
     self.startupBufferStartedAt = performance.now();
-    console.log('[native-dash] selected video id=' + self.activeVideo.id + ' height=' + self.activeVideo.height + ' codec=' + self.activeVideo.codecs);
+    if (self.audioOnly) {
+      console.log('[native-dash] selected audio-only id=' + self.audio.id + ' codec=' + self.audio.codecs);
+    } else {
+      console.log('[native-dash] selected video id=' + self.activeVideo.id + ' height=' + self.activeVideo.height + ' codec=' + self.activeVideo.codecs);
+    }
 
     self.engine._assetUri = self.manifestUrl;
     return self._ensureDrmReady().then(function () {
@@ -6365,11 +6648,11 @@
   NativeDashProvider.prototype._open = function () {
     var self = this;
     this.mediaSource.duration = this.live ? Infinity : (this.duration || NaN);
-    this.videoSb = this.mediaSource.addSourceBuffer(mime(this.activeVideo));
+    this.videoSb = this.activeVideo ? this.mediaSource.addSourceBuffer(mime(this.activeVideo)) : null;
     this.audioSb = this.mediaSource.addSourceBuffer(mime(this.audio));
-    this.videoMime = mime(this.activeVideo);
+    this.videoMime = this.activeVideo ? mime(this.activeVideo) : '';
     this.audioMime = mime(this.audio);
-    this.videoSb.mode = 'segments';
+    if (this.videoSb) this.videoSb.mode = 'segments';
     this.audioSb.mode = 'segments';
     this.video.addEventListener('timeupdate', this._boundTick = function () { self._tick(); });
     this.video.addEventListener('seeking', this._boundSeek = function () {
@@ -6382,14 +6665,22 @@
     });
     this.video.addEventListener('waiting', this._boundWaiting = function () { self._onWaiting(); });
     this.video.addEventListener('playing', this._boundPlaying = function () { self._onPlaying(); });
-    return Promise.all([
-      this._prepareRep(this.activeVideo),
-      this._prepareRep(this.audio)
-    ]).then(function () {
+    var preparations = [this._prepareRep(this.audio)];
+    if (this.activeVideo) preparations.unshift(this._prepareRep(this.activeVideo));
+    return Promise.all(preparations).then(function () {
       // The SourceBuffers are independent. Append both init segments together
       // so slower devices do not pay two updateend waits before media can start.
-      return Promise.all([
-        appendBuffer(
+      var initializations = [appendBuffer(
+        self.audioSb,
+        self.audio.initData,
+        null,
+        undefined,
+        sourceBufferIdentityGuard(self, 'audioSb', self.audioSb)
+      ).then(function () {
+        self.audio._appendedInitKey = self.audio.generationKey || generationKeyForRep(self.audio);
+      })];
+      if (self.activeVideo) {
+        initializations.unshift(appendBuffer(
           self.videoSb,
           self.activeVideo.initData,
           null,
@@ -6397,17 +6688,9 @@
           sourceBufferIdentityGuard(self, 'videoSb', self.videoSb)
         ).then(function () {
           self.activeVideo._appendedInitKey = self.activeVideo.generationKey || generationKeyForRep(self.activeVideo);
-        }),
-        appendBuffer(
-          self.audioSb,
-          self.audio.initData,
-          null,
-          undefined,
-          sourceBufferIdentityGuard(self, 'audioSb', self.audioSb)
-        ).then(function () {
-          self.audio._appendedInitKey = self.audio.generationKey || generationKeyForRep(self.audio);
-        })
-      ]);
+        }));
+      }
+      return Promise.all(initializations);
     }).then(function () {
       if (self.live) self._startNearLiveEdge();
       if (self.engine && self.engine._markStartupAttached) self.engine._markStartupAttached(self);
@@ -6699,7 +6982,7 @@
   };
 
   NativeDashProvider.prototype._tick = function (force) {
-    if (this.destroyed || !this.activeVideo || !this.audio) return;
+    if (this.destroyed || !this.audio || (!this.audioOnly && !this.activeVideo)) return;
     if (this._jumpManifestGap && this._jumpManifestGap()) return;
     if (this._maybeEndVodStream && this._maybeEndVodStream()) return;
     if (endedVodSchedulerIsIdle(this)) return;
@@ -6959,11 +7242,28 @@
     };
   }
 
-  function updateDashAppendTransactionSourceBuffer(transaction, replacement) {
+  function updateDashTransactionSourceBuffer(provider, transaction, kind, replacement) {
+    if (kind === 'audio') provider.audioSb = replacement;
+    else provider.videoSb = replacement;
     if (!transaction) return;
-    transaction.sourceBuffer = replacement;
-    if (transaction.kind === 'audio') transaction.audioSourceBuffer = replacement;
+    if (kind === 'audio') transaction.audioSourceBuffer = replacement;
     else transaction.videoSourceBuffer = replacement;
+    if (
+      transaction.sourceBufferField === (kind === 'audio' ? 'audioSb' : 'videoSb')
+      || transaction.kind === kind
+    ) transaction.sourceBuffer = replacement;
+  }
+
+  function dashSourceBufferTransactionIsControl(provider, transaction) {
+    return !!(provider && transaction && provider.dashControlTransitionInFlight === transaction);
+  }
+
+  function assertDashSourceBufferTransactionCurrent(provider, transaction) {
+    if (dashSourceBufferTransactionIsControl(provider, transaction)) {
+      assertDashControlTransitionCurrent(provider, transaction);
+      return;
+    }
+    assertDashAppendTransactionCurrent(provider, transaction);
   }
 
   function dashAppendWorkInFlight(provider, exceptTransaction) {
@@ -6983,7 +7283,7 @@
     return new Promise(function (resolve, reject) {
       function poll() {
         try {
-          assertDashAppendTransactionCurrent(provider, transaction);
+          assertDashSourceBufferTransactionCurrent(provider, transaction);
         } catch (err) {
           reject(err);
           return;
@@ -7235,13 +7535,14 @@
   }
 
   function appendDashControlSourceBufferConfiguration(provider, transaction, kind, rep, sourceBuffer, currentTime, guard) {
-    if (!rep || !sourceBuffer) return Promise.resolve();
+    if (!rep) return Promise.resolve();
     var seg = dashConfigurationSegmentAtTime(rep, currentTime);
     var key = seg && seg.generationKey || rep.generationKey || generationKeyForRep(rep);
     var typeRep = {
       mimeType: seg && seg.mimeType || rep.mimeType,
       codecs: seg && seg.codecs || rep.codecs
     };
+    var nextMime = mime(typeRep);
     var initData = seg && provider._initDataForSegment
       ? provider._initDataForSegment(rep, seg)
       : Promise.resolve(rep.initData);
@@ -7250,12 +7551,57 @@
       if (!data) throw new Error('dash-sourcebuffer-config-init-missing');
       markDashSourceBufferConfigurationMutation(provider, transaction, kind);
       rep._appendedInitKey = '';
-      var change = kind === 'audio'
-        ? provider._changeAudioTypeIfNeeded(typeRep, sourceBuffer, guard)
-        : provider._changeVideoTypeIfNeeded(typeRep, sourceBuffer, guard);
-      return change.then(function () {
+      var rebuilt = !sourceBuffer;
+
+      function rebuild(previousError) {
+        var rebuildSourceBuffer = provider._rebuildSourceBufferConfiguration
+          || NativeDashProvider.prototype._rebuildSourceBufferConfiguration;
+        return rebuildSourceBuffer.call(
+          provider,
+          rep,
+          sourceBuffer,
+          seg,
+          nextMime,
+          previousError,
+          transaction
+        ).then(function (replacement) {
+          provider.lastDashSourceBufferRebuildError = '';
+          sourceBuffer = replacement;
+          return replacement;
+        });
+      }
+
+      function applyConfiguration(activeSourceBuffer) {
         guard();
-        return appendBuffer(sourceBuffer, data, seg && seg.appendWindow, undefined, guard);
+        if (!activeSourceBuffer) throw new Error('dash-sourcebuffer-config-buffer-missing');
+        var change = kind === 'audio'
+          ? provider._changeAudioTypeIfNeeded(typeRep, activeSourceBuffer, guard)
+          : provider._changeVideoTypeIfNeeded(typeRep, activeSourceBuffer, guard);
+        return change.then(function () {
+          guard();
+          return appendBuffer(activeSourceBuffer, data, seg && seg.appendWindow, undefined, guard);
+        }).then(function () { return activeSourceBuffer; });
+      }
+
+      var ready = sourceBuffer
+        ? Promise.resolve(sourceBuffer)
+        : rebuild(new Error('dash-sourcebuffer-config-buffer-missing'));
+      return ready.then(applyConfiguration).catch(function (err) {
+        if (err && err.name === 'AbortError') throw err;
+        guard();
+        if (rebuilt) throw err;
+        // Browsers may expose changeType() but reject it after an interrupted
+        // codec/init transition. Rebuild through the same guarded transaction
+        // used by period boundaries instead of retrying a poisoned buffer.
+        rebuilt = true;
+        return rebuild(err).then(applyConfiguration).catch(function (rebuildError) {
+          if (rebuildError && rebuildError.name === 'AbortError') throw rebuildError;
+          provider.lastDashSourceBufferRebuildError = rebuildError && rebuildError.message
+            ? rebuildError.message
+            : 'dash-period-sourcebuffer-rebuild-failed';
+          err.sourceBufferRebuildError = rebuildError;
+          throw err;
+        });
       }).then(function () {
         guard();
         rep._appendedInitKey = key;
@@ -7266,7 +7612,7 @@
   function reconcileDashSourceBufferKind(provider, transaction, kind, guard) {
     var rep = kind === 'audio' ? provider.audio : provider.activeVideo;
     var sourceBuffer = kind === 'audio' ? transaction.audioSourceBuffer : transaction.videoSourceBuffer;
-    if (!rep || !sourceBuffer) return Promise.resolve();
+    if (!rep) return Promise.resolve();
     var currentTime = provider.video.currentTime || 0;
     var prepare = provider._prepareRep ? provider._prepareRep(rep) : Promise.resolve(rep);
     return prepare.then(function () {
@@ -7311,6 +7657,7 @@
       guard();
       commitDashSourceBufferConfiguration(self, transaction);
       self.dashSourceBufferReconcileSuccessCount = (self.dashSourceBufferReconcileSuccessCount || 0) + 1;
+      self.lastDashSourceBufferReconcileError = '';
       finishDashControlTransition(self, transaction, true);
       if (!flushPendingDashControlTransition(self)) self._tick(true);
       return true;
@@ -7319,7 +7666,8 @@
         return handleStaleDashControlTransition(self, transaction, 'sourcebuffer-config-reconcile-stale');
       }
       self.dashSourceBufferReconcileFailureCount = (self.dashSourceBufferReconcileFailureCount || 0) + 1;
-      self.lastError = err && err.message ? err.message : 'dash-sourcebuffer-config-reconcile-failed';
+      self.lastDashSourceBufferReconcileError = err && err.message ? err.message : 'dash-sourcebuffer-config-reconcile-failed';
+      self.lastError = self.lastDashSourceBufferReconcileError;
       queueDashSourceBufferConfigurationReconciliation(self, transaction, 'sourcebuffer-config-reconcile-failed');
       finishDashControlTransition(self, transaction, false);
       if (self._tryNativeRecovery) return self._tryNativeRecovery('dash-sourcebuffer-config-reconcile');
@@ -7407,11 +7755,10 @@
     }
     if (this.mediaSource.readyState !== 'open') return false;
     if (!this.vodEndOfStreamPending) {
-      if (
-        !this.activeVideo
-        || !segmentsAppendedThroughEnd(this.activeVideo.segments, this.activeVideo.duration || this.duration)
-      ) return false;
-      if (!sourceBufferCoversPlayableEnd(this.videoSb, playableSegmentEnd(this.activeVideo.segments))) return false;
+      if (this.activeVideo) {
+        if (!segmentsAppendedThroughEnd(this.activeVideo.segments, this.activeVideo.duration || this.duration)) return false;
+        if (!sourceBufferCoversPlayableEnd(this.videoSb, playableSegmentEnd(this.activeVideo.segments))) return false;
+      }
       if (
         this.audio
         && !segmentsAppendedThroughEnd(this.audio.segments, this.audio.duration || this.duration)
@@ -7523,15 +7870,106 @@
     });
   };
 
-  NativeDashProvider.prototype._rebuildSourceBufferForPeriod = function (rep, sb, seg, nextMime, previousError, appendTransaction) {
-    if (!rep || !sb || !seg || !nextMime) return Promise.reject(new Error('dash-period-codec-change-unsupported'));
+  NativeDashProvider.prototype._rebuildSourceBufferConfiguration = function (rep, sb, seg, nextMime, previousError, appendTransaction) {
+    if (!rep || !nextMime) return Promise.reject(new Error('dash-period-codec-change-unsupported'));
     if (!this.mediaSource || this.mediaSource.readyState !== 'open' || !this.mediaSource.addSourceBuffer || !this.mediaSource.removeSourceBuffer) {
       return Promise.reject(new Error('dash-period-sourcebuffer-rebuild-unavailable'));
     }
     var self = this;
     var kind = rep.kind === 'audio' ? 'audio' : 'video';
-    this.periodTransitionCount = (this.periodTransitionCount || 0) + 1;
+    var previousMime = kind === 'audio' ? this.audioMime : this.videoMime;
     this.sourceBufferRebuildAttemptCount = (this.sourceBufferRebuildAttemptCount || 0) + 1;
+    function assertCurrent() {
+      if (appendTransaction) {
+        assertDashSourceBufferTransactionCurrent(self, appendTransaction);
+        return;
+      }
+      if (self.destroyed) throw abortError();
+      var currentSourceBuffer = kind === 'audio' ? self.audioSb : self.videoSb;
+      if (currentSourceBuffer !== sb) throw abortError();
+    }
+
+    function addSourceBuffer(type) {
+      var added = self.mediaSource.addSourceBuffer(type);
+      try {
+        added.mode = 'segments';
+      } catch (err) {
+        try { self.mediaSource.removeSourceBuffer(added); } catch (e) {}
+        throw err;
+      }
+      return added;
+    }
+
+    function install(replacement, installedMime) {
+      updateDashTransactionSourceBuffer(self, appendTransaction, kind, replacement);
+      if (kind === 'audio') self.audioMime = installedMime;
+      else self.videoMime = installedMime;
+      if (appendTransaction) assertDashSourceBufferTransactionCurrent(self, appendTransaction);
+    }
+
+    return waitForDashAppendTopologyPeers(this, appendTransaction).then(function () {
+      assertCurrent();
+      return sb ? waitForVodSourceBufferQueue(sb) : Promise.resolve();
+    }).then(function () {
+      assertCurrent();
+      if (sb && (sb.updating || appendQueueDepth(sb) > 0)) {
+        throw new Error('dash-period-sourcebuffer-busy');
+      }
+      self.dashSourceBufferQueueDrainCount = (self.dashSourceBufferQueueDrainCount || 0) + 1;
+      if (sb) {
+        try {
+          if (sb.abort && !sb.updating) sb.abort();
+        } catch (e) {}
+        try {
+          self.mediaSource.removeSourceBuffer(sb);
+        } catch (e) {
+          throw new Error('dash-period-sourcebuffer-rebuild-failed');
+        }
+        updateDashTransactionSourceBuffer(self, appendTransaction, kind, null);
+        if (kind === 'audio') self.audioMime = '';
+        else self.videoMime = '';
+        if (appendTransaction) assertDashSourceBufferTransactionCurrent(self, appendTransaction);
+      }
+      reconcileDashSegmentLedgers(self, kind, null, rep, appendTransaction && appendTransaction.segment, true);
+      rep._appendedInitKey = '';
+      var replacement;
+      try {
+        replacement = addSourceBuffer(nextMime);
+      } catch (e) {
+        var rebuildError = new Error('dash-period-sourcebuffer-rebuild-failed');
+        rebuildError.cause = e;
+        if (!previousMime) {
+          self.sourceBufferRebuildRollbackFailureCount = (self.sourceBufferRebuildRollbackFailureCount || 0) + 1;
+          throw rebuildError;
+        }
+        try {
+          // removeSourceBuffer() is irreversible. Restore a valid topology
+          // immediately so recovery can reapply the authoritative init data.
+          var restored = addSourceBuffer(previousMime);
+          install(restored, previousMime);
+          self.sourceBufferRebuildRollbackCount = (self.sourceBufferRebuildRollbackCount || 0) + 1;
+          rebuildError.rollbackRestored = true;
+        } catch (rollbackError) {
+          self.sourceBufferRebuildRollbackFailureCount = (self.sourceBufferRebuildRollbackFailureCount || 0) + 1;
+          rebuildError.rollbackError = rollbackError;
+        }
+        throw rebuildError;
+      }
+      install(replacement, nextMime);
+      self.sourceBufferRebuildSuccessCount = (self.sourceBufferRebuildSuccessCount || 0) + 1;
+      self.lastDashSourceBufferRebuildError = '';
+      return replacement;
+    }).catch(function (err) {
+      self.lastDashSourceBufferRebuildError = err && err.message
+        ? err.message
+        : 'dash-period-sourcebuffer-rebuild-failed';
+      throw err;
+    });
+  };
+
+  NativeDashProvider.prototype._rebuildSourceBufferForPeriod = function (rep, sb, seg, nextMime, previousError, appendTransaction) {
+    var self = this;
+    this.periodTransitionCount = (this.periodTransitionCount || 0) + 1;
     this.lastPeriodTransitionReason = previousError && previousError.message ? previousError.message : 'sourcebuffer-rebuild';
     this.lastPeriodTransitionError = '';
     if (this.engine && this.engine._telemetry) {
@@ -7540,50 +7978,15 @@
         periodTransitionReason: this.lastPeriodTransitionReason
       });
     }
-    return waitForDashAppendTopologyPeers(this, appendTransaction).then(function () {
-      if (appendTransaction) assertDashAppendTransactionCurrent(self, appendTransaction);
-      return waitForVodSourceBufferQueue(sb);
-    }).then(function () {
-      if (appendTransaction) assertDashAppendTransactionCurrent(self, appendTransaction);
-      else {
-        if (self.destroyed) throw abortError();
-        var currentSourceBuffer = kind === 'audio' ? self.audioSb : self.videoSb;
-        if (currentSourceBuffer !== sb) throw abortError();
-      }
-      if (sb.updating || appendQueueDepth(sb) > 0) {
-        throw new Error('dash-period-sourcebuffer-busy');
-      }
-      self.dashSourceBufferQueueDrainCount = (self.dashSourceBufferQueueDrainCount || 0) + 1;
-      try {
-        if (sb.abort && !sb.updating) sb.abort();
-      } catch (e) {}
-      try {
-        self.mediaSource.removeSourceBuffer(sb);
-      } catch (e) {
-        throw new Error('dash-period-sourcebuffer-rebuild-failed');
-      }
-      var replacement;
-      try {
-        replacement = self.mediaSource.addSourceBuffer(nextMime);
-        replacement.mode = 'segments';
-      } catch (e) {
-        throw new Error('dash-period-sourcebuffer-rebuild-failed');
-      }
-      if (kind === 'audio') {
-        self.audioSb = replacement;
-        self.audioMime = nextMime;
-      } else {
-        self.videoSb = replacement;
-        self.videoMime = nextMime;
-      }
-      updateDashAppendTransactionSourceBuffer(appendTransaction, replacement);
-      if (appendTransaction) assertDashAppendTransactionCurrent(self, appendTransaction);
-      reconcileDashSegmentLedgers(self, kind, null, rep, appendTransaction && appendTransaction.segment, true);
-      rep._appendedInitKey = '';
-      self.sourceBufferRebuildSuccessCount = (self.sourceBufferRebuildSuccessCount || 0) + 1;
+    var rebuild = this._rebuildSourceBufferConfiguration
+      || NativeDashProvider.prototype._rebuildSourceBufferConfiguration;
+    return rebuild.call(this, rep, sb, seg, nextMime, previousError, appendTransaction).then(function (replacement) {
       self.lastPeriodTransitionReason = 'sourcebuffer-rebuild';
       self.lastPeriodTransitionError = '';
       return replacement;
+    }).catch(function (err) {
+      self.lastPeriodTransitionError = err && err.message ? err.message : 'dash-period-sourcebuffer-rebuild-failed';
+      throw err;
     });
   };
 
@@ -7732,7 +8135,7 @@
         markSegmentsForTime(transaction.previousAudio, currentTime, Math.max(2, self._bufferAheadGoal()));
       }
       var chain = Promise.resolve();
-      if (transaction.videoSourceBuffer && transaction.previousVideo) {
+      if (transaction.previousVideo) {
         chain = chain.then(function () {
           guard();
           return appendDashControlSourceBufferConfiguration(
@@ -7746,7 +8149,7 @@
           );
         });
       }
-      if (transaction.audioSourceBuffer && transaction.previousAudio) {
+      if (transaction.previousAudio) {
         chain = chain.then(function () {
           guard();
           return appendDashControlSourceBufferConfiguration(
@@ -7766,6 +8169,7 @@
       self.nativeRecoverySuccessCount++;
       self.appendFailures = 0;
       self.stallReports = 0;
+      if (reason === 'dash-sourcebuffer-config-reconcile') self.lastDashSourceBufferRecoveryError = '';
       commitDashSourceBufferConfiguration(self, transaction);
       finishDashControlTransition(self, transaction, true);
       if (flushPendingDashControlTransition(self)) return true;
@@ -7778,6 +8182,7 @@
         return false;
       }
       self.lastError = err && err.message ? err.message : reason + '-failed';
+      if (reason === 'dash-sourcebuffer-config-reconcile') self.lastDashSourceBufferRecoveryError = self.lastError;
       queueDashSourceBufferConfigurationReconciliation(self, transaction, reason + '-failed');
       finishDashControlTransition(self, transaction, false);
       if (reason === 'dash-sourcebuffer-config-reconcile' && self.dashSourceBufferConfigUncertain) {
@@ -7790,7 +8195,7 @@
   };
 
   NativeDashProvider.prototype._maybeSwitchAuto = function () {
-    if (this.dashSourceBufferConfigUncertain || this.qualityReplacementInFlight || !this.engine._player.config.abr.enabled || this.manualTrackId || this.videoSwitchInFlight || this.dashControlTransitionInFlight) return;
+    if (this.audioOnly || !this.activeVideo || this.dashSourceBufferConfigUncertain || this.qualityReplacementInFlight || !this.engine._player.config.abr.enabled || this.manualTrackId || this.videoSwitchInFlight || this.dashControlTransitionInFlight) return;
     var ahead = getBufferAhead(this.video);
     var current = this.activeVideo;
     var candidates = this._candidateVideos();
@@ -8074,6 +8479,14 @@
 
   NativeDashProvider.prototype.configure = function () {
     if (!this.manualTrackId) this._maybeSwitchAuto();
+  };
+
+  NativeDashProvider.prototype.supportsAudioOnly = function () {
+    return !!this.audio;
+  };
+
+  NativeDashProvider.prototype.isAudioOnly = function () {
+    return !!this.audioOnly;
   };
 
   NativeDashProvider.prototype.getVariantTracks = function () {
@@ -8384,6 +8797,8 @@
     return {
       provider: this.name,
       mode: 'dash',
+      audioOnly: !!this.audioOnly,
+      audioOnlySupported: true,
       isLive: this.isLive ? this.isLive() : false,
       assetUri: this.manifestUrl,
       bandwidthEstimate: Math.round(this.bandwidth || 0),
@@ -8487,6 +8902,9 @@
       dashSourceBufferReconcileAttemptCount: this.dashSourceBufferReconcileAttemptCount || 0,
       dashSourceBufferReconcileSuccessCount: this.dashSourceBufferReconcileSuccessCount || 0,
       dashSourceBufferReconcileFailureCount: this.dashSourceBufferReconcileFailureCount || 0,
+      lastDashSourceBufferReconcileError: this.lastDashSourceBufferReconcileError || '',
+      lastDashSourceBufferRecoveryError: this.lastDashSourceBufferRecoveryError || '',
+      lastDashSourceBufferRebuildError: this.lastDashSourceBufferRebuildError || '',
       dashSegmentLedgerReconcileCount: this.dashSegmentLedgerReconcileCount || 0,
       dashSegmentLedgerInvalidationCount: this.dashSegmentLedgerInvalidationCount || 0,
       pendingAudioTrackId: this.pendingAudioSwitch ? this.pendingAudioSwitch.repId : '',
@@ -8526,6 +8944,8 @@
       periodTransitionCount: this.periodTransitionCount || 0,
       sourceBufferRebuildAttemptCount: this.sourceBufferRebuildAttemptCount || 0,
       sourceBufferRebuildSuccessCount: this.sourceBufferRebuildSuccessCount || 0,
+      sourceBufferRebuildRollbackCount: this.sourceBufferRebuildRollbackCount || 0,
+      sourceBufferRebuildRollbackFailureCount: this.sourceBufferRebuildRollbackFailureCount || 0,
       lastPeriodTransitionReason: this.lastPeriodTransitionReason || '',
       lastPeriodTransitionError: this.lastPeriodTransitionError || '',
       periodCount: this.periodCount || 0,
@@ -8743,11 +9163,11 @@
 
   NativeDashProvider.prototype._trim = function () {
     var behind = this._bufferBehindGoal();
-    if (!behind || this.videoSb.updating || this.audioSb.updating) return;
+    if (!behind || (this.videoSb && this.videoSb.updating) || (this.audioSb && this.audioSb.updating)) return;
     var removeEnd = (this.video.currentTime || 0) - behind;
     if (removeEnd <= 0) return;
-    trimBuffer(this.videoSb, removeEnd);
-    trimBuffer(this.audioSb, removeEnd);
+    if (this.videoSb) trimBuffer(this.videoSb, removeEnd);
+    if (this.audioSb) trimBuffer(this.audioSb, removeEnd);
   };
 
   NativeDashProvider.prototype._checkBufferMilestones = function () {
@@ -9000,14 +9420,14 @@
         this._tick(true);
         return;
       }
-      if (this.stallRecoveryStage === 1 && this.activeVideo) {
+      if (this.stallRecoveryStage === 1 && (this.activeVideo || this.audioOnly)) {
         this.nativeRecoveryReasons = this.nativeRecoveryReasons || {};
         if (this._tryNativeRecovery && !this.nativeRecoveryReasons['native-stall']) {
           this.stallRecoveryStage = 2;
           this._tryNativeRecovery('native-stall').then(function () {}).catch(function () {});
           return;
         }
-        var lower = this._lowerVideoRep();
+        var lower = this.audioOnly ? null : this._lowerVideoRep();
         if (lower) {
           this.stallRecoveryStage = 3;
           this.blacklisted[this.activeVideo.id] = true;
@@ -15633,7 +16053,9 @@
     getVariantTracks: NativeUrlProvider.prototype.getVariantTracks,
     getActiveVariantTrack: NativeUrlProvider.prototype.getActiveVariantTrack,
     getAudioTracks: NativeUrlProvider.prototype.getAudioTracks,
-    getActiveAudioTrack: NativeUrlProvider.prototype.getActiveAudioTrack
+    getActiveAudioTrack: NativeUrlProvider.prototype.getActiveAudioTrack,
+    supportsAudioOnly: NativeUrlProvider.prototype.supportsAudioOnly,
+    isAudioOnly: NativeUrlProvider.prototype.isAudioOnly
   };
   window.NativeDashProviderForTest = {
     _open: NativeDashProvider.prototype._open,
@@ -15647,6 +16069,7 @@
     _tryNativeRecovery: NativeDashProvider.prototype._tryNativeRecovery,
     _reconcileSourceBufferConfiguration: NativeDashProvider.prototype._reconcileSourceBufferConfiguration,
     _prepareSegmentGeneration: NativeDashProvider.prototype._prepareSegmentGeneration,
+    _rebuildSourceBufferConfiguration: NativeDashProvider.prototype._rebuildSourceBufferConfiguration,
     _rebuildSourceBufferForPeriod: NativeDashProvider.prototype._rebuildSourceBufferForPeriod,
     _initDataForSegment: NativeDashProvider.prototype._initDataForSegment,
     _changeVideoTypeIfNeeded: NativeDashProvider.prototype._changeVideoTypeIfNeeded,
@@ -15721,6 +16144,8 @@
     getBufferedInfo: NativeDashProvider.prototype.getBufferedInfo,
     _addTimelineRegions: NativeDashProvider.prototype._addTimelineRegions,
     getStats: NativeDashProvider.prototype.getStats,
+    supportsAudioOnly: NativeDashProvider.prototype.supportsAudioOnly,
+    isAudioOnly: NativeDashProvider.prototype.isAudioOnly,
     reportStall: NativeDashProvider.prototype.reportStall,
     beginSeek: NativeDashProvider.prototype.beginSeek,
     commitSeek: NativeDashProvider.prototype.commitSeek,
@@ -15792,6 +16217,7 @@
     _loadAudioPlaylist: NativeHlsProvider.prototype._loadAudioPlaylist,
     selectAudioTrack: NativeHlsProvider.prototype.selectAudioTrack,
     _refreshMediaPlaylist: NativeHlsProvider.prototype._refreshMediaPlaylist,
+    _refreshAudioOnlyPlaylist: NativeHlsProvider.prototype._refreshAudioOnlyPlaylist,
     _recoverMediaRequest: NativeHlsProvider.prototype._recoverMediaRequest,
     _fetchReloadPlaylist: NativeHlsProvider.prototype._fetchReloadPlaylist,
     _playlistRefreshDelay: NativeHlsProvider.prototype._playlistRefreshDelay,
@@ -15853,7 +16279,9 @@
     _updateLivePositionStats: NativeHlsProvider.prototype._updateLivePositionStats,
     _checkBufferMilestones: NativeHlsProvider.prototype._checkBufferMilestones,
     _abortRequests: NativeHlsProvider.prototype._abortRequests,
-    getStats: NativeHlsProvider.prototype.getStats
+    getStats: NativeHlsProvider.prototype.getStats,
+    supportsAudioOnly: NativeHlsProvider.prototype.supportsAudioOnly,
+    isAudioOnly: NativeHlsProvider.prototype.isAudioOnly
   };
   window.NativePlayerSourceBufferForTest = {
     append: appendBuffer,

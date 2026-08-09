@@ -19,15 +19,15 @@ const cache = {
   exploreVideos: new SharedLRUMap(100, 'explore-v2', { maxL1Bytes: 16 * 1024 * 1024 }), // userId -> { data, expires }
   channelHandles: new SharedLRUMap(1000, 'chh-v1', { maxL1Bytes: 2 * 1024 * 1024 }),
   channelInfo: new SharedLRUMap(500, 'ch', { maxL1Bytes: 8 * 1024 * 1024 }),   // channelId -> { data, expires }
-  channelVideos: new SharedLRUMap(1000, 'chv-v1', { maxL1Bytes: 32 * 1024 * 1024 }), // channelId:tab first-page browse result
+  channelContent: new SharedLRUMap(1000, 'channel-content-v2', { maxL1Bytes: 32 * 1024 * 1024 }), // channelId:tab:cursor browse page
   videoDetails: new SharedLRUMap(2000, 'vid', { maxL1Bytes: 32 * 1024 * 1024 }), // videoId -> { data, expires }
   watchNext: new SharedLRUMap(1000, 'watch-next-v1', {
     maxL1Bytes: 8 * 1024 * 1024,
     maxL1ValueBytes: 256 * 1024,
     maxRedisBytes: 256 * 1024,
   }),
-  playlists: new SharedLRUMap(300, 'pl', { maxL1Bytes: 16 * 1024 * 1024 }),      // playlistId -> { data, expires }
-  playlistContinuations: new SharedLRUMap(1000, 'pl-cont-v1', { maxL1Bytes: 32 * 1024 * 1024 }),
+  playlists: new SharedLRUMap(300, 'pl-v2', { maxL1Bytes: 16 * 1024 * 1024 }),   // playlistId -> { data, expires }
+  playlistContinuations: new SharedLRUMap(1000, 'pl-cont-v2', { maxL1Bytes: 32 * 1024 * 1024 }),
   rss: new SharedLRUMap(1000, 'rss', { maxL1Bytes: 32 * 1024 * 1024 }),          // channelId -> { data, expires }
   comments: new SharedLRUMap(500, 'comments-v1', {
     maxL1Bytes: 16 * 1024 * 1024,
@@ -41,7 +41,7 @@ const TODAY_TTL = 30 * 60 * 1000;         // 30 minutes
 const EXPLORE_TTL = 15 * 60 * 1000;       // 15 minutes
 const CHANNEL_TTL = 60 * 60 * 1000;       // 1 hour
 const CHANNEL_HANDLE_TTL = 24 * 60 * 60 * 1000; // 24 hours
-const CHANNEL_VIDEOS_TTL = 5 * 60 * 1000; // 5 minutes
+const CHANNEL_CONTENT_TTL = 5 * 60 * 1000; // 5 minutes
 const VIDEO_DETAILS_TTL = 24 * 60 * 60 * 1000; // 24 hours
 const PLAYLIST_TTL = 30 * 60 * 1000;      // 30 minutes
 const RSS_TTL = 15 * 60 * 1000;          // 15 minutes
@@ -267,8 +267,8 @@ const cacheSweepTimer = setInterval(() => {
   for (const [key, entry] of cache.channelHandles) {
     if (now > entry.expires) cache.channelHandles.deleteLocal(key);
   }
-  for (const [key, entry] of cache.channelVideos) {
-    if (now > entry.expires) cache.channelVideos.deleteLocal(key);
+  for (const [key, entry] of cache.channelContent) {
+    if (now > entry.expires) cache.channelContent.deleteLocal(key);
   }
   for (const [key, entry] of cache.videoDetails) {
     if (now > entry.expires) cache.videoDetails.deleteLocal(key);
@@ -294,5 +294,5 @@ if (typeof cacheSweepTimer.unref === 'function') cacheSweepTimer.unref();
 export {
   cache, LRUMap, withYtSlot,
   SUB_TTL, TODAY_TTL, EXPLORE_TTL, CHANNEL_TTL, CHANNEL_HANDLE_TTL,
-  CHANNEL_VIDEOS_TTL, VIDEO_DETAILS_TTL, PLAYLIST_TTL, RSS_TTL,
+  CHANNEL_CONTENT_TTL, VIDEO_DETAILS_TTL, PLAYLIST_TTL, RSS_TTL,
 };

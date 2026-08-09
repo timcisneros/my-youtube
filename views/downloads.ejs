@@ -1,19 +1,34 @@
     <h1>Downloads</h1>
+    <%
+      var durations = cardMetadata.durations || {};
+      var durationSeconds = cardMetadata.durationSeconds || {};
+      var liveStatuses = cardMetadata.liveStatuses || {};
+      var viewCounts = cardMetadata.viewCounts || {};
+      var publishedAt = cardMetadata.publishedAt || {};
+      var metadataTitles = cardMetadata.titles || {};
+      var metadataChannelTitles = cardMetadata.channelTitles || {};
+      var metadataChannelIds = cardMetadata.channelIds || {};
+    %>
     <% if (downloads.length === 0) { %>
       <p class="empty">No downloaded videos yet.</p>
     <% } else { %>
       <div class="video-grid">
         <% for (const dl of downloads) { %>
+          <%
+            var sourceTitle = dl.title && dl.title !== dl.video_id && dl.title !== 'Untitled video' ? dl.title : '';
+            var sourceChannel = dl.channel_title || '';
+          %>
           <div class="video-card download-card" data-video-id="<%= dl.video_id %>">
             <a href="/watch?v=<%= dl.video_id %>">
               <div class="video-thumb-wrap">
                 <img data-src="/api/stream/<%= dl.video_id %>/thumb" class="video-thumb lazy-thumb">
-                <% if (liveStatuses[dl.video_id] === 'is_live') { %><span class="video-badge live" data-video-id="<%= dl.video_id %>">LIVE</span><% } else if (liveStatuses[dl.video_id] === 'is_upcoming') { %><span class="video-badge upcoming" data-video-id="<%= dl.video_id %>">UPCOMING</span><% } else if (durations[dl.video_id]) { %><span class="video-duration" data-video-id="<%= dl.video_id %>"><%= durations[dl.video_id] %></span><% } else { %><span class="video-duration" data-video-id="<%= dl.video_id %>"></span><% } %>
+                <% if (liveStatuses[dl.video_id] === 'is_live') { %><span class="video-badge live" data-video-id="<%= dl.video_id %>" data-live-status="is_live">LIVE</span><% } else if (liveStatuses[dl.video_id] === 'is_upcoming') { %><span class="video-badge upcoming" data-video-id="<%= dl.video_id %>" data-live-status="is_upcoming">UPCOMING</span><% } else { %><span class="video-duration" data-video-id="<%= dl.video_id %>" data-live-status="<%= liveStatuses[dl.video_id] || 'not_live' %>"<% if (durationSeconds[dl.video_id]) { %> data-duration-seconds="<%= durationSeconds[dl.video_id] %>"<% } %>><%= durations[dl.video_id] || '' %></span><% } %>
               </div>
               <div class="video-info">
-                <div class="video-title"><%= dl.title %></div>
-                <div class="video-channel"><%= dl.channel_title %></div>
-                <div class="video-views" data-video-id="<%= dl.video_id %>" data-view-count-known="<%= Object.prototype.hasOwnProperty.call(viewCounts, dl.video_id) ? 'true' : 'false' %>"><% if (Object.prototype.hasOwnProperty.call(viewCounts, dl.video_id)) { %><%= Number(viewCounts[dl.video_id]).toLocaleString() %> <%= liveStatuses[dl.video_id] === 'is_live' ? 'watching' : 'views' %><% } %></div>
+                <div class="video-title"><span class="video-title-name" data-video-id="<%= dl.video_id %>" data-metadata-fill="<%= sourceTitle || metadataTitles[dl.video_id] ? 'false' : 'true' %>"><%= sourceTitle || metadataTitles[dl.video_id] || dl.video_id %></span></div>
+                <div class="video-channel"><span class="video-channel-name" data-video-id="<%= dl.video_id %>" data-channel-id="<%= metadataChannelIds[dl.video_id] || '' %>" data-metadata-fill="<%= sourceChannel || metadataChannelTitles[dl.video_id] ? 'false' : 'true' %>"><%= sourceChannel || metadataChannelTitles[dl.video_id] || '' %></span></div>
+                <div class="video-time" data-video-id="<%= dl.video_id %>"<% if (publishedAt[dl.video_id]) { %> data-published="<%= publishedAt[dl.video_id] %>"<% } %>></div>
+                <div class="video-views" data-video-id="<%= dl.video_id %>" data-view-count-known="<%= Object.prototype.hasOwnProperty.call(viewCounts, dl.video_id) ? 'true' : 'false' %>"<% if (Object.prototype.hasOwnProperty.call(viewCounts, dl.video_id)) { %> data-view-count="<%= viewCounts[dl.video_id] %>"<% } %>><% if (Object.prototype.hasOwnProperty.call(viewCounts, dl.video_id)) { %><%= Number(viewCounts[dl.video_id]).toLocaleString() %> <%= liveStatuses[dl.video_id] === 'is_live' ? 'watching' : 'views' %><% } %></div>
                 <div class="download-meta">
                   <span class="download-size"><%= (dl.total_bytes / 1048576).toFixed(1) %> MB</span>
                   <span class="download-badge <%= dl.status %>"><%= dl.status === 'complete' ? 'Downloaded' : dl.status === 'downloading' ? 'Downloading' : 'Error' %></span>

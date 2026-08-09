@@ -259,12 +259,25 @@ var IDBHelpers = (function () {
           var req = store.get(String(record.video_id));
           req.onsuccess = function () {
             var existing = req.result || {};
+            var hasDuration = Object.prototype.hasOwnProperty.call(record, 'duration_seconds')
+              && Number.isFinite(Number(record.duration_seconds));
+            var hasViewCount = record.view_count_known === true || record.view_count_known === 1;
             store.put({
               video_id: String(record.video_id),
               title: String(record.title || existing.title || ''),
               channel_title: String(record.channel_title || existing.channel_title || ''),
+              channel_id: String(record.channel_id || existing.channel_id || ''),
+              duration_seconds: hasDuration
+                ? Math.max(0, Number(record.duration_seconds))
+                : Math.max(0, Number(existing.duration_seconds) || 0),
+              live_status: String(record.live_status || existing.live_status || 'not_live'),
+              view_count_known: hasViewCount || existing.view_count_known ? 1 : 0,
+              view_count: hasViewCount
+                ? (Number.isFinite(Number(record.view_count)) ? Math.max(0, Math.floor(Number(record.view_count))) : null)
+                : existing.view_count == null ? null : existing.view_count,
+              published_at: String(record.published_at || existing.published_at || ''),
               prepared: record.prepared || existing.prepared ? 1 : 0,
-              updated_at: Number(record.updated_at) || Date.now()
+              updated_at: Number(record.updated_at) || Number(existing.updated_at) || Date.now()
             });
           };
         });

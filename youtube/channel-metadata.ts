@@ -5,6 +5,7 @@ interface ChannelBrowseInfo {
   channelHandle?: string;
   title: string;
   thumbnail: string;
+  description?: string;
 }
 
 interface ThumbnailSource {
@@ -15,6 +16,7 @@ interface ChannelBrowsePayload {
   metadata?: {
     channelMetadataRenderer?: {
       title?: string;
+      description?: string;
       vanityChannelUrl?: string;
       avatar?: { thumbnails?: ThumbnailSource[] };
     };
@@ -64,7 +66,14 @@ function parseChannelBrowseMetadata(data: unknown, channelId: string): ChannelBr
     || '';
   if (!title && !thumbnail) return null;
   const channelHandle = channelHandleFromUrl(metadata?.vanityChannelUrl);
-  return { channelId, title, thumbnail, ...(channelHandle ? { channelHandle } : {}) };
+  const description = metadata?.description || '';
+  return {
+    channelId,
+    title,
+    thumbnail,
+    ...(description ? { description } : {}),
+    ...(channelHandle ? { channelHandle } : {}),
+  };
 }
 
 export { parseChannelBrowseMetadata };

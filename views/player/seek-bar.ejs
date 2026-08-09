@@ -15,14 +15,24 @@
         if (time >= segEnd) return 100;
         return ((time - segStart) / (segEnd - segStart)) * 100;
       }
-      function updateSeekBars() {
+      function renderedSeekTime() {
+        if (isSeeking || isDragging) {
+          if (isLive) {
+            var range = getLiveRange();
+            return range.start + seekValue * (range.end - range.start);
+          }
+          return seekValue * (video.duration || 0);
+        }
+        return Number(video.currentTime) || 0;
+      }
+      function updateSeekBars(positionTime) {
         if (isLive) {
           // Live: single segment, use pure percentages
           var lr = getLiveRange();
           var liveEnd = lr.end;
           var liveStart = lr.start;
           var liveRange = liveEnd - liveStart || 1;
-          var playedPct = (isSeeking || isDragging) ? seekValue * 100 : ((video.currentTime - liveStart) / liveRange) * 100;
+          var playedPct = ((positionTime - liveStart) / liveRange) * 100;
           var hoverPct = seekHoverTime >= 0 ? ((seekHoverTime - liveStart) / liveRange) * 100 : -1;
           for (var i = 0; i < seekSegments.length; i++) {
             var s = seekSegments[i];
@@ -38,7 +48,6 @@
           return;
         }
         var duration = video.duration || 0;
-        var currentTime = (isSeeking || isDragging) ? seekValue * duration : video.currentTime;
         var bufferedEnd = 0;
         if (video.buffered.length > 0) {
           bufferedEnd = video.buffered.end(video.buffered.length - 1);
@@ -47,7 +56,7 @@
         }
         for (var i = 0; i < seekSegments.length; i++) {
           var s = seekSegments[i];
-          s.played.style.width = segmentFill(currentTime, s.start, s.end) + '%';
+          s.played.style.width = segmentFill(positionTime, s.start, s.end) + '%';
           s.buffered.style.width = segmentFill(bufferedEnd, s.start, s.end) + '%';
           if (seekHoverTime >= 0) {
             s.hover.style.width = segmentFill(seekHoverTime, s.start, s.end) + '%';
@@ -59,13 +68,35 @@
       }
       // Cache seek bar rects — invalidate on resize/fullscreen instead of reading on every mousemove
       var _seekRectsStale = true;
+      var _cachedContainerRect = null;
       var _cachedRowRect = null;
       var _cachedSegRects = [];
-      function _invalidateSeekRects() { _seekRectsStale = true; }
+      var _seekLayoutFrame = 0;
+      function _invalidateSeekRects() {
+        _seekRectsStale = true;
+        if (_seekLayoutFrame) return;
+        _seekLayoutFrame = requestAnimationFrame(function () {
+          _seekLayoutFrame = 0;
+          _seekRectsStale = true;
+          renderSeekState();
+        });
+      }
       window.addEventListener('resize', _invalidateSeekRects);
       document.addEventListener('fullscreenchange', _invalidateSeekRects);
+      var _seekResizeObserver = typeof ResizeObserver === 'function'
+        ? new ResizeObserver(_invalidateSeekRects)
+        : null;
+      if (_seekResizeObserver) _seekResizeObserver.observe(seekTrackRow);
+      addPlayerCleanup(function () {
+        window.removeEventListener('resize', _invalidateSeekRects);
+        document.removeEventListener('fullscreenchange', _invalidateSeekRects);
+        if (_seekResizeObserver) _seekResizeObserver.disconnect();
+        if (_seekLayoutFrame) cancelAnimationFrame(_seekLayoutFrame);
+        _seekLayoutFrame = 0;
+      });
       function _refreshSeekRects() {
         if (!_seekRectsStale) return;
+        _cachedContainerRect = seekBarContainer.getBoundingClientRect();
         _cachedRowRect = seekTrackRow.getBoundingClientRect();
         _cachedSegRects = seekSegments.map(function (s) { return s.el.getBoundingClientRect(); });
         _seekRectsStale = false;
@@ -84,6 +115,7 @@
         var duration = video.duration || 0;
         if (!duration) return 0;
         _refreshSeekRects();
+        if (!seekSegments.length) return seekPctFromMouseRaw(e) * duration;
         // Check each segment for precise time mapping
         for (var i = 0; i < seekSegments.length; i++) {
           var s = seekSegments[i];
@@ -92,35 +124,65 @@
             var localPct = (e.clientX - rect.left) / rect.width;
             return s.start + localPct * (s.end - s.start);
           }
+          // A chapter separator has no duration. Both sides represent the
+          // same boundary time, so do not reinterpret its pixels as content.
+          var nextRect = _cachedSegRects[i + 1];
+          if (nextRect && e.clientX > rect.right && e.clientX < nextRect.left) {
+            return s.end;
+          }
         }
-        // Fallback: if in a gap or outside, use nearest segment
-        return seekPctFromMouseRaw(e) * duration;
+        if (_cachedSegRects.length && e.clientX < _cachedSegRects[0].left) {
+          return seekSegments[0].start;
+        }
+        return seekSegments[seekSegments.length - 1].end;
       }
       function seekPctFromMouse(e) {
         if (isLive) return seekPctFromMouseRaw(e);
         return seekTimeFromMouse(e) / (video.duration || 1);
       }
-      function updateThumbPosition() {
-        if (isSeeking || isDragging) {
-          seekThumb.style.setProperty('--seek', seekValue);
-          return;
-        }
+      function seekTrackOffsetForTime(positionTime) {
+        _refreshSeekRects();
+        if (!_cachedRowRect || !_cachedRowRect.width) return 0;
         if (isLive) {
           var lr = getLiveRange();
           var range = lr.end - lr.start || 1;
-          seekThumb.style.setProperty('--seek', (video.currentTime - lr.start) / range);
-        } else {
-          var dur = video.duration || 0;
-          seekThumb.style.setProperty('--seek', dur ? video.currentTime / dur : 0);
+          var livePct = Math.max(0, Math.min(1, (positionTime - lr.start) / range));
+          return _cachedRowRect.width * livePct;
         }
+        if (!seekSegments.length) {
+          var duration = video.duration || 0;
+          var pct = duration ? Math.max(0, Math.min(1, positionTime / duration)) : 0;
+          return _cachedRowRect.width * pct;
+        }
+        for (var i = 0; i < seekSegments.length; i++) {
+          var segment = seekSegments[i];
+          var rect = _cachedSegRects[i];
+          if (!rect) continue;
+          if (positionTime <= segment.end || i === seekSegments.length - 1) {
+            var localPct = segmentFill(positionTime, segment.start, segment.end) / 100;
+            return (rect.left - _cachedRowRect.left) + rect.width * localPct;
+          }
+        }
+        return _cachedRowRect.width;
+      }
+      function updateThumbPosition(positionTime) {
+        _refreshSeekRects();
+        if (!_cachedContainerRect || !_cachedRowRect) return;
+        var trackLeft = _cachedRowRect.left - _cachedContainerRect.left;
+        seekThumb.style.left = (trackLeft + seekTrackOffsetForTime(positionTime)) + 'px';
+      }
+      function renderSeekState() {
+        var positionTime = renderedSeekTime();
+        updateSeekBars(positionTime);
+        updateThumbPosition(positionTime);
       }
       var hoveredSegment = null;
       seekBarContainer.addEventListener('mousemove', function (e) {
         seekHoverTime = seekTimeFromMouse(e);
-        // Find which segment the mouse is over
+        // Chapters remain independent interaction regions: only the section
+        // beneath the pointer expands, matching the segmented timeline.
         var newHovered = null;
         if (isLive) {
-          // Live: always single segment
           if (seekSegments.length) newHovered = seekSegments[0];
         } else {
           for (var i = 0; i < seekSegments.length; i++) {
@@ -129,7 +191,6 @@
               break;
             }
           }
-          // Last segment edge case
           if (!newHovered && seekSegments.length) newHovered = seekSegments[seekSegments.length - 1];
         }
         if (newHovered !== hoveredSegment) {
@@ -138,7 +199,7 @@
           hoveredSegment = newHovered;
         }
         seekBarContainer.classList.add('expanded');
-        updateSeekBars();
+        renderSeekState();
       });
       seekBarContainer.addEventListener('mouseleave', function () {
         seekHoverTime = -1;
@@ -147,7 +208,7 @@
           hoveredSegment.el.classList.remove('seek-segment-hover');
           hoveredSegment = null;
         }
-        updateSeekBars();
+        renderSeekState();
       });
 
       var seekDebounce = 0;
@@ -186,8 +247,7 @@
       function seekTo(pct) {
         seekValue = pct;
         isSeeking = true;
-        updateSeekBars();
-        updateThumbPosition();
+        renderSeekState();
         var target = seekTargetFromValue(pct);
         beginPlayerSeek(target);
         if (!isLive) {
@@ -275,24 +335,21 @@
           var dot = timeDisplay.querySelector('.live-dot');
           if (dot) dot.style.background = behindLive ? '#888' : '#f00';
           timeDisplay.title = behindLive ? 'Go live (' + formatTime(Math.round(liveLatency)) + ' behind)' : 'Live';
-          updateSeekBars();
-          updateThumbPosition();
+          renderSeekState();
           return;
         }
         var duration = video.duration || 0;
         if (duration) seekValue = video.currentTime / duration;
         timeDisplay.textContent = formatTime(video.currentTime) + ' / ' + formatTime(duration);
-        updateSeekBars();
-        updateThumbPosition();
+        renderSeekState();
       });
-      video.addEventListener('progress', updateSeekBars);
+      video.addEventListener('progress', renderSeekState);
       video.addEventListener('loadedmetadata', function () {
         checkLive();
         if (!isLive && !engine.recoveryTransition) {
           buildSegments(null);
           timeDisplay.textContent = '0:00 / ' + formatTime(video.duration || 0);
-          updateSeekBars();
-          updateThumbPosition();
+          renderSeekState();
         }
       });
       video.addEventListener('durationchange', function () {
@@ -300,7 +357,7 @@
         if (!isLive && seekSegments.length > 0) {
           var chapters = window._chapterList && window._chapterList.length > 1 ? window._chapterList : null;
           buildSegments(chapters);
-          updateSeekBars();
+          renderSeekState();
         }
       });
       player.addEventListener('loaded', checkLive);

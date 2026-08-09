@@ -8,19 +8,20 @@
  */
 import { execFile } from 'child_process';
 import { promisify } from 'util';
-import { YTDLP_BIN, ytdlpArgs, ytdlpBrowserArgs, refreshCookiesFile } from '../ytdlp.js';
+import {
+  YTDLP_BIN,
+  ytdlpBaseArgs,
+  ytdlpArgs,
+  ytdlpBrowserArgs,
+  refreshCookiesFile,
+} from '../ytdlp.js';
 import { fetchScheduledStart } from '../extractors.js';
 import { parseExtractionJsonBuffer } from './upstream-parser.js';
 
 const execFileAsync = promisify(execFile);
 
-const ALT_CLIENTS = [
-  'android_vr,web_safari',
-  'web_creator',
-  'mweb',
-  'tv',
-  'ios',
-];
+const BROWSER_AUTH_PREFERENCE_TTL_MS = 10 * 60 * 1000;
+let browserAuthPreferredUntil = 0;
 
 interface ExtractionAttemptOptions {
   signal?: AbortSignal;
@@ -61,6 +62,15 @@ function diagnosticText(value: string | Buffer | undefined) {
   return value?.toString() || '';
 }
 
+function isYtdlpAuthenticationChallenge(value: string) {
+  const normalized = value.replace(/[\u2018\u2019]/g, "'");
+  return /sign in to confirm|login_required|confirm you(?:'re| are) not a bot|page needs to be reloaded/i.test(normalized);
+}
+
+function hasCookieArgs(args: string[]) {
+  return args.includes('--cookies-from-browser') || args.includes('--cookies');
+}
+
 /**
  * Level 1 & 2: yt-dlp with cookies -> browser cookies fallback.
  * @param videoId YouTube video ID
@@ -75,14 +85,24 @@ async function extractViaYtdlp(
 ): Promise<ExtractionInfo | null> {
   if (!canAttempt(options)) return null;
   let shouldRefreshCookies = false;
+  let usedBrowserCookies = false;
   const rawResult = await withSlot(async () => {
     let stdout: Buffer | undefined;
+    let initialArgs = ytdlpArgs();
+    if (browserAuthPreferredUntil > Date.now()) {
+      const preferredArgs = await ytdlpBrowserArgs();
+      if (preferredArgs) initialArgs = preferredArgs;
+      else browserAuthPreferredUntil = 0;
+    }
+    const initialUsedBrowserCookies = initialArgs.includes('--cookies-from-browser');
+    const initialUsedCookieFile = initialArgs.includes('--cookies');
     try {
       const result = await execFileAsync(YTDLP_BIN, [
-        ...ytdlpArgs(), '--write-auto-subs', '-j', '--', videoId
+        ...initialArgs, '--write-auto-subs', '-j', '--', videoId
       ], { timeout: remainingTimeout(options, 30000), signal: options.signal, maxBuffer: 50 * 1024 * 1024, encoding: 'buffer' });
       if (result.stderr.length) console.warn(`[${logTag} ${videoId}]`, result.stderr.toString().trim());
       stdout = result.stdout;
+      usedBrowserCookies = initialUsedBrowserCookies;
     } catch (err: unknown) {
       const e = err as Error & { stderr?: string | Buffer };
       const msg = diagnosticText(e.stderr) || e.message || '';
@@ -92,7 +112,12 @@ async function extractViaYtdlp(
         return { formats: [], duration: 0, _unavailable: msg, _permanent: true, _needsScheduledStart: true };
       }
       // Bot detection -> try fresh browser cookies (Level 2)
-      if (/Sign in to confirm you're not a bot|page needs to be reloaded/i.test(msg)) {
+      if (isYtdlpAuthenticationChallenge(msg)) {
+        if (initialUsedBrowserCookies) {
+          browserAuthPreferredUntil = 0;
+          console.warn(`[${logTag} ${videoId}] browser authentication was rejected`);
+          return null;
+        }
         const browserArgs = await ytdlpBrowserArgs();
         if (browserArgs && canAttempt(options)) {
           console.warn(`[${logTag} ${videoId}] bot detection, retrying with browser cookies`);
@@ -102,7 +127,11 @@ async function extractViaYtdlp(
             ], { timeout: remainingTimeout(options, 15000), signal: options.signal, maxBuffer: 50 * 1024 * 1024, encoding: 'buffer' });
             if (retry.stderr.length) console.warn(`[${logTag} ${videoId}]`, retry.stderr.toString().trim());
             stdout = retry.stdout;
-            shouldRefreshCookies = true;
+            usedBrowserCookies = true;
+            // Only replace an existing stale cookie file. When no cookie file
+            // was configured, keep authentication in the browser source rather
+            // than silently persisting a broad browser-cookie export.
+            shouldRefreshCookies = initialUsedCookieFile;
           } catch (retryErr: unknown) {
             const re = retryErr as Error & { stderr?: string | Buffer };
             console.warn(`[${logTag} ${videoId}] browser cookie retry failed: ${(diagnosticText(re.stderr) || re.message || '').slice(0, 200)}`);
@@ -115,14 +144,13 @@ async function extractViaYtdlp(
         return null;
       } else {
         // Cookie extraction problem -> retry without cookies
-        const args = ytdlpArgs();
-        const hasCookieFlag = args.includes('--cookies-from-browser') || args.includes('--cookies');
+        const hasCookieFlag = hasCookieArgs(initialArgs);
         const isCookieError = /could not extract cookies|cookie.*decrypt|keyring|secretstorage/i.test(msg);
         if (hasCookieFlag && isCookieError && canAttempt(options)) {
           console.warn(`[${logTag} ${videoId}] cookie extraction failed, retrying without cookies`);
           try {
             const retry = await execFileAsync(YTDLP_BIN, [
-              '--write-auto-subs', '-j', '--', videoId
+              ...ytdlpBaseArgs(), '--write-auto-subs', '-j', '--', videoId
             ], { timeout: remainingTimeout(options, 15000), signal: options.signal, maxBuffer: 50 * 1024 * 1024, encoding: 'buffer' });
             if (retry.stderr.length) console.warn(`[${logTag} ${videoId}]`, retry.stderr.toString().trim());
             stdout = retry.stdout;
@@ -153,6 +181,9 @@ async function extractViaYtdlp(
   } else {
     result = rawResult as ExtractionInfo | null;
   }
+  if (usedBrowserCookies && result) {
+    browserAuthPreferredUntil = Date.now() + BROWSER_AUTH_PREFERENCE_TTL_MS;
+  }
   if (result?._needsScheduledStart) {
     const { _needsScheduledStart: _, ...unavailable } = result;
     const scheduledStart = await fetchScheduledStart(videoId, options.signal).catch(() => undefined);
@@ -162,7 +193,9 @@ async function extractViaYtdlp(
 }
 
 /**
- * Level 3: yt-dlp with alternative clients (no cookies).
+ * Level 3: one independent guest-session attempt. Let current yt-dlp choose
+ * its supported token-free clients instead of freezing a client list whose
+ * authentication and PO-token requirements change upstream.
  */
 async function extractViaYtdlpAlt(
   videoId: string,
@@ -171,36 +204,34 @@ async function extractViaYtdlpAlt(
   options: ExtractionAttemptOptions = {},
 ): Promise<ExtractionInfo | null> {
   if (!canAttempt(options)) return null;
-  for (const clients of ALT_CLIENTS) {
-    if (!canAttempt(options)) return null;
-    try {
-      const stdout = await withSlot(async () => {
-        const result = await execFileAsync(YTDLP_BIN, [
-          '--no-warnings',
-          '--extractor-args', 'youtube:player_client=' + clients,
-          '-j', '--', videoId
-        ], { timeout: remainingTimeout(options, 18000), signal: options.signal, maxBuffer: 50 * 1024 * 1024, encoding: 'buffer' });
-        if (result.stderr.length) console.warn(`[${logTag} ${videoId}]`, result.stderr.toString().trim());
-        return result.stdout;
-      }, { signal: options.signal, priority: options.priority });
-      const info = await parseExtractionJsonBuffer(stdout, `yt-dlp-alt:${clients}`) as ExtractionInfo;
-      const fmts = (info.formats || []).filter(f => f.url && (!f.protocol || f.protocol === 'https' || f.protocol === 'http'));
-      if (fmts.length === 0) continue;
-      console.log(`[${logTag} ${videoId}] ${clients} returned ${fmts.length} direct formats`);
-      return info;
-    } catch (err: unknown) {
-      const e = err as Error & { stderr?: string | Buffer };
-      const msg = (diagnosticText(e.stderr) || e.message || '').slice(0, 100);
-      if (/Sign in to confirm|not a bot|page needs to be reloaded/i.test(msg)) {
-        console.warn(`[${logTag} ${videoId}] ${clients} bot-detected, skipping remaining clients`);
-        return null;
-      }
-      if (options.signal?.aborted || /ytdlp-admission|request-aborted|upstream parser/i.test(msg)) return null;
-      console.warn(`[${logTag} ${videoId}] ${clients} failed: ${msg}`);
+  // If the primary was already a guest request, repeating it under a manually
+  // selected client only burns the shared extraction deadline.
+  if (!hasCookieArgs(ytdlpArgs())) return null;
+  try {
+    const stdout = await withSlot(async () => {
+      const result = await execFileAsync(YTDLP_BIN, [
+        ...ytdlpBaseArgs(), '-j', '--', videoId
+      ], { timeout: remainingTimeout(options, 18000), signal: options.signal, maxBuffer: 50 * 1024 * 1024, encoding: 'buffer' });
+      if (result.stderr.length) console.warn(`[${logTag} ${videoId}]`, result.stderr.toString().trim());
+      return result.stdout;
+    }, { signal: options.signal, priority: options.priority });
+    const info = await parseExtractionJsonBuffer(stdout, 'yt-dlp-alt:guest') as ExtractionInfo;
+    const fmts = (info.formats || []).filter(f => f.url && (!f.protocol || f.protocol === 'https' || f.protocol === 'http'));
+    if (fmts.length === 0) return null;
+    console.log(`[${logTag} ${videoId}] guest session returned ${fmts.length} direct formats`);
+    return info;
+  } catch (err: unknown) {
+    const e = err as Error & { stderr?: string | Buffer };
+    const msg = (diagnosticText(e.stderr) || e.message || '').slice(0, 160);
+    if (isYtdlpAuthenticationChallenge(msg)) {
+      console.warn(`[${logTag} ${videoId}] guest session was bot-detected`);
+      return null;
     }
+    if (options.signal?.aborted || /ytdlp-admission|request-aborted|upstream parser/i.test(msg)) return null;
+    console.warn(`[${logTag} ${videoId}] guest session failed: ${msg}`);
   }
   return null;
 }
 
-export { extractViaYtdlp, extractViaYtdlpAlt };
+export { extractViaYtdlp, extractViaYtdlpAlt, isYtdlpAuthenticationChallenge };
 export type { ExtractionAttemptOptions, ExtractionInfo, SlotRunner };

@@ -2,7 +2,13 @@ import { Router } from 'express';
 import { Readable } from 'stream';
 import { pipeline } from 'stream/promises';
 import { ensureAuth } from '../auth.js';
-import { getChannelInfo, getChannelVideos, getThumbnailMetadata, resolveChannelHandle } from '../youtube/index.js';
+import {
+  getChannelContent,
+  getChannelInfo,
+  getThumbnailMetadata,
+  isChannelContentTab,
+  resolveChannelHandle,
+} from '../youtube/index.js';
 import { isYouTubeCdnUrl } from '../extractors.js';
 import { fetchWithBodyTimeout } from '../lib/bounded-fetch.js';
 import { normalizeChannelHandle } from '../lib/channel-handle.js';
@@ -44,9 +50,8 @@ async function renderChannelPage(req, res, originalId: string) {
   const rawPageToken = String(req.query.pageToken || '');
   if (rawPageToken.length > 4096) return res.status(400).end('Invalid page token');
   const pageToken = rawPageToken || null;
-  const tab = (req.query.tab as string) || 'videos';
-  const validTabs = ['videos', 'shorts', 'live', 'playlists'];
-  const activeTab = validTabs.includes(tab) ? tab : 'videos';
+  const requestedTab = req.query.tab || 'videos';
+  const activeTab = isChannelContentTab(requestedTab) ? requestedTab : 'videos';
   // Handle resolution starts before the shell is sent; cold upstream latency
   // therefore no longer delays the browser from painting the page frame.
   await res.flushShell({ activeTab: '' });
@@ -61,28 +66,39 @@ async function renderChannelPage(req, res, originalId: string) {
     if (pageToken) {
       [channelInfo, result] = await Promise.all([
         getChannelInfo(channelId),
-        getChannelVideos(channelId, pageToken, activeTab),
+        getChannelContent(channelId, pageToken, activeTab),
       ]);
     } else {
       // The first browse response already contains the title and avatar. Use
       // it directly so a cold channel page does not launch a second browse
       // request plus an RSS title lookup for metadata it already downloaded.
-      result = await getChannelVideos(channelId, null, activeTab);
+      result = await getChannelContent(channelId, null, activeTab);
       const browseInfo = result.channelInfo;
-      channelInfo = browseInfo?.title && browseInfo?.thumbnail
-        ? browseInfo
-        : await getChannelInfo(channelId);
+      if (browseInfo?.title && browseInfo?.thumbnail) channelInfo = browseInfo;
+      else {
+        const storedInfo = await getChannelInfo(channelId);
+        channelInfo = {
+          ...storedInfo,
+          ...browseInfo,
+          title: browseInfo?.title || storedInfo.title,
+          thumbnail: browseInfo?.thumbnail || storedInfo.thumbnail,
+        };
+      }
     }
-    const displayId = result.handle || originalId;
-    const ids = result.items.map(v => v.videoId);
-    const { durations, liveStatuses, viewCounts } = await getThumbnailMetadata(ids);
+    const displayId = result.handle || channelInfo?.channelHandle || originalId;
+    const ids = result.items.flatMap(item => {
+      if (item.kind === 'video' || item.kind === 'short' || item.kind === 'stream') return [item.videoId];
+      if (item.kind === 'post' && item.attachmentVideoId) return [item.attachmentVideoId];
+      return [];
+    });
+    const cardMetadata = await getThumbnailMetadata(ids);
     await res.streamContent('channel', {
       channelInfo: { ...channelInfo, displayId }, tab: activeTab,
       items: result.items,
-      durations, liveStatuses, viewCounts,
+      cardMetadata,
       nextPageToken: result.nextPageToken,
-      prevPageToken: null,
-      availableTabs: result.availableTabs
+      hasPreviousPage: Boolean(pageToken),
+      loadState: result.loadState,
     });
   } catch (err) {
     console.error('Channel error:', err.message);

@@ -69,10 +69,12 @@ function extractPlaylistId(value: unknown): string {
 }
 
 function textFromRuns(value: unknown): string {
+  if (typeof value === 'string') return value;
   if (!value || typeof value !== 'object') return '';
   const obj = value as Record<string, unknown>;
   if (typeof obj.simpleText === 'string') return obj.simpleText;
   if (typeof obj.content === 'string') return obj.content;
+  if (typeof obj.text === 'string') return obj.text;
   if (Array.isArray(obj.runs)) {
     return obj.runs
       .map((run) => (run && typeof run === 'object' && typeof (run as Record<string, unknown>).text === 'string') ? String((run as Record<string, unknown>).text) : '')
@@ -120,6 +122,11 @@ function parsePlaylistItems(data: unknown, startIndex = 1): { items: PlaylistVid
   let nextPageToken: string | null = null;
 
   walkTree(data, (node) => {
+    const directContinuation = node.continuationCommand;
+    if (directContinuation && typeof directContinuation === 'object' && !nextPageToken) {
+      const value = (directContinuation as Record<string, unknown>).token;
+      if (typeof value === 'string' && value) nextPageToken = value;
+    }
     const continuation = node.continuationItemRenderer;
     if (continuation && typeof continuation === 'object' && !nextPageToken) {
       const token = (continuation as Record<string, unknown>).continuationEndpoint;
@@ -128,11 +135,20 @@ function parsePlaylistItems(data: unknown, startIndex = 1): { items: PlaylistVid
       if (typeof value === 'string' && value) nextPageToken = value;
     }
 
-    const renderer = node.playlistVideoRenderer;
-    if (!renderer || typeof renderer !== 'object') return;
-    const video = renderer as Record<string, unknown>;
+    const legacyRenderer = node.playlistVideoRenderer;
+    const modernRenderer = node.lockupViewModel;
+    const isModernVideo = modernRenderer && typeof modernRenderer === 'object'
+      && (modernRenderer as Record<string, unknown>).contentType === 'LOCKUP_CONTENT_TYPE_VIDEO';
+    if ((!legacyRenderer || typeof legacyRenderer !== 'object') && !isModernVideo) return;
+    const video = (isModernVideo ? modernRenderer : legacyRenderer) as Record<string, unknown>;
+    const modernMetadata = isModernVideo
+      ? (video.metadata as Record<string, unknown> | undefined)?.lockupMetadataViewModel as Record<string, unknown> | undefined
+      : undefined;
     const rawVideoId = typeof video.videoId === 'string' ? video.videoId : '';
-    const videoId = /^[A-Za-z0-9_-]{11}$/.test(rawVideoId) ? rawVideoId : '';
+    const rawContentId = typeof video.contentId === 'string' ? video.contentId : '';
+    const videoId = /^[A-Za-z0-9_-]{11}$/.test(rawVideoId)
+      ? rawVideoId
+      : /^[A-Za-z0-9_-]{11}$/.test(rawContentId) ? rawContentId : '';
     if (videoId && seenVideoIds.has(videoId)) return;
     const shortByline = video.shortBylineText && typeof video.shortBylineText === 'object'
       ? video.shortBylineText as Record<string, unknown>
@@ -146,16 +162,49 @@ function parsePlaylistItems(data: unknown, startIndex = 1): { items: PlaylistVid
         break;
       }
     }
+    let modernChannelTitle = '';
+    let modernLengthText = '';
+    if (modernMetadata) {
+      walkTree(modernMetadata, candidate => {
+        const browse = candidate.browseEndpoint;
+        if (!itemChannelId && browse && typeof browse === 'object') {
+          const browseId = (browse as Record<string, unknown>).browseId;
+          if (typeof browseId === 'string' && browseId.startsWith('UC')) itemChannelId = browseId;
+        }
+        const contentMetadata = candidate.contentMetadataViewModel;
+        if (!modernChannelTitle && contentMetadata && typeof contentMetadata === 'object') {
+          const rows = (contentMetadata as Record<string, unknown>).metadataRows;
+          if (Array.isArray(rows)) {
+            const firstRow = rows[0] as Record<string, unknown> | undefined;
+            const parts = firstRow?.metadataParts;
+            if (Array.isArray(parts)) {
+              const firstPart = parts[0] as Record<string, unknown> | undefined;
+              modernChannelTitle = textFromRuns(firstPart?.text);
+            }
+          }
+        }
+      });
+    }
+    if (isModernVideo) {
+      walkTree(video.contentImage, candidate => {
+        if (modernLengthText) return;
+        const badge = candidate.thumbnailBadgeViewModel;
+        if (!badge || typeof badge !== 'object') return;
+        const text = textFromRuns((badge as Record<string, unknown>).text);
+        if (/^(?:\d+:)?\d{1,2}:\d{2}$/.test(text)) modernLengthText = text;
+      });
+    }
     const unavailableReason = textFromRuns(video.unplayableText) || textFromRuns(video.upcomingEventData) || '';
-    const title = textFromRuns(video.title) || (videoId ? 'Untitled video' : 'Unavailable video');
+    const title = textFromRuns(video.title) || textFromRuns(modernMetadata?.title)
+      || (videoId ? 'Untitled video' : 'Unavailable video');
     const available = Boolean(videoId && video.isPlayable !== false && !unavailableReason);
     if (videoId) seenVideoIds.add(videoId);
     items.push({
       videoId,
       title,
-      channelTitle: textFromRuns(video.shortBylineText) || textFromRuns(video.ownerText),
+      channelTitle: textFromRuns(video.shortBylineText) || textFromRuns(video.ownerText) || modernChannelTitle,
       channelId: itemChannelId,
-      lengthText: textFromRuns(video.lengthText),
+      lengthText: textFromRuns(video.lengthText) || modernLengthText,
       index: startIndex + items.length,
       available,
       unavailableReason,

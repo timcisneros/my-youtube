@@ -6,7 +6,9 @@
 > engine; both parts are first-party source.
 
 A private, chronological subscription frontend whose server proxies streams,
-thumbnails, and metadata so the browser never contacts Google directly.
+thumbnails, and metadata so the browser never contacts Google directly. Its
+subscription/activity architecture does not use the Google Data API, OAuth,
+WebSub, API keys, or a linked Google account.
 
 [Portfolio case study](https://timcis.com/projects/my-youtube)
 
@@ -25,6 +27,14 @@ thumbnails, and metadata so the browser never contacts Google directly.
 The TypeScript/Express server owns subscription ingestion, extraction, media
 proxying, caching, authentication, and playback metadata. Shaka Player handles
 DASH playback in the browser.
+
+Subscription discovery is stored as a provider-neutral, typed activity log.
+Public feeds supply videos and shorts; bounded public-page adapters reconcile
+live/premiere state, posts, uploaded playlists, and channel metadata. Today and
+Explore consume the playable projection, while Activity exposes the complete
+public activity stream. An active page request starts stale reconciliation and
+the server publishes an internal event when durable data changes, so clients
+update without manual refreshes or recurring discovery polling.
 
 The same codebase supports:
 
@@ -46,6 +56,15 @@ npm run dev
 
 The optional PostgreSQL, Redis, S3, and worker settings are documented in
 [`deploy/DEPLOY.md`](deploy/DEPLOY.md) and the compose files.
+
+### Public link previews
+
+Discord cannot crawl `localhost` or private-network addresses. Put the app
+behind a public HTTPS reverse proxy and set `PUBLIC_BASE_URL` to that origin.
+Shared watch pages advertise a range-capable H.264/AAC MP4 served entirely
+through this proxy; a scoped, expiring capability authorizes only that media
+resource. Videos without a compatible progressive MP4, including some live
+streams, retain the poster/link fallback.
 
 ## Verification
 

@@ -15,8 +15,7 @@
         qbSpan.textContent = 'Quality';
         qualityBackBtn.appendChild(qbSpan);
         qualityBackBtn.addEventListener('click', function () {
-          qualityMenu.classList.add('player-menu-hidden');
-          overflowMenu.classList.remove('player-menu-hidden');
+          showPlayerMenu(overflowMenu);
         });
         qualityMenu.appendChild(qualityBackBtn);
 
@@ -32,10 +31,30 @@
           return svg;
         }
 
+        function isAudioOnlyActive() {
+          try {
+            var state = player.getAudioOnlyState && player.getAudioOnlyState();
+            return !!(state && state.active);
+          } catch (e) {
+            return false;
+          }
+        }
+
         function rebuildQualityMenu() {
           // Remove all children except back button
           var children = qualityMenu.querySelectorAll('button:not(.player-back-btn)');
           for (var i = 0; i < children.length; i++) children[i].remove();
+
+          if (isAudioOnlyActive()) {
+            var audioOnlyButton = document.createElement('button');
+            var audioOnlySpan = document.createElement('span');
+            audioOnlySpan.textContent = 'Audio only';
+            audioOnlySpan.classList.add('player-chosen-item');
+            audioOnlyButton.appendChild(makeCheckmark());
+            audioOnlyButton.appendChild(audioOnlySpan);
+            qualityMenu.appendChild(audioOnlyButton);
+            return;
+          }
 
           var tracks = [];
           try { tracks = player.getVariantTracks(); } catch (e) {}
@@ -116,6 +135,11 @@
         window._updateQualityState = updateQualityState;
         function updateQualityState() {
           if (engine.recovering || engine.networkTrouble) return;
+          if (isAudioOnlyActive()) {
+            qualityRow.stateSpan.textContent = 'Audio only';
+            settingsBtn.classList.remove('yt-hd-active');
+            return;
+          }
           var isProgressive = false;
           safePlayerCall(function () {
             var tracks = [];
@@ -165,7 +189,7 @@
         // Restore saved quality preference once tracks are available
         var _qualityRestored = false;
         function restoreSavedQuality() {
-          if (_qualityRestored || !savedQuality || savedQuality === 'auto') return;
+          if (_qualityRestored || isAudioOnlyActive() || !savedQuality || savedQuality === 'auto') return;
           var tracks = [];
           try { tracks = player.getVariantTracks(); } catch (e) {}
           if (!tracks.length) return;
@@ -196,6 +220,10 @@
         player.addEventListener('trackschanged', scheduleQualityRebuild);
         player.addEventListener('adaptation', scheduleQualityRebuild);
         player.addEventListener('loaded', scheduleQualityRebuild);
+        player.addEventListener('audioonlychanged', function () {
+          if (!isAudioOnlyActive()) _qualityRestored = false;
+          scheduleQualityRebuild();
+        });
         video.addEventListener('loadedmetadata', scheduleQualityRebuild);
         qualityRow.button.addEventListener('click', function () {
           restoreSavedQuality();

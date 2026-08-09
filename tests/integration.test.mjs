@@ -9,7 +9,12 @@ import express from 'express';
 import db from '../db.js';
 import LRUMap from '../lib/lru-map.js';
 import { SharedLRUMap } from '../lib/cache.js';
-import { createStreamToken, validateStreamToken } from '../auth.js';
+import {
+  createShareVideoToken,
+  createStreamToken,
+  validateShareVideoToken,
+  validateStreamToken,
+} from '../auth.js';
 import { initStorage, isS3, putBuffer, getStream, stat, del } from '../lib/storage.js';
 import { getSegment, putSegment } from '../lib/segment-cache.js';
 import { initQueue, enqueueExtraction, hasQueue } from '../lib/extraction-queue.js';
@@ -29,10 +34,20 @@ import { parseSubscriptionHtmlOffThread } from '../lib/subscription-parser.js';
 import { getTodayAutoplayNextVideo, getTodayVideosPage, TODAY_PAGE_SIZE } from '../youtube/today.js';
 import { cache as youtubeCache } from '../youtube/shared.js';
 import { subscriptionFeedRefreshTopic } from '../youtube/feed-refresh.js';
+import { parseCommunityActivities, parsePlaylistActivities } from '../youtube/channel-activity.js';
+import {
+  extractChannelContinuationItems,
+  extractChannelContinuationToken,
+  parseChannelContentItems,
+  tabFromTitle,
+} from '../youtube/channel-content.js';
+import { normalizeSubscriptionActivity } from '../lib/subscription-activity.js';
 import eventsRouter from '../routes/events.js';
 import { publishTaskEvent } from '../lib/task-events.js';
 import { publishVideoStatus } from '../lib/video-status-topic.js';
 import { mountBatchRoutes } from '../routes/stream/assets.js';
+import shareMediaRouter from '../routes/share-media.js';
+import { selectProgressiveFormat } from '../routes/stream/proxy.js';
 import { createStreamingHtmlMiddleware } from '../lib/streaming-html.js';
 import {
   WATCH_LATER_PLAYLIST_ID,
@@ -49,6 +64,183 @@ import {
 const TEST_USER = 'test-user-integration';
 const TEST_VIDEO = 'dQw4w9WgXcQ';
 const TEST_CHANNEL = 'UCuAXFkgsw1L7xaCfnd5JJOw'; // valid-looking channel ID
+
+describe('Public subscription activity parsing', () => {
+  it('keeps activity links inside the proxy origin', () => {
+    const base = {
+      activityId: 'post:test', channelId: TEST_CHANNEL, kind: 'post', status: 'published',
+      title: 'Post', source: 'public_browse',
+    };
+    assert.strictEqual(normalizeSubscriptionActivity({ ...base, canonicalPath: '/activity' }).canonicalPath, '/activity');
+    assert.strictEqual(normalizeSubscriptionActivity({ ...base, canonicalPath: '//example.com' }).canonicalPath, '');
+    assert.strictEqual(normalizeSubscriptionActivity({ ...base, canonicalPath: '/\\example.com' }).canonicalPath, '');
+  });
+
+  it('parses community posts into stable non-playable activities', () => {
+    const now = Date.parse('2026-08-09T18:00:00.000Z');
+    const activities = parseCommunityActivities({ contents: [{
+      backstagePostThreadRenderer: { post: { backstagePostRenderer: {
+        postId: 'Ugkx-post-1',
+        contentText: { runs: [{ text: 'A public channel post' }] },
+        publishedTimeText: { runs: [{ text: '2 hours ago' }] },
+        voteCount: { simpleText: '42' },
+        backstageAttachment: { videoRenderer: { videoId: 'attached001' } },
+      } } },
+    }] }, TEST_CHANNEL, now);
+    assert.strictEqual(activities.length, 1);
+    assert.deepStrictEqual(activities[0], {
+      activityId: 'post:Ugkx-post-1',
+      channelId: TEST_CHANNEL,
+      kind: 'post',
+      status: 'published',
+      postId: 'Ugkx-post-1',
+      title: 'A public channel post',
+      description: 'A public channel post',
+      thumbnail: '',
+      canonicalPath: '/activity?focus=post%3AUgkx-post-1',
+      occurredAt: '2026-08-09T16:00:00.000Z',
+      source: 'public_browse',
+      metadata: {
+        publishedText: '2 hours ago',
+        voteCount: '42',
+        attachmentVideoId: 'attached001',
+      },
+    });
+  });
+
+  it('parses current playlist lockups without treating videos as playlists', () => {
+    const activities = parsePlaylistActivities({ contents: [
+      { lockupViewModel: {
+        contentId: 'PL_public_1',
+        contentType: 'LOCKUP_CONTENT_TYPE_PLAYLIST',
+        metadata: { lockupMetadataViewModel: { title: { content: 'Public playlist' } } },
+      } },
+      { lockupViewModel: { contentId: 'video-id', contentType: 'LOCKUP_CONTENT_TYPE_VIDEO' } },
+    ] }, TEST_CHANNEL);
+    assert.strictEqual(activities.length, 1);
+    assert.strictEqual(activities[0].kind, 'playlist');
+    assert.strictEqual(activities[0].playlistId, 'PL_public_1');
+    assert.strictEqual(activities[0].canonicalPath, '/playlist?list=PL_public_1');
+  });
+});
+
+describe('Typed channel content parsing', () => {
+  it('parses videos, current Shorts lockups, and live items without mixing their kinds', () => {
+    const videos = parseChannelContentItems([{
+      richItemRenderer: { content: { videoRenderer: {
+        videoId: 'video000001',
+        title: { runs: [{ text: 'A video' }] },
+        publishedTimeText: { simpleText: '1 day ago' },
+      } } },
+    }], 'videos');
+    const shorts = parseChannelContentItems([{
+      richItemRenderer: { content: { shortsLockupViewModel: {
+        entityId: 'shorts-shelf-item-short000001',
+        overlayMetadata: {
+          primaryText: { content: 'A short' },
+          secondaryText: { content: '4.2K views' },
+        },
+      } } },
+    }], 'shorts');
+    const live = parseChannelContentItems([{
+      richItemRenderer: { content: { videoRenderer: {
+        videoId: 'stream00001', title: { simpleText: 'A stream' },
+      } } },
+    }], 'live');
+    assert.deepStrictEqual(videos.map(item => item.kind), ['video']);
+    assert.deepStrictEqual(shorts.map(item => [item.kind, item.videoId]), [['short', 'short000001']]);
+    assert.strictEqual(shorts[0].publishedAt, '');
+    assert.deepStrictEqual(live.map(item => item.kind), ['stream']);
+  });
+
+  it('keeps a post and its attached video as one post item', () => {
+    const now = Date.parse('2026-08-09T18:00:00.000Z');
+    const items = parseChannelContentItems([{
+      backstagePostThreadRenderer: { post: { backstagePostRenderer: {
+        postId: 'Ugkx-direct-post',
+        contentText: { runs: [{ text: 'Post with an attachment' }] },
+        publishedTimeText: { simpleText: '3 hours ago' },
+        backstageAttachment: { videoRenderer: { videoId: 'attached002' } },
+      } } },
+    }], 'posts', now);
+    assert.strictEqual(items.length, 1);
+    assert.deepStrictEqual(items[0], {
+      kind: 'post',
+      postId: 'Ugkx-direct-post',
+      title: 'Post with an attachment',
+      description: 'Post with an attachment',
+      publishedAt: '2026-08-09T15:00:00.000Z',
+      publishedText: '3 hours ago',
+      voteCount: '',
+      attachmentVideoId: 'attached002',
+    });
+  });
+
+  it('parses playlist lockups, item counts, and a proxyable thumbnail video id', () => {
+    const items = parseChannelContentItems([{
+      lockupViewModel: {
+        contentId: 'PL_direct_1',
+        contentType: 'LOCKUP_CONTENT_TYPE_PLAYLIST',
+        contentImage: { thumbnailViewModel: {
+          image: { sources: [{ url: 'https://i.ytimg.com/vi/thumb000001/hqdefault.jpg' }] },
+          overlays: [{ thumbnailOverlayBadgeViewModel: { thumbnailBadges: [{
+            thumbnailBadgeViewModel: { text: '12 videos' },
+          }] } }],
+        } },
+        metadata: { lockupMetadataViewModel: {
+          title: { content: 'Uploads collection' },
+          metadata: { contentMetadataViewModel: { metadataRows: [] } },
+        } },
+        rendererContext: { commandContext: { onTap: { innertubeCommand: {
+          watchEndpoint: {
+            videoId: 'firstvid001',
+            playlistId: 'PL_direct_1',
+          },
+        } } } },
+      },
+    }], 'playlists');
+    assert.strictEqual(items.length, 1);
+    assert.strictEqual(items[0].playlistId, 'PL_direct_1');
+    assert.strictEqual(items[0].title, 'Uploads collection');
+    assert.strictEqual(items[0].itemCountText, '12 videos');
+    assert.strictEqual(items[0].thumbnailVideoId, 'thumb000001');
+    assert.strictEqual(items[0].firstVideoId, 'firstvid001');
+    assert.strictEqual(items[0].firstVideoIndex, 1);
+    assert.strictEqual(items[0].canonicalPath, '/watch?v=firstvid001&list=PL_direct_1&index=1');
+  });
+
+  it('accepts action, endpoint, and continuationContents response shapes', () => {
+    const renderer = id => ({ richItemRenderer: { content: { videoRenderer: {
+      videoId: id, title: { simpleText: id },
+    } } } });
+    const data = {
+      onResponseReceivedActions: [{ appendContinuationItemsAction: {
+        continuationItems: [renderer('action00001')],
+      } }],
+      onResponseReceivedEndpoints: [{ appendContinuationItemsAction: {
+        continuationItems: [renderer('endpoint001')],
+      } }],
+      continuationContents: { richGridContinuation: { contents: [
+        renderer('content0001'),
+        { continuationItemRenderer: { continuationEndpoint: {
+          continuationCommand: { token: 'next-page-token' },
+        } } },
+      ] } },
+    };
+    const contents = extractChannelContinuationItems(data);
+    assert.deepStrictEqual(
+      parseChannelContentItems(contents, 'videos').map(item => item.videoId),
+      ['action00001', 'endpoint001', 'content0001'],
+    );
+    assert.strictEqual(extractChannelContinuationToken(contents), 'next-page-token');
+  });
+
+  it('normalizes YouTube community and streams labels to local tab names', () => {
+    assert.strictEqual(tabFromTitle('Community'), 'posts');
+    assert.strictEqual(tabFromTitle('Streams'), 'live');
+    assert.strictEqual(tabFromTitle('Home'), null);
+  });
+});
 
 function httpRequest(port, method, urlPath, body, headers = {}) {
   return new Promise((resolve, reject) => {
@@ -516,12 +708,44 @@ describe('Database layer (SQLite)', () => {
     });
 
     it('stores view counts with freshness and preserves them on duration-only updates', () => {
-      db.setVideoMetadata('vid_meta_1', 240, 'not_live', 123456);
+      db.setVideoMetadata('vid_meta_1', 240, 'not_live', 123456, '2026-08-01T12:00:00Z');
       db.setDuration('vid_meta_1', 241, 'not_live');
       const metadata = db.getThumbnailMetadata(['vid_meta_1']);
       assert.strictEqual(metadata.durations.vid_meta_1, 241);
       assert.strictEqual(metadata.viewCounts.vid_meta_1, 123456);
+      assert.strictEqual(metadata.publishedAt.vid_meta_1, '2026-08-01T12:00:00.000Z');
       assert.ok(Number.isFinite(Date.parse(metadata.viewCountUpdatedAt.vid_meta_1)));
+      assert.ok(Number.isFinite(Date.parse(metadata.publishedAtCheckedAt.vid_meta_1)));
+    });
+
+    it('stores fill-only card identity in the shared metadata envelope', () => {
+      const videoId = 'CARDMETA001';
+      db.setVideoMetadata(videoId, 180, 'not_live', 42, '2026-08-03T10:00:00Z', {
+        title: 'Recovered card title',
+        channelTitle: 'Recovered channel',
+        channelId: 'UCrecoveredCardIdentity',
+      });
+      db.setVideoMetadata(videoId, 181, 'not_live', 43, '2026-08-03T10:00:00Z');
+      const metadata = db.getThumbnailMetadata([videoId]);
+      assert.strictEqual(metadata.titles[videoId], 'Recovered card title');
+      assert.strictEqual(metadata.channelTitles[videoId], 'Recovered channel');
+      assert.strictEqual(metadata.channelIds[videoId], 'UCrecoveredCardIdentity');
+      assert.ok(Number.isFinite(Date.parse(metadata.identityCheckedAt[videoId])));
+    });
+
+    it('returns a durable feed publication date before cosmetic enrichment completes', () => {
+      const videoId = 'RSSPUBDATE1';
+      db.setRssCache('UCrssPublicationDate', {
+        channelTitle: 'RSS publication channel',
+        items: [{
+          videoId,
+          title: 'RSS publication video',
+          publishedAt: '2026-08-02T09:30:00.000Z',
+          channelId: 'UCrssPublicationDate',
+        }],
+      });
+      const metadata = db.getThumbnailMetadata([videoId]);
+      assert.strictEqual(metadata.publishedAt[videoId], '2026-08-02T09:30:00.000Z');
     });
   });
 
@@ -620,8 +844,9 @@ describe('Database layer (SQLite)', () => {
     });
 
     it('advances through Today order, then wraps only to newly published videos', async () => {
-      const todayUser = `${TEST_USER}-today-autoplay`;
-      const todayChannel = 'UCtodayAutoplayChannel001';
+      const runSuffix = Date.now().toString(36).slice(-6);
+      const todayUser = `${TEST_USER}-today-autoplay-${runSuffix}`;
+      const todayChannel = `UCtodayAutoplay${runSuffix}`;
       const newest = 'tdAutoNew01';
       const middle = 'tdAutoMid01';
       const oldest = 'tdAutoOld01';
@@ -676,45 +901,49 @@ describe('Database layer (SQLite)', () => {
     });
 
     it('should maintain queryable normalized RSS rows with SQL limits', async () => {
-      await db.upsertSubscriptions(TEST_USER, [{
-        channelId: TEST_CHANNEL, title: 'Normalized Feed', thumbnail: '', description: '',
+      const runSuffix = Date.now().toString(36).slice(-6);
+      const normalizedUser = `${TEST_USER}-normalized-${runSuffix}`;
+      const normalizedChannel = `UCnormalized${runSuffix}`;
+      await db.upsertChannel(normalizedChannel, 'Normalized Feed', '', '@MyChannel');
+      await db.upsertSubscriptions(normalizedUser, [{
+        channelId: normalizedChannel, title: 'Normalized Feed', thumbnail: '', description: '',
       }]);
       assert.strictEqual(
-        (await db.getSubscriptions(TEST_USER)).find(sub => sub.channelId === TEST_CHANNEL)?.channelHandle,
+        (await db.getSubscriptions(normalizedUser)).find(sub => sub.channelId === normalizedChannel)?.channelHandle,
         '@MyChannel',
       );
-      await db.setRssCache(TEST_CHANNEL, {
+      await db.setRssCache(normalizedChannel, {
         channelTitle: 'Normalized Feed',
         items: [
-          { videoId: 'rssOlder001', title: 'Older', publishedAt: '2026-07-30T12:00:00.000Z', channelId: TEST_CHANNEL },
-          { videoId: 'rssNewer001', title: 'Newer', publishedAt: '2026-08-01T12:00:00.000Z', channelId: TEST_CHANNEL },
+          { videoId: 'rssOlder001', title: 'Older', publishedAt: '2026-07-30T12:00:00.000Z', channelId: normalizedChannel },
+          { videoId: 'rssNewer001', title: 'Newer', publishedAt: '2026-08-01T12:00:00.000Z', channelId: normalizedChannel },
         ],
       });
-      const rows = await db.getRssVideosForUser(TEST_USER, '2026-08-01T00:00:00.000Z', 1, 10);
+      const rows = await db.getRssVideosForUser(normalizedUser, '2026-08-01T00:00:00.000Z', 1, 10);
       assert.deepStrictEqual(rows.map(row => row.video_id), ['rssNewer001']);
       assert.strictEqual(rows[0].sub_title, 'Normalized Feed');
       await db.setDuration('rssNewer001', 321, 'not_live');
       const todayPage = await db.getRssVideosPageForUser(
-        TEST_USER, '2026-08-01T00:00:00.000Z', 30, 1, 0,
+        normalizedUser, '2026-08-01T00:00:00.000Z', 30, 1, 0,
       );
       assert.strictEqual(todayPage.totalResults, 1);
       assert.strictEqual(todayPage.items[0].video_id, 'rssNewer001');
       assert.strictEqual(Number(todayPage.items[0].duration), 321);
       assert.strictEqual(todayPage.items[0].live_status, 'not_live');
       const cursorPage = await db.getRssVideosCursorPageForUser(
-        TEST_USER, null, 30, 1, null, 'older',
+        normalizedUser, null, 30, 1, null, 'older',
       );
       assert.strictEqual(cursorPage.hasMore, true);
       assert.strictEqual(cursorPage.items[0].video_id, 'rssNewer001');
       const olderCursorPage = await db.getRssVideosCursorPageForUser(
-        TEST_USER, null, 30, 1, {
+        normalizedUser, null, 30, 1, {
           publishedAt: cursorPage.items[0].published_at,
           videoId: cursorPage.items[0].video_id,
         }, 'older',
       );
       assert.strictEqual(olderCursorPage.items[0].video_id, 'rssOlder001');
       const newerCursorPage = await db.getRssVideosCursorPageForUser(
-        TEST_USER, null, 30, 1, {
+        normalizedUser, null, 30, 1, {
           publishedAt: olderCursorPage.items[0].published_at,
           videoId: olderCursorPage.items[0].video_id,
         }, 'newer',
@@ -722,39 +951,115 @@ describe('Database layer (SQLite)', () => {
       assert.strictEqual(newerCursorPage.items[0].video_id, 'rssNewer001');
       const display = await db.getVideoDisplayMetadata('rssNewer001');
       assert.deepStrictEqual(display, {
-        title: 'Newer', channelId: TEST_CHANNEL, channelHandle: '@MyChannel',
+        title: 'Newer', channelId: normalizedChannel, channelHandle: '@MyChannel',
         channelTitle: 'Normalized Feed',
       });
       const beyondToday = await db.getRssVideosPageForUser(
-        TEST_USER, '2026-08-01T00:00:00.000Z', 30, 1, 100,
+        normalizedUser, '2026-08-01T00:00:00.000Z', 30, 1, 100,
       );
       assert.strictEqual(beyondToday.items.length, 0);
       assert.strictEqual(beyondToday.totalResults, 1);
       const snapshot = await db.getExploreRssSnapshotForUser(
-        TEST_USER, 6, 10, 365, '2026-07-31T00:00:00.000Z'
+        normalizedUser, 6, 10, 365, '2026-07-31T00:00:00.000Z'
       );
       assert.deepStrictEqual(snapshot.videos.map(row => row.video_id), ['rssNewer001', 'rssOlder001']);
-      const stats = snapshot.channelStats.find(row => row.channel_id === TEST_CHANNEL);
+      const stats = snapshot.channelStats.find(row => row.channel_id === normalizedChannel);
       assert.ok(stats, 'Expected materialized channel cadence stats');
       assert.strictEqual(Number(stats.video_count), 2);
       assert.strictEqual(stats.newest_published_at, '2026-08-01T12:00:00.000Z');
       assert.strictEqual(Number(stats.median_interval_ms), 2 * 24 * 60 * 60 * 1000);
 
-      await db.setRssCache(TEST_CHANNEL, {
+      await db.setRssCache(normalizedChannel, {
         channelTitle: 'Normalized Feed',
         items: [
-          { videoId: 'rssNewer001', title: 'Newer', publishedAt: '2026-08-01T12:00:00.000Z', channelId: TEST_CHANNEL },
+          { videoId: 'rssNewer001', title: 'Newer', publishedAt: '2026-08-01T12:00:00.000Z', channelId: normalizedChannel },
         ],
       }, { etag: '"feed-v2"', lastModified: 'Sat, 01 Aug 2026 12:00:00 GMT' });
-      const updatedRows = await db.getRssVideosForUser(TEST_USER, null, 30, 10);
-      assert.deepStrictEqual(updatedRows.map(row => row.video_id), ['rssNewer001']);
-      const updatedCache = await db.getRssCache(TEST_CHANNEL);
+      const updatedRows = await db.getRssVideosForUser(normalizedUser, null, 30, 10);
+      assert.deepStrictEqual(updatedRows.map(row => row.video_id), ['rssNewer001', 'rssOlder001']);
+      const updatedCache = await db.getRssCache(normalizedChannel);
       assert.deepStrictEqual(updatedCache.validators, {
         etag: '"feed-v2"',
         lastModified: 'Sat, 01 Aug 2026 12:00:00 GMT',
       });
-      await db.touchRssCache(TEST_CHANNEL, { etag: '"feed-v2"' });
-      assert.strictEqual((await db.getRssCache(TEST_CHANNEL)).validators.etag, '"feed-v2"');
+      await db.touchRssCache(normalizedChannel, { etag: '"feed-v2"' });
+      assert.strictEqual((await db.getRssCache(normalizedChannel)).validators.etag, '"feed-v2"');
+      await db.deleteSubscription(normalizedUser, normalizedChannel);
+    });
+
+    it('persists typed subscription activity idempotently and reconciles live state', async () => {
+      const runSuffix = Date.now().toString(36).slice(-6);
+      const activityUser = `${TEST_USER}-activity-${runSuffix}`;
+      const activityChannel = `UCactivity${runSuffix}`;
+      const occurredAt = new Date().toISOString();
+      try {
+        await db.upsertSubscriptions(activityUser, [{
+          channelId: activityChannel,
+          title: 'Activity Channel',
+          thumbnail: '',
+          description: 'Old description',
+        }]);
+        await db.setRssCache(activityChannel, {
+          channelTitle: 'Activity Channel',
+          items: [{
+            videoId: 'typedShort1',
+            title: 'Typed short',
+            publishedAt: occurredAt,
+            channelId: activityChannel,
+            kind: 'short',
+            canonicalPath: '/watch?v=typedShort1',
+          }],
+        });
+        const nonVideoActivities = [
+          {
+            activityId: 'post:post-1', channelId: activityChannel, kind: 'post', status: 'published',
+            postId: 'post-1', title: 'A post', description: 'A post body', canonicalPath: '/activity',
+            occurredAt, source: 'public_browse', metadata: { attachmentVideoId: 'attached001' },
+          },
+          {
+            activityId: 'playlist:playlist-1', channelId: activityChannel, kind: 'playlist', status: 'available',
+            playlistId: 'playlist-1', title: 'A playlist', canonicalPath: '/playlist?list=playlist-1',
+            source: 'public_browse',
+          },
+        ];
+        assert.strictEqual((await db.upsertSubscriptionActivities(nonVideoActivities)).changed, 2);
+        assert.strictEqual((await db.upsertSubscriptionActivities(nonVideoActivities)).changed, 0);
+
+        await db.upsertChannel(activityChannel, 'Activity Channel', '', '', 'Fresh public description');
+        const subscription = (await db.getSubscriptions(activityUser))
+          .find(item => item.channelId === activityChannel);
+        assert.strictEqual(subscription.description, 'Fresh public description');
+
+        await db.setDuration('typedShort1', 0, 'is_live');
+        const activities = await db.getSubscriptionActivitiesForUser(
+          activityUser,
+          new Date(Date.now() - 60_000).toISOString(),
+          20,
+        );
+        assert.deepStrictEqual(new Set(activities.map(item => item.kind)), new Set(['stream', 'post', 'playlist']));
+        const stream = activities.find(item => item.videoId === 'typedShort1');
+        assert.strictEqual(stream.status, 'live');
+        const post = activities.find(item => item.postId === 'post-1');
+        assert.deepStrictEqual(post.metadata, { attachmentVideoId: 'attached001' });
+
+        const staleBefore = new Date(Date.now() + 60_000).toISOString();
+        assert.deepStrictEqual(
+          (await db.getStaleSubscriptionActivityCandidatesForUser(activityUser, staleBefore, 10))
+            .map(item => item.channelId),
+          [activityChannel],
+        );
+        await db.touchSubscriptionActivitySync(activityChannel);
+        assert.deepStrictEqual(
+          await db.getStaleSubscriptionActivityCandidatesForUser(
+            activityUser,
+            new Date(Date.now() - 60_000).toISOString(),
+            10,
+          ),
+          [],
+        );
+      } finally {
+        await db.deleteSubscription(activityUser, activityChannel);
+      }
     });
 
     it('should elect only one database maintenance runner per lease', async () => {
@@ -793,7 +1098,7 @@ describe('Database layer (SQLite)', () => {
       const bootstrap = await db.getPlayerBootstrapData(TEST_USER, videoId, true);
       assert.deepStrictEqual(bootstrap.display, {
         title: 'Bootstrap Video',
-        channelTitle: 'Normalized Feed',
+        channelTitle: 'My Channel',
         channelId: TEST_CHANNEL,
         channelHandle: '@MyChannel',
       });
@@ -805,6 +1110,23 @@ describe('Database layer (SQLite)', () => {
 
       const withoutWatchTime = await db.getPlayerBootstrapData(TEST_USER, videoId, false);
       assert.strictEqual(withoutWatchTime.watchTime, null);
+
+      // Metadata learned by the playback/thumbnail pipeline is authoritative
+      // identity too; a direct first watch must not ignore it just because the
+      // video was not discovered through this user's RSS feed.
+      const metadataOnlyVideoId = 'metadata001';
+      await db.setVideoMetadata(metadataOnlyVideoId, 120, 'not_live', null, '', {
+        title: 'Metadata-only Video',
+        channelTitle: 'Metadata-only Channel',
+        channelId: TEST_CHANNEL,
+      });
+      const metadataBootstrap = await db.getPlayerBootstrapData(TEST_USER, metadataOnlyVideoId, true);
+      assert.deepStrictEqual(metadataBootstrap.display, {
+        title: 'Metadata-only Video',
+        channelTitle: 'Metadata-only Channel',
+        channelId: TEST_CHANNEL,
+        channelHandle: '@MyChannel',
+      });
       await db.removeTag(TEST_USER, videoId, 'fast');
       await db.unrateVideo(TEST_USER, videoId);
       await db.deleteDownload(videoId);
@@ -830,6 +1152,7 @@ describe('Database layer (SQLite)', () => {
     });
 
     it('should return a bounded downloads page and total count', () => {
+      db.deleteDownload('bootstrap01');
       const page = db.getDownloadsPage(1, 0);
       assert.ok(page.totalResults >= 1);
       assert.strictEqual(page.items.length, 1);
@@ -1196,7 +1519,13 @@ describe('SharedLRUMap (no Redis)', () => {
 describe('Shared task SSE', () => {
   it('returns fresh cached thumbnail view metadata as a one-shot stream', async () => {
     const videoId = 'THUMBVIEW01';
-    await Promise.resolve(db.setVideoMetadata(videoId, 240, 'not_live', 123456));
+    await Promise.resolve(db.setVideoMetadata(
+      videoId, 240, 'not_live', 123456, '2026-08-01T12:00:00Z', {
+        title: 'Cached card title',
+        channelTitle: 'Cached card channel',
+        channelId: 'UCcachedCardChannel',
+      },
+    ));
     const app = express();
     const router = express.Router();
     mountBatchRoutes(router);
@@ -1209,6 +1538,10 @@ describe('Shared task SSE', () => {
       assert.strictEqual(res.status, 200);
       assert.match(res.body, /"view_count":123456/);
       assert.match(res.body, /"view_count_known":true/);
+      assert.match(res.body, /"published_at":"2026-08-01T12:00:00.000Z"/);
+      assert.match(res.body, /"title":"Cached card title"/);
+      assert.match(res.body, /"channel_title":"Cached card channel"/);
+      assert.match(res.body, /"channel_id":"UCcachedCardChannel"/);
       assert.strictEqual((res.body.match(/event: done/g) || []).length, 1);
     } finally {
       await new Promise(resolve => server.close(resolve));
@@ -1368,6 +1701,16 @@ describe('Auth tokens', () => {
     assert.strictEqual(validateStreamToken(TEST_VIDEO, ''), false);
     assert.strictEqual(validateStreamToken(TEST_VIDEO, '.'), false);
     assert.strictEqual(validateStreamToken(TEST_VIDEO, 'abc.'), false);
+    assert.strictEqual(validateStreamToken(TEST_VIDEO, '9999999999999.a'), false);
+  });
+
+  it('keeps public share-media capabilities separate from stream authorization', () => {
+    const shareToken = createShareVideoToken(TEST_VIDEO);
+    const streamToken = createStreamToken(TEST_VIDEO);
+    assert.strictEqual(validateShareVideoToken(TEST_VIDEO, shareToken), true);
+    assert.strictEqual(validateStreamToken(TEST_VIDEO, shareToken), false);
+    assert.strictEqual(validateShareVideoToken(TEST_VIDEO, streamToken), false);
+    assert.strictEqual(validateShareVideoToken('xxxxxxxxxxx', shareToken), false);
   });
 
   it('should use timing-safe comparison (no early return on partial match)', () => {
@@ -1383,6 +1726,53 @@ describe('Auth tokens', () => {
     // Must still be 16 chars for timingSafeEqual to not throw
     assert.strictEqual(tamperedToken.split('.')[1].length, sig.length);
     assert.strictEqual(validateStreamToken(TEST_VIDEO, tamperedToken), false);
+  });
+});
+
+describe('Public share media', () => {
+  it('selects a bounded H.264/AAC MP4 instead of incompatible higher formats', () => {
+    const formats = [
+      { format_id: 'webm', url: 'https://media.test/webm', protocol: 'https', ext: 'webm', vcodec: 'vp9', acodec: 'opus', height: 2160 },
+      { format_id: 'av1', url: 'https://media.test/av1', protocol: 'https', ext: 'mp4', vcodec: 'av01.0.08M.08', acodec: 'mp4a.40.2', height: 1080 },
+      { format_id: 'h264-1080', url: 'https://media.test/1080', protocol: 'https', ext: 'mp4', vcodec: 'avc1.640028', acodec: 'mp4a.40.2', height: 1080 },
+      { format_id: 'h264-720', url: 'https://media.test/720', protocol: 'https', ext: 'mp4', vcodec: 'avc1.4d401f', acodec: 'mp4a.40.2', height: 720 },
+      { format_id: 'h264-360', url: 'https://media.test/360', protocol: 'https', ext: 'mp4', vcodec: 'h264', acodec: 'aac', height: 360 },
+    ];
+    assert.strictEqual(
+      selectProgressiveFormat(formats, { strictCompatibility: true })?.format_id,
+      'h264-720',
+    );
+    assert.strictEqual(
+      selectProgressiveFormat(formats.slice(0, 2), { strictCompatibility: true }),
+      null,
+    );
+  });
+
+  it('serves authorized MP4 byte ranges without granting broader stream access', async () => {
+    const previousFixtureMode = process.env.PLAYER_FIXTURES;
+    process.env.PLAYER_FIXTURES = '1';
+    const app = express();
+    app.use('/share', shareMediaRouter);
+    const server = app.listen(0, '127.0.0.1');
+    await new Promise(resolve => server.once('listening', resolve));
+    try {
+      const port = server.address().port;
+      const token = createShareVideoToken('PLAYERTEST1');
+      const response = await httpGet(
+        port,
+        `/share/PLAYERTEST1/video.mp4?token=${token}`,
+        { Range: 'bytes=0-31' },
+      );
+      assert.strictEqual(response.status, 206);
+      assert.match(response.headers['content-type'] || '', /^video\/mp4/);
+      assert.strictEqual(response.headers['accept-ranges'], 'bytes');
+      assert.match(response.headers['content-range'] || '', /^bytes 0-31\/\d+$/);
+      assert.strictEqual(Buffer.byteLength(response.body, 'latin1'), 32);
+    } finally {
+      await new Promise(resolve => server.close(resolve));
+      if (previousFixtureMode === undefined) delete process.env.PLAYER_FIXTURES;
+      else process.env.PLAYER_FIXTURES = previousFixtureMode;
+    }
   });
 });
 
@@ -1671,6 +2061,55 @@ describe('HTTP endpoint smoke tests', () => {
     assert.ok(res.body.length > 0, 'Should have response body');
   });
 
+  it('serves crawler-readable video metadata without exposing authenticated watch state', async () => {
+    const res = await httpGet(TEST_PORT, `/watch?v=${TEST_VIDEO}`, {
+      'User-Agent': 'Mozilla/5.0 (compatible; Discordbot/2.0; +https://discordapp.com)',
+    });
+    assert.strictEqual(res.status, 200);
+    assert.match(res.body, /property="og:type" content="video\.other"/);
+    assert.match(res.body, new RegExp(`property="og:video" content="http://localhost:${TEST_PORT}/share/${TEST_VIDEO}/video\\.mp4\\?token=\\d+\\.[a-f0-9]{16}"`));
+    assert.match(res.body, /property="og:video:type" content="video\/mp4"/);
+    assert.match(res.body, new RegExp(`name="twitter:player:stream" content="http://localhost:${TEST_PORT}/share/${TEST_VIDEO}/video\\.mp4\\?token=\\d+\\.[a-f0-9]{16}"`));
+    assert.match(res.body, /type="application\/json\+oembed"/);
+    assert.doesNotMatch(res.body, /__playerBootstrap|watch-time|currentRating/);
+    assert.match(res.headers['cache-control'] || '', /no-store/);
+    assert.match(res.headers['content-security-policy'] || '', /frame-src 'self'/);
+  });
+
+  it('rejects missing and cross-scope share media authorization', async () => {
+    const missing = await httpGet(TEST_PORT, `/share/${TEST_VIDEO}/video.mp4`);
+    assert.strictEqual(missing.status, 401);
+    const streamToken = createStreamToken(TEST_VIDEO);
+    const crossScope = await httpGet(TEST_PORT, `/share/${TEST_VIDEO}/video.mp4?token=${streamToken}`);
+    assert.strictEqual(crossScope.status, 401);
+  });
+
+  it('serves an isolated Discord-frameable player with renewable stream authorization', async () => {
+    const embed = await httpGet(TEST_PORT, `/embed/${TEST_VIDEO}`);
+    assert.strictEqual(embed.status, 200);
+    assert.strictEqual(embed.headers['x-frame-options'], undefined);
+    assert.match(embed.headers['content-security-policy'] || '', /frame-ancestors 'self' https:\/\/discord\.com/);
+    assert.match(embed.body, new RegExp(`data-video-id="${TEST_VIDEO}"`));
+    assert.match(embed.body, /data-stream-token="\d+\.[a-f0-9]{16}"/);
+    assert.match(embed.body, new RegExp(`data-token-url="/embed/${TEST_VIDEO}/token"`));
+
+    const token = await httpGet(TEST_PORT, `/embed/${TEST_VIDEO}/token`);
+    assert.strictEqual(token.status, 200);
+    const parsed = JSON.parse(token.body);
+    assert.match(parsed.token, /^\d+\.[a-f0-9]{16}$/);
+  });
+
+  it('publishes a standards-shaped oEmbed response for shared watch URLs', async () => {
+    const sharedUrl = encodeURIComponent(`http://localhost:${TEST_PORT}/watch?v=${TEST_VIDEO}`);
+    const res = await httpGet(TEST_PORT, `/oembed?url=${sharedUrl}&format=json`);
+    assert.strictEqual(res.status, 200);
+    const payload = JSON.parse(res.body);
+    assert.strictEqual(payload.type, 'video');
+    assert.strictEqual(payload.version, '1.0');
+    assert.match(payload.html, new RegExp(`src="http://localhost:${TEST_PORT}/embed/${TEST_VIDEO}"`));
+    assert.strictEqual(payload.thumbnail_url, `http://localhost:${TEST_PORT}/api/stream/${TEST_VIDEO}/poster`);
+  });
+
   it('GET / without session should redirect to /auth/login', async () => {
     const res = await httpGet(TEST_PORT, '/');
     // Express redirects typically return 302
@@ -1712,6 +2151,18 @@ describe('HTTP endpoint smoke tests', () => {
     assert.match(playlists.body, /Watch later/);
     assert.match(playlists.body, /list=local_watch_later/);
     assert.doesNotMatch(playlists.body, />Queue<\/a>/);
+  });
+
+  it('serves the event-driven subscription activity surface without a Google account', async () => {
+    const login = await httpRequest(TEST_PORT, 'POST', '/auth/free');
+    const cookie = Array.isArray(login.headers['set-cookie'])
+      ? login.headers['set-cookie'].map(value => value.split(';')[0]).join('; ')
+      : '';
+    const activity = await httpGet(TEST_PORT, '/activity', { Cookie: cookie });
+    assert.strictEqual(activity.status, 200);
+    assert.match(activity.body, /Subscription Activity/);
+    assert.match(activity.body, /href="\/activity" class="active"/);
+    assert.doesNotMatch(activity.body, /updating/i);
   });
 
   it('GET /watch shell should default to native player without eager Shaka', async () => {

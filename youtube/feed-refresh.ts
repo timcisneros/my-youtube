@@ -9,6 +9,7 @@ import { publishTaskEvent } from '../lib/task-events.js';
 import type { RSSRefreshCandidate } from '../types.js';
 import { cache, LRUMap, RSS_TTL, TODAY_TTL } from './shared.js';
 import { fetchChannelRSS } from './rss.js';
+import { reconcileChannelSubscriptionActivity } from './channel-activity.js';
 
 const FEED_REFRESH_LEASE_MS = 60_000;
 const FEED_REFRESH_CHANNELS_PER_BATCH = Math.max(1,
@@ -38,6 +39,12 @@ const FEED_REFRESH_LOCAL_CONCURRENCY = Math.max(1,
   || Number(process.env.TODAY_LOCAL_REFRESH_CONCURRENCY)
   || 8);
 const FEED_VERSION_TTL_MS = Math.max(TODAY_TTL, 24 * 60 * 60_000);
+const ACTIVITY_RECONCILIATION_TTL_MS = Math.max(60 * 60_000,
+  Number(process.env.ACTIVITY_RECONCILIATION_TTL_MS) || 6 * 60 * 60_000);
+const ACTIVITY_RECONCILIATION_CHANNELS_PER_SWEEP = Math.min(100, Math.max(1,
+  Number(process.env.ACTIVITY_RECONCILIATION_CHANNELS_PER_SWEEP) || 8));
+const ACTIVITY_RECONCILIATION_CONCURRENCY = Math.min(8, Math.max(1,
+  Number(process.env.ACTIVITY_RECONCILIATION_CONCURRENCY) || 2));
 
 type FeedRefreshStatus = 'idle' | 'pending' | 'refreshed';
 type FeedRefreshStart = {
@@ -98,6 +105,28 @@ async function refreshFeedLocally(refreshCandidates: RSSRefreshCandidate[]) {
   await Promise.all(workers);
 }
 
+async function reconcilePublicChannelActivities(refreshCandidates: RSSRefreshCandidate[]) {
+  let nextIndex = 0;
+  let changed = 0;
+  const workers = Array.from({
+    length: Math.min(ACTIVITY_RECONCILIATION_CONCURRENCY, refreshCandidates.length),
+  }, async () => {
+    while (nextIndex < refreshCandidates.length) {
+      const { channelId } = refreshCandidates[nextIndex++];
+      try {
+        const result = await reconcileChannelSubscriptionActivity(channelId);
+        changed += result.changed;
+      } catch (error) {
+        // Leave the sync marker stale so a later active-feed reconciliation can
+        // retry. Public activity failure must not make video uploads unavailable.
+        console.warn(`[activity] failed for ${channelId}:`, (error as Error).message);
+      }
+    }
+  });
+  await Promise.all(workers);
+  return changed;
+}
+
 const refreshInflight = new LRUMap<string, Promise<unknown>>(50);
 
 async function refreshSubscriptionFeed(userId: string) {
@@ -140,12 +169,22 @@ async function refreshSubscriptionFeedOwned(userId: string) {
 
 async function refreshSubscriptionFeedInner(userId: string) {
   const staleBefore = new Date(Date.now() - RSS_TTL).toISOString();
-  const refreshCandidates = await db.getStaleRssRefreshCandidatesForUser(
-    userId,
-    staleBefore,
-    FEED_REFRESH_CHANNELS_PER_SWEEP,
-  );
-  if (refreshCandidates.length === 0) return { refreshed: false, pending: false };
+  const activityStaleBefore = new Date(Date.now() - ACTIVITY_RECONCILIATION_TTL_MS).toISOString();
+  const [refreshCandidates, activityCandidates] = await Promise.all([
+    db.getStaleRssRefreshCandidatesForUser(
+      userId,
+      staleBefore,
+      FEED_REFRESH_CHANNELS_PER_SWEEP,
+    ),
+    db.getStaleSubscriptionActivityCandidatesForUser(
+      userId,
+      activityStaleBefore,
+      ACTIVITY_RECONCILIATION_CHANNELS_PER_SWEEP,
+    ),
+  ]);
+  if (refreshCandidates.length === 0 && activityCandidates.length === 0) {
+    return { refreshed: false, pending: false };
+  }
 
   const completion = (async () => {
     let lastPublishedCount = 0;
@@ -176,10 +215,11 @@ async function refreshSubscriptionFeedInner(userId: string) {
         lastPublishedCount = completedCount;
       }
     }
+    const activityChanges = await reconcilePublicChannelActivities(activityCandidates);
     // The terminal event causes one final page swap. Always bump here so it
     // sees every batch, including the tail that was intentionally coalesced.
     await bumpSubscriptionFeedVersion(userId);
-    return true;
+    return refreshCandidates.length > 0 || activityCandidates.length > 0 || activityChanges > 0;
   })();
 
   const completedWithinBudget = await Promise.race([

@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title><%= share.title %></title>
+  <link rel="stylesheet" href="<%= embedStylesUrl %>">
+  <script src="<%= nativePlayerUrl %>" defer></script>
+  <script src="<%= embedPlayerUrl %>" defer></script>
+</head>
+<body class="embed-body">
+  <main
+    id="embed-player"
+    class="embed-player"
+    data-video-id="<%= share.videoId %>"
+    data-stream-token="<%= streamToken %>"
+    data-token-url="/embed/<%= share.videoId %>/token"
+  >
+    <video
+      id="player"
+      class="embed-video"
+      poster="<%= share.imageUrl %>"
+      playsinline
+      controls
+      preload="metadata"
+      aria-label="<%= share.title %>"
+    ></video>
+    <div class="embed-state" aria-live="polite">
+      <span class="embed-spinner" aria-hidden="true"></span>
+      <span class="embed-error" hidden>Unable to play this video</span>
+    </div>
+    <a class="embed-brand" href="<%= share.canonicalUrl %>" target="_blank" rel="noopener" aria-label="Open in my-youtube">my-youtube</a>
+  </main>
+</body>
+</html>
