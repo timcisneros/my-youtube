@@ -10,7 +10,7 @@ import { availableBrowsers, refreshCookiesFile } from '../ytdlp.js';
 import { ensureAuth } from '../auth.js';
 import { acquireLock, releaseLock, renewLock } from '../lib/cache.js';
 import { withYtdlpSlot } from './stream/shared.js';
-import { projectPath } from '../lib/project-paths.js';
+import { cookieFilePath } from '../lib/cookie-file.js';
 
 const router = Router();
 
@@ -73,7 +73,7 @@ router.post('/refresh', async (req, res) => {
       }
     }
     if (!tempPath) throw lastError || new Error('No browser cookies found');
-    const cookiesPath = projectPath('cookies.txt');
+    const cookiesPath = cookieFilePath();
     atomicPath = `${cookiesPath}.tmp-${process.pid}-${randomUUID()}`;
     await fs.copyFile(tempPath, atomicPath);
     await fs.rename(atomicPath, cookiesPath);
@@ -97,7 +97,7 @@ router.post('/upload', express.text({ type: '*/*', limit: '1mb' }), async (req, 
   if (!text || typeof text !== 'string' || !text.includes('youtube.com')) {
     return res.status(400).json({ error: 'Invalid cookies.txt — must contain youtube.com cookies' });
   }
-  await fs.writeFile(projectPath('cookies.txt'), text);
+  await fs.writeFile(cookieFilePath(), text);
   res.json({ ok: true });
 });
 

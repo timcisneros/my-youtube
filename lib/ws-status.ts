@@ -7,6 +7,11 @@
 import { rawRequestClientIp } from './client-ip.js';
 import { acquireStatusConnection } from './status-connection-limiter.js';
 import { getLatestTaskEvent, subscribeTaskEvents } from './task-events.js';
+import {
+  accessAssertionFromHeaders,
+  getConfiguredCloudflareAccessVerifier,
+  isCloudflareTunnelProfile,
+} from './cloudflare-access.js';
 
 let wss = null;
 const connectionCleanups = new Set<() => void>();
@@ -30,7 +35,26 @@ function sendStatus(ws, data): boolean {
 async function attach(server) {
   try {
     const { WebSocketServer } = await import('ws');
-    wss = new WebSocketServer({ server, path: '/ws/status' });
+    const accessVerifier = isCloudflareTunnelProfile()
+      ? getConfiguredCloudflareAccessVerifier()
+      : null;
+    wss = new WebSocketServer({
+      server,
+      path: '/ws/status',
+      ...(accessVerifier ? {
+        verifyClient(info, done) {
+          const assertion = accessAssertionFromHeaders(info.req.headers);
+          if (!assertion) {
+            done(false, 403, 'Cloudflare Access authorization required');
+            return;
+          }
+          void accessVerifier(assertion).then(
+            () => done(true),
+            () => done(false, 403, 'Invalid Cloudflare Access authorization'),
+          );
+        },
+      } : {}),
+    });
 
     wss.on('connection', (ws, req) => {
       const url = new URL(req.url, 'http://localhost');

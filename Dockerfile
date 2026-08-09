@@ -2,7 +2,8 @@
 FROM node:22-alpine AS builder
 WORKDIR /app
 COPY package.json package-lock.json ./
-ENV YOUTUBE_DL_SKIP_DOWNLOAD=1
+ENV YOUTUBE_DL_SKIP_DOWNLOAD=1 \
+    YOUTUBE_DL_SKIP_PYTHON_CHECK=1
 RUN npm ci
 COPY . .
 RUN npm run build

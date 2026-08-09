@@ -81,9 +81,9 @@ function buildVideoShareMetadata(
     channelTitle,
     channelPath: channelPath(details),
     canonicalUrl,
-    embedUrl: `${origin}/embed/${encodeURIComponent(videoId)}`,
+    embedUrl: `${origin}/share/${encodeURIComponent(videoId)}/player?token=${encodeURIComponent(shareVideoToken)}`,
     videoUrl: `${origin}/share/${encodeURIComponent(videoId)}/video.mp4?token=${encodeURIComponent(shareVideoToken)}`,
-    imageUrl: `${origin}/api/stream/${encodeURIComponent(videoId)}/poster`,
+    imageUrl: `${origin}/share/${encodeURIComponent(videoId)}/poster.jpg?token=${encodeURIComponent(shareVideoToken)}`,
     oembedUrl: `${origin}/oembed?url=${encodeURIComponent(canonicalUrl)}&format=json`,
     origin,
     secure: origin.startsWith('https://'),
@@ -96,6 +96,8 @@ function videoIdFromSharedUrl(value: unknown) {
     const url = new URL(value);
     const watchId = url.pathname === '/watch' ? url.searchParams.get('v') || '' : '';
     if (VIDEO_ID_RE.test(watchId)) return watchId;
+    const playerMatch = url.pathname.match(/^\/share\/([A-Za-z0-9_-]{11})\/player\/?$/);
+    if (playerMatch) return playerMatch[1];
     const embedMatch = url.pathname.match(/^\/embed\/([A-Za-z0-9_-]{11})\/?$/);
     return embedMatch ? embedMatch[1] : '';
   } catch {

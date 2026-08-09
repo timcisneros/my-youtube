@@ -18,7 +18,7 @@
             var sourceTitle = dl.title && dl.title !== dl.video_id && dl.title !== 'Untitled video' ? dl.title : '';
             var sourceChannel = dl.channel_title || '';
           %>
-          <div class="video-card download-card" data-video-id="<%= dl.video_id %>">
+          <div class="video-card download-card" data-video-id="<%= dl.video_id %>" data-stream-token="<%= streamTokens[dl.video_id] %>">
             <a href="/watch?v=<%= dl.video_id %>">
               <div class="video-thumb-wrap">
                 <img data-src="/api/stream/<%= dl.video_id %>/thumb" class="video-thumb lazy-thumb">

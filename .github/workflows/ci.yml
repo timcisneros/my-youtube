@@ -16,6 +16,10 @@ jobs:
         with:
           node-version: 22
           cache: npm
+      - name: Install media fixture dependency
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes ffmpeg
       - run: npm ci
       - run: npm run check:player-page
       - run: npm run typecheck

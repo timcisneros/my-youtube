@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>my-youtube player</title>
+  <link rel="stylesheet" href="<%= embedStylesUrl %>">
+</head>
+<body class="embed-body">
+  <main class="embed-player">
+    <video
+      class="embed-video"
+      src="<%= videoUrl %>"
+      poster="<%= posterUrl %>"
+      playsinline
+      controls
+      preload="metadata"
+      aria-label="Shared video"
+    ></video>
+  </main>
+</body>
+</html>

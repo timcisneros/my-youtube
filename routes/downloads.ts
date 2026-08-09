@@ -3,6 +3,7 @@ import db from '../db.js';
 import { cleanupVideoDownloads } from './stream/index.js';
 import { getThumbnailMetadata } from '../youtube/index.js';
 import { buildCursorNavigation, decodeTimestampCursor, encodeTimestampCursor } from '../lib/cursor-pagination.js';
+import { createStreamToken } from '../auth.js';
 
 const router = Router();
 const DOWNLOADS_PAGE_SIZE = 40;
@@ -14,12 +15,16 @@ router.get('/', async (req, res) => {
   const direction = token?.direction || 'next';
   const page = await db.getDownloadsCursorPage(DOWNLOADS_PAGE_SIZE, token, direction);
   const downloads = page.items;
+  const streamTokens = Object.fromEntries(downloads.map(download => [
+    download.video_id,
+    createStreamToken(download.video_id),
+  ]));
   const cardMetadata = await getThumbnailMetadata(
     downloads.map(d => d.video_id),
   );
   const navigation = buildCursorNavigation(downloads, page.hasMore, token !== null, direction,
     (item, nextDirection) => encodeTimestampCursor(item.created_at, item.video_id, nextDirection));
-  await res.streamContent('downloads', { downloads, cardMetadata, ...navigation });
+  await res.streamContent('downloads', { downloads, cardMetadata, streamTokens, ...navigation });
 });
 
 // DELETE /downloads/:videoId — delete files + DB row

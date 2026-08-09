@@ -19,7 +19,7 @@ router.param('videoId', (_req, res, next, value) => {
 router.use('/:videoId', (req, res, next) => {
   if (isPlayerFixtureVideo(req.params.videoId)) return next();
   const suffix = req.path.split('/').pop();
-  if (suffix === 'prefetch' || suffix === 'status' || suffix === 'poster' || suffix === 'thumb' || suffix === 'offline-bundle') return next();
+  if (suffix === 'prefetch' || suffix === 'status' || suffix === 'poster' || suffix === 'thumb') return next();
   const token = req.query.token;
   if (!token || !validateStreamToken(req.params.videoId, token)) {
     return res.status(401).end();

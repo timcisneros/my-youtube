@@ -498,8 +498,8 @@ function cacheOfflineBundleInWorker(bundle) {
   });
 }
 
-function runOfflinePreparation(videoId) {
-  return fetch('/api/stream/' + videoId + '/offline-bundle')
+function runOfflinePreparation(videoId, token) {
+  return fetch('/api/stream/' + videoId + '/offline-bundle?token=' + encodeURIComponent(token))
     .then(function (r) { return r.ok ? r.json() : null; })
     .then(function (bundle) {
       if (!bundle || !bundle.mpd || !bundle.formats || !bundle.formats.length) {
@@ -538,10 +538,10 @@ function runOfflinePreparation(videoId) {
     });
 }
 
-function prepareForOffline(videoId) {
+function prepareForOffline(videoId, token) {
   if (_offlinePreparationInflight[videoId]) return _offlinePreparationInflight[videoId];
   var task = enqueueOfflinePreparation(function () {
-    return withOfflinePreparationLock(function () { return runOfflinePreparation(videoId); });
+    return withOfflinePreparationLock(function () { return runOfflinePreparation(videoId, token); });
   });
   task = task.then(function (value) {
     delete _offlinePreparationInflight[videoId];
@@ -580,7 +580,8 @@ function bindOfflinePreparationButtons(preparedRecords) {
   document.querySelectorAll('.offline-prepare').forEach(function (button) {
     var card = button.closest('.download-card');
     var videoId = card && card.dataset.videoId;
-    if (!videoId) return;
+    var streamToken = card && card.dataset.streamToken;
+    if (!videoId || !streamToken) return;
     updateOfflinePreparationButton(button, prepared[videoId] ? 'ready' : 'idle');
     if (button.dataset.offlineBound) return;
     button.dataset.offlineBound = '1';
@@ -588,7 +589,7 @@ function bindOfflinePreparationButtons(preparedRecords) {
       event.preventDefault();
       event.stopPropagation();
       updateOfflinePreparationButton(button, 'preparing');
-      prepareForOffline(videoId).then(function () {
+      prepareForOffline(videoId, streamToken).then(function () {
         if (typeof IDBHelpers === 'undefined' || !IDBHelpers.setDownloadPrepared) {
           throw new Error('IndexedDB catalog unavailable');
         }

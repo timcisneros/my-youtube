@@ -39,19 +39,21 @@
 <body class="share-body">
   <main class="share-page">
     <div class="share-frame-wrap">
-      <iframe
+      <video
         class="share-frame"
-        src="/embed/<%= share.videoId %>"
-        title="<%= share.title %>"
-        allow="autoplay; fullscreen; picture-in-picture"
-        allowfullscreen
-      ></iframe>
+        src="<%= share.videoUrl %>"
+        poster="<%= share.imageUrl %>"
+        aria-label="<%= share.title %>"
+        playsinline
+        controls
+        preload="metadata"
+      ></video>
     </div>
     <h1><%= share.title %></h1>
 <% if (share.channelTitle) { %>
     <% if (share.channelPath) { %><a class="share-channel" href="<%= share.channelPath %>"><%= share.channelTitle %></a><% } else { %><p class="share-channel"><%= share.channelTitle %></p><% } %>
 <% } %>
-    <a class="share-login" href="/auth/login">Open my-youtube</a>
+    <a class="share-login" href="/auth/login?returnTo=<%= encodeURIComponent('/watch?v=' + share.videoId) %>">Open my-youtube</a>
   </main>
 </body>
 </html>

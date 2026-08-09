@@ -1,6 +1,7 @@
 import { Readable } from 'stream';
 import { pipeline } from 'stream/promises';
 import express from 'express';
+import type { Request, Response } from 'express';
 import { getCachedDuration } from '../../youtube/index.js';
 import { withYtSlot } from '../../youtube/shared.js';
 import { resolveVideoMetadata } from '../../lib/duration-metadata.js';
@@ -89,40 +90,40 @@ function parseDescriptionChapters(description, duration) {
   return entries;
 }
 
+async function servePosterImage(req: Request, res: Response) {
+  try {
+    const { videoId } = req.params;
+    // hq720.jpg is 1280x720, always available, fills widescreen — single fetch
+    const upstream = await fetchWithConnTimeout(`https://i.ytimg.com/vi/${videoId}/hq720.jpg`, {
+      headers: PROXY_HEADERS,
+      bodyIdleMs: 8000,
+      outboundPriority: 'background',
+      signal: streamRequestSignal(req, res),
+    }, 8000);
+    if (!upstream.ok) {
+      await upstream.body?.cancel().catch(() => {});
+      if (!res.headersSent) res.status(upstream.status).end();
+      return;
+    }
+
+    res.status(upstream.status);
+    const contentType = upstream.headers.get('content-type');
+    if (contentType) res.set('Content-Type', contentType);
+    res.set('Cache-Control', 'public, max-age=86400, stale-if-error=604800');
+
+    const nodeStream = Readable.fromWeb(upstream.body);
+    await pipeline(nodeStream, res);
+  } catch (err: unknown) {
+    if (isClientGone(err)) return;
+    console.error('Poster proxy error:', (err as Error).message);
+    if (!res.headersSent) res.status(502).json({ error: 'Poster failed' });
+  }
+}
+
 function mountAssetRoutes(router) {
   // GET /api/stream/:videoId/poster
   // Uses predictable YouTube thumbnail URL — no yt-dlp needed
-  router.get('/:videoId/poster', async (req, res) => {
-    try {
-      const { videoId } = req.params;
-      // hq720.jpg is 1280x720, always available, fills widescreen — single fetch
-      const upstream = await fetchWithConnTimeout(`https://i.ytimg.com/vi/${videoId}/hq720.jpg`, {
-        headers: PROXY_HEADERS,
-        bodyIdleMs: 8000,
-        outboundPriority: 'background',
-        signal: streamRequestSignal(req, res),
-      }, 8000);
-      if (!upstream.ok) {
-        await upstream.body?.cancel().catch(() => {});
-        if (!res.headersSent) res.status(upstream.status).end();
-        return;
-      }
-
-      res.status(upstream.status);
-      const ct = upstream.headers.get('content-type');
-      if (ct) res.set('Content-Type', ct);
-      res.set('Cache-Control', 'public, max-age=86400');
-
-      const nodeStream = Readable.fromWeb(upstream.body);
-      await pipeline(nodeStream, res);
-    } catch (err) {
-      if (isClientGone(err)) return;
-      console.error('Poster proxy error:', err.message);
-      if (!res.headersSent) {
-        res.status(502).json({ error: 'Poster failed' });
-      }
-    }
-  });
+  router.get('/:videoId/poster', servePosterImage);
 
   router.get('/:videoId/duration', async (req, res) => {
     const { videoId } = req.params;
@@ -543,4 +544,4 @@ function mountBatchRoutes(router) {
   });
 }
 
-export { mountAssetRoutes, mountBatchRoutes };
+export { mountAssetRoutes, mountBatchRoutes, servePosterImage };

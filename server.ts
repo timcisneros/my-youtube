@@ -27,12 +27,23 @@ import {
 } from './lib/download-storage.js';
 import { runtimeAssetUrl } from './lib/runtime-assets.js';
 import { createStreamingHtmlMiddleware } from './lib/streaming-html.js';
+import {
+  bindCloudflareAccessSession,
+  createCloudflareAccessBoundary,
+  isCloudflareTunnelProfile,
+  validateCloudflareTunnelEnvironment,
+} from './lib/cloudflare-access.js';
 
+validateCloudflareTunnelEnvironment();
 const app = express();
+const cloudflareTunnelProfile = isCloudflareTunnelProfile();
 const proxyHops = trustedProxyHops();
 if (proxyHops > 0) app.set('trust proxy', proxyHops);
 const fixtureMode = process.env.PLAYER_FIXTURES === '1';
 app.use(performanceMetricsMiddleware);
+// Cloudflare Access is verified before every route, including early-mounted
+// media and static routes. Only the signed sharing surface is public.
+app.use(createCloudflareAccessBoundary());
 
 // --- Rate limiting (token bucket per IP) ---
 const rateBuckets = new LRUMap(20_000);
@@ -346,11 +357,19 @@ if (!fixtureMode && !sessionStore) {
 
 app.use(session({
   ...(sessionStore ? { store: sessionStore } : {}),
+  ...(cloudflareTunnelProfile ? { name: '__Host-my-youtube-session', proxy: true } : {}),
   secret: process.env.SESSION_SECRET || 'dev-secret',
   resave: false,
   saveUninitialized: false,
-  cookie: { maxAge: 7 * 24 * 60 * 60 * 1000, httpOnly: true, sameSite: 'lax', secure: false }
+  cookie: {
+    maxAge: 7 * 24 * 60 * 60 * 1000,
+    httpOnly: true,
+    sameSite: 'lax',
+    secure: cloudflareTunnelProfile,
+    path: '/',
+  }
 }));
+app.use(bindCloudflareAccessSession());
 
 
 // Streaming HTML helpers — flush shell (head+nav) before data is ready. Once
@@ -1008,8 +1027,14 @@ app.get('/health/ready', async (_req, res) => {
   }
 });
 
-const PORT = process.env.PORT || 3000;
-const server = app.listen(PORT, () => logger.info('my-youtube running', { port: PORT }));
+const PORT = Math.max(1, Math.min(65_535, Math.floor(Number(process.env.PORT) || 3000)));
+const BIND_ADDRESS = process.env.BIND_ADDRESS
+  || (cloudflareTunnelProfile ? '127.0.0.1' : '0.0.0.0');
+const server = app.listen(PORT, BIND_ADDRESS, () => logger.info('my-youtube running', {
+  port: PORT,
+  bindAddress: BIND_ADDRESS,
+  deploymentProfile: cloudflareTunnelProfile ? 'cloudflare-tunnel' : 'default',
+}));
 import { attach, closeAll as closeAllWebSockets } from './lib/ws-status.js';
 import { closeTaskEvents } from './lib/task-events.js';
 import { closeLiveDetailsUpdates } from './lib/live-details-events.js';

@@ -1,5 +1,6 @@
 import { Router } from 'express';
 import crypto from 'crypto';
+import { isCloudflareTunnelProfile } from './lib/cloudflare-access.js';
 
 const router = Router();
 
@@ -8,17 +9,27 @@ function ensureAuth(req, res, next) {
   next();
 }
 
-router.get('/login', (_req, res) => {
+router.get('/login', (req, res) => {
+  if (req.session.userId) {
+    const returnTo = typeof req.query.returnTo === 'string' ? req.query.returnTo : '';
+    if (returnTo.startsWith('/') && !returnTo.startsWith('//') && !returnTo.includes('\\')) {
+      return res.redirect(returnTo);
+    }
+    return res.redirect('/');
+  }
   res.render('login');
 });
 
 router.post('/free', (req, res) => {
+  if (isCloudflareTunnelProfile()) return res.status(404).end();
   req.session.userId = 'local';
   res.redirect('/');
 });
 
 router.get('/logout', (req, res) => {
-  req.session.destroy(() => res.redirect('/auth/login'));
+  req.session.destroy(() => {
+    res.redirect(isCloudflareTunnelProfile() ? '/cdn-cgi/access/logout' : '/auth/login');
+  });
 });
 
 // Stream auth tokens — stateless HMAC-signed tokens for stream routes. Derive a

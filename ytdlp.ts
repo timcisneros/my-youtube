@@ -6,7 +6,7 @@ import { createRequire } from 'node:module';
 import { promisify } from 'util';
 import { randomUUID } from 'node:crypto';
 import { acquireLock, releaseLock, renewLock } from './lib/cache.js';
-import { projectPath } from './lib/project-paths.js';
+import { cookieFilePath } from './lib/cookie-file.js';
 const execFileAsync = promisify(execFile);
 const require = createRequire(import.meta.url);
 let developmentYtdlpBin = '';
@@ -16,7 +16,7 @@ try {
   // Production installs use the operator/container-managed yt-dlp binary.
 }
 
-const COOKIES_FILE = projectPath('cookies.txt');
+const COOKIES_FILE = cookieFilePath();
 const BROWSER = process.env.YT_COOKIES_FROM_BROWSER || '';
 // Current yt-dlp releases require an explicitly enabled JavaScript runtime for
 // full YouTube challenge support. Node is already a runtime requirement of the

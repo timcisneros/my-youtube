@@ -1,5 +1,5 @@
 import { Router, type RequestHandler } from 'express';
-import { createShareVideoToken, createStreamToken } from '../auth.js';
+import { createShareVideoToken, createStreamToken, ensureAuth } from '../auth.js';
 import db from '../db.js';
 import { runtimeAssetUrl } from '../lib/runtime-assets.js';
 import {
@@ -8,6 +8,7 @@ import {
   videoIdFromSharedUrl,
 } from '../lib/video-sharing.js';
 import { getCachedVideoDetails, getVideoDetails } from '../youtube/index.js';
+import { isCloudflareTunnelProfile } from '../lib/cloudflare-access.js';
 
 const router = Router();
 
@@ -26,7 +27,9 @@ async function resolveShareMetadata(req, videoId: string) {
 }
 
 const publicWatchRoute: RequestHandler = async (req, res, next) => {
-  if (req.session.userId) return next();
+  const privateViewer = req.session.userId
+    && (!isCloudflareTunnelProfile() || req.cloudflareAccess);
+  if (privateViewer) return next();
   const videoId = typeof req.query.v === 'string' ? req.query.v : '';
   if (!videoId) return res.redirect('/auth/login');
   if (!VIDEO_ID_RE.test(videoId)) return res.status(400).end('Invalid video ID');
@@ -35,7 +38,7 @@ const publicWatchRoute: RequestHandler = async (req, res, next) => {
     const share = await resolveShareMetadata(req, videoId);
     res.set({
       'Cache-Control': 'private, no-store',
-      'Content-Security-Policy': "default-src 'none'; style-src 'self'; frame-src 'self'; img-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'; object-src 'none'",
+      'Content-Security-Policy': "default-src 'none'; style-src 'self'; img-src 'self'; media-src 'self'; frame-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'; object-src 'none'",
     });
     return res.render('share-watch', {
       share,
@@ -76,14 +79,14 @@ const oembedRoute: RequestHandler = async (req, res) => {
   }
 };
 
-router.get('/:videoId/token', (req, res) => {
+router.get('/:videoId/token', ensureAuth, (req, res) => {
   const { videoId } = req.params;
   if (!VIDEO_ID_RE.test(videoId)) return res.status(400).json({ error: 'Invalid video ID' });
   res.set('Cache-Control', 'no-store');
   return res.json({ token: createStreamToken(videoId) });
 });
 
-router.get('/:videoId', async (req, res) => {
+router.get('/:videoId', ensureAuth, async (req, res) => {
   const { videoId } = req.params;
   if (!VIDEO_ID_RE.test(videoId)) return res.status(400).end('Invalid video ID');
 

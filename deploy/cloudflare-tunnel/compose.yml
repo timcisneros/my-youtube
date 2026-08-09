@@ -1,0 +1,69 @@
+name: my-youtube-tunnel
+
+services:
+  app:
+    build:
+      context: ../..
+      target: app
+    command: ["node", "dist/server.js"]
+    restart: unless-stopped
+    stop_grace_period: 10s
+    environment:
+      NODE_ENV: production
+      DEPLOYMENT_PROFILE: cloudflare-tunnel
+      PORT: "3000"
+      # The app is reachable only on this private Compose network. No host port
+      # is published; cloudflared is the sole ingress path.
+      BIND_ADDRESS: 0.0.0.0
+      TRUST_PROXY_HOPS: "1"
+      CLUSTER_WORKER_COUNT: "1"
+      PUBLIC_BASE_URL: ${PUBLIC_BASE_URL:?Set PUBLIC_BASE_URL in .env}
+      SESSION_SECRET: ${SESSION_SECRET:?Set SESSION_SECRET in .env}
+      STREAM_SECRET: ${STREAM_SECRET:-}
+      CLOUDFLARE_ACCESS_TEAM_DOMAIN: ${CLOUDFLARE_ACCESS_TEAM_DOMAIN:?Set CLOUDFLARE_ACCESS_TEAM_DOMAIN in .env}
+      CLOUDFLARE_ACCESS_AUD: ${CLOUDFLARE_ACCESS_AUD:?Set CLOUDFLARE_ACCESS_AUD in .env}
+      COOKIES_FILE_PATH: /app/data/cookies.txt
+      SQLITE_EXPLORE_WORKER: "1"
+      UPSTREAM_PARSE_WORKER: "1"
+      EXTRACTION_PARSE_WORKER: "1"
+      METRICS_ALLOW_PUBLIC: "0"
+      PLAYER_EVENT_LOG_SAMPLE_RATE: ${PLAYER_EVENT_LOG_SAMPLE_RATE:-0.01}
+    volumes:
+      - app_data:/app/data
+    expose:
+      - "3000"
+    healthcheck:
+      test:
+        - CMD
+        - node
+        - -e
+        - fetch('http://127.0.0.1:3000/health/ready').then(r=>{if(!r.ok)process.exit(1)}).catch(()=>process.exit(1))
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+
+  cloudflared:
+    image: cloudflare/cloudflared:latest
+    command:
+      - tunnel
+      - --no-autoupdate
+      - run
+      - --token
+      - ${CLOUDFLARE_TUNNEL_TOKEN:?Set CLOUDFLARE_TUNNEL_TOKEN in .env}
+    restart: unless-stopped
+    depends_on:
+      app:
+        condition: service_healthy
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+
+volumes:
+  app_data:

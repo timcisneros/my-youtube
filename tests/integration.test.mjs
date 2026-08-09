@@ -6,6 +6,13 @@ import fs from 'node:fs';
 import { fork } from 'node:child_process';
 import crypto from 'node:crypto';
 import express from 'express';
+import session from 'express-session';
+import {
+  SignJWT,
+  createLocalJWKSet,
+  exportJWK,
+  generateKeyPair,
+} from 'jose';
 import db from '../db.js';
 import LRUMap from '../lib/lru-map.js';
 import { SharedLRUMap } from '../lib/cache.js';
@@ -49,6 +56,12 @@ import { mountBatchRoutes } from '../routes/stream/assets.js';
 import shareMediaRouter from '../routes/share-media.js';
 import { selectProgressiveFormat } from '../routes/stream/proxy.js';
 import { createStreamingHtmlMiddleware } from '../lib/streaming-html.js';
+import {
+  accessUserId,
+  bindCloudflareAccessSession,
+  createCloudflareAccessBoundary,
+  createCloudflareAccessVerifier,
+} from '../lib/cloudflare-access.js';
 import {
   WATCH_LATER_PLAYLIST_ID,
   addToWatchLater,
@@ -1729,6 +1742,91 @@ describe('Auth tokens', () => {
   });
 });
 
+describe('Cloudflare Access production boundary', () => {
+  it('cryptographically verifies the Access issuer and application audience', async () => {
+    const { publicKey, privateKey } = await generateKeyPair('RS256');
+    const publicJwk = await exportJWK(publicKey);
+    publicJwk.kid = 'access-test-key';
+    const verifier = createCloudflareAccessVerifier({
+      teamDomain: 'test-team.cloudflareaccess.com',
+      audience: 'test-application-audience',
+      keyResolver: createLocalJWKSet({ keys: [publicJwk] }),
+    });
+    const token = await new SignJWT({ email: 'person@example.com' })
+      .setProtectedHeader({ alg: 'RS256', kid: publicJwk.kid })
+      .setIssuer('https://test-team.cloudflareaccess.com')
+      .setAudience('test-application-audience')
+      .setSubject('stable-access-subject')
+      .setIssuedAt()
+      .setExpirationTime('5m')
+      .sign(privateKey);
+    const identity = await verifier(token);
+    assert.strictEqual(identity.subject, 'stable-access-subject');
+    assert.strictEqual(identity.email, 'person@example.com');
+
+    const wrongAudience = await new SignJWT({ email: 'person@example.com' })
+      .setProtectedHeader({ alg: 'RS256', kid: publicJwk.kid })
+      .setIssuer('https://test-team.cloudflareaccess.com')
+      .setAudience('different-application')
+      .setSubject('stable-access-subject')
+      .setIssuedAt()
+      .setExpirationTime('5m')
+      .sign(privateKey);
+    await assert.rejects(() => verifier(wrongAudience));
+  });
+
+  it('keeps private routes fail-closed while mapping verified identity into the app session', async () => {
+    const identity = {
+      subject: 'stable-access-subject',
+      email: 'person@example.com',
+      issuer: 'https://test-team.cloudflareaccess.com',
+      audience: 'test-application-audience',
+    };
+    const app = express();
+    app.use(createCloudflareAccessBoundary({
+      enabled: true,
+      verifier: async token => {
+        if (token !== 'valid-assertion') throw new Error('invalid');
+        return identity;
+      },
+    }));
+    app.use(session({ secret: 'cloudflare-access-test-secret', resave: false, saveUninitialized: false }));
+    app.use(bindCloudflareAccessSession({ enabled: true }));
+    app.get('/watch', (req, res) => res.json({ userId: req.session.userId || null }));
+    app.get('/private', (req, res) => res.json({ userId: req.session.userId || null }));
+    app.post('/watch', (_req, res) => res.status(204).end());
+    const server = app.listen(0, '127.0.0.1');
+    await new Promise(resolve => server.once('listening', resolve));
+    try {
+      const port = server.address().port;
+      const publicWatch = await httpGet(port, '/watch');
+      assert.strictEqual(publicWatch.status, 200);
+      assert.strictEqual(JSON.parse(publicWatch.body).userId, null);
+      const cookieAuthenticatedWatch = await httpGet(port, '/watch', {
+        Cookie: 'CF_Authorization=valid-assertion',
+      });
+      assert.strictEqual(cookieAuthenticatedWatch.status, 200);
+      assert.strictEqual(
+        JSON.parse(cookieAuthenticatedWatch.body).userId,
+        accessUserId(identity),
+      );
+      assert.strictEqual((await httpGet(port, '/private')).status, 403);
+      assert.strictEqual((await httpGet(port, '/private', {
+        'Cf-Access-Jwt-Assertion': 'invalid-assertion',
+      })).status, 403);
+      assert.strictEqual((await httpRequest(port, 'POST', '/watch')).status, 403);
+
+      const privateResponse = await httpGet(port, '/private', {
+        'Cf-Access-Jwt-Assertion': 'valid-assertion',
+      });
+      assert.strictEqual(privateResponse.status, 200);
+      assert.strictEqual(JSON.parse(privateResponse.body).userId, accessUserId(identity));
+    } finally {
+      await new Promise(resolve => server.close(resolve));
+    }
+  });
+});
+
 describe('Public share media', () => {
   it('selects a bounded H.264/AAC MP4 instead of incompatible higher formats', () => {
     const formats = [
@@ -2073,7 +2171,7 @@ describe('HTTP endpoint smoke tests', () => {
     assert.match(res.body, /type="application\/json\+oembed"/);
     assert.doesNotMatch(res.body, /__playerBootstrap|watch-time|currentRating/);
     assert.match(res.headers['cache-control'] || '', /no-store/);
-    assert.match(res.headers['content-security-policy'] || '', /frame-src 'self'/);
+    assert.match(res.headers['content-security-policy'] || '', /frame-src 'none'/);
   });
 
   it('rejects missing and cross-scope share media authorization', async () => {
@@ -2084,19 +2182,27 @@ describe('HTTP endpoint smoke tests', () => {
     assert.strictEqual(crossScope.status, 401);
   });
 
-  it('serves an isolated Discord-frameable player with renewable stream authorization', async () => {
-    const embed = await httpGet(TEST_PORT, `/embed/${TEST_VIDEO}`);
-    assert.strictEqual(embed.status, 200);
-    assert.strictEqual(embed.headers['x-frame-options'], undefined);
-    assert.match(embed.headers['content-security-policy'] || '', /frame-ancestors 'self' https:\/\/discord\.com/);
-    assert.match(embed.body, new RegExp(`data-video-id="${TEST_VIDEO}"`));
-    assert.match(embed.body, /data-stream-token="\d+\.[a-f0-9]{16}"/);
-    assert.match(embed.body, new RegExp(`data-token-url="/embed/${TEST_VIDEO}/token"`));
+  it('serves a signed Discord-frameable player without granting stream authorization', async () => {
+    const metadata = await httpGet(TEST_PORT, `/watch?v=${TEST_VIDEO}`);
+    const tokenMatch = metadata.body.match(new RegExp(
+      `/share/${TEST_VIDEO}/player\\?token=(\\d+\\.[a-f0-9]{16})`,
+    ));
+    assert.ok(tokenMatch, 'Watch metadata should publish a scoped player capability');
+    const shareToken = tokenMatch[1];
+    const player = await httpGet(
+      TEST_PORT,
+      `/share/${TEST_VIDEO}/player?token=${shareToken}`,
+    );
+    assert.strictEqual(player.status, 200);
+    assert.strictEqual(player.headers['x-frame-options'], undefined);
+    assert.match(player.headers['content-security-policy'] || '', /frame-ancestors 'self' https:\/\/discord\.com/);
+    assert.match(player.body, new RegExp(`/share/${TEST_VIDEO}/video\\.mp4\\?token=${shareToken.replace('.', '\\.')}"`));
+    assert.doesNotMatch(player.body, /data-stream-token|data-token-url|native-player-engine/);
 
-    const token = await httpGet(TEST_PORT, `/embed/${TEST_VIDEO}/token`);
-    assert.strictEqual(token.status, 200);
-    const parsed = JSON.parse(token.body);
-    assert.match(parsed.token, /^\d+\.[a-f0-9]{16}$/);
+    const invalidPlayer = await httpGet(TEST_PORT, `/share/${TEST_VIDEO}/player?token=invalid`);
+    assert.strictEqual(invalidPlayer.status, 401);
+    assert.strictEqual((await httpGet(TEST_PORT, `/embed/${TEST_VIDEO}`)).status, 302);
+    assert.strictEqual((await httpGet(TEST_PORT, `/embed/${TEST_VIDEO}/token`)).status, 302);
   });
 
   it('publishes a standards-shaped oEmbed response for shared watch URLs', async () => {
@@ -2106,8 +2212,8 @@ describe('HTTP endpoint smoke tests', () => {
     const payload = JSON.parse(res.body);
     assert.strictEqual(payload.type, 'video');
     assert.strictEqual(payload.version, '1.0');
-    assert.match(payload.html, new RegExp(`src="http://localhost:${TEST_PORT}/embed/${TEST_VIDEO}"`));
-    assert.strictEqual(payload.thumbnail_url, `http://localhost:${TEST_PORT}/api/stream/${TEST_VIDEO}/poster`);
+    assert.match(payload.html, new RegExp(`src="http://localhost:${TEST_PORT}/share/${TEST_VIDEO}/player\\?token=\\d+\\.[a-f0-9]{16}"`));
+    assert.match(payload.thumbnail_url, new RegExp(`^http://localhost:${TEST_PORT}/share/${TEST_VIDEO}/poster\\.jpg\\?token=\\d+\\.[a-f0-9]{16}$`));
   });
 
   it('GET / without session should redirect to /auth/login', async () => {
