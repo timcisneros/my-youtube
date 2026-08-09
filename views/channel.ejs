@@ -1,13 +1,24 @@
+    <% var channelPath = channelInfo.displayId && channelInfo.displayId.startsWith('@') ? '/' + channelInfo.displayId : '/channel/' + channelInfo.displayId; %>
     <div class="channel-header">
       <% if (channelInfo.thumbnail) { %>
         <img src="/channel/<%= channelInfo.channelId %>/avatar" alt="" class="channel-avatar" loading="lazy" width="72" height="72">
       <% } %>
       <h1><%= channelInfo.title %></h1>
     </div>
+    <% if (channelInfo.displayId && channelInfo.displayId.startsWith('@')) { %>
+      <script>
+        (function () {
+          var canonicalPath = '<%= channelPath %>';
+          if (location.pathname !== canonicalPath) {
+            history.replaceState(history.state, '', canonicalPath + location.search + location.hash);
+          }
+        })();
+      </script>
+    <% } %>
     <div class="channel-tabs">
-      <a href="/channel/<%= channelInfo.displayId %>" class="channel-tab<%= tab === 'videos' ? ' active' : '' %>">Videos</a>
-      <% if ((availableTabs || []).includes('shorts')) { %><a href="/channel/<%= channelInfo.displayId %>?tab=shorts" class="channel-tab<%= tab === 'shorts' ? ' active' : '' %>">Shorts</a><% } %>
-      <% if ((availableTabs || []).includes('live')) { %><a href="/channel/<%= channelInfo.displayId %>?tab=live" class="channel-tab<%= tab === 'live' ? ' active' : '' %>">Live</a><% } %>
+      <a href="<%= channelPath %>" class="channel-tab<%= tab === 'videos' ? ' active' : '' %>">Videos</a>
+      <% if ((availableTabs || []).includes('shorts')) { %><a href="<%= channelPath %>?tab=shorts" class="channel-tab<%= tab === 'shorts' ? ' active' : '' %>">Shorts</a><% } %>
+      <% if ((availableTabs || []).includes('live')) { %><a href="<%= channelPath %>?tab=live" class="channel-tab<%= tab === 'live' ? ' active' : '' %>">Live</a><% } %>
     </div>
     <% if (typeof error !== 'undefined' && error) { %>
       <p class="error"><%= error %></p>
@@ -22,10 +33,10 @@
     <% } %>
     <div class="pagination">
       <% if (prevPageToken) { %>
-        <a href="/channel/<%= channelInfo.displayId %>?tab=<%= tab %><%= prevPageToken ? '&pageToken=' + prevPageToken : '' %>">&larr; Previous</a>
+        <a href="<%= channelPath %>?tab=<%= tab %><%= prevPageToken ? '&pageToken=' + prevPageToken : '' %>">&larr; Previous</a>
       <% } %>
       <% if (nextPageToken) { %>
-        <a href="/channel/<%= channelInfo.displayId %>?tab=<%= tab %><%= nextPageToken ? '&pageToken=' + nextPageToken : '' %>">Next &rarr;</a>
+        <a href="<%= channelPath %>?tab=<%= tab %><%= nextPageToken ? '&pageToken=' + nextPageToken : '' %>">Next &rarr;</a>
       <% } %>
     </div>
     <script>document.querySelectorAll('[data-published]').forEach(function(el) {

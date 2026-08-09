@@ -1,13 +1,74 @@
 import { Router, Request, Response } from 'express';
 import { ensureAuth, createStreamToken } from '../auth.js';
-import { getCachedVideoDetails, getVideoDetails, enrichFromNext, getPlaylistDetails, sanitizePlaylistId } from '../youtube/index.js';
+import {
+  enrichFromNext,
+  getCachedVideoDetails,
+  getPlaylistDetails,
+  getSubscriptionFeedRefreshStatus,
+  getTodayAutoplayNextVideo,
+  getVideoDetails,
+  getWatchNextSnapshot,
+  sanitizePlaylistId,
+  startSubscriptionFeedRefreshIfDue,
+  subscriptionFeedRefreshTopic,
+} from '../youtube/index.js';
 import { buildMPD } from './stream/index.js';
 import { mpdCache } from './stream/shared.js';
 import db from '../db.js';
 import { listDownloadedFormats } from '../lib/download-files.js';
 import { runtimeAssetUrl } from '../lib/runtime-assets.js';
+import { subscribeTaskEvents } from '../lib/task-events.js';
 
 const router = Router();
+const TODAY_AUTOPLAY_EVENT_WAIT_MS = Math.max(1_000,
+  Number(process.env.TODAY_AUTOPLAY_EVENT_WAIT_MS) || 5_000);
+
+type AutoplayNextCandidate = {
+  videoId: string;
+  title: string;
+  channelTitle: string;
+  channelId: string;
+};
+
+async function resolveRecommendedNextVideo(
+  userId: string,
+  currentVideoId: string,
+): Promise<AutoplayNextCandidate | null> {
+  const snapshot = await getWatchNextSnapshot(currentVideoId);
+  const candidates = snapshot.relatedVideos.filter(candidate => (
+    candidate.videoId !== currentVideoId
+    && /^[A-Za-z0-9_-]{11}$/.test(candidate.videoId)
+    && candidate.liveStatus === 'not_live'
+  ));
+  if (candidates.length === 0) return null;
+
+  const videoIds = candidates.map(candidate => candidate.videoId);
+  const channelIds = [...new Set(candidates.map(candidate => candidate.channelId).filter(Boolean))];
+  const [signals, storedLiveStatuses] = await Promise.all([
+    Promise.resolve(db.getExploreUserSignals(userId, videoIds, channelIds, 90)).catch(() => null),
+    Promise.resolve(db.getLiveStatuses(videoIds)).catch(() => ({} as Record<string, string>)),
+  ]);
+  const dismissed = new Set(signals?.dismissedVideoIds || []);
+  const muted = new Set(signals?.mutedChannelIdRows || []);
+  const disliked = new Set((signals?.ratingRows || [])
+    .filter(row => row.rating < 0)
+    .map(row => row.video_id));
+
+  const selected = candidates.find(candidate => {
+    const storedStatus = storedLiveStatuses[candidate.videoId] || '';
+    return !dismissed.has(candidate.videoId)
+      && !disliked.has(candidate.videoId)
+      && !muted.has(candidate.channelId)
+      && storedStatus !== 'is_live'
+      && storedStatus !== 'is_upcoming';
+  });
+  return selected ? {
+    videoId: selected.videoId,
+    title: selected.title,
+    channelTitle: selected.channelTitle,
+    channelId: selected.channelId,
+  } : null;
+}
 
 function playerDrmServers(): Record<string, string> {
   const servers: Record<string, string> = {};
@@ -15,6 +76,75 @@ function playerDrmServers(): Record<string, string> {
     servers['com.widevine.alpha'] = process.env.WIDEVINE_LICENSE_URL;
   }
   return servers;
+}
+
+async function resolveTodayNextFromFeedEvents(
+  userId: string,
+  refreshPending: boolean,
+  resolveCandidate: () => Promise<string | null>,
+) {
+  if (!refreshPending) return resolveCandidate();
+
+  // Subscribe before the first lookup. A batch committed during that lookup
+  // queues one more lookup, so correctness does not depend on event timing.
+  return new Promise<string | null>((resolve) => {
+    let settled = false;
+    let querying = false;
+    let recheck = false;
+    let terminal = false;
+    let unsubscribe = () => {};
+    const timer = setTimeout(() => finish(null), TODAY_AUTOPLAY_EVENT_WAIT_MS);
+    timer.unref?.();
+
+    function finish(videoId: string | null) {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      unsubscribe();
+      resolve(videoId);
+    }
+
+    async function check() {
+      if (settled) return;
+      if (querying) {
+        recheck = true;
+        return;
+      }
+      querying = true;
+      try {
+        do {
+          recheck = false;
+          const videoId = await resolveCandidate();
+          if (videoId) {
+            finish(videoId);
+            return;
+          }
+        } while (recheck && !settled);
+        if (terminal) finish(null);
+      } catch {
+        finish(null);
+      } finally {
+        querying = false;
+      }
+    }
+
+    void (async () => {
+      const release = await subscribeTaskEvents(subscriptionFeedRefreshTopic(userId), event => {
+        if (event.status === 'changed') void check();
+        else if (event.status === 'complete' || event.status === 'failed') {
+          terminal = true;
+          void check();
+        }
+      });
+      if (settled) {
+        release();
+        return;
+      }
+      unsubscribe = release;
+      terminal = await getSubscriptionFeedRefreshStatus(userId) === 'idle';
+      await check();
+    })().catch(() => finish(null));
+  });
 }
 
 function isLocalPlaylistId(playlistId: string) {
@@ -127,8 +257,10 @@ router.get('/', ensureAuth, async (req, res) => {
     ? getLocalPlaylistDetails(req.session.userId, playlistId, requestedPlaylistIndex).catch(() => null)
     : Promise.resolve(null);
 
-  // Flush shell with the native player + preload in head. The browser
-  // starts loading these resources immediately while cache/DB metadata resolves.
+  // Flush shell with the native player + preload in head. Runtime asset hashes
+  // are captured at process startup, so the dev command watches generated JS
+  // and restarts after rebuilds before it can emit stale immutable cache keys.
+  // The browser starts loading these resources while cache/DB metadata resolves.
   // Shaka remains a lazy emergency fallback only.
   await res.flushShell({
     activeTab: null,
@@ -155,6 +287,7 @@ router.get('/', ensureAuth, async (req, res) => {
           title: bootstrap.display.title,
           channelTitle: bootstrap.display.channelTitle,
           channelId: bootstrap.display.channelId,
+          channelHandle: bootstrap.display.channelHandle || '',
           description: '', publishedAt: '', viewCount: null, likeCount: null,
         };
       } else if (bootstrap.download) {
@@ -222,7 +355,7 @@ router.get('/', ensureAuth, async (req, res) => {
     });
   } catch (err) {
     console.error('Player error:', err.message);
-    res.end('<div class="player-error">Failed to load video</div></main><script src="/app.js"></script>\n</body>\n</html>');
+    res.streamError('Failed to load video');
   }
 });
 
@@ -250,17 +383,60 @@ router.get('/playlist-context', ensureAuth, async (req, res) => {
 router.get('/details', ensureAuth, async (req, res) => {
   try {
     const videoId = req.query.v;
-    if (!videoId) return res.status(400).json({ error: 'Missing video ID' });
+    if (typeof videoId !== 'string' || !/^[A-Za-z0-9_-]{11}$/.test(videoId)) {
+      return res.status(400).json({ error: 'Invalid video ID' });
+    }
 
-    // Start with whatever we have cached (fast path)
-    let video = await getVideoDetails(videoId);
+    // Recommendation and details share the same bounded Watch Next snapshot.
+    // Start them together so autoplay-next adds no serial upstream wait.
+    const autoplayNextP = resolveRecommendedNextVideo(req.session.userId, videoId)
+      .catch(() => null);
+    const video = await getVideoDetails(videoId);
 
     // Enrich with Innertube next data (description, channel, likes, @handles)
     await enrichFromNext(video);
 
-    res.json(video);
+    res.json({ ...video, autoplayNext: await autoplayNextP });
   } catch (err) {
     res.status(500).json({ error: err.message });
+  }
+});
+
+// Resolve Today autoplay only when playback advances. The request subscribes
+// to the existing feed task while it is active and performs no interval poll.
+router.post('/today-next', ensureAuth, async (req, res) => {
+  const currentVideoId = String(req.body?.videoId || '');
+  const feedSession = String(req.body?.feedSession || '');
+  const startedAt = Number(req.body?.startedAt);
+  const rawSeen: unknown[] = Array.isArray(req.body?.seen) ? req.body.seen : [];
+  const seen = [...new Set<string>(rawSeen
+    .map(value => String(value || ''))
+    .filter(value => /^[A-Za-z0-9_-]{11}$/.test(value)))]
+    .slice(0, 2_000);
+  if (!/^[A-Za-z0-9_-]{11}$/.test(currentVideoId)
+    || !/^[0-9a-f-]{8,80}$/i.test(feedSession)
+    || !Number.isFinite(startedAt)
+    || startedAt < Date.now() - 48 * 60 * 60_000
+    || startedAt > Date.now() + 5 * 60_000) {
+    return res.status(400).json({ error: 'Invalid Today playback context' });
+  }
+
+  try {
+    const refresh = await startSubscriptionFeedRefreshIfDue(req.session.userId);
+    const findCandidate = () => getTodayAutoplayNextVideo(
+      req.session.userId,
+      currentVideoId,
+      seen,
+      startedAt,
+    );
+    const videoId = await resolveTodayNextFromFeedEvents(
+      req.session.userId,
+      refresh.status === 'pending',
+      findCandidate,
+    );
+    return res.json({ videoId });
+  } catch {
+    return res.status(503).json({ error: 'Today playback is temporarily unavailable' });
   }
 });
 

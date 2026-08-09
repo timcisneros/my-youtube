@@ -1,7 +1,7 @@
 import { Router } from 'express';
 import db from '../db.js';
 import { cleanupVideoDownloads } from './stream/index.js';
-import { getDurationsForVideos } from '../youtube/index.js';
+import { getThumbnailMetadata } from '../youtube/index.js';
 import { buildCursorNavigation, decodeTimestampCursor, encodeTimestampCursor } from '../lib/cursor-pagination.js';
 
 const router = Router();
@@ -14,10 +14,12 @@ router.get('/', async (req, res) => {
   const direction = token?.direction || 'next';
   const page = await db.getDownloadsCursorPage(DOWNLOADS_PAGE_SIZE, token, direction);
   const downloads = page.items;
-  const durations = await getDurationsForVideos(downloads.map(d => d.video_id));
+  const { durations, liveStatuses, viewCounts } = await getThumbnailMetadata(
+    downloads.map(d => d.video_id),
+  );
   const navigation = buildCursorNavigation(downloads, page.hasMore, token !== null, direction,
     (item, nextDirection) => encodeTimestampCursor(item.created_at, item.video_id, nextDirection));
-  await res.streamContent('downloads', { downloads, durations, ...navigation });
+  await res.streamContent('downloads', { downloads, durations, liveStatuses, viewCounts, ...navigation });
 });
 
 // DELETE /downloads/:videoId — delete files + DB row

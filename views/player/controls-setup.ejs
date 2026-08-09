@@ -295,16 +295,19 @@
       loopRow.button.addEventListener('click', function () {
         video.loop = !video.loop;
         loopRow.stateSpan.textContent = video.loop ? 'On' : 'Off';
+        if (video.loop && player.prepareLoopPlayback) player.prepareLoopPlayback();
       });
       overflowMenu.appendChild(loopRow.button);
 
       // Autoplay toggle row
-      var isAutoplayOn = localStorage.getItem('autoplay') !== '0';
-      var autoplayRow = makeOverflowRow(menuIconPaths.autoplayOff, 'Autoplay', isAutoplayOn ? 'On' : 'Off', false);
+      var autoplayRow = makeOverflowRow(menuIconPaths.autoplayOff, 'Autoplay', autoplayNextEnabled ? 'On' : 'Off', false);
+      autoplayRow.button.setAttribute('aria-pressed', autoplayNextEnabled ? 'true' : 'false');
+      autoplayRow.button.title = 'Automatically play another video when this one ends';
       autoplayRow.button.addEventListener('click', function () {
-        isAutoplayOn = !isAutoplayOn;
-        localStorage.setItem('autoplay', isAutoplayOn ? '1' : '0');
-        autoplayRow.stateSpan.textContent = isAutoplayOn ? 'On' : 'Off';
+        autoplayNextEnabled = !autoplayNextEnabled;
+        persistAutoplayNextPreference(autoplayNextEnabled);
+        autoplayRow.stateSpan.textContent = autoplayNextEnabled ? 'On' : 'Off';
+        autoplayRow.button.setAttribute('aria-pressed', autoplayNextEnabled ? 'true' : 'false');
       });
       overflowMenu.appendChild(autoplayRow.button);
 
@@ -428,8 +431,6 @@
       // --- Volume (persisted to localStorage) ---
       (function restoreVolume() {
         var saved = localStorage.getItem('player-volume');
-        // v1 could be polluted by the old autoplay fallback persisting its
-        // temporary policy mute as though the user had selected it.
         var savedMute = localStorage.getItem('player-muted-v2');
         if (saved !== null) video.volume = parseFloat(saved);
         if (savedMute === '1') video.muted = true;
@@ -437,9 +438,7 @@
       })();
       function _persistVolume() {
         localStorage.setItem('player-volume', video.volume);
-        // A policy-only autoplay mute belongs to this play attempt, not to
-        // the user's saved volume preference.
-        if (!autoplayPolicyMuted) localStorage.setItem('player-muted-v2', video.muted ? '1' : '0');
+        localStorage.setItem('player-muted-v2', video.muted ? '1' : '0');
       }
       function updateMuteIcon() {
         var svg = muteBtn.querySelector('svg');
@@ -455,7 +454,6 @@
       updateMuteIcon();
       updateVolFill();
       muteBtn.addEventListener('click', function () {
-        autoplayPolicyMuted = false;
         video.muted = !video.muted;
       });
       video.addEventListener('volumechange', function () {
@@ -465,7 +463,6 @@
         _persistVolume();
       });
       volBar.addEventListener('input', function () {
-        autoplayPolicyMuted = false;
         video.volume = volBar.value / 100;
         if (video.muted && volBar.value > 0) video.muted = false;
         updateVolFill();

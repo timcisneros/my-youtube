@@ -697,6 +697,89 @@ test('watch navigation loading bar timer and stream status badge complete in bro
 
 });
 
+test('page lifecycle cancels stale navigation loading state across BFCache restoration', async ({ page }) => {
+  await page.goto('/auth/login');
+  await page.setContent([
+    '<nav><span class="nav-status">',
+    '<span class="stream-via" id="stream-via"></span>',
+    '<span class="load-timer" id="load-timer"></span>',
+    '</span></nav>',
+    '<main><a id="watch-card" href="/watch?v=BFCACHE001A">Watch</a></main>',
+  ].join(''));
+  await page.addScriptTag({ path: 'public/app.js' });
+  await page.evaluate(() => {
+    // Keep this document in place while exercising the same click path used by
+    // a full-document watch navigation.
+    document.addEventListener('click', event => {
+      if (event.target.closest('#watch-card')) event.preventDefault();
+    });
+  });
+
+  await page.click('#watch-card');
+  await expect(page.locator('#load-timer')).toHaveClass(/running/);
+  await expect(page.locator('.top-loading-bar')).toHaveCount(1);
+
+  await page.evaluate(() => {
+    window.dispatchEvent(new PageTransitionEvent('pagehide', { persisted: true }));
+  });
+  await expect(page.locator('#load-timer')).toHaveClass('load-timer');
+  await expect(page.locator('#load-timer')).toHaveText('');
+  await expect(page.locator('.top-loading-bar')).toHaveCount(0);
+
+  // pageshow is a second line of defense for pages cached by browsers that
+  // froze the document before all pagehide listeners completed.
+  await page.evaluate(() => {
+    window._startLoadTimer();
+    window._startLoadBar();
+    document.getElementById('stream-via').textContent = 'stale';
+    window.dispatchEvent(new PageTransitionEvent('pageshow', { persisted: true }));
+  });
+  await expect(page.locator('#load-timer')).toHaveClass('load-timer');
+  await expect(page.locator('#load-timer')).toHaveText('');
+  await expect(page.locator('#stream-via')).toHaveText('');
+  await expect(page.locator('.top-loading-bar')).toHaveCount(0);
+});
+
+test('pagehide aborts an in-flight PJAX generation before a cached page can resume it', async ({ page }) => {
+  await page.goto('/auth/login');
+  await page.setContent([
+    '<nav><span class="nav-status"><span id="stream-via"></span><span id="load-timer"></span></span></nav>',
+    '<main><h1 id="original-page">Original</h1><a id="slow-link" href="/channel/slow">Slow page</a></main>',
+  ].join(''));
+  await page.addScriptTag({
+    content: `
+      window.fetch = function(url, options) {
+        if (String(url).indexOf('/channel/slow') === -1) {
+          return Promise.resolve(new Response('{}', { status: 200 }));
+        }
+        window.__slowNavigationStarted = true;
+        return new Promise(function(resolve, reject) {
+          window.__releaseSlowNavigation = function() {
+            resolve(new Response('<main><h1 id="stale-page">Stale</h1></main>', { status: 200 }));
+          };
+          if (options && options.signal) {
+            options.signal.addEventListener('abort', function() {
+              window.__slowNavigationAborted = true;
+              reject(new DOMException('aborted', 'AbortError'));
+            }, { once: true });
+          }
+        });
+      };
+    `,
+  });
+  await page.addScriptTag({ path: 'public/app.js' });
+
+  await page.click('#slow-link');
+  await expect.poll(() => page.evaluate(() => window.__slowNavigationStarted === true)).toBe(true);
+  await page.evaluate(() => {
+    window.dispatchEvent(new PageTransitionEvent('pagehide', { persisted: true }));
+  });
+
+  await expect.poll(() => page.evaluate(() => window.__slowNavigationAborted === true)).toBe(true);
+  await expect(page.locator('#original-page')).toHaveText('Original');
+  await expect(page.locator('.top-loading-bar')).toHaveCount(0);
+});
+
 test('Today thumbnails use full document navigation for streamed watch pages', async ({ page }) => {
   const watchRequestTypes = [];
   page.on('request', request => {
@@ -2299,7 +2382,7 @@ test('watch page renders centralized player cleanup hooks', async ({ request }) 
 
   expect(html).toContain('function runPlayerCleanupTasks()');
   expect(html).toContain('window._cleanupPlayer = function ()');
-  expect(html).toContain('if (window._detailsTimer)');
+  expect(html).toContain('stopDetailsRefresh();');
   expect(html).toContain('runPlayerCleanupTasks();');
 });
 
@@ -2755,6 +2838,73 @@ test('native startup readiness timeout fails the load instead of reporting false
   expect(state.timer).toBe(0);
 });
 
+test('native startup deadline cancels a manifest request that never reaches a provider', async ({ page }) => {
+  await page.goto('/auth/login');
+  await setPlayerContent(page, '<video id="player"></video>');
+
+  const state = await page.evaluate(async () => {
+    const originalFetch = window.fetch;
+    let requestAborted = false;
+    window.fetch = function (_url, options) {
+      return new Promise((_resolve, reject) => {
+        options.signal.addEventListener('abort', function () {
+          requestAborted = true;
+          const err = new Error('aborted');
+          err.name = 'AbortError';
+          reject(err);
+        }, { once: true });
+      });
+    };
+    try {
+      const engine = new window.PlayerEngine(document.getElementById('player'), {
+        videoId: 'LOADDEADLINE1',
+        streamToken: 'test-token',
+        startupReadyTimeoutMs: 1000,
+        loadDeadlineTimeoutMs: 250,
+      });
+      await engine.init();
+      const started = performance.now();
+      let outcome;
+      try {
+        await engine.load('/manifest-never-returns');
+        outcome = { ok: true };
+      } catch (err) {
+        outcome = {
+          ok: false,
+          name: err.name,
+          message: err.message,
+          phase: err.phase,
+          loadGeneration: err.loadGeneration,
+        };
+      }
+      const result = {
+        outcome,
+        elapsed: performance.now() - started,
+        requestAborted,
+        activeRequests: engine._networkingEngine._activeRequestControllers.length,
+        state: engine._state,
+      };
+      engine.destroy();
+      return result;
+    } finally {
+      window.fetch = originalFetch;
+    }
+  });
+
+  expect(state.outcome).toEqual({
+    ok: false,
+    name: 'TimeoutError',
+    message: 'startup-load-timeout',
+    phase: 'load',
+    loadGeneration: 1,
+  });
+  expect(state.elapsed).toBeGreaterThanOrEqual(200);
+  expect(state.elapsed).toBeLessThan(1000);
+  expect(state.requestAborted).toBe(true);
+  expect(state.activeRequests).toBe(0);
+  expect(state.state).toBe('error');
+});
+
 test('native load honors startTime and HLS MIME hints', async ({ page }) => {
   const shakaRequests = [];
   await page.route('**/vendor/shaka/shaka-player.compiled.js', route => {
@@ -2794,11 +2944,25 @@ test('native load honors startTime and HLS MIME hints', async ({ page }) => {
     };
     await player.unload();
     await player.load('/ambiguous-hls', 1, 'application/x-mpegurl');
+    const hlsProvider = window._playerProvider;
+    const hlsTime = video.currentTime;
+    const hlsStats = player.getStats();
+    await player.unload();
+    const pendingStarts = [];
+    engine._loadNative = function () {
+      pendingStarts.push(this._pendingLoadStartTime);
+      this._provider = { _usesStartupReadiness: false };
+      return Promise.resolve();
+    };
+    await player.load('/no-start-null', null);
+    await player.load('/no-start-undefined');
+    await player.load('/explicit-zero', 0);
     return {
       dash,
-      hlsProvider: window._playerProvider,
-      hlsTime: video.currentTime,
-      hlsStats: player.getStats(),
+      hlsProvider,
+      hlsTime,
+      hlsStats,
+      pendingStarts,
     };
   });
 
@@ -2810,6 +2974,7 @@ test('native load honors startTime and HLS MIME hints', async ({ page }) => {
   expect(state.hlsTime).toBeCloseTo(1, 1);
   expect(state.hlsStats.provider).toBe('native-hls');
   expect(state.hlsStats.fallbackReason).toBe('');
+  expect(state.pendingStarts).toEqual([null, null, 0]);
   expect(shakaRequests).toHaveLength(0);
 });
 
@@ -3456,6 +3621,185 @@ test('native ABR upgrades and downgrades with buffer-aware cooldown', async ({ p
   expect(state.upgraded).toEqual({ id: '720', reason: 'bandwidth' });
   expect(state.downgraded).toEqual({ id: '240', reason: 'low-buffer' });
   expect(shakaRequests).toHaveLength(0);
+});
+
+test('native quality provenance distinguishes preserved startup bytes from the active rendition', async ({ page }) => {
+  await page.goto('/auth/login');
+  await setPlayerContent(page, '<video id="player"></video>');
+
+  const state = await page.evaluate(() => {
+    const quality = window.NativePlayerSourceBufferForTest;
+    const video = document.getElementById('player');
+    const sourceBuffer = {
+      buffered: { length: 1, start() { return 0; }, end() { return 8; } },
+    };
+    const provider = {
+      name: 'native-dash',
+      video,
+      videoSb: sourceBuffer,
+      activeVideo: {
+        id: '720',
+        height: 720,
+        bandwidth: 1_800_000,
+        segments: [
+          { start: 0, end: 2 },
+          { start: 2, end: 4 },
+          { start: 4, end: 6 },
+          { start: 6, end: 8 },
+        ],
+      },
+      videoBufferQualities: [],
+    };
+    const low = quality.videoQualityDescriptor({ id: '240', height: 240, bandwidth: 350_000 });
+    const high = quality.videoQualityDescriptor(provider.activeVideo);
+    quality.replaceBufferedVideoQualityRange(provider, { start: 0, end: 4 }, low);
+    quality.replaceBufferedVideoQualityRange(provider, { start: 4, end: 8 }, high);
+    const staleAtStart = quality.inferiorBufferedVideoRangeAt(provider, 1, high);
+    const staleAtBoundary = quality.inferiorBufferedVideoRangeAt(provider, 3.99, high);
+    const currentAtEnd = quality.inferiorBufferedVideoRangeAt(provider, 5, high);
+    quality.replaceBufferedVideoQualityRange(provider, { start: 0, end: 2 }, high);
+    return {
+      staleAtStart,
+      staleAtBoundary,
+      currentAtEnd,
+      upgradedStart: quality.inferiorBufferedVideoRangeAt(provider, 1, high),
+      remainingStale: quality.inferiorBufferedVideoRangeAt(provider, 3, high),
+      ranges: provider.videoBufferQualities,
+    };
+  });
+
+  expect(state.staleAtStart).toEqual({ start: 0, end: 4 });
+  expect(state.staleAtBoundary).toEqual({ start: 0, end: 4 });
+  expect(state.currentAtEnd).toBeNull();
+  expect(state.upgradedStart).toBeNull();
+  expect(state.remainingStale).toEqual({ start: 2, end: 4 });
+  expect(state.ranges.map(range => [range.start, range.end, range.quality.height])).toEqual([
+    [0, 2, 720],
+    [2, 4, 240],
+    [4, 8, 720],
+  ]);
+});
+
+test('native quality replacement evicts only inferior video segments and preserves separate audio', async ({ page }) => {
+  await page.goto('/auth/login');
+  await setPlayerContent(page, '<video id="player"></video>');
+
+  const state = await page.evaluate(async () => {
+    const quality = window.NativePlayerSourceBufferForTest;
+    const video = document.getElementById('player');
+    let videoRanges = [[0, 8]];
+    const videoRemovals = [];
+    const audioRemovals = [];
+
+    function timeRanges(ranges) {
+      return {
+        get length() { return ranges.length; },
+        start(index) { return ranges[index][0]; },
+        end(index) { return ranges[index][1]; },
+      };
+    }
+
+    function sourceBuffer(ranges, removals, updateRanges) {
+      const listeners = {};
+      return {
+        updating: false,
+        get buffered() { return timeRanges(ranges()); },
+        addEventListener(type, listener) { listeners[type] = listener; },
+        removeEventListener(type, listener) { if (listeners[type] === listener) delete listeners[type]; },
+        remove(start, end) {
+          removals.push([start, end]);
+          this.updating = true;
+          updateRanges(start, end);
+          queueMicrotask(() => {
+            this.updating = false;
+            if (listeners.updateend) listeners.updateend();
+          });
+        },
+      };
+    }
+
+    const videoSb = sourceBuffer(
+      () => videoRanges,
+      videoRemovals,
+      (start, end) => {
+        const next = [];
+        for (const range of videoRanges) {
+          if (range[1] <= start || range[0] >= end) next.push(range);
+          else {
+            if (range[0] < start) next.push([range[0], start]);
+            if (range[1] > end) next.push([end, range[1]]);
+          }
+        }
+        videoRanges = next;
+      },
+    );
+    const audioSb = sourceBuffer(
+      () => [[0, 8]],
+      audioRemovals,
+      () => {},
+    );
+    Object.defineProperty(video, 'currentTime', { configurable: true, get() { return 1; } });
+    Object.defineProperty(video, 'buffered', { configurable: true, get() { return timeRanges(videoRanges); } });
+    const segments = [0, 2, 4, 6].map(start => ({ start, end: start + 2, appended: true, state: 'appended' }));
+    const activeVideo = { id: '720', kind: 'video', height: 720, bandwidth: 1_800_000, duration: 8, segments };
+    const lowVideo = {
+      id: '240', kind: 'video', height: 240, bandwidth: 350_000, duration: 8,
+      segments: [0, 2, 4, 6].map(start => ({ start, end: start + 2, appended: true, state: 'appended' })),
+    };
+    let ticks = 0;
+    const provider = {
+      name: 'native-dash',
+      destroyed: false,
+      live: false,
+      video,
+      videoSb,
+      audioSb,
+      activeVideo,
+      videoReps: [lowVideo, activeVideo],
+      videoBufferQualities: [],
+      mediaSource: { readyState: 'open' },
+      _abortRequests() { return 0; },
+      _seekBufferGoal() { return 2; },
+      _bufferAheadGoal() { return 4; },
+      _tick() { ticks += 1; },
+    };
+    quality.replaceBufferedVideoQualityRange(
+      provider,
+      { start: 0, end: 4 },
+      quality.videoQualityDescriptor(lowVideo),
+    );
+    quality.replaceBufferedVideoQualityRange(
+      provider,
+      { start: 4, end: 8 },
+      quality.videoQualityDescriptor(activeVideo),
+    );
+    const started = quality.beginVideoQualityReplacement(provider, 1, 7, 'seek');
+    await new Promise(resolve => setTimeout(resolve, 20));
+    return {
+      started,
+      videoRemovals,
+      audioRemovals,
+      videoRanges,
+      ticks,
+      replacementState: provider.qualityReplacementInFlight && provider.qualityReplacementInFlight.state,
+      videoSegments: activeVideo.segments.map(segment => ({ appended: segment.appended, state: segment.state })),
+      provenance: provider.videoBufferQualities.map(range => [range.start, range.end, range.quality.height]),
+    };
+  });
+
+  expect(state.started).toBe(true);
+  expect(state.videoRemovals).toEqual([[0, 4]]);
+  expect(state.audioRemovals).toEqual([]);
+  expect(state.videoRanges).toEqual([[4, 8]]);
+  expect(state.ticks).toBe(1);
+  expect(state.replacementState).toBe('refilling');
+  expect(state.videoSegments).toEqual([
+    { appended: false, state: 'pending' },
+    { appended: false, state: 'pending' },
+    { appended: true, state: 'appended' },
+    { appended: true, state: 'appended' },
+  ]);
+  expect(state.provenance).toEqual([[4, 8, 720]]);
 });
 
 test('native ABR upgrades safely with dual bandwidth estimates and drops decode-heavy renditions', async ({ page }) => {
@@ -5022,19 +5366,42 @@ test('native DASH and HLS finalize delayed VOD queues and replay after trimmed E
   }
 });
 
-test('watch page renders centralized autoplay retry and end buffering cleanup', () => {
+test('watch page renders centralized startup playback and event-driven autoplay-next', () => {
   const player = readFileSync('views/player.ejs', 'utf8');
   const controls = readFileSync('views/player/controls-setup.ejs', 'utf8');
+  const captions = readFileSync('views/player/captions.ejs', 'utf8');
+  const runtime = readFileSync('public/player-page.js', 'utf8');
 
   expect(player).toContain("var blocked = err && err.name === 'NotAllowedError';");
+  expect(controls).toContain("ccSvg.style.opacity = (ccActive || textTracks.length > 0) ? '1' : '0.3';");
+  expect(captions).toContain('// Resolve availability once during startup');
+  expect(captions).toMatch(/window\._loadSubtitles = function \(\)[\s\S]*window\._loadSubtitles\(\);/);
   expect(player).not.toContain("err.name === 'NotAllowedError' || err.name === 'AbortError'");
-  expect(player).toContain('autoplayRetryTimer = setPlayerTimeout(retry, 250);');
+  expect(player).toContain('startupPlaybackRetryTimer = setPlayerTimeout(retry, 250);');
+  expect(player).toContain('function requestStartupPlayback(reason)');
+  expect(player).toContain("requestStartupPlayback('reveal');");
+  expect(player).not.toContain('video.muted = true;');
+  expect(player).toContain("var stored = localStorage.getItem('autoplay-next');");
+  expect(player).toContain('return playlistNextUrl || (hasTodayFeedContext ? todayNextUrl : recommendedNextUrl);');
+  expect(player).toContain("var candidateVideoId = candidate && String(candidate.videoId || '');");
+  expect(runtime).toContain("candidateVideoId !== '' + videoId + ''");
+  expect(player).toContain('function requestAutoplayAdvance()');
+  expect(player).toContain("fetch('/watch/today-next'");
+  expect(player).toContain('if (hasTodayFeedContext && !requestedPlaylistId)');
+  expect(player).toContain('advanceTodayFeed(true);');
+  expect(player).toContain("'today-autoplay:' + todayFeedSession");
+  expect(player).toContain('Promise.race([Promise.all(pending), deadline])');
+  expect(player).not.toContain('wantsAutoplay');
   expect(player).toContain("video.addEventListener('ended', function () {");
+  expect(controls).toContain('if (video.loop && player.prepareLoopPlayback) player.prepareLoopPlayback();');
   expect(player).toContain("container.classList.remove('player-buffering');");
   expect(player).toContain("video.addEventListener('pause', function () { clearBufferingIndicator(true); });");
   expect(player).toContain('var providerFinalDuration = Number(stats.vodFinalDuration) || 0;');
-  expect(player).toContain("return player.load(data.progressive, startupResumeTime, 'video/mp4')");
-  expect(player).toContain('return player.load(loadUrl, startupResumeTime)');
+  expect(player).toContain('var playerLoadStartTime = startupResumeTime > 0 ? startupResumeTime : undefined;');
+  expect(player).not.toContain('var playerLoadStartTime = isServerLive ? undefined : startupResumeTime;');
+  expect(player).toContain("return player.load(data.progressive, playerLoadStartTime, 'video/mp4')");
+  expect(player).toContain("return player.load(data.hls, playerLoadStartTime, 'application/x-mpegurl')");
+  expect(player).toContain('var loadPromise = player.load(loadUrl, playerLoadStartTime)');
   expect(player).not.toContain('video.currentTime = resumeTime;');
   expect(player).not.toContain('video.src = data.progressive');
   expect(player).toContain("player.addEventListener('error', onPlayerTerminalError)");
@@ -5045,6 +5412,8 @@ test('watch page renders centralized autoplay retry and end buffering cleanup', 
   expect(player).toContain('function activateSuccessfulLoad(options)');
   expect(player).toContain('activatedLoadGeneration === successfulLoadGeneration');
   expect(player).toContain('function beginPlayerLoadTransaction()');
+  expect(player).toContain('function boundPlayerLoadTransaction(promise, transaction)');
+  expect(player).toContain('Number(window.__playerLoadTransactionTimeoutMs) || 90000');
   expect(player).toContain('fetchWithPlayerTimeout(manifestBaseUrl, 15000, transaction.signal)');
   expect(player).toContain('waitForExtractionCompletion(transaction)');
   expect(player).toContain('function setMediaSessionAction(action, handler)');
@@ -5060,7 +5429,9 @@ test('watch page renders centralized autoplay retry and end buffering cleanup', 
   expect(player).toContain('function replacePlayerWithError(message)');
   expect(player).not.toContain("container.innerHTML = '<div class=\"player-error\">Failed to load video: ' +");
   expect(controls).toContain("localStorage.getItem('player-muted-v2')");
-  expect(controls).toContain("if (!autoplayPolicyMuted) localStorage.setItem('player-muted-v2'");
+  expect(controls).toContain("localStorage.setItem('player-muted-v2', video.muted ? '1' : '0')");
+  expect(controls).toContain('autoplayNextEnabled = !autoplayNextEnabled;');
+  expect(controls).not.toContain("localStorage.setItem('autoplay',");
 });
 
 test('watch page renders centralized scheduled live reconnect without detaching player DOM', async ({ page }) => {
@@ -5079,7 +5450,7 @@ test('watch page renders centralized scheduled live reconnect without detaching 
   ].join(''));
 
   await page.addScriptTag({ content: `
-    localStorage.setItem('autoplay', '0');
+    localStorage.setItem('autoplay-next', '0');
     window.__mediaSessionActions = [];
     var mediaSessionFixture = {
       metadata: null,
@@ -5115,12 +5486,6 @@ test('watch page renders centralized scheduled live reconnect without detaching 
           error: 'Premieres in a moment',
           scheduledStart: new Date(Date.now() - 1000).toISOString()
         }), { status: 200, headers: { 'Content-Type': 'application/json' } }));
-      }
-      if (target.indexOf('/cache/status') !== -1) {
-        return Promise.resolve(new Response(JSON.stringify({ status: 'idle' }), {
-          status: 200,
-          headers: { 'Content-Type': 'application/json' }
-        }));
       }
       return Promise.resolve(new Response('[]', {
         status: 200,
@@ -5239,7 +5604,9 @@ test('watch page renders centralized scheduled live reconnect without detaching 
   expect(state.videoContained).toBe(true);
   expect(state.generation).toBe(2);
   expect(state.engineState).toBe('ready');
-  expect(state.fallbackSignalAborted).toBe(true);
+  // The fallback body was fully consumed, so its transaction abort listener
+  // is removed instead of retaining a completed response until reconnect.
+  expect(state.fallbackSignalAborted).toBe(false);
   expect(state.mediaSessionActions).toContain('seekto');
   expect(state.mediaSessionActions).toContain('nexttrack');
 
@@ -5440,14 +5807,223 @@ test('duration batches keep concurrent SSE streams', async ({ page }) => {
   }
 });
 
+test('feed events swap progressive batches in place and survive a transient disconnect', async ({ page }) => {
+  await page.goto('/auth/login');
+  await page.addScriptTag({ path: 'public/app.js' });
+  const state = await page.evaluate(async () => {
+    var sources = [];
+    var fetchCount = 0;
+    class FakeEventSource {
+      constructor(url) {
+        this.url = url;
+        this.closed = false;
+        this.listeners = {};
+        sources.push(this);
+      }
+      addEventListener(name, listener) { this.listeners[name] = listener; }
+      close() { this.closed = true; }
+      emit(name, data) {
+        this.listeners[name]({ data: JSON.stringify(data || {}) });
+      }
+    }
+    window.EventSource = FakeEventSource;
+    window.__pageRefreshMaxAgeMs = 5_000;
+    document.body.innerHTML = '<main><div id="feed-state">initial</div>'
+      + '<span data-page-refresh-events="/api/events/subscription-feed" hidden></span></main>';
+    window.fetch = function () {
+      fetchCount++;
+      var partial = fetchCount === 1;
+      var marker = partial
+        ? '<span data-page-refresh-events="/api/events/subscription-feed" hidden></span>'
+        : '';
+      return Promise.resolve(new Response(
+        '<!doctype html><html><head><title>Today</title></head><body><main>'
+          + '<div id="feed-state">' + (partial ? 'partial' : 'complete') + '</div>'
+          + marker + '</main></body></html>',
+        { status: 200, headers: { 'Content-Type': 'text/html' } }
+      ));
+    };
+
+    history.replaceState({}, '', '/?feed-event-test=1');
+    var initialHistoryLength = history.length;
+    window.initPageRefresh();
+    var first = sources[0];
+    first.onerror(new Event('error'));
+    var closedAfterTransportError = first.closed;
+    first.emit('changed', { completed: 40, total: 537 });
+    while (document.getElementById('feed-state').textContent !== 'partial') {
+      await new Promise(function (resolve) { setTimeout(resolve, 10); });
+    }
+    var second = sources[1];
+    second.emit('ready');
+    while (document.getElementById('feed-state').textContent !== 'complete') {
+      await new Promise(function (resolve) { setTimeout(resolve, 10); });
+    }
+    await new Promise(function (resolve) { setTimeout(resolve, 30); });
+
+    return {
+      closedAfterTransportError: closedAfterTransportError,
+      firstClosedAfterChange: first.closed,
+      secondClosedAfterReady: second.closed,
+      fetchCount: fetchCount,
+      historyLength: history.length,
+      initialHistoryLength: initialHistoryLength,
+      finalText: document.getElementById('feed-state').textContent,
+      sourceCount: sources.length
+    };
+  });
+
+  expect(state.closedAfterTransportError).toBe(false);
+  expect(state.firstClosedAfterChange).toBe(true);
+  expect(state.secondClosedAfterReady).toBe(true);
+  expect(state.fetchCount).toBe(2);
+  expect(state.historyLength).toBe(state.initialHistoryLength);
+  expect(state.finalText).toBe('complete');
+  expect(state.sourceCount).toBe(2);
+});
+
+test('thumbnail metadata stream fills view counts and live viewer counts', async ({ page }) => {
+  await page.goto('/auth/login');
+  await page.addScriptTag({ path: 'public/app.js' });
+  const state = await page.evaluate(() => {
+    var sources = [];
+    class FakeEventSource {
+      constructor(url) {
+        this.url = url;
+        this.listeners = {};
+        sources.push(this);
+      }
+      addEventListener(name, listener) { this.listeners[name] = listener; }
+      close() {}
+      emit(data) { this.onmessage({ data: JSON.stringify(data) }); }
+    }
+    class ImmediateIntersectionObserver {
+      constructor(callback) { this.callback = callback; }
+      observe(target) { this.callback([{ isIntersecting: true, target: target }]); }
+      unobserve() {}
+      disconnect() {}
+    }
+    window.EventSource = FakeEventSource;
+    window.IntersectionObserver = ImmediateIntersectionObserver;
+    document.body.innerHTML = '<span class="video-duration" data-video-id="VIEWCOUNT01">4:00</span>'
+      + '<div class="video-views" data-video-id="VIEWCOUNT01" data-view-count-known="false"></div>';
+    window.loadDurations();
+    return new Promise(function (resolve) {
+      setTimeout(function () {
+        var source = sources.find(function (candidate) {
+          return candidate.url.indexOf('/api/stream/durations-live') === 0;
+        });
+        source.emit({
+          id: 'VIEWCOUNT01', duration: 240, live_status: 'not_live',
+          view_count: 123456, view_count_known: true
+        });
+        var vod = document.querySelector('.video-views').textContent;
+        source.emit({
+          id: 'VIEWCOUNT01', duration: 0, live_status: 'is_live',
+          view_count: 4321, view_count_known: true
+        });
+        resolve({
+          url: source.url,
+          vod: vod,
+          live: document.querySelector('.video-views').textContent,
+          badge: document.querySelector('[data-video-id="VIEWCOUNT01"]').textContent
+        });
+      }, 150);
+    });
+  });
+
+  expect(state.url).toContain('VIEWCOUNT01');
+  expect(state.vod).toBe('123,456 views');
+  expect(state.live).toBe('4,321 watching');
+  expect(state.badge).toBe('LIVE');
+});
+
+test('thumbnail live status streams update badges and stop while hidden or stable', async ({ page }) => {
+  await page.goto('/auth/login');
+  await page.addScriptTag({ path: 'public/app.js' });
+  const state = await page.evaluate(async () => {
+    var hidden = false;
+    Object.defineProperty(document, 'hidden', {
+      configurable: true,
+      get: function () { return hidden; }
+    });
+    var sources = [];
+    class FakeEventSource {
+      constructor(url) {
+        this.url = url;
+        this.closed = false;
+        this.listeners = {};
+        sources.push(this);
+      }
+      addEventListener(name, listener) { this.listeners[name] = listener; }
+      close() { this.closed = true; }
+      emit(name, data) { this.listeners[name]({ data: JSON.stringify(data) }); }
+    }
+    class ImmediateIntersectionObserver {
+      constructor(callback) { this.callback = callback; }
+      observe(target) { this.callback([{ isIntersecting: true, target: target }]); }
+      unobserve() {}
+      disconnect() {}
+    }
+    window.EventSource = FakeEventSource;
+    window.IntersectionObserver = ImmediateIntersectionObserver;
+    document.body.innerHTML = [
+      '<span class="video-badge live" data-video-id="LIVEVIDEO01">LIVE</span>',
+      '<span class="video-badge upcoming" data-video-id="UPCOMING001">UPCOMING</span>',
+      '<span class="video-duration" data-video-id="ORDINARY001">4:00</span>'
+    ].join('');
+    window.loadDurations();
+    await new Promise(function (resolve) { setTimeout(resolve, 150); });
+
+    var first = sources[0];
+    first.emit('status', { id: 'LIVEVIDEO01', duration: 125, liveStatus: 'was_live' });
+    first.emit('status', { id: 'UPCOMING001', duration: 0, liveStatus: 'is_live' });
+    var afterEvents = Array.from(document.querySelectorAll('[data-video-id]')).map(function (badge) {
+      return { id: badge.dataset.videoId, className: badge.className, text: badge.textContent };
+    });
+
+    hidden = true;
+    document.dispatchEvent(new Event('visibilitychange'));
+    hidden = false;
+    document.dispatchEvent(new Event('visibilitychange'));
+    await new Promise(function (resolve) { setTimeout(resolve, 150); });
+    var second = sources[1];
+    second.emit('status', { id: 'UPCOMING001', duration: 3600, liveStatus: 'not_live' });
+
+    return {
+      urls: sources.map(function (source) { return source.url; }),
+      firstClosedWhileHidden: first.closed,
+      secondClosedWhenStable: second.closed,
+      afterEvents: afterEvents,
+      finalLive: document.querySelector('[data-video-id="UPCOMING001"]').textContent,
+      sourceCount: sources.length
+    };
+  });
+
+  expect(state.sourceCount).toBe(2);
+  expect(state.urls[0]).toContain('/api/events/video-status?ids=');
+  expect(state.urls[0]).toContain('LIVEVIDEO01');
+  expect(state.urls[0]).toContain('UPCOMING001');
+  expect(state.urls[0]).not.toContain('ORDINARY001');
+  expect(state.afterEvents).toContainEqual({ id: 'LIVEVIDEO01', className: 'video-duration', text: '2:05' });
+  expect(state.afterEvents).toContainEqual({ id: 'UPCOMING001', className: 'video-badge live', text: 'LIVE' });
+  expect(state.firstClosedWhileHidden).toBe(true);
+  expect(state.secondClosedWhenStable).toBe(true);
+  expect(state.finalLive).toBe('1:00:00');
+});
+
 test('service-worker segment cache leaves the first streamed Today page intact during install', () => {
   const head = readFileSync('views/partials/head.ejs', 'utf8');
+  const worker = readFileSync('public/sw.js', 'utf8');
   const shell = readFileSync('views/partials/shell-start.ejs', 'utf8');
   const today = readFileSync('views/today.ejs', 'utf8');
   const route = readFileSync('routes/today.ts', 'utf8');
 
-  expect(head).toContain('var hadServiceWorkerController=!!navigator.serviceWorker.controller');
-  expect(head).toContain('if(hadServiceWorkerController)window.location.reload()');
+  expect(head).toContain("navigator.serviceWorker.register('/sw.js')");
+  expect(head).not.toContain('controllerchange');
+  expect(head).not.toContain('location.reload');
+  expect(worker).not.toContain('skipWaiting');
+  expect(worker).toContain('self.clients.claim()');
   expect(shell).toContain('id="today-loading"');
   expect(shell).toContain('Checking your subscriptions for new videos');
   expect(today).toContain("document.getElementById('today-loading')");
@@ -5847,6 +6423,60 @@ test('native buffer milestones emit startup and seek readiness telemetry', async
   expect(shakaRequests).toHaveLength(0);
 });
 
+test('native startup readiness follows a pending resume target before the media playhead moves', async ({ page }) => {
+  await page.goto('/auth/login');
+  await setPlayerContent(page, '<video id="player"></video>');
+
+  const state = await page.evaluate(() => {
+    const video = document.getElementById('player');
+    Object.defineProperty(video, 'currentTime', { configurable: true, get() { return 0; } });
+    Object.defineProperty(video, 'duration', { configurable: true, get() { return 120; } });
+    Object.defineProperty(video, 'buffered', {
+      configurable: true,
+      get() {
+        return {
+          length: 1,
+          start() { return 40; },
+          end() { return 44; },
+        };
+      },
+    });
+
+    function scenario(proto) {
+      let readyCount = 0;
+      const provider = {
+        video,
+        live: false,
+        duration: 120,
+        startupBufferComplete: false,
+        startupBufferStartedAt: performance.now() - 10,
+        startupBufferMs: 0,
+        seekBufferPending: false,
+        firstPlayableRange: null,
+        engine: {
+          _pendingLoadStartTime: 40,
+          _telemetry: { record() {} },
+          _markStartupReady() { readyCount += 1; return true; },
+        },
+        _bufferAheadGoal() { return 30; },
+        _startupBufferGoal() { return 2; },
+      };
+      proto._checkBufferMilestones.call(provider);
+      return { startupBufferComplete: provider.startupBufferComplete, readyCount };
+    }
+
+    return {
+      dash: scenario(window.NativeDashProviderForTest),
+      hls: scenario(window.NativeHlsProviderForTest),
+    };
+  });
+
+  expect(state).toEqual({
+    dash: { startupBufferComplete: true, readyCount: 1 },
+    hls: { startupBufferComplete: true, readyCount: 1 },
+  });
+});
+
 test('native startup chooses concurrent initialization for independent audio and video buffers', async ({ page }) => {
   await page.goto('/auth/login');
   await setPlayerContent(page, '<video id="player"></video>');
@@ -5977,6 +6607,25 @@ test('native HLS low-latency playlist honors advertised live-edge startup and bo
       behind: window.NativeHlsProviderForTest._bufferBehindGoal.call(normalProvider),
       targetLatency: window.NativeHlsProviderForTest._targetLiveLatency.call(normalProvider),
     };
+    const unadvertisedProvider = {
+      live: true,
+      liveWindow: { start: 100, end: 200 },
+      targetDuration: 5,
+      serverControl: null,
+      _targetLiveLatency: window.NativeHlsProviderForTest._targetLiveLatency,
+    };
+    result.unadvertised = {
+      start: window.NativeHlsProviderForTest._defaultLiveStartTime.call(unadvertisedProvider),
+      targetLatency: window.NativeHlsProviderForTest._targetLiveLatency.call(unadvertisedProvider),
+    };
+    const longSegmentProvider = {
+      ...unadvertisedProvider,
+      targetDuration: 10,
+    };
+    result.longSegment = {
+      start: window.NativeHlsProviderForTest._defaultLiveStartTime.call(longSegmentProvider),
+      targetLatency: window.NativeHlsProviderForTest._targetLiveLatency.call(longSegmentProvider),
+    };
     engine.getPlayer().configure('streaming.bufferingGoal', 2);
     result.explicitAhead = window.NativeHlsProviderForTest._bufferAheadGoal.call(provider);
     return result;
@@ -5994,6 +6643,14 @@ test('native HLS low-latency playlist honors advertised live-edge startup and bo
       ahead: 30,
       behind: 8,
       targetLatency: 8,
+    },
+    unadvertised: {
+      start: 185,
+      targetLatency: 15,
+    },
+    longSegment: {
+      start: 170,
+      targetLatency: 30,
     },
     explicitAhead: 2,
   });
@@ -6395,6 +7052,106 @@ test('native media scheduler respects startup-critical video and audio bandwidth
     activeRangeCount: 2,
   });
   expect(shakaRequests).toHaveLength(0);
+});
+
+test('native media scheduler respects resume boundaries with a short buffered tail in DASH and HLS', async ({ page }) => {
+  const shakaRequests = await blockShakaScript(page);
+  await page.goto('/auth/login');
+  await setPlayerContent(page, '<video id="player"></video>');
+
+  const state = await page.evaluate(() => {
+    const video = document.getElementById('player');
+    const resumeTime = 119.742299;
+    Object.defineProperty(video, 'currentTime', { configurable: true, get() { return resumeTime; } });
+    Object.defineProperty(video, 'buffered', {
+      configurable: true,
+      get() {
+        return {
+          length: 1,
+          start() { return 115.281833; },
+          end() { return 119.814965; },
+        };
+      },
+    });
+
+    function segments(prefix) {
+      return [
+        { id: `${prefix}0`, start: 115.281833, end: 119.814965, state: 'appended' },
+        { id: `${prefix}1`, start: 119.814965, end: 124.348097 },
+      ];
+    }
+
+    const common = {
+      video,
+      live: false,
+      startupBufferComplete: false,
+      seekBufferPending: true,
+      lastSeekTarget: resumeTime,
+      engine: { _pendingLoadStartTime: resumeTime },
+      _bufferAheadGoal() { return 30; },
+    };
+    const dashVideo = { id: 'dv', kind: 'video', segments: segments('dv') };
+    const dashAudio = { id: 'da', kind: 'audio', segments: segments('da') };
+    const dash = window.NativeDashProviderForTest._buildSegmentCandidates.call(common, 4, [
+      { rep: dashVideo, sb: {} },
+      { rep: dashAudio, sb: {} },
+    ]).map(candidate => candidate.seg.id);
+
+    const hlsProvider = {
+      ...common,
+      _schedulerTime() { return resumeTime; },
+    };
+    const hls = window.NativeHlsProviderForTest._buildSegmentCandidates.call(hlsProvider, 4, [
+      { id: 'hv', kind: 'video', segments: segments('hv') },
+      { id: 'ha', kind: 'audio', segments: segments('ha') },
+    ]).map(candidate => candidate.seg.id);
+
+    return { dash, hls };
+  });
+
+  expect(state).toEqual({
+    dash: ['dv1', 'da1'],
+    hls: ['hv1', 'ha1'],
+  });
+  expect(shakaRequests).toHaveLength(0);
+});
+
+test('native load honors startTime when seeking fires asynchronously', async ({ page }) => {
+  await page.goto('/auth/login');
+  await setPlayerContent(page, '<video id="player"></video>');
+
+  const state = await page.evaluate(async () => {
+    const video = document.getElementById('player');
+    let mediaTime = 0;
+    Object.defineProperty(video, 'currentTime', {
+      configurable: true,
+      get() { return mediaTime; },
+      set(value) {
+        mediaTime = Number(value);
+        setTimeout(() => video.dispatchEvent(new Event('seeking')), 0);
+      },
+    });
+    const provider = {
+      video,
+      destroyed: false,
+      engine: { _pendingLoadStartTime: 40 },
+      seekRange() { return { start: 0, end: 120 }; },
+    };
+    let viewerSeekCount = 0;
+    video.addEventListener('seeking', () => {
+      if (!window.NativeDashProviderForTest.isInternalMediaSeek(provider)) viewerSeekCount += 1;
+    });
+
+    await window.NativeDashProviderForTest.applyPendingLoadStartTime(provider);
+    await new Promise(resolve => setTimeout(resolve, 20));
+    return {
+      currentTime: video.currentTime,
+      internal: window.NativeDashProviderForTest.isInternalMediaSeek(provider),
+      viewerSeekCount,
+    };
+  });
+
+  expect(state).toEqual({ currentTime: 40, internal: true, viewerSeekCount: 0 });
 });
 
 test('native media scheduler appends fetched segments in timeline order', async ({ page }) => {
@@ -9678,6 +10435,200 @@ test('native ABR upgrades DASH and serializes the switch before scheduling new m
   expect(state.stats.lastSwitchReason).toBe('bandwidth');
   expect(state.stats.fatalError).toBe('');
   expect(pageErrors).toEqual([]);
+});
+
+test('native DASH and HLS replace preserved startup quality when playback revisits it', async ({ page }) => {
+  const sources = [
+    { provider: 'native-dash', url: '/api/stream/PLAYERTEST1/dash.mpd' },
+    { provider: 'native-hls', url: '/api/stream/PLAYERTEST1/hls.m3u8?fixtureHls=benchmark-groups' },
+  ];
+
+  for (const source of sources) {
+    await page.goto('/auth/login');
+    await setPlayerContent(page, '<video id="player" muted playsinline style="width:1280px;height:720px"></video>');
+    await page.evaluate(async ({ url }) => {
+      const video = document.getElementById('player');
+      video.muted = true;
+      video.canPlayType = () => '';
+      const engine = new window.PlayerEngine(video, { videoId: 'PLAYERTEST1', streamToken: '' });
+      window.__engine = engine;
+      window.__player = engine.getPlayer();
+      window.__player.configure({
+        streaming: {
+          bufferingGoal: 4,
+          startupBufferGoal: 1,
+          seekBufferGoal: 1,
+          maxConcurrentRequests: 3,
+        },
+      });
+      await engine.init();
+      await engine.load(url);
+      await video.play();
+    }, source);
+
+    await page.waitForFunction(() => {
+      const provider = window.__engine && window.__engine._provider;
+      const active = window.__player && window.__player.getActiveVariantTrack();
+      if (!provider || !active || active.height < 720) return false;
+      const desired = window.NativePlayerSourceBufferForTest.videoQualityDescriptor(
+        provider.activeVideo || provider.activeVariant,
+      );
+      return !!window.NativePlayerSourceBufferForTest.inferiorBufferedVideoRangeAt(provider, 0.05, desired);
+    }, null, { timeout: 12_000 });
+
+    const before = await page.evaluate(() => {
+      const provider = window.__engine._provider;
+      const desired = window.NativePlayerSourceBufferForTest.videoQualityDescriptor(
+        provider.activeVideo || provider.activeVariant,
+      );
+      return {
+        activeHeight: desired.height,
+        staleRange: window.NativePlayerSourceBufferForTest.inferiorBufferedVideoRangeAt(provider, 0.05, desired),
+        audioStart: provider.audioSb && provider.audioSb.buffered.length ? provider.audioSb.buffered.start(0) : null,
+      };
+    });
+    expect(before.staleRange).not.toBeNull();
+
+    await page.evaluate(() => window.__player.commitSeek(0.05));
+    await page.waitForFunction(() => {
+      const stats = window.__player.getStats();
+      const video = document.getElementById('player');
+      return stats.qualityReplacementCount > 0
+        && !stats.qualityReplacementInFlight
+        && !stats.seekBufferPending
+        && video.currentTime >= 0.04;
+    }, null, { timeout: 12_000 });
+
+    const after = await page.evaluate(() => {
+      const provider = window.__engine._provider;
+      const desired = window.NativePlayerSourceBufferForTest.videoQualityDescriptor(
+        provider.activeVideo || provider.activeVariant,
+      );
+      const entry = (provider.videoBufferQualities || []).find(range => 0.05 >= range.start && 0.05 < range.end);
+      const video = document.getElementById('player');
+      return {
+        activeHeight: desired.height,
+        revisitedHeight: entry && entry.quality.height,
+        stillStale: window.NativePlayerSourceBufferForTest.inferiorBufferedVideoRangeAt(provider, 0.05, desired),
+        audioStart: provider.audioSb && provider.audioSb.buffered.length ? provider.audioSb.buffered.start(0) : null,
+        mediaError: video.error && (video.error.message || video.error.code),
+        stats: window.__player.getStats(),
+      };
+    });
+
+    expect(after.mediaError).toBeFalsy();
+    expect(after.revisitedHeight).toBeGreaterThanOrEqual(after.activeHeight);
+    expect(after.stillStale).toBeNull();
+    expect(after.stats.lastQualityReplacementReason).toBe('seek');
+    expect(after.stats.qualityReplacementFailureCount).toBe(0);
+    if (before.audioStart != null) expect(after.audioStart).toBe(before.audioStart);
+    expect(await page.evaluate(() => window._playerProvider)).toBe(source.provider);
+    await page.evaluate(() => window.__engine.destroy());
+  }
+});
+
+test('native loop preparation upgrades the opening segments without interrupting forward playback', async ({ page }) => {
+  await page.goto('/auth/login');
+  await setPlayerContent(page, '<video id="player" muted playsinline style="width:1280px;height:720px"></video>');
+  await page.evaluate(async () => {
+    const video = document.getElementById('player');
+    video.muted = true;
+    const engine = new window.PlayerEngine(video, { videoId: 'PLAYERTEST1', streamToken: '' });
+    window.__engine = engine;
+    window.__player = engine.getPlayer();
+    window.__player.configure({
+      streaming: {
+        bufferingGoal: 4,
+        startupBufferGoal: 1,
+        seekBufferGoal: 1,
+        maxConcurrentRequests: 3,
+      },
+    });
+    await engine.init();
+    await engine.load('/api/stream/PLAYERTEST1/dash.mpd');
+    await video.play();
+  });
+
+  await page.waitForFunction(() => {
+    const provider = window.__engine && window.__engine._provider;
+    const active = window.__player && window.__player.getActiveVariantTrack();
+    if (!provider || !active || active.height < 720) return false;
+    const desired = window.NativePlayerSourceBufferForTest.videoQualityDescriptor(provider.activeVideo);
+    const stale = window.NativePlayerSourceBufferForTest.inferiorBufferedVideoRangeAt(provider, 0.05, desired);
+    const video = document.getElementById('player');
+    return stale && video.currentTime > stale.end + 0.25 && window.__player.getStats().bufferAhead >= 2;
+  }, null, { timeout: 12_000 });
+
+  await page.evaluate(() => {
+    const video = document.getElementById('player');
+    video.loop = true;
+    window.__player.prepareLoopPlayback();
+  });
+  await page.waitForFunction(() => window.__player.getStats().loopQualityPrewarmCount > 0, null, { timeout: 12_000 });
+
+  const state = await page.evaluate(() => {
+    const video = document.getElementById('player');
+    const provider = window.__engine._provider;
+    const desired = window.NativePlayerSourceBufferForTest.videoQualityDescriptor(provider.activeVideo);
+    return {
+      currentTime: video.currentTime,
+      paused: video.paused,
+      stale: window.NativePlayerSourceBufferForTest.inferiorBufferedVideoRangeAt(provider, 0.05, desired),
+      stats: window.__player.getStats(),
+    };
+  });
+  expect(state.paused).toBe(false);
+  expect(state.stale).toBeNull();
+  expect(state.stats.lastQualityReplacementReason).toBe('loop-prewarm');
+  expect(state.stats.qualityReplacementFailureCount).toBe(0);
+  await page.evaluate(() => window.__engine.destroy());
+});
+
+test('native quality replacement yields immediately to a newer seek', async ({ page }) => {
+  await page.goto('/auth/login');
+  await setPlayerContent(page, '<video id="player" muted playsinline style="width:1280px;height:720px"></video>');
+  await page.evaluate(async () => {
+    const video = document.getElementById('player');
+    video.muted = true;
+    const engine = new window.PlayerEngine(video, { videoId: 'PLAYERTEST1', streamToken: '' });
+    window.__engine = engine;
+    window.__player = engine.getPlayer();
+    window.__player.configure({
+      streaming: { bufferingGoal: 4, startupBufferGoal: 1, seekBufferGoal: 1, maxConcurrentRequests: 3 },
+    });
+    await engine.init();
+    await engine.load('/api/stream/PLAYERTEST1/dash.mpd');
+    await video.play();
+  });
+
+  await page.waitForFunction(() => {
+    const provider = window.__engine && window.__engine._provider;
+    const active = window.__player && window.__player.getActiveVariantTrack();
+    if (!provider || !active || active.height < 720) return false;
+    const desired = window.NativePlayerSourceBufferForTest.videoQualityDescriptor(provider.activeVideo);
+    return !!window.NativePlayerSourceBufferForTest.inferiorBufferedVideoRangeAt(provider, 0.05, desired);
+  }, null, { timeout: 12_000 });
+
+  await page.evaluate(() => {
+    window.__player.commitSeek(0.05);
+    window.__player.commitSeek(4.5);
+  });
+  await page.waitForFunction(() => {
+    const video = document.getElementById('player');
+    const stats = window.__player.getStats();
+    return video.currentTime >= 4.4 && !stats.seekBufferPending && !stats.qualityReplacementInFlight;
+  }, null, { timeout: 12_000 });
+
+  const state = await page.evaluate(() => ({
+    currentTime: document.getElementById('player').currentTime,
+    mediaError: document.getElementById('player').error,
+    stats: window.__player.getStats(),
+  }));
+  expect(state.currentTime).toBeGreaterThanOrEqual(4.4);
+  expect(state.mediaError).toBeNull();
+  expect(state.stats.qualityReplacementFailureCount).toBe(0);
+  expect(state.stats.activeVariant.height).toBe(720);
+  await page.evaluate(() => window.__engine.destroy());
 });
 
 test('native DASH fixture seeks and rebuilds buffer without fallback', async ({ page }) => {
@@ -15460,6 +16411,42 @@ test('native HLS applies EXT-X-START unless load startTime is explicit', async (
   expect(shakaRequests).toHaveLength(0);
 });
 
+test('native HLS never lets EXT-X-START move live startup behind the safe edge', async ({ page }) => {
+  await page.goto('/auth/login');
+  await setPlayerContent(page, '<video id="player"></video>');
+
+  const state = await page.evaluate(() => {
+    function scenario(manifestStartTime, pendingLoadStartTime) {
+      const provider = {
+        live: true,
+        liveWindow: { start: 100, end: 200 },
+        manifestStartTime,
+        startupLiveTarget: null,
+        engine: { _pendingLoadStartTime: pendingLoadStartTime },
+        _defaultLiveStartTime() { return 194; },
+      };
+      return {
+        selected: window.NativeHlsProviderForTest.initialPlaybackTime(provider),
+        startupLiveTarget: provider.startupLiveTarget,
+      };
+    }
+
+    return {
+      noManifestStart: scenario(null, null),
+      staleManifestStart: scenario(120, null),
+      fresherManifestStart: scenario(198, null),
+      explicitStart: scenario(120, 130),
+    };
+  });
+
+  expect(state).toEqual({
+    noManifestStart: { selected: 194, startupLiveTarget: 194 },
+    staleManifestStart: { selected: 194, startupLiveTarget: 194 },
+    fresherManifestStart: { selected: 198, startupLiveTarget: 198 },
+    explicitStart: { selected: 194, startupLiveTarget: 194 },
+  });
+});
+
 test('native HLS AES-128 fMP4 fixture decrypts without Shaka fallback', async ({ page }) => {
   const shakaRequests = [];
   await page.route('**/vendor/shaka/shaka-player.compiled.js', route => {
@@ -15576,6 +16563,14 @@ test('native HLS live fixture starts near live edge without Shaka fallback', asy
     shakaRequests.push(route.request().url());
     route.abort();
   });
+  await page.route('**/api/stream/PLAYERTEST1/hls/*.m3u8?fixtureHls=live**', async route => {
+    const response = await route.fetch();
+    const text = await response.text();
+    await route.fulfill({
+      response,
+      body: text.replace('#EXT-X-MEDIA-SEQUENCE:0', '#EXT-X-MEDIA-SEQUENCE:100'),
+    });
+  });
 
   await page.goto('/auth/login');
   await page.setContent('<video id="player" muted playsinline style="width:1280px;height:720px"></video>');
@@ -15596,18 +16591,18 @@ test('native HLS live fixture starts near live edge without Shaka fallback', asy
   await page.evaluate(() => document.getElementById('player').play());
   await page.waitForFunction(() => document.getElementById('player').buffered.length > 0, null, { timeout: 10_000 });
 
-  const state = await page.evaluate(() => {
-    window.__player.seekToLiveEdge();
-    return {
-      stats: window.__player.getStats(),
-      currentTime: document.getElementById('player').currentTime,
-    };
-  });
+  const state = await page.evaluate(() => ({
+    stats: window.__player.getStats(),
+    currentTime: document.getElementById('player').currentTime,
+  }));
   expect(state.stats.provider).toBe('native-hls');
   expect(state.stats.isLive).toBe(true);
   expect(state.stats.liveWindowEnd).toBeGreaterThan(state.stats.liveWindowStart);
-  expect(state.stats.playlistMediaSequence).toBe(0);
-  expect(state.currentTime).toBeGreaterThanOrEqual(state.stats.liveWindowStart);
+  expect(state.stats.playlistMediaSequence).toBe(100);
+  expect(state.currentTime).toBeGreaterThan(state.stats.liveWindowStart);
+  expect(state.stats.atLiveEdge).toBe(true);
+  expect(state.stats.liveWindowDriftRecoveryCount).toBe(0);
+  expect(state.stats.lastError).toBe('');
   await expectFirstPartyNativePlayback(page, { provider: 'native-hls', mode: 'hls' });
   expect(shakaRequests).toHaveLength(0);
 });

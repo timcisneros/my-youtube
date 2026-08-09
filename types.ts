@@ -4,6 +4,7 @@ export type MaybePromise<T> = T | Promise<T>;
 
 export interface Subscription {
   channelId: string;
+  channelHandle?: string;
   title: string;
   thumbnail: string;
   description: string;
@@ -67,6 +68,7 @@ export interface RSSVideoRow {
 export interface TodayVideoRow extends RSSVideoRow {
   duration: number | null;
   live_status: string | null;
+  view_count: number | null;
 }
 
 export interface TodayPageCursor {
@@ -123,8 +125,16 @@ export interface ExploreWatchTimeRow {
 export interface VideoMetadata {
   durations: Record<string, number>;
   liveStatuses: Record<string, string>;
+  viewCounts: Record<string, number>;
   tags: Record<string, string[]>;
   descriptions: Record<string, string>;
+}
+
+export interface ThumbnailMetadata {
+  durations: Record<string, number>;
+  liveStatuses: Record<string, string>;
+  viewCounts: Record<string, number>;
+  viewCountUpdatedAt: Record<string, string>;
 }
 
 export interface ExploreCandidateSignals {
@@ -151,7 +161,7 @@ export interface ExploreUserSignals {
   dismissedVideoIds: string[];
   boostedChannelIdRows: string[];
   mutedChannelIdRows: string[];
-  queuedVideoIdRows: string[];
+  watchLaterVideoIdRows: string[];
   ratingRows: Array<{ video_id: string; rating: number }>;
   returnChannelCounts: Record<string, number>;
   channelBehaviors: Record<string, {
@@ -168,6 +178,7 @@ export interface PlayerBootstrapData {
     title: string;
     channelTitle: string;
     channelId: string;
+    channelHandle?: string;
   } | null;
   download: Download | null;
   tags: string[];
@@ -195,8 +206,10 @@ export interface DatabaseAPI {
   ): MaybePromise<CursorPageResult<Subscription>>;
   deleteSubscription(userId: string, channelId: string): MaybePromise<void>;
   getRecentSubscriptionDates(userId: string, days: number): MaybePromise<Map<string, string>>;
-  upsertChannel(channelId: string, title: string, thumbnail: string): MaybePromise<void>;
-  getChannel(channelId: string): MaybePromise<{ channelId: string; title: string; thumbnail: string } | null>;
+  upsertChannel(channelId: string, title: string, thumbnail: string, channelHandle?: string): MaybePromise<void>;
+  getChannel(channelId: string): MaybePromise<{
+    channelId: string; channelHandle?: string; title: string; thumbnail: string;
+  } | null>;
   getSubByChannel(channelId: string): MaybePromise<{ channelId: string; title: string; thumbnail: string } | null>;
   getRssCache(channelId: string): MaybePromise<{
     data: RSSData;
@@ -241,15 +254,17 @@ export interface DatabaseAPI {
   adjustDownloadStorageBytes(deltaBytes: number): MaybePromise<number>;
   reconcileDownloadStorageBytes(storedBytes: number, expectedVersion: number): MaybePromise<boolean>;
   setDuration(videoId: string, duration: number, liveStatus?: string): MaybePromise<void>;
+  setVideoMetadata(videoId: string, duration: number, liveStatus: string, viewCount: number | null): MaybePromise<void>;
   getDuration(videoId: string): MaybePromise<number | null>;
   getLiveStatus(videoId: string): MaybePromise<string | null>;
   getDurations(videoIds: string[]): MaybePromise<Record<string, number>>;
   getLiveStatuses(videoIds: string[]): MaybePromise<Record<string, string>>;
-  getDurationsAndLiveStatuses(videoIds: string[]): MaybePromise<{ durations: Record<string, number>; liveStatuses: Record<string, string> }>;
+  getThumbnailMetadata(videoIds: string[]): MaybePromise<ThumbnailMetadata>;
   getVideoDisplayMetadata(videoId: string): MaybePromise<{
     title: string;
     channelTitle: string;
     channelId: string;
+    channelHandle?: string;
   } | null>;
   getPlayerBootstrapData(userId: string, videoId: string, includeWatchTime: boolean): MaybePromise<PlayerBootstrapData>;
   setVideoTags(videoId: string, tags: string[]): MaybePromise<void>;
@@ -294,12 +309,6 @@ export interface DatabaseAPI {
   boostChannel(userId: string, channelId: string): MaybePromise<void>;
   unboostChannel(userId: string, channelId: string): MaybePromise<void>;
   getBoostedChannelIds(userId: string): MaybePromise<string[]>;
-  queueVideo(userId: string, videoId: string, title: string, channelTitle: string, channelId: string): MaybePromise<void>;
-  unqueueVideo(userId: string, videoId: string): MaybePromise<void>;
-  getQueuedVideos(userId: string): MaybePromise<Array<{ video_id: string; title: string; channel_title: string; channel_id: string; created_at: string }>>;
-  getQueuedVideosPage(userId: string, limit: number, offset: number): MaybePromise<PageResult<{ video_id: string; title: string; channel_title: string; channel_id: string; created_at: string }>>;
-  getQueuedVideosCursorPage(userId: string, limit: number, cursor: TimestampPageCursor | null, direction: PageCursorDirection): MaybePromise<CursorPageResult<{ video_id: string; title: string; channel_title: string; channel_id: string; created_at: string }>>;
-  getQueuedVideoIds(userId: string): MaybePromise<string[]>;
   savePlaylist(userId: string, playlistId: string, title: string, channelTitle: string, channelId: string, thumbnailVideoId: string, itemCountText: string, playlistType?: 'youtube' | 'local'): MaybePromise<void>;
   unsavePlaylist(userId: string, playlistId: string): MaybePromise<void>;
   getSavedPlaylists(userId: string): MaybePromise<SavedPlaylist[]>;

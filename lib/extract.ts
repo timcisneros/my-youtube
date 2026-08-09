@@ -4,7 +4,7 @@
  * which adds caching, notifications, and Redis-aware semaphores on top of
  * the same core yt-dlp functions.
  *
- * Runs the extraction chain: yt-dlp → yt-dlp alt clients → Innertube → Invidious
+ * Runs the extraction chain: yt-dlp → yt-dlp alt clients → Innertube
  */
 import { extractWithStrategy } from './extraction-strategy.js';
 import { compactExtractionResult } from './extraction-result.js';

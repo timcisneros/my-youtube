@@ -25,9 +25,11 @@ import { createStreamToken } from '../../auth.js';
 import { buildMPD } from './mpd.js';
 import {
   cancelQueuedDownload,
+  downloadProgressTopic,
   enqueueDownload,
   hasDownloadQueue,
 } from '../../lib/download-queue.js';
+import { publishTaskEvent } from '../../lib/task-events.js';
 import {
   deleteVideoDownloadFiles,
   downloadedFormatPath,
@@ -160,8 +162,17 @@ async function flushDownloadProgress(videoId: string, force = false): Promise<vo
   const aggregate = aggregateProgress(videoId);
   const write = Promise.resolve()
     .then(() => db.updateDownloadProgress(videoId, aggregate.downloadedBytes, aggregate.totalBytes))
-    .then(() => {
+    .then(async () => {
       incrementMetric('background_download_progress_writes_total', { result: 'stored' });
+      const percent = aggregate.totalBytes > 0
+        ? Math.min(100, Math.round(aggregate.downloadedBytes / aggregate.totalBytes * 100))
+        : 0;
+      await publishTaskEvent(downloadProgressTopic(videoId), 'progress', {
+        status: 'downloading',
+        downloadedBytes: aggregate.downloadedBytes,
+        totalBytes: aggregate.totalBytes,
+        percent,
+      });
     });
   state.write = write;
   try {
@@ -295,6 +306,7 @@ function startBgDownload(videoId, itag, url, headers) {
       // Check if all formats for this video are done
       if (allFormatsDone(videoId)) {
         await db.completeDownload(videoId);
+        await publishTaskEvent(downloadProgressTopic(videoId), 'complete', { status: 'complete', percent: 100 });
         downloadRequirements.delete(videoId);
         await releaseDownloadStorage(videoId);
         buildMPD(videoId).catch(() => {});
@@ -309,6 +321,7 @@ function startBgDownload(videoId, itag, url, headers) {
       if (err.name !== 'AbortError') {
         console.error(`[bg-cache] ${key} failed:`, err.message);
         await db.failDownload(videoId);
+        await publishTaskEvent(downloadProgressTopic(videoId), 'failed', { status: 'error', percent: 0 });
       }
       cleanupBgDownload(key);
     } finally {
@@ -528,6 +541,7 @@ function mountDownloadRoutes(router: import('express').Router) {
         });
         if (!queued) {
           await db.failDownload(videoId);
+          await publishTaskEvent(downloadProgressTopic(videoId), 'failed', { status: 'error', percent: 0 });
           res.set('Retry-After', '2');
           return res.status(503).json({ error: 'Download queue capacity is full or unavailable' });
         }
@@ -549,6 +563,7 @@ function mountDownloadRoutes(router: import('express').Router) {
           }
           for (const startedFormat of startedFormats) cleanupBgDownload(`${videoId}:${startedFormat}`);
           await db.failDownload(videoId);
+          await publishTaskEvent(downloadProgressTopic(videoId), 'failed', { status: 'error', percent: 0 });
           res.set('Retry-After', '2');
           return res.status(429).json({ error: 'Download capacity is currently full' });
         }
@@ -565,34 +580,6 @@ function mountDownloadRoutes(router: import('express').Router) {
     }
   });
 
-  // GET /api/stream/:videoId/cache/status — download status
-  router.get('/:videoId/cache/status', async (req, res) => {
-    const { videoId } = req.params;
-    // Aggregate from in-memory map
-    const videoDownloads = getVideoDownloads(videoId);
-    const hasEntries = videoDownloads.size > 0;
-    const { downloadedBytes, totalBytes } = aggregateProgress(videoId);
-    // Also check DB for persisted status
-    const dbRow = await db.getDownload(videoId);
-    if (dbRow && dbRow.status === 'complete') {
-      return res.json({ status: 'complete', downloadedBytes: dbRow.downloaded_bytes, totalBytes: dbRow.total_bytes, percent: 100 });
-    }
-    if (dbRow && dbRow.status === 'error') {
-      return res.json({ status: 'error', downloadedBytes: 0, totalBytes: 0, percent: 0 });
-    }
-    if (dbRow && dbRow.status === 'downloading') {
-      const downloadedBytes = Number(dbRow.downloaded_bytes) || 0;
-      const totalBytes = Number(dbRow.total_bytes) || 0;
-      const percent = totalBytes > 0 ? Math.round(downloadedBytes / totalBytes * 100) : 0;
-      return res.json({ status: 'downloading', downloadedBytes, totalBytes, percent });
-    }
-    if (hasEntries) {
-      const allDone = allFormatsDone(videoId);
-      const percent = totalBytes > 0 ? Math.round(downloadedBytes / totalBytes * 100) : 0;
-      return res.json({ status: allDone ? 'complete' : 'downloading', downloadedBytes, totalBytes, percent });
-    }
-    res.json({ status: 'none', downloadedBytes: 0, totalBytes: 0, percent: 0 });
-  });
 }
 
 export {

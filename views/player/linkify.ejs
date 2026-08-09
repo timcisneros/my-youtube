@@ -7,7 +7,7 @@
           var v = u.searchParams.get('v');
           if (u.pathname === '/watch' && v) return '/watch?v=' + v + (u.searchParams.get('t') ? '&t=' + u.searchParams.get('t') : '');
           if (u.pathname.startsWith('/channel/')) return u.pathname;
-          if (u.pathname.startsWith('/@')) return '/channel/' + u.pathname.slice(1);
+          if (u.pathname.startsWith('/@')) return u.pathname;
           if (u.pathname.startsWith('/shorts/')) return '/watch?v=' + u.pathname.slice(8);
           if (u.pathname.startsWith('/live/') && u.pathname.length > 6) return '/watch?v=' + u.pathname.slice(6) + (u.searchParams.get('t') ? '&t=' + u.searchParams.get('t') : '');
         }

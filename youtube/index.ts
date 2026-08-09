@@ -4,6 +4,7 @@
 export * from './rss.js';
 export * from './subscriptions.js';
 export * from './today.js';
+export * from './feed-refresh.js';
 export * from './video-details.js';
 export * from './watch-next.js';
 export * from './channel.js';

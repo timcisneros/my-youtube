@@ -1,10 +1,15 @@
     <script>(function(){var loading=document.getElementById('today-loading');if(loading)loading.remove();})();</script>
     <h1>Today's Videos</h1>
+    <% var todayRefreshing = typeof refreshing !== 'undefined' && refreshing; %>
+    <% if ((typeof error === 'undefined' || !error) && todayRefreshing) { %>
+      <span data-page-refresh-events="/api/events/subscription-feed" hidden></span>
+    <% } %>
     <% if (typeof error !== 'undefined' && error) { %>
       <div class="today-error" role="alert">
         <p class="error"><%= error %></p>
         <button type="button" onclick="window.location.reload()">Try again</button>
       </div>
+    <% } else if (videos.length === 0 && todayRefreshing) { %>
     <% } else if (videos.length === 0) { %>
       <p class="empty" id="empty-msg">No new videos from your subscriptions today.</p>
       <script>
@@ -18,7 +23,15 @@
     <% } else { %>
       <div class="video-grid">
         <% for (const v of videos) { %>
-          <%- include('partials/video-card', { vid: v.videoId, title: v.title, channel: v.channelTitle, published: v.publishedAt }) %>
+          <%- include('partials/video-card', {
+            vid: v.videoId,
+            title: v.title,
+            channel: v.channelTitle,
+            published: v.publishedAt,
+            watchHref: '/watch?v=' + encodeURIComponent(v.videoId)
+              + '&feed=today&feedSession=' + encodeURIComponent(todayAutoplaySession)
+              + '&feedStart=' + encodeURIComponent(todayAutoplayStartedAt)
+          }) %>
         <% } %>
       </div>
       <% if (prevCursor || nextCursor) { %>

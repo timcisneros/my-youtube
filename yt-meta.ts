@@ -53,7 +53,7 @@ async function fetchViaAPI(videoId, timeoutMs, signal) {
     if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
     const data = await readJsonBounded(resp, 1024 * 1024, 'video-metadata-response-too-large');
     if (!data.videoDetails) throw new Error('No videoDetails in response');
-    return data.videoDetails;
+    return data;
   }, 'background', signal);
 }
 
@@ -72,7 +72,7 @@ async function fetchViaScrape(videoId, timeoutMs, signal) {
     const html = await readBodyBounded(resp, 4 * 1024 * 1024, 'watch-page-too-large');
     const player = await parseEmbeddedJsonBuffer(html, 'ytInitialPlayerResponse');
     if (!player.videoDetails) throw new Error('No videoDetails in scraped response');
-    return player.videoDetails;
+    return player;
   }, 'background', signal);
 }
 
@@ -83,30 +83,56 @@ async function fetchViaYtdlp(videoId, timeoutMs, signal) {
   throwIfAborted(signal);
   const { stdout } = await withYtdlpSlot(() => execFileAsync(YTDLP_BIN, [
       ...ytdlpArgs(),
-      '--print', '%(duration)s %(live_status)s',
+      '--print', '%(duration)s\t%(live_status)s\t%(view_count)s\t%(concurrent_view_count)s',
       '--', videoId,
     ], { timeout: timeoutMs, signal }), { priority: 'background', signal });
-  const parts = stdout.trim().split(/\s+/);
+  const parts = stdout.trim().split('\t');
   const duration = parseFloat(parts[0]);
   const liveStatus = parts[1] || 'not_live';
+  const viewCount = parts[2] ? Number(parts[2]) : NaN;
+  const concurrentViewCount = parts[3] ? Number(parts[3]) : NaN;
   return {
     lengthSeconds: isNaN(duration) ? '0' : String(Math.floor(duration)),
     isLive: liveStatus === 'is_live' || undefined,
     isUpcoming: liveStatus === 'is_upcoming' || undefined,
     isLiveContent: liveStatus === 'was_live' || liveStatus === 'post_live' || undefined,
+    viewCount: Number.isFinite(viewCount) && viewCount >= 0 ? String(viewCount) : undefined,
+    concurrentViewCount: Number.isFinite(concurrentViewCount) && concurrentViewCount >= 0
+      ? String(concurrentViewCount)
+      : undefined,
   };
 }
 
 // ---------------------------------------------------------------------------
 // Parse videoDetails into our standard format
 // ---------------------------------------------------------------------------
-function parseDetails(videoId, details) {
+function parseVideoMetadataResponse(videoId, response) {
+  const details = response.videoDetails || response;
   const duration = parseInt(details.lengthSeconds, 10) || 0;
+  const broadcast = response.microformat?.playerMicroformatRenderer?.liveBroadcastDetails || {};
+  const liveRenderer = response.playabilityStatus?.liveStreamability?.liveStreamabilityRenderer;
+  const offlineSlate = liveRenderer?.offlineSlate?.liveStreamOfflineSlateRenderer;
+  const scheduledSeconds = Number(offlineSlate?.scheduledStartTime);
+  const scheduledIsoMs = Date.parse(broadcast.startTimestamp || '');
+  const startsInFuture = (Number.isFinite(scheduledSeconds) && scheduledSeconds * 1000 > Date.now())
+    || (Number.isFinite(scheduledIsoMs) && scheduledIsoMs > Date.now());
+  const hasActiveManifest = Boolean(response.streamingData?.hlsManifestUrl
+    || response.streamingData?.dashManifestUrl);
   let liveStatus = 'not_live';
-  if (details.isLive) liveStatus = 'is_live';
-  else if (details.isUpcoming) liveStatus = 'is_upcoming';
+  if (broadcast.isLiveNow === true || details.isLive === true) liveStatus = 'is_live';
+  else if (details.isUpcoming === true || startsInFuture
+    || (offlineSlate && !broadcast.endTimestamp)) liveStatus = 'is_upcoming';
+  else if (details.isLiveContent && !broadcast.endTimestamp
+    && (hasActiveManifest || (liveRenderer && !offlineSlate))) liveStatus = 'is_live';
   else if (details.isLiveContent) liveStatus = 'was_live';
-  return { id: videoId, duration, liveStatus };
+  const rawViewCount = liveStatus === 'is_live' && details.concurrentViewCount != null
+    ? details.concurrentViewCount
+    : details.viewCount;
+  const parsedViewCount = rawViewCount == null ? NaN : Number(rawViewCount);
+  const viewCount = Number.isFinite(parsedViewCount) && parsedViewCount >= 0
+    ? Math.floor(parsedViewCount)
+    : null;
+  return { id: videoId, duration, liveStatus, viewCount };
 }
 
 // ---------------------------------------------------------------------------
@@ -136,7 +162,7 @@ async function fetchVideoMeta(videoId, {
     try {
       const details = await s.fn(videoId, s.timeout, signal);
       s.breaker.recordSuccess();
-      return parseDetails(videoId, details);
+      return parseVideoMetadataResponse(videoId, details);
     } catch {
       throwIfAborted(signal);
       s.breaker.recordFailure();
@@ -145,4 +171,4 @@ async function fetchVideoMeta(videoId, {
   return null;
 }
 
-export { fetchVideoMeta };
+export { fetchVideoMeta, parseVideoMetadataResponse };

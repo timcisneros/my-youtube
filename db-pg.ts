@@ -11,6 +11,7 @@ import { performance } from 'node:perf_hooks';
 import { calculateRssChannelStats, rankedRssItems, selectExploreRssCandidates } from './lib/explore-rss-snapshot.js';
 import { mapExploreUserSignalRows } from './lib/explore-user-signals.js';
 import { incrementMetric, observeMetric, setMetricGauge } from './lib/performance-metrics.js';
+import { WATCH_LATER_PLAYLIST_ID, WATCH_LATER_PLAYLIST_TITLE } from './lib/system-playlists.js';
 import {
   POSTGRES_EXPLORE_CANDIDATE_SIGNALS_SQL,
   POSTGRES_EXPLORE_USER_SIGNALS_SQL,
@@ -120,6 +121,7 @@ const initSQL = `
 
   CREATE TABLE IF NOT EXISTS channels (
     channel_id TEXT PRIMARY KEY,
+    handle TEXT NOT NULL DEFAULT '',
     title TEXT NOT NULL DEFAULT '',
     thumbnail TEXT NOT NULL DEFAULT '',
     updated_at TIMESTAMPTZ DEFAULT NOW()
@@ -161,6 +163,8 @@ const initSQL = `
     video_id TEXT PRIMARY KEY,
     duration DOUBLE PRECISION NOT NULL,
     live_status TEXT NOT NULL DEFAULT 'not_live',
+    view_count BIGINT,
+    view_count_updated_at TIMESTAMPTZ,
     tags TEXT NOT NULL DEFAULT '',
     description TEXT NOT NULL DEFAULT ''
   );
@@ -206,19 +210,6 @@ const initSQL = `
   CREATE INDEX IF NOT EXISTS idx_watch_time_video_updated ON watch_time(video_id, updated_at DESC);
   CREATE INDEX IF NOT EXISTS idx_watch_time_user_updated ON watch_time(user_id, updated_at DESC);
   CREATE INDEX IF NOT EXISTS idx_dismissals_user_channel ON dismissals(user_id, channel_id);
-
-  CREATE TABLE IF NOT EXISTS watch_queue (
-    user_id TEXT NOT NULL,
-    video_id TEXT NOT NULL,
-    title TEXT NOT NULL DEFAULT '',
-    channel_title TEXT NOT NULL DEFAULT '',
-    channel_id TEXT NOT NULL DEFAULT '',
-    created_at TIMESTAMPTZ DEFAULT NOW(),
-    PRIMARY KEY(user_id, video_id)
-  );
-  CREATE INDEX IF NOT EXISTS idx_watch_queue_user_channel ON watch_queue(user_id, channel_id);
-  CREATE INDEX IF NOT EXISTS idx_watch_queue_user_created ON watch_queue(user_id, created_at DESC);
-  CREATE INDEX IF NOT EXISTS idx_watch_queue_user_created_video ON watch_queue(user_id, created_at DESC, video_id);
 
   CREATE TABLE IF NOT EXISTS saved_playlists (
     user_id TEXT NOT NULL,
@@ -552,6 +543,7 @@ async function runPostgresSchemaMigration(
 const _ready = (process.env.SKIP_DATABASE_MIGRATIONS === '1' ? Promise.resolve() : pool.query(initSQL).then(async () => {
   await pool.query(exploreRollupTriggerSQL);
   await pool.query("ALTER TABLE rss_cache ADD COLUMN IF NOT EXISTS etag TEXT NOT NULL DEFAULT ''").catch(() => {});
+  await pool.query("ALTER TABLE channels ADD COLUMN IF NOT EXISTS handle TEXT NOT NULL DEFAULT ''").catch(() => {});
   await pool.query("ALTER TABLE rss_cache ADD COLUMN IF NOT EXISTS last_modified TEXT NOT NULL DEFAULT ''").catch(() => {});
   await pool.query('ALTER TABLE rss_videos ADD COLUMN IF NOT EXISTS channel_rank INTEGER NOT NULL DEFAULT 0').catch(() => {});
   await pool.query(`CREATE INDEX IF NOT EXISTS idx_rss_videos_channel_rank
@@ -559,7 +551,64 @@ const _ready = (process.env.SKIP_DATABASE_MIGRATIONS === '1' ? Promise.resolve()
   // Migrate: add position column to explore_events if missing
   await pool.query('ALTER TABLE explore_events ADD COLUMN IF NOT EXISTS position INTEGER NOT NULL DEFAULT 0').catch(() => {});
   await pool.query("ALTER TABLE saved_playlists ADD COLUMN IF NOT EXISTS playlist_type TEXT NOT NULL DEFAULT 'youtube'").catch(() => {});
+  await pool.query('ALTER TABLE video_durations ADD COLUMN IF NOT EXISTS view_count BIGINT').catch(() => {});
+  await pool.query('ALTER TABLE video_durations ADD COLUMN IF NOT EXISTS view_count_updated_at TIMESTAMPTZ').catch(() => {});
   await pool.query("CREATE INDEX IF NOT EXISTS idx_saved_playlists_youtube_refresh ON saved_playlists(user_id, updated_at DESC) WHERE playlist_type = 'youtube'").catch(() => {});
+  await runPostgresSchemaMigration('watch-queue-to-watch-later-v1', async client => {
+    const { rows } = await client.query("SELECT to_regclass('public.watch_queue') AS relation");
+    if (!rows[0]?.relation) return;
+    await client.query(
+      `INSERT INTO saved_playlists (
+         user_id, playlist_id, playlist_type, title, channel_title, channel_id,
+         thumbnail_video_id, item_count_text, updated_at
+       )
+       SELECT DISTINCT user_id, $1, 'local', $2, '', '', '', '0 videos', NOW()
+       FROM watch_queue
+       ON CONFLICT (user_id, playlist_id) DO UPDATE SET
+         playlist_type = 'local', title = EXCLUDED.title`,
+      [WATCH_LATER_PLAYLIST_ID, WATCH_LATER_PLAYLIST_TITLE],
+    );
+    await client.query(
+      `WITH ranked AS (
+         SELECT queue.user_id, queue.video_id, queue.title, queue.channel_title,
+           queue.channel_id, queue.created_at,
+           COALESCE(existing.max_position, 0)
+             + (ROW_NUMBER() OVER (
+               PARTITION BY queue.user_id ORDER BY queue.created_at ASC, queue.video_id ASC
+             ))::integer AS position
+         FROM watch_queue queue
+         LEFT JOIN (
+           SELECT user_id, MAX(position) AS max_position
+           FROM local_playlist_items WHERE playlist_id = $1 GROUP BY user_id
+         ) existing ON existing.user_id = queue.user_id
+       )
+       INSERT INTO local_playlist_items (
+         user_id, playlist_id, video_id, title, channel_title, channel_id, position, created_at
+       )
+       SELECT user_id, $1, video_id, title, channel_title, channel_id, position, created_at
+       FROM ranked
+       ON CONFLICT (user_id, playlist_id, video_id) DO NOTHING`,
+      [WATCH_LATER_PLAYLIST_ID],
+    );
+    await client.query(
+      `UPDATE saved_playlists playlists SET
+         thumbnail_video_id = COALESCE(summary.thumbnail_video_id, ''),
+         item_count_text = summary.total::text || CASE WHEN summary.total = 1 THEN ' video' ELSE ' videos' END,
+         updated_at = NOW()
+       FROM (
+         SELECT owner.user_id, COUNT(items.video_id)::int AS total,
+           (ARRAY_AGG(items.video_id ORDER BY items.position, items.created_at, items.video_id)
+             FILTER (WHERE items.video_id IS NOT NULL))[1] AS thumbnail_video_id
+         FROM (SELECT DISTINCT user_id FROM saved_playlists WHERE playlist_id = $1) owner
+         LEFT JOIN local_playlist_items items
+           ON items.user_id = owner.user_id AND items.playlist_id = $1
+         GROUP BY owner.user_id
+       ) summary
+       WHERE playlists.user_id = summary.user_id AND playlists.playlist_id = $1`,
+      [WATCH_LATER_PLAYLIST_ID],
+    );
+    await client.query('DROP TABLE watch_queue');
+  });
   // Create explore_sessions table
   await pool.query(`
     CREATE TABLE IF NOT EXISTS explore_sessions (
@@ -870,8 +919,10 @@ const api: DatabaseAPI = {
 
   async getSubscriptions(userId) {
     const { rows } = await q(
-      `SELECT channel_id AS "channelId", title, thumbnail, description
-       FROM subscriptions WHERE user_id = $1 ORDER BY title COLLATE "C"`,
+      `SELECT s.channel_id AS "channelId", c.handle AS "channelHandle",
+         s.title, s.thumbnail, s.description
+       FROM subscriptions s LEFT JOIN channels c ON c.channel_id = s.channel_id
+       WHERE s.user_id = $1 ORDER BY s.title COLLATE "C"`,
       [userId]
     );
     return rows;
@@ -882,11 +933,12 @@ const api: DatabaseAPI = {
     const boundedOffset = Math.max(0, Number(offset) || 0);
     const pattern = `%${escapeLikePattern(String(query || '').toLowerCase())}%`;
     const { rows } = await q(
-      `SELECT channel_id AS "channelId", title, thumbnail, description,
+      `SELECT s.channel_id AS "channelId", c.handle AS "channelHandle",
+         s.title, s.thumbnail, s.description,
          (COUNT(*) OVER ())::int AS _total
-       FROM subscriptions
-       WHERE user_id = $1 AND lower(title) LIKE $2 ESCAPE E'\\\\'
-       ORDER BY title COLLATE "C", channel_id LIMIT $3 OFFSET $4`,
+       FROM subscriptions s LEFT JOIN channels c ON c.channel_id = s.channel_id
+       WHERE s.user_id = $1 AND lower(s.title) LIKE $2 ESCAPE E'\\\\'
+       ORDER BY s.title COLLATE "C", s.channel_id LIMIT $3 OFFSET $4`,
       [userId, pattern, boundedLimit, boundedOffset]
     );
     return pageFromWindowRows<Subscription>(rows as Array<WindowCountRow<Subscription>>, boundedOffset, async () => {
@@ -905,20 +957,21 @@ const api: DatabaseAPI = {
     const reverse = direction === 'previous';
     const cursorPredicate = cursor
       ? reverse
-        ? `AND (title COLLATE "C" < $4 COLLATE "C"
-            OR (title COLLATE "C" = $4 COLLATE "C" AND channel_id < $5))`
-        : `AND (title COLLATE "C" > $4 COLLATE "C"
-            OR (title COLLATE "C" = $4 COLLATE "C" AND channel_id > $5))`
+        ? `AND (s.title COLLATE "C" < $4 COLLATE "C"
+            OR (s.title COLLATE "C" = $4 COLLATE "C" AND s.channel_id < $5))`
+        : `AND (s.title COLLATE "C" > $4 COLLATE "C"
+            OR (s.title COLLATE "C" = $4 COLLATE "C" AND s.channel_id > $5))`
       : '';
     const order = reverse
-      ? 'ORDER BY title COLLATE "C" DESC, channel_id DESC'
-      : 'ORDER BY title COLLATE "C", channel_id';
+      ? 'ORDER BY s.title COLLATE "C" DESC, s.channel_id DESC'
+      : 'ORDER BY s.title COLLATE "C", s.channel_id';
     const params: Array<string | number> = [userId, pattern, boundedLimit + 1];
     if (cursor) params.push(cursor.title, cursor.channelId);
     const { rows } = await q(
-      `SELECT channel_id AS "channelId", title, thumbnail, description
-       FROM subscriptions
-       WHERE user_id = $1 AND lower(title) LIKE $2 ESCAPE E'\\\\'
+      `SELECT s.channel_id AS "channelId", c.handle AS "channelHandle",
+         s.title, s.thumbnail, s.description
+       FROM subscriptions s LEFT JOIN channels c ON c.channel_id = s.channel_id
+       WHERE s.user_id = $1 AND lower(s.title) LIKE $2 ESCAPE E'\\\\'
        ${cursorPredicate}
        ${order}
        LIMIT $3`,
@@ -944,19 +997,23 @@ const api: DatabaseAPI = {
     return result;
   },
 
-  async upsertChannel(channelId, title, thumbnail) {
+  async upsertChannel(channelId, title, thumbnail, channelHandle = '') {
     await q(
-      `INSERT INTO channels (channel_id, title, thumbnail, updated_at)
-       VALUES ($1, $2, $3, NOW())
+      `INSERT INTO channels (channel_id, title, thumbnail, handle, updated_at)
+       VALUES ($1, $2, $3, $4, NOW())
        ON CONFLICT (channel_id) DO UPDATE SET
-         title = EXCLUDED.title, thumbnail = EXCLUDED.thumbnail, updated_at = NOW()`,
-      [channelId, title || '', normalizeThumbnail(thumbnail)]
+         title = CASE WHEN EXCLUDED.title != '' THEN EXCLUDED.title ELSE channels.title END,
+         thumbnail = CASE WHEN EXCLUDED.thumbnail != '' THEN EXCLUDED.thumbnail ELSE channels.thumbnail END,
+         handle = CASE WHEN EXCLUDED.handle != '' THEN EXCLUDED.handle ELSE channels.handle END,
+         updated_at = NOW()`,
+      [channelId, title || '', normalizeThumbnail(thumbnail), channelHandle || '']
     );
   },
 
   async getChannel(channelId) {
     const { rows } = await q(
-      'SELECT channel_id AS "channelId", title, thumbnail FROM channels WHERE channel_id = $1',
+      `SELECT channel_id AS "channelId", handle AS "channelHandle", title, thumbnail
+       FROM channels WHERE channel_id = $1`,
       [channelId]
     );
     return rows[0] || null;
@@ -1128,7 +1185,10 @@ const api: DatabaseAPI = {
                OR (wt.last_position != 0 AND wt.last_position / wt.duration < 0.5)
                OR ((wt.last_position = 0 OR wt.last_position / wt.duration > 0.9) AND (
                  EXISTS (SELECT 1 FROM channel_boosts b WHERE b.user_id = $1 AND b.channel_id = rv.channel_id)
-                 OR EXISTS (SELECT 1 FROM watch_queue q WHERE q.user_id = $1 AND q.channel_id = rv.channel_id)
+                 OR EXISTS (SELECT 1 FROM local_playlist_items watch_later
+                   WHERE watch_later.user_id = $1
+                     AND watch_later.playlist_id = '${WATCH_LATER_PLAYLIST_ID}'
+                     AND watch_later.channel_id = rv.channel_id)
                ))
              )
              ORDER BY rv.published_at DESC
@@ -1285,6 +1345,20 @@ const api: DatabaseAPI = {
     );
   },
 
+  async setVideoMetadata(videoId, duration, liveStatus, viewCount) {
+    await q(
+      `INSERT INTO video_durations (
+         video_id, duration, live_status, view_count, view_count_updated_at
+       ) VALUES ($1, $2, $3, $4, NOW())
+       ON CONFLICT (video_id) DO UPDATE SET
+         duration = EXCLUDED.duration,
+         live_status = EXCLUDED.live_status,
+         view_count = EXCLUDED.view_count,
+         view_count_updated_at = NOW()`,
+      [videoId, duration, liveStatus || 'not_live', viewCount],
+    );
+  },
+
   async getDuration(videoId) {
     const { rows } = await q(
       'SELECT duration, live_status FROM video_durations WHERE video_id = $1',
@@ -1303,7 +1377,7 @@ const api: DatabaseAPI = {
 
   async getVideoDisplayMetadata(videoId) {
     const { rows } = await q(
-      `SELECT rv.title, rv.channel_id AS "channelId",
+      `SELECT rv.title, rv.channel_id AS "channelId", c.handle AS "channelHandle",
          COALESCE(
            (SELECT NULLIF(title, '') FROM subscriptions
             WHERE channel_id = rv.channel_id ORDER BY updated_at DESC LIMIT 1),
@@ -1323,6 +1397,7 @@ const api: DatabaseAPI = {
     const { rows } = await q(
       `SELECT display.title AS display_title,
          display.channel_id AS display_channel_id,
+         display.channel_handle AS display_channel_handle,
          display.channel_title AS display_channel_title,
          download.video_id AS download_video_id,
          download.title AS download_title,
@@ -1339,7 +1414,7 @@ const api: DatabaseAPI = {
          duration.live_status AS live_status
        FROM (VALUES (1)) AS seed(value)
        LEFT JOIN LATERAL (
-         SELECT rv.title, rv.channel_id,
+         SELECT rv.title, rv.channel_id, channel.handle AS channel_handle,
            COALESCE(
              (SELECT NULLIF(title, '') FROM subscriptions
               WHERE channel_id = rv.channel_id ORDER BY updated_at DESC LIMIT 1),
@@ -1368,6 +1443,7 @@ const api: DatabaseAPI = {
           title: row.display_title,
           channelTitle: row.display_channel_title || '',
           channelId: row.display_channel_id || '',
+          channelHandle: row.display_channel_handle || '',
         };
     const download = row.download_video_id && row.download_status
       ? {
@@ -1417,19 +1493,28 @@ const api: DatabaseAPI = {
     return result;
   },
 
-  async getDurationsAndLiveStatuses(videoIds) {
-    if (!videoIds.length) return { durations: {}, liveStatuses: {} };
+  async getThumbnailMetadata(videoIds) {
+    if (!videoIds.length) return { durations: {}, liveStatuses: {}, viewCounts: {}, viewCountUpdatedAt: {} };
     const { rows } = await q(
-      'SELECT video_id, duration, live_status FROM video_durations WHERE video_id = ANY($1::text[])',
+      `SELECT video_id, duration, live_status, view_count, view_count_updated_at
+       FROM video_durations WHERE video_id = ANY($1::text[])`,
       [videoIds]
     );
     const durations = {};
     const liveStatuses = {};
+    const viewCounts = {};
+    const viewCountUpdatedAt = {};
     for (const r of rows) {
       durations[r.video_id] = r.duration;
       liveStatuses[r.video_id] = r.live_status || 'not_live';
+      if (r.view_count != null) viewCounts[r.video_id] = Number(r.view_count);
+      if (r.view_count_updated_at) {
+        viewCountUpdatedAt[r.video_id] = r.view_count_updated_at instanceof Date
+          ? r.view_count_updated_at.toISOString()
+          : String(r.view_count_updated_at);
+      }
     }
-    return { durations, liveStatuses };
+    return { durations, liveStatuses, viewCounts, viewCountUpdatedAt };
   },
 
   async setWatchTime(userId, videoId, position, duration) {
@@ -1581,71 +1666,6 @@ const api: DatabaseAPI = {
     return rows.map(r => r.channel_id);
   },
 
-  async queueVideo(userId, videoId, title, channelTitle, channelId) {
-    await q(
-      'INSERT INTO watch_queue (user_id, video_id, title, channel_title, channel_id) VALUES ($1, $2, $3, $4, $5) ON CONFLICT DO NOTHING',
-      [userId, videoId, title, channelTitle, channelId]
-    );
-  },
-
-  async unqueueVideo(userId, videoId) {
-    await q('DELETE FROM watch_queue WHERE user_id = $1 AND video_id = $2', [userId, videoId]);
-  },
-
-  async getQueuedVideos(userId) {
-    const { rows } = await q(
-      'SELECT video_id, title, channel_title, channel_id, created_at FROM watch_queue WHERE user_id = $1 ORDER BY created_at DESC',
-      [userId]
-    );
-    return rows;
-  },
-
-  async getQueuedVideosPage(userId, limit, offset) {
-    const boundedLimit = Math.min(100, Math.max(1, Number(limit) || 40));
-    const boundedOffset = Math.max(0, Number(offset) || 0);
-    const { rows } = await q(
-      `SELECT video_id, title, channel_title, channel_id, created_at,
-         (COUNT(*) OVER ())::int AS _total
-       FROM watch_queue WHERE user_id = $1
-       ORDER BY created_at DESC, video_id LIMIT $2 OFFSET $3`,
-      [userId, boundedLimit, boundedOffset],
-    );
-    return pageFromWindowRows<{
-      video_id: string;
-      title: string;
-      channel_title: string;
-      channel_id: string;
-      created_at: string;
-    }>(rows, boundedOffset, async () => {
-      const result = await q('SELECT COUNT(*)::int AS total FROM watch_queue WHERE user_id = $1', [userId]);
-      return Number(result.rows[0]?.total || 0);
-    });
-  },
-
-  async getQueuedVideosCursorPage(userId, limit, cursor, direction) {
-    const boundedLimit = Math.min(100, Math.max(1, Number(limit) || 40));
-    const previous = direction === 'previous' && cursor !== null;
-    const select = 'SELECT video_id, title, channel_title, channel_id, created_at FROM watch_queue';
-    const { rows } = !cursor
-      ? await q(`${select} WHERE user_id = $1 ORDER BY created_at DESC, video_id ASC LIMIT $2`,
-        [userId, boundedLimit + 1])
-      : await q(previous
-        ? `${select} WHERE user_id = $1 AND (created_at > $2 OR (created_at = $2 AND video_id < $3))
-           ORDER BY created_at ASC, video_id DESC LIMIT $4`
-        : `${select} WHERE user_id = $1 AND (created_at < $2 OR (created_at = $2 AND video_id > $3))
-           ORDER BY created_at DESC, video_id ASC LIMIT $4`,
-      [userId, cursor.timestamp, cursor.id, boundedLimit + 1]);
-    const hasMore = rows.length > boundedLimit;
-    const items = rows.slice(0, boundedLimit);
-    if (previous) items.reverse();
-    return { items, hasMore };
-  },
-
-  async getQueuedVideoIds(userId) {
-    const { rows } = await q('SELECT video_id FROM watch_queue WHERE user_id = $1', [userId]);
-    return rows.map(r => r.video_id);
-  },
-
   async savePlaylist(userId, playlistId, title, channelTitle, channelId, thumbnailVideoId, itemCountText, playlistType) {
     await q(
       `INSERT INTO saved_playlists (user_id, playlist_id, playlist_type, title, channel_title, channel_id, thumbnail_video_id, item_count_text, updated_at)
@@ -1663,6 +1683,7 @@ const api: DatabaseAPI = {
   },
 
   async unsavePlaylist(userId, playlistId) {
+    if (playlistId === WATCH_LATER_PLAYLIST_ID) return;
     await q('DELETE FROM saved_playlists WHERE user_id = $1 AND playlist_id = $2', [userId, playlistId]);
     await q('DELETE FROM local_playlist_items WHERE user_id = $1 AND playlist_id = $2', [userId, playlistId]);
   },
@@ -1691,12 +1712,15 @@ const api: DatabaseAPI = {
       `SELECT playlist_id, playlist_type, title, channel_title, channel_id,
          thumbnail_video_id, item_count_text, updated_at,
          (COUNT(*) OVER ())::int AS _total
-       FROM saved_playlists WHERE user_id = $1
-       ORDER BY updated_at DESC, playlist_id LIMIT $2 OFFSET $3`,
-      [userId, boundedLimit, boundedOffset],
+       FROM saved_playlists WHERE user_id = $1 AND playlist_id != $2
+       ORDER BY updated_at DESC, playlist_id LIMIT $3 OFFSET $4`,
+      [userId, WATCH_LATER_PLAYLIST_ID, boundedLimit, boundedOffset],
     );
     return pageFromWindowRows<SavedPlaylist>(rows as Array<WindowCountRow<SavedPlaylist>>, boundedOffset, async () => {
-      const result = await q('SELECT COUNT(*)::int AS total FROM saved_playlists WHERE user_id = $1', [userId]);
+      const result = await q(
+        'SELECT COUNT(*)::int AS total FROM saved_playlists WHERE user_id = $1 AND playlist_id != $2',
+        [userId, WATCH_LATER_PLAYLIST_ID],
+      );
       return Number(result.rows[0]?.total || 0);
     });
   },
@@ -1707,14 +1731,16 @@ const api: DatabaseAPI = {
     const select = `SELECT playlist_id, playlist_type, title, channel_title, channel_id,
       thumbnail_video_id, item_count_text, updated_at FROM saved_playlists`;
     const { rows } = !cursor
-      ? await q(`${select} WHERE user_id = $1 ORDER BY updated_at DESC, playlist_id ASC LIMIT $2`,
-        [userId, boundedLimit + 1])
+      ? await q(`${select} WHERE user_id = $1 AND playlist_id != $2 ORDER BY updated_at DESC, playlist_id ASC LIMIT $3`,
+        [userId, WATCH_LATER_PLAYLIST_ID, boundedLimit + 1])
       : await q(previous
-        ? `${select} WHERE user_id = $1 AND (updated_at > $2 OR (updated_at = $2 AND playlist_id < $3))
-           ORDER BY updated_at ASC, playlist_id DESC LIMIT $4`
-        : `${select} WHERE user_id = $1 AND (updated_at < $2 OR (updated_at = $2 AND playlist_id > $3))
-           ORDER BY updated_at DESC, playlist_id ASC LIMIT $4`,
-      [userId, cursor.timestamp, cursor.id, boundedLimit + 1]);
+        ? `${select} WHERE user_id = $1 AND playlist_id != $2
+             AND (updated_at > $3 OR (updated_at = $3 AND playlist_id < $4))
+           ORDER BY updated_at ASC, playlist_id DESC LIMIT $5`
+        : `${select} WHERE user_id = $1 AND playlist_id != $2
+             AND (updated_at < $3 OR (updated_at = $3 AND playlist_id > $4))
+           ORDER BY updated_at DESC, playlist_id ASC LIMIT $5`,
+      [userId, WATCH_LATER_PLAYLIST_ID, cursor.timestamp, cursor.id, boundedLimit + 1]);
     const hasMore = rows.length > boundedLimit;
     const items = rows.slice(0, boundedLimit);
     if (previous) items.reverse();
@@ -1735,19 +1761,33 @@ const api: DatabaseAPI = {
   },
 
   async addLocalPlaylistItem(userId, playlistId, videoId, title, channelTitle, channelId) {
-    const { rows } = await q(
-      'SELECT COALESCE(MAX(position), 0) + 1 AS pos FROM local_playlist_items WHERE user_id = $1 AND playlist_id = $2',
-      [userId, playlistId]
-    );
-    await q(
-      `INSERT INTO local_playlist_items (user_id, playlist_id, video_id, title, channel_title, channel_id, position)
-       VALUES ($1, $2, $3, $4, $5, $6, $7)
-       ON CONFLICT (user_id, playlist_id, video_id) DO UPDATE SET
-         title = EXCLUDED.title,
-         channel_title = EXCLUDED.channel_title,
-         channel_id = EXCLUDED.channel_id`,
-      [userId, playlistId, videoId, title || '', channelTitle || '', channelId || '', rows[0]?.pos || 1]
-    );
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+      await client.query(
+        'SELECT pg_advisory_xact_lock(hashtextextended($1 || chr(31) || $2, 0))',
+        [userId, playlistId],
+      );
+      const { rows } = await client.query(
+        'SELECT COALESCE(MAX(position), 0) + 1 AS pos FROM local_playlist_items WHERE user_id = $1 AND playlist_id = $2',
+        [userId, playlistId],
+      );
+      await client.query(
+        `INSERT INTO local_playlist_items (user_id, playlist_id, video_id, title, channel_title, channel_id, position)
+         VALUES ($1, $2, $3, $4, $5, $6, $7)
+         ON CONFLICT (user_id, playlist_id, video_id) DO UPDATE SET
+           title = EXCLUDED.title,
+           channel_title = EXCLUDED.channel_title,
+           channel_id = EXCLUDED.channel_id`,
+        [userId, playlistId, videoId, title || '', channelTitle || '', channelId || '', rows[0]?.pos || 1],
+      );
+      await client.query('COMMIT');
+    } catch (error) {
+      await client.query('ROLLBACK').catch(() => {});
+      throw error;
+    } finally {
+      client.release();
+    }
   },
 
   async removeLocalPlaylistItem(userId, playlistId, videoId) {
@@ -1755,17 +1795,42 @@ const api: DatabaseAPI = {
   },
 
   async moveLocalPlaylistItem(userId, playlistId, videoId, direction) {
-    const { rows } = await q('SELECT video_id, position FROM local_playlist_items WHERE user_id = $1 AND playlist_id = $2 AND video_id = $3', [userId, playlistId, videoId]);
-    const current = rows[0];
-    if (!current) return;
-    const adjacentQuery = direction === 'up'
-      ? 'SELECT video_id, position FROM local_playlist_items WHERE user_id = $1 AND playlist_id = $2 AND position < $3 ORDER BY position DESC LIMIT 1'
-      : 'SELECT video_id, position FROM local_playlist_items WHERE user_id = $1 AND playlist_id = $2 AND position > $3 ORDER BY position ASC LIMIT 1';
-    const adjacentRows = await q(adjacentQuery, [userId, playlistId, current.position]);
-    const adjacent = adjacentRows.rows[0];
-    if (!adjacent) return;
-    await q('UPDATE local_playlist_items SET position = $1 WHERE user_id = $2 AND playlist_id = $3 AND video_id = $4', [adjacent.position, userId, playlistId, current.video_id]);
-    await q('UPDATE local_playlist_items SET position = $1 WHERE user_id = $2 AND playlist_id = $3 AND video_id = $4', [current.position, userId, playlistId, adjacent.video_id]);
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+      await client.query(
+        'SELECT pg_advisory_xact_lock(hashtextextended($1 || chr(31) || $2, 0))',
+        [userId, playlistId],
+      );
+      const { rows } = await client.query(
+        'SELECT video_id, position FROM local_playlist_items WHERE user_id = $1 AND playlist_id = $2 AND video_id = $3',
+        [userId, playlistId, videoId],
+      );
+      const current = rows[0];
+      if (current) {
+        const adjacentQuery = direction === 'up'
+          ? 'SELECT video_id, position FROM local_playlist_items WHERE user_id = $1 AND playlist_id = $2 AND position < $3 ORDER BY position DESC LIMIT 1'
+          : 'SELECT video_id, position FROM local_playlist_items WHERE user_id = $1 AND playlist_id = $2 AND position > $3 ORDER BY position ASC LIMIT 1';
+        const adjacentRows = await client.query(adjacentQuery, [userId, playlistId, current.position]);
+        const adjacent = adjacentRows.rows[0];
+        if (adjacent) {
+          await client.query(
+            'UPDATE local_playlist_items SET position = $1 WHERE user_id = $2 AND playlist_id = $3 AND video_id = $4',
+            [adjacent.position, userId, playlistId, current.video_id],
+          );
+          await client.query(
+            'UPDATE local_playlist_items SET position = $1 WHERE user_id = $2 AND playlist_id = $3 AND video_id = $4',
+            [current.position, userId, playlistId, adjacent.video_id],
+          );
+        }
+      }
+      await client.query('COMMIT');
+    } catch (error) {
+      await client.query('ROLLBACK').catch(() => {});
+      throw error;
+    } finally {
+      client.release();
+    }
   },
 
   async getLocalPlaylistItems(userId, playlistId) {
@@ -2275,31 +2340,33 @@ const api: DatabaseAPI = {
   },
 
   async getVideoMetadata(videoIds) {
-    if (!videoIds.length) return { durations: {}, liveStatuses: {}, tags: {}, descriptions: {} };
+    if (!videoIds.length) return { durations: {}, liveStatuses: {}, viewCounts: {}, tags: {}, descriptions: {} };
     const { rows } = await q(
-      `SELECT video_id, duration, live_status, tags, description
+      `SELECT video_id, duration, live_status, view_count, tags, description
        FROM video_durations WHERE video_id = ANY($1::text[])`,
       [videoIds]
     );
     const durations: Record<string, number> = {};
     const liveStatuses: Record<string, string> = {};
+    const viewCounts: Record<string, number> = {};
     const tags: Record<string, string[]> = {};
     const descriptions: Record<string, string> = {};
     for (const row of rows) {
       durations[row.video_id] = Number(row.duration);
       liveStatuses[row.video_id] = row.live_status || 'not_live';
+      if (row.view_count != null) viewCounts[row.video_id] = Number(row.view_count);
       if (row.tags) {
         try { tags[row.video_id] = JSON.parse(row.tags); } catch { /* skip malformed metadata */ }
       }
       if (row.description) descriptions[row.video_id] = row.description;
     }
-    return { durations, liveStatuses, tags, descriptions };
+    return { durations, liveStatuses, viewCounts, tags, descriptions };
   },
 
   async getExploreCandidateSignals(metadataVideoIds, richMetadataVideoIds, candidateVideoIds, candidateChannelIds, excludeUserId, recentWithinHours) {
     if (!metadataVideoIds.length && !candidateChannelIds.length) {
       return {
-        videoMetadata: { durations: {}, liveStatuses: {}, tags: {}, descriptions: {} },
+        videoMetadata: { durations: {}, liveStatuses: {}, viewCounts: {}, tags: {}, descriptions: {} },
         videoPopularity: {}, recentVideoPopularity: {}, communityRatings: {},
         channelSubscriberCounts: {}, channelImpressionCounts: {},
       };
@@ -2312,7 +2379,7 @@ const api: DatabaseAPI = {
       ]
     );
     const result = {
-      videoMetadata: { durations: {}, liveStatuses: {}, tags: {}, descriptions: {} },
+      videoMetadata: { durations: {}, liveStatuses: {}, viewCounts: {}, tags: {}, descriptions: {} },
       videoPopularity: {}, recentVideoPopularity: {}, communityRatings: {},
       channelSubscriberCounts: {}, channelImpressionCounts: {},
     };
@@ -2324,6 +2391,7 @@ const api: DatabaseAPI = {
       }
       if (row.duration !== null) result.videoMetadata.durations[row.entity_id] = Number(row.duration);
       if (row.live_status !== null) result.videoMetadata.liveStatuses[row.entity_id] = row.live_status || 'not_live';
+      if (row.view_count != null) result.videoMetadata.viewCounts[row.entity_id] = Number(row.view_count);
       if (row.tags) {
         try { result.videoMetadata.tags[row.entity_id] = JSON.parse(row.tags); } catch { /* skip malformed */ }
       }
@@ -2356,7 +2424,10 @@ const api: DatabaseAPI = {
     await q('DELETE FROM channel_mutes WHERE user_id = $1', [userId]);
     await q('DELETE FROM video_ratings WHERE user_id = $1', [userId]);
     await q('DELETE FROM topic_filters WHERE user_id = $1', [userId]);
-    await q('DELETE FROM watch_queue WHERE user_id = $1', [userId]);
+    await q('DELETE FROM local_playlist_items WHERE user_id = $1 AND playlist_id = $2',
+      [userId, WATCH_LATER_PLAYLIST_ID]);
+    await q(`UPDATE saved_playlists SET thumbnail_video_id = '', item_count_text = '0 videos', updated_at = NOW()
+      WHERE user_id = $1 AND playlist_id = $2`, [userId, WATCH_LATER_PLAYLIST_ID]);
     await q('DELETE FROM tags WHERE user_id = $1', [userId]);
     await q('DELETE FROM explore_user_channel_rollups WHERE user_id = $1', [userId]);
   },

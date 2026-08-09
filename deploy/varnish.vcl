@@ -68,7 +68,8 @@ sub vcl_recv {
     }
 
     # SSE/WebSocket status endpoints — long-lived, don't cache
-    if (req.url ~ "^/api/stream/[^/]+/status$") {
+    if (req.url ~ "^/api/stream/[^/]+/status$" ||
+        req.url ~ "^/api/events/") {
         return (pipe);
     }
 

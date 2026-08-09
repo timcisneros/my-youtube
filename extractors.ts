@@ -9,6 +9,7 @@ import os from 'os';
 import { withYtSlot } from './youtube/shared.js';
 import { readJsonBounded, readTextBounded } from './lib/bounded-fetch.js';
 import { parseEmbeddedJsonBuffer } from './lib/upstream-parser.js';
+import { normalizeInnertubePlayerResponse } from './lib/innertube-player.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -55,6 +56,7 @@ let clientVersionRefreshInflight: Promise<void> | null = null;
 interface ExtractorOptions {
   signal?: AbortSignal;
   deadlineAt?: number;
+  bypassCircuitBreaker?: boolean;
 }
 
 interface LiveStoryboardOptions extends ExtractorOptions {
@@ -170,13 +172,48 @@ function isYouTubeCdnUrl(url) {
   return /^([a-z0-9-]+\.)*(googlevideo|youtube|ggpht|googleusercontent|ytimg)\.com$/.test(parsed.hostname);
 }
 
+function scheduledStartFromPlayerResponse(data): string | undefined {
+  const raw = data?.playabilityStatus?.liveStreamability?.liveStreamabilityRenderer
+    ?.offlineSlate?.liveStreamOfflineSlateRenderer?.scheduledStartTime;
+  const seconds = Number(raw);
+  if (Number.isFinite(seconds) && seconds > 0) return new Date(seconds * 1000).toISOString();
+  const timestamp = data?.microformat?.playerMicroformatRenderer?.liveBroadcastDetails?.startTimestamp;
+  const millis = Date.parse(timestamp || '');
+  return Number.isFinite(millis) ? new Date(millis).toISOString() : undefined;
+}
+
+function parseInnertubeUnavailable(videoId: string, data) {
+  const status = String(data?.playabilityStatus?.status || '');
+  if (!status || status === 'OK') return null;
+  const reason = String(data?.playabilityStatus?.reason || 'Video is unavailable');
+  const scheduledStart = scheduledStartFromPlayerResponse(data);
+  const isScheduled = /live event will begin|Premieres in|is not currently live/i.test(reason)
+    || (status === 'LIVE_STREAM_OFFLINE' && Boolean(scheduledStart));
+  if (!isScheduled) return null;
+  const details = data?.videoDetails || {};
+  return {
+    formats: [],
+    duration: Number(details.lengthSeconds) || 0,
+    title: details.title || '',
+    description: details.shortDescription || '',
+    uploader: details.author || '',
+    channel_id: details.channelId || '',
+    live_status: 'is_upcoming',
+    _unavailable: reason,
+    _scheduledStart: scheduledStart,
+    _permanent: true,
+    _extractedVia: 'innertube',
+    id: videoId,
+  };
+}
+
 // ---------------------------------------------------------------------------
 // Innertube /player API extractor (ANDROID_VR client — returns direct URLs)
 // ---------------------------------------------------------------------------
 const innertubeBreaker = createCircuitBreaker('innertube');
 
 async function extractViaInnertube(videoId, options: ExtractorOptions = {}) {
-  if (innertubeBreaker.isOpen) return null;
+  if (innertubeBreaker.isOpen && !options.bypassCircuitBreaker) return null;
   if (options.signal?.aborted || (options.deadlineAt && Date.now() >= options.deadlineAt)) return null;
 
   try {
@@ -211,72 +248,26 @@ async function extractViaInnertube(videoId, options: ExtractorOptions = {}) {
       const data = await readJsonBounded(resp, 4 * 1024 * 1024, 'innertube-response-too-large');
 
       if (data.playabilityStatus?.status !== 'OK') {
+        const unavailable = parseInnertubeUnavailable(videoId, data);
+        if (unavailable) {
+          // A scheduled broadcast is a valid terminal extraction result, not a
+          // backend failure. Preserve its start time for the player countdown.
+          if (!unavailable._scheduledStart) {
+            unavailable._scheduledStart = await fetchScheduledStart(videoId, options.signal)
+              .catch(() => undefined);
+          }
+          innertubeBreaker.recordSuccess();
+          return unavailable;
+        }
         throw new Error(`Playability: ${data.playabilityStatus?.status} — ${data.playabilityStatus?.reason || 'unknown'}`);
       }
 
-      const streamingData = data.streamingData;
-      if (!streamingData) throw new Error('No streamingData in Innertube response');
-
-      const formats = [];
-      const allStreams = [
-        ...(streamingData.adaptiveFormats || []),
-        ...(streamingData.formats || []),
-      ];
-
-      for (const f of allStreams) {
-      // Skip formats requiring signature deobfuscation
-      if (f.signatureCipher || f.cipher) continue;
-      if (!f.url) continue;
-
-      // Validate URL against YouTube CDN domain allowlist
-      if (!isYouTubeCdnUrl(f.url)) continue;
-
-      const mimeMatch = (f.mimeType || '').match(/^(video|audio)\/(\w+);\s*codecs="([^"]+)"/);
-      if (!mimeMatch) continue;
-
-      const mediaType = mimeMatch[1]; // 'video' or 'audio'
-      const container = mimeMatch[2]; // 'mp4', 'webm'
-      const codec = mimeMatch[3];     // 'avc1.4d401f', 'mp4a.40.2', etc.
-
-      const normalized = {
-        format_id: String(f.itag),
-        url: f.url,
-        vcodec: mediaType === 'video' ? codec : 'none',
-        acodec: mediaType === 'audio' ? codec : (f.audioQuality ? codec : 'none'),
-        height: f.height || 0,
-        width: f.width || 0,
-        ext: container === 'mp4' ? (mediaType === 'audio' ? 'm4a' : 'mp4') : container,
-        tbr: f.bitrate ? Math.round(f.bitrate / 1000) : 0,
-        asr: f.audioSampleRate ? parseInt(f.audioSampleRate, 10) : 0,
-        protocol: 'https',
-        http_headers: {},
-      };
-
-      // Handle muxed formats (both video + audio)
-      if (mediaType === 'video' && f.audioQuality) {
-        const audioCodecMatch = (f.mimeType || '').match(/codecs="([^,]+),\s*([^"]+)"/);
-        if (audioCodecMatch) {
-          normalized.vcodec = audioCodecMatch[1];
-          normalized.acodec = audioCodecMatch[2];
-        }
-      }
-
-        formats.push(normalized);
-      }
-
-      if (formats.length === 0) throw new Error('No usable formats from Innertube');
+      if (!data.streamingData) throw new Error('No streamingData in Innertube response');
+      const info = normalizeInnertubePlayerResponse(data, isYouTubeCdnUrl);
+      if (info.formats.length === 0) throw new Error('No usable formats from Innertube');
 
       innertubeBreaker.recordSuccess();
-
-      // Build yt-dlp-compatible info object
-      const videoDetails = data.videoDetails || {};
-      return {
-        formats,
-        duration: parseInt(videoDetails.lengthSeconds, 10) || 0,
-        title: videoDetails.title || '',
-        description: videoDetails.shortDescription || '',
-        _extractedVia: 'innertube',
-      };
+      return info;
     } finally {
       request.cleanup();
     }
@@ -286,119 +277,6 @@ async function extractViaInnertube(videoId, options: ExtractorOptions = {}) {
     console.warn(`[extractors] Innertube failed for ${videoId}: ${err.message}`);
     return null;
   }
-}
-
-// ---------------------------------------------------------------------------
-// Invidious API extractor (third-party extraction service)
-// ---------------------------------------------------------------------------
-const DEFAULT_INVIDIOUS_INSTANCES = [
-  'invidious.protokolla.fi',
-  'inv.nadeko.net',
-  'invidious.nerdvpn.de',
-  'vid.puffyan.us',
-];
-
-const invidiousInstances = (process.env.INVIDIOUS_INSTANCES || '')
-  .split(',')
-  .map(s => s.trim())
-  .filter(Boolean);
-if (invidiousInstances.length === 0) invidiousInstances.push(...DEFAULT_INVIDIOUS_INSTANCES);
-
-const invidiousBreakers = new Map();
-for (const inst of invidiousInstances) {
-  invidiousBreakers.set(inst, createCircuitBreaker(`invidious:${inst}`, { threshold: 5, cooldownMs: 3 * 60 * 1000 }));
-}
-
-async function extractViaInvidious(videoId, options: ExtractorOptions = {}) {
-  for (const instance of invidiousInstances) {
-    if (options.signal?.aborted || (options.deadlineAt && Date.now() >= options.deadlineAt)) return null;
-    const breaker = invidiousBreakers.get(instance);
-    if (breaker.isOpen) continue;
-
-    try {
-      const request = requestController(options.signal, remainingTimeout(options, 8000));
-      try {
-        const resp = await fetch(`https://${instance}/api/v1/videos/${videoId}?fields=title,description,lengthSeconds,adaptiveFormats,formatStreams`, {
-          signal: request.signal,
-          headers: { 'User-Agent': 'Mozilla/5.0' },
-        });
-
-        if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-        // Captcha HTML naturally fails the bounded JSON parser and is handled
-        // by this strategy's circuit breaker below.
-        const data = await readJsonBounded(resp, 4 * 1024 * 1024, 'invidious-response-too-large');
-
-        if (data.error) throw new Error(data.error);
-
-        const formats = [];
-        const allStreams = [
-          ...(data.adaptiveFormats || []).map(s => ({ ...s, _source: 'adaptive' })),
-          ...(data.formatStreams || []).map(s => ({ ...s, _source: 'muxed' })),
-        ];
-
-        for (const s of allStreams) {
-          if (!s.url) continue;
-
-          // Validate URL against YouTube CDN domain allowlist
-          if (!isYouTubeCdnUrl(s.url)) continue;
-
-          // Parse type field: 'video/mp4; codecs="avc1.4d401f"' or 'audio/mp4; codecs="mp4a.40.2"'
-          const typeMatch = (s.type || '').match(/^(video|audio)\/(\w+)(?:;\s*codecs="([^"]+)")?/);
-          if (!typeMatch) continue;
-
-          const mediaType = typeMatch[1];
-          const container = typeMatch[2];
-          const codec = typeMatch[3] || '';
-
-          const isMuxed = s._source === 'muxed';
-
-          const normalized = {
-            format_id: String(s.itag || 0),
-            url: s.url,
-            vcodec: mediaType === 'video' ? codec : 'none',
-            acodec: mediaType === 'audio' ? codec : (isMuxed ? codec : 'none'),
-            height: parseInt(s.resolution, 10) || 0,
-            width: 0,
-            ext: container === 'mp4' ? (mediaType === 'audio' ? 'm4a' : 'mp4') : container,
-            tbr: s.bitrate ? Math.round(parseInt(s.bitrate, 10) / 1000) : 0,
-            asr: 0,
-            protocol: 'https',
-            http_headers: {},
-          };
-
-          // For muxed, parse codecs from type like 'codecs="avc1, mp4a.40.2"'
-          if (isMuxed && codec.includes(',')) {
-            const parts = codec.split(',').map(c => c.trim());
-            normalized.vcodec = parts[0];
-            normalized.acodec = parts[1] || '';
-          }
-
-          formats.push(normalized);
-        }
-
-        if (formats.length === 0) throw new Error('No usable formats from Invidious');
-
-        breaker.recordSuccess();
-        console.log(`[extractors] Invidious (${instance}) returned ${formats.length} formats for ${videoId}`);
-
-        return {
-          formats,
-          duration: data.lengthSeconds || 0,
-          title: data.title || '',
-          description: data.description || '',
-          _extractedVia: `invidious:${instance}`,
-        };
-      } finally {
-        request.cleanup();
-      }
-    } catch (err) {
-      if (options.signal?.aborted && err?.name === 'AbortError') return null;
-      breaker.recordFailure();
-      console.warn(`[extractors] Invidious (${instance}) failed for ${videoId}: ${err.message}`);
-    }
-  }
-
-  return null;
 }
 
 // ---------------------------------------------------------------------------
@@ -498,9 +376,7 @@ async function fetchScheduledStart(videoId: string, parentSignal?: AbortSignal):
         });
         if (!resp.ok) return undefined;
         const data = await readJsonBounded(resp, 1024 * 1024, 'scheduled-start-response-too-large');
-        const ts = data?.playabilityStatus?.liveStreamability?.liveStreamabilityRenderer?.offlineSlate
-          ?.liveStreamOfflineSlateRenderer?.scheduledStartTime;
-        return ts ? new Date(parseInt(ts, 10) * 1000).toISOString() : undefined;
+        return scheduledStartFromPlayerResponse(data);
       } finally {
         request.cleanup();
       }
@@ -513,8 +389,8 @@ export {
   createCircuitBreaker,
   getClientVersion,
   isYouTubeCdnUrl,
+  parseInnertubeUnavailable,
   extractViaInnertube,
-  extractViaInvidious,
   fetchLiveStoryboardSpec,
   fetchScheduledStart,
   USER_AGENT,

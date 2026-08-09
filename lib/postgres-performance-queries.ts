@@ -1,3 +1,5 @@
+import { WATCH_LATER_PLAYLIST_ID } from './system-playlists.js';
+
 const POSTGRES_TODAY_ROWS_SQL = `
   SELECT rv.channel_id, rv.video_id, rv.title, rv.published_at, s.title AS sub_title
   FROM rss_videos rv
@@ -10,7 +12,7 @@ const POSTGRES_TODAY_ROWS_SQL = `
 
 const POSTGRES_TODAY_PAGE_SQL = `
   SELECT rv.channel_id, rv.video_id, rv.title, rv.published_at, s.title AS sub_title,
-    vd.duration, vd.live_status, COUNT(*) OVER()::int AS _total
+    vd.duration, vd.live_status, vd.view_count, COUNT(*) OVER()::int AS _total
   FROM rss_videos rv
   JOIN subscriptions s ON s.channel_id = rv.channel_id
   LEFT JOIN video_durations vd ON vd.video_id = rv.video_id
@@ -30,7 +32,7 @@ const POSTGRES_TODAY_COUNT_SQL = `
 
 const POSTGRES_TODAY_OLDER_CURSOR_SQL = `
   SELECT rv.channel_id, rv.video_id, rv.title, rv.published_at, s.title AS sub_title,
-    vd.duration, vd.live_status
+    vd.duration, vd.live_status, vd.view_count
   FROM rss_videos rv
   JOIN subscriptions s ON s.channel_id = rv.channel_id
   LEFT JOIN video_durations vd ON vd.video_id = rv.video_id
@@ -44,7 +46,7 @@ const POSTGRES_TODAY_OLDER_CURSOR_SQL = `
 
 const POSTGRES_TODAY_NEWER_CURSOR_SQL = `
   SELECT rv.channel_id, rv.video_id, rv.title, rv.published_at, s.title AS sub_title,
-    vd.duration, vd.live_status
+    vd.duration, vd.live_status, vd.view_count
   FROM rss_videos rv
   JOIN subscriptions s ON s.channel_id = rv.channel_id
   LEFT JOIN video_durations vd ON vd.video_id = rv.video_id
@@ -102,7 +104,7 @@ const POSTGRES_EXPLORE_CANDIDATE_SIGNALS_SQL = `
       LEFT JOIN explore_channel_rollups rollup ON rollup.channel_id = candidate.channel_id
     )
   SELECT 'video' AS entity_type, metadata.video_id AS entity_id,
-    details.duration, details.live_status,
+    details.duration, details.live_status, details.view_count,
     CASE WHEN rich.video_id IS NOT NULL THEN details.tags ELSE NULL END AS tags,
     CASE WHEN rich.video_id IS NOT NULL THEN details.description ELSE NULL END AS description,
     popularity.popularity, recent.recent_popularity,
@@ -116,7 +118,7 @@ const POSTGRES_EXPLORE_CANDIDATE_SIGNALS_SQL = `
   LEFT JOIN community_ratings ratings ON ratings.video_id = metadata.video_id
   UNION ALL
   SELECT 'channel', candidate.channel_id,
-    NULL::double precision, NULL, NULL, NULL, NULL, NULL, NULL, NULL,
+    NULL::double precision, NULL, NULL::bigint, NULL, NULL, NULL, NULL, NULL, NULL,
     subscribers.subscriber_count, impressions.impression_count
   FROM candidate_channel_ids candidate
   LEFT JOIN subscriber_counts subscribers ON subscribers.channel_id = candidate.channel_id
@@ -164,11 +166,11 @@ const POSTGRES_EXPLORE_USER_SIGNALS_SQL = `
   INNER JOIN relevant_channel_ids relevant ON relevant.channel_id = mutes.channel_id
   WHERE mutes.user_id = $3
   UNION ALL
-  SELECT 'queue', queue.video_id, queue.channel_id, NULL, NULL::double precision,
+  SELECT 'watch_later', items.video_id, items.channel_id, NULL, NULL::double precision,
     NULL::integer, NULL::timestamptz, NULL::integer, NULL::double precision, NULL::text
-  FROM watch_queue queue
-  INNER JOIN relevant_video_ids relevant ON relevant.video_id = queue.video_id
-  WHERE queue.user_id = $3
+  FROM local_playlist_items items
+  INNER JOIN relevant_video_ids relevant ON relevant.video_id = items.video_id
+  WHERE items.user_id = $3 AND items.playlist_id = '${WATCH_LATER_PLAYLIST_ID}'
   UNION ALL
   SELECT 'rating', ratings.video_id, NULL, NULL, ratings.rating::double precision,
     NULL::integer, NULL::timestamptz, NULL::integer, NULL::double precision, NULL::text

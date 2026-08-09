@@ -2,21 +2,20 @@
  * Today's videos — aggregates recent videos from all subscribed channels.
  */
 import db from '../db.js';
-import { cache, LRUMap, RSS_TTL, TODAY_TTL } from './shared.js';
-import { fetchChannelRSS } from './rss.js';
-import { acquireLock, renewLock, releaseLock } from '../lib/cache.js';
-import { enqueueRssRefreshBatch } from '../lib/rss-refresh-queue.js';
-import { randomUUID } from 'node:crypto';
-import type { CursorDirection, RSSRefreshCandidate, TodayPageCursor } from '../types.js';
+import { cache, TODAY_TTL } from './shared.js';
+import {
+  getSubscriptionFeedRefreshStatus,
+  getSubscriptionFeedVersion,
+  resolveSubscriptionFeedRefreshCompletion,
+  startSubscriptionFeedRefreshIfDue,
+} from './feed-refresh.js';
+import type { CursorDirection, TodayPageCursor } from '../types.js';
 
 const TODAY_COLD_START_BUDGET_MS = 1500;
-const TODAY_REFRESH_LEASE_MS = 60_000;
-const TODAY_REFRESH_CHANNELS_PER_RUN = Math.max(1, Number(process.env.TODAY_REFRESH_CHANNELS_PER_RUN) || 160);
-const TODAY_REFRESH_COMPLETION_BUDGET_MS = Math.max(1_000, Number(process.env.TODAY_REFRESH_COMPLETION_BUDGET_MS) || 20_000);
 const TODAY_INCREMENTAL_TTL_MS = Math.min(TODAY_TTL, Math.max(60_000, Number(process.env.TODAY_INCREMENTAL_TTL_MS) || 5 * 60_000));
 const TODAY_PAGE_SIZE = Math.min(200, Math.max(20, Number(process.env.TODAY_PAGE_SIZE) || 60));
-const TODAY_LOCAL_REFRESH_CONCURRENCY = Math.max(1, Number(process.env.TODAY_LOCAL_REFRESH_CONCURRENCY) || 8);
-const TODAY_VERSION_TTL_MS = Math.max(TODAY_TTL, 24 * 60 * 60_000);
+const TODAY_AUTOPLAY_SCAN_PAGE_SIZE = 200;
+const TODAY_AUTOPLAY_MAX_SCAN = 2_000;
 
 function formatDuration(seconds: number) {
   const value = Math.max(0, Math.floor(seconds));
@@ -68,43 +67,11 @@ function todayPageRequestKey(requestedCursor: unknown) {
 }
 
 async function getTodayCacheVersion(userId: string) {
-  const cached = await cache.todayVersions.getAsync(userId);
-  return cached?.version || 'base';
+  return getSubscriptionFeedVersion(userId);
 }
 
 function todayPageCacheKey(userId: string, version: string, requestedCursor: unknown) {
   return `${userId}:${version}:${todayPageRequestKey(requestedCursor)}`;
-}
-
-async function bumpTodayCacheVersion(userId: string) {
-  await cache.todayVersions.setAsync(userId, {
-    version: randomUUID(),
-    expires: Date.now() + TODAY_VERSION_TTL_MS,
-  });
-}
-
-async function invalidateTodayCache(userId: string) {
-  await Promise.all([
-    bumpTodayCacheVersion(userId),
-    cache.todayRefreshState.deleteAsync(userId),
-  ]);
-}
-
-async function refreshTodayLocally(refreshCandidates: RSSRefreshCandidate[]) {
-  let nextIndex = 0;
-  const workers = Array.from({
-    length: Math.min(TODAY_LOCAL_REFRESH_CONCURRENCY, refreshCandidates.length),
-  }, async () => {
-    while (nextIndex < refreshCandidates.length) {
-      const { channelId } = refreshCandidates[nextIndex++];
-      try {
-        await fetchChannelRSS(channelId, { waitForRefresh: true, priority: 'background' });
-      } catch (err) {
-        console.warn(`[RSS] failed for ${channelId}:`, (err as Error).message);
-      }
-    }
-  });
-  await Promise.all(workers);
 }
 
 // Read only the requested page and its render metadata. The former 5,000-row
@@ -125,10 +92,12 @@ async function _buildTodayPageFromDb(userId, requestedCursor) {
   );
   const durations: Record<string, string> = {};
   const liveStatuses: Record<string, string> = {};
+  const viewCounts: Record<string, number> = {};
   const videos = page.items.map(row => {
     const duration = Number(row.duration) || 0;
     if (duration > 0) durations[row.video_id] = formatDuration(duration);
     liveStatuses[row.video_id] = row.live_status || 'not_live';
+    if (row.view_count != null) viewCounts[row.video_id] = Number(row.view_count);
     return {
       videoId: row.video_id,
       title: row.title,
@@ -150,46 +119,11 @@ async function _buildTodayPageFromDb(userId, requestedCursor) {
     videos,
     durations,
     liveStatuses,
+    viewCounts,
     pageSize: TODAY_PAGE_SIZE,
     prevCursor,
     nextCursor,
   };
-}
-
-const _refreshInflight = new LRUMap(50);
-async function _refreshTodayVideos(userId) {
-  if (_refreshInflight.has(userId)) return _refreshInflight.get(userId);
-  const promise = _refreshTodayVideosOwned(userId);
-  _refreshInflight.set(userId, promise);
-  const cleanup = () => _refreshInflight.delete(userId);
-  void promise.then(cleanup, cleanup);
-  return promise;
-}
-async function _refreshTodayVideosOwned(userId) {
-  const lockKey = `today-refresh:${userId}`;
-  const token = await acquireLock(lockKey, TODAY_REFRESH_LEASE_MS);
-  if (!token) return { owned: false, refreshed: false };
-  const renewTimer = setInterval(() => {
-    void renewLock(lockKey, token, TODAY_REFRESH_LEASE_MS);
-  }, Math.floor(TODAY_REFRESH_LEASE_MS / 3));
-  if (typeof renewTimer.unref === 'function') renewTimer.unref();
-  try {
-    return { owned: true, refreshed: await _refreshTodayVideosInner(userId) };
-  } finally {
-    clearInterval(renewTimer);
-    await releaseLock(lockKey, token);
-  }
-}
-
-function fetchedAtMs(value: RSSRefreshCandidate['fetchedAt']) {
-  if (value instanceof Date) return value.getTime();
-  if (typeof value !== 'string' || !value) return 0;
-  // SQLite datetime() is UTC but omits its timezone marker.
-  const normalized = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/.test(value)
-    ? `${value.replace(' ', 'T')}Z`
-    : value;
-  const ms = new Date(normalized).getTime();
-  return Number.isFinite(ms) ? ms : 0;
 }
 
 async function publishTodayPage(userId, requestedCursor) {
@@ -202,64 +136,6 @@ async function publishTodayPage(userId, requestedCursor) {
   return page;
 }
 
-async function _refreshTodayVideosInner(userId) {
-  const staleBefore = new Date(Date.now() - RSS_TTL).toISOString();
-  const refreshCandidates = await db.getStaleRssRefreshCandidatesForUser(
-    userId,
-    staleBefore,
-    TODAY_REFRESH_CHANNELS_PER_RUN,
-  );
-  if (refreshCandidates.length === 0) return false;
-
-  // One database read identifies only stale channels and one BullMQ addBulk
-  // transaction publishes the slice. Successfully refreshed channels leave
-  // this set automatically, making fetched_at the distributed cursor.
-  const completion = (async () => {
-    const queueResult = await enqueueRssRefreshBatch(refreshCandidates.map((candidate) => {
-      const fetchedAt = fetchedAtMs(candidate.fetchedAt);
-      return {
-        channelId: candidate.channelId,
-        freshnessAt: fetchedAt > 0 ? fetchedAt + RSS_TTL : Date.now(),
-      };
-    }), { priority: 'background', waitForRefresh: true });
-    if (queueResult !== null && queueResult !== 'failed') return;
-
-    // Redis and the worker are optional. Preserve the bounded local scheduler
-    // as a fail-open path rather than coupling Today availability to BullMQ.
-    await refreshTodayLocally(refreshCandidates);
-  })();
-  const publishFreshVersion = completion.then(async () => {
-    await bumpTodayCacheVersion(userId);
-    return true;
-  });
-  const completedWithinBudget = await Promise.race([
-    publishFreshVersion,
-    new Promise<false>(resolve => {
-      const timer = setTimeout(() => resolve(false), TODAY_REFRESH_COMPLETION_BUDGET_MS);
-      timer.unref?.();
-    }),
-  ]);
-
-  if (!completedWithinBudget) {
-    // Pages are versioned, so completion atomically makes every older page
-    // unreachable without scanning or deleting another worker's cache keys.
-    void publishFreshVersion.catch(() => {});
-  }
-  return true;
-}
-
-async function refreshTodayFeedIfDue(userId: string) {
-  const fresh = await cache.todayRefreshState.getAsync(userId);
-  if (fresh) return false;
-  const result = await _refreshTodayVideos(userId);
-  if (result?.owned) {
-    await cache.todayRefreshState.setAsync(userId, {
-      expires: Date.now() + TODAY_INCREMENTAL_TTL_MS,
-    });
-  }
-  return result?.refreshed === true;
-}
-
 // Today's videos using RSS (no API quota). Feed freshness is independent of
 // the small page snapshots, so pagination cannot repeatedly enqueue RSS work.
 async function getTodayVideosPage(userId, requestedCursor) {
@@ -268,15 +144,25 @@ async function getTodayVideosPage(userId, requestedCursor) {
   const staleLocal = cache.todayVideos.get(cacheKey);
   const shared = await cache.todayVideos.getAsync(cacheKey);
   const cached = shared || staleLocal;
-  if (cached && Date.now() < cached.expires) return cached.data;
-  if (cached) {
+  // An empty snapshot is only evidence that no normalized RSS rows existed
+  // when it was built. Feed refreshes publish rows independently, so treating
+  // that snapshot as authoritative can hide newly-arrived videos until the
+  // page cache expires. Recheck the bounded database page for empty snapshots.
+  const cachedHasVideos = cached?.data?.videos?.length > 0;
+  if (cachedHasVideos && Date.now() < cached.expires) {
+    const refreshStatus = await getSubscriptionFeedRefreshStatus(userId);
+    return refreshStatus === 'pending'
+      ? { ...cached.data, refreshing: true }
+      : cached.data;
+  }
+  if (cachedHasVideos) {
     publishTodayPage(userId, requestedCursor).catch(err =>
       console.error('Background page refresh failed:', err.message)
     );
-    refreshTodayFeedIfDue(userId).catch(err =>
-      console.error('Background feed refresh failed:', err.message)
-    );
-    return cached.data;
+    const refreshStart = await startSubscriptionFeedRefreshIfDue(userId);
+    return refreshStart.status === 'pending'
+      ? { ...cached.data, refreshing: true }
+      : cached.data;
   }
 
   const fromDb = await _buildTodayPageFromDb(userId, requestedCursor);
@@ -285,35 +171,98 @@ async function getTodayVideosPage(userId, requestedCursor) {
       data: fromDb,
       expires: Date.now() + TODAY_INCREMENTAL_TTL_MS,
     });
-    refreshTodayFeedIfDue(userId).catch(err =>
-      console.error('Background feed refresh failed:', err.message)
-    );
-    return fromDb;
+    const refreshStart = await startSubscriptionFeedRefreshIfDue(userId);
+    return refreshStart.status === 'pending'
+      ? { ...fromDb, refreshing: true }
+      : fromDb;
   }
 
-  const refresh = refreshTodayFeedIfDue(userId);
+  const refreshStart = await startSubscriptionFeedRefreshIfDue(userId);
   // An empty continuation is a valid end-of-feed result; only a cold first
   // page waits briefly for RSS data to arrive.
   if (decodeTodayCursor(requestedCursor)) {
-    void refresh.catch(err => console.error('Background feed refresh failed:', err.message));
     return fromDb;
   }
+  if (refreshStart.status === 'idle') return fromDb;
+  if (refreshStart.completion === null) return { ...fromDb, refreshing: true };
+  const refresh = resolveSubscriptionFeedRefreshCompletion(refreshStart.completion);
   const first = await Promise.race([
-    refresh.then(async refreshed => ({
-      done: true,
-      data: refreshed ? await publishTodayPage(userId, requestedCursor) : fromDb,
-    })).catch(() => ({ done: true, data: fromDb })),
+    refresh.then(async refreshStatus => refreshStatus === 'pending'
+      ? { done: false as const, data: null }
+      : {
+          done: true as const,
+          data: refreshStatus === 'refreshed'
+            ? await publishTodayPage(userId, requestedCursor)
+            : fromDb,
+        }
+    ).catch(() => ({ done: true as const, data: fromDb })),
     new Promise<{ done: false; data: null }>(resolve => {
       const timer = setTimeout(() => resolve({ done: false, data: null }), TODAY_COLD_START_BUDGET_MS);
       if (typeof timer.unref === 'function') timer.unref();
     }),
   ]);
   if (first.done) return first.data;
-  return fromDb;
+  // Do not present a definitive empty state while the first RSS refresh is
+  // still running. The view waits for a one-shot completion event rather than
+  // repeatedly polling in the background.
+  return { ...fromDb, refreshing: true };
 }
 
 async function getTodayVideos(userId) {
   return (await getTodayVideosPage(userId, null)).videos;
+}
+
+/**
+ * Resolve a Today playback session against the current normalized feed.
+ * Continue downward through the page order first. Once that sequence has been
+ * consumed, wrap only to uploads published after the session began so an
+ * older, initially-visible card cannot send autoplay into a loop.
+ */
+async function getTodayAutoplayNextVideo(
+  userId: string,
+  currentVideoId: string,
+  seenVideoIds: string[],
+  startedAt: number,
+): Promise<string | null> {
+  const midnight = new Date();
+  midnight.setHours(0, 0, 0, 0);
+  const seen = new Set(seenVideoIds);
+  seen.add(currentVideoId);
+  let cursor: TodayPageCursor | null = null;
+  let scanned = 0;
+  let passedCurrent = false;
+  let newestUnseenAfterStart: string | null = null;
+
+  while (scanned < TODAY_AUTOPLAY_MAX_SCAN) {
+    const page = await db.getRssVideosCursorPageForUser(
+      userId,
+      midnight.toISOString(),
+      30,
+      Math.min(TODAY_AUTOPLAY_SCAN_PAGE_SIZE, TODAY_AUTOPLAY_MAX_SCAN - scanned),
+      cursor,
+      'older',
+    );
+    if (page.items.length === 0) break;
+
+    for (const row of page.items) {
+      scanned++;
+      if (row.video_id === currentVideoId) {
+        passedCurrent = true;
+        continue;
+      }
+      if (seen.has(row.video_id) || row.live_status === 'is_upcoming') continue;
+      if (passedCurrent) return row.video_id;
+      if (newestUnseenAfterStart === null && Date.parse(row.published_at) > startedAt) {
+        newestUnseenAfterStart = row.video_id;
+      }
+    }
+
+    if (!page.hasMore || scanned >= TODAY_AUTOPLAY_MAX_SCAN) break;
+    const last = page.items[page.items.length - 1];
+    cursor = { publishedAt: last.published_at, videoId: last.video_id };
+  }
+
+  return newestUnseenAfterStart;
 }
 
 function paginateTodayVideos(videos, requestedPage, pageSize = TODAY_PAGE_SIZE) {
@@ -334,4 +283,10 @@ function paginateTodayVideos(videos, requestedPage, pageSize = TODAY_PAGE_SIZE) 
   };
 }
 
-export { getTodayVideos, getTodayVideosPage, invalidateTodayCache, paginateTodayVideos, TODAY_PAGE_SIZE };
+export {
+  getTodayAutoplayNextVideo,
+  getTodayVideos,
+  getTodayVideosPage,
+  paginateTodayVideos,
+  TODAY_PAGE_SIZE,
+};

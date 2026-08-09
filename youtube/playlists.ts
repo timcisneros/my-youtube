@@ -7,6 +7,7 @@ import { fetchWithBodyTimeout, readBodyBounded, readJsonBounded } from '../lib/b
 import { runBoundedSingleFlight } from '../lib/bounded-singleflight.js';
 import { parseEmbeddedJsonBuffer } from '../lib/upstream-parser.js';
 import { createHash } from 'node:crypto';
+import { channelHandleFromEndpoint } from '../lib/channel-handle.js';
 
 interface PlaylistVideo {
   videoId: string;
@@ -24,6 +25,7 @@ interface PlaylistDetails {
   title: string;
   channelTitle: string;
   channelId: string;
+  channelHandle: string;
   itemCountText: string;
   thumbnailVideoId: string;
   items: PlaylistVideo[];
@@ -107,6 +109,11 @@ function readEndpointBrowseId(run: unknown): string {
   return typeof browseId === 'string' ? browseId : '';
 }
 
+function readEndpointChannelHandle(run: unknown): string {
+  if (!run || typeof run !== 'object') return '';
+  return channelHandleFromEndpoint((run as Record<string, unknown>).navigationEndpoint);
+}
+
 function parsePlaylistItems(data: unknown, startIndex = 1): { items: PlaylistVideo[]; nextPageToken: string | null } {
   const items: PlaylistVideo[] = [];
   const seenVideoIds = new Set<string>();
@@ -162,6 +169,7 @@ function parsePlaylistInitialData(data: unknown, playlistId: string): PlaylistDe
   let title = '';
   let channelTitle = '';
   let channelId = '';
+  let channelHandle = '';
   let itemCountText = '';
 
   walkTree(data, (node) => {
@@ -187,6 +195,7 @@ function parsePlaylistInitialData(data: unknown, playlistId: string): PlaylistDe
           const browseId = readEndpointBrowseId(run);
           if (browseId.startsWith('UC')) {
             channelId = browseId;
+            channelHandle = readEndpointChannelHandle(run);
             break;
           }
         }
@@ -207,6 +216,7 @@ function parsePlaylistInitialData(data: unknown, playlistId: string): PlaylistDe
     title: title || 'Playlist',
     channelTitle,
     channelId,
+    channelHandle,
     itemCountText: itemCountText || (items.length ? `${items.length} videos` : ''),
     thumbnailVideoId: firstPlayable?.videoId || '',
     items,
@@ -222,6 +232,7 @@ function parsePlaylistContinuationData(data: unknown, playlistId: string, startI
     title: 'Playlist',
     channelTitle: '',
     channelId: '',
+    channelHandle: '',
     itemCountText: items.length ? `${items.length} videos` : '',
     thumbnailVideoId: firstPlayable?.videoId || '',
     items,

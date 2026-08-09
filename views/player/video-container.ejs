@@ -10,7 +10,7 @@
         <% if (video.channelId) { %>
           <img src="/channel/<%= video.channelId %>/avatar" alt="" class="player-channel-avatar" loading="lazy" width="36" height="36">
           <div class="player-channel-info">
-            <a href="/channel/<%= video.channelId %>" class="player-channel"><%= video.channelTitle %></a>
+            <a href="<%= video.channelHandle ? '/' + video.channelHandle : '/channel/' + video.channelId %>" class="player-channel"><%= video.channelTitle %></a>
             <span class="player-subs" id="player-subs"></span>
           </div>
         <% } else { %>

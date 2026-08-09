@@ -3,6 +3,7 @@ import assert from 'node:assert';
 import db from '../db.js';
 import { getExploreVideos, DEFAULT_EXPLORE_CONFIG } from '../youtube/explore.js';
 import { cache } from '../youtube/shared.js';
+import { getWatchLaterVideoIds, removeFromWatchLater } from '../lib/system-playlists.js';
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -47,7 +48,7 @@ async function cleanupTestData() {
       await db.setWatchTime(TEST_USER, wt.video_id, 0, 0);
     }
   } catch { /* ignore */ }
-  // Clean dismissals, boosts, mutes, ratings, queue, topic filters, explore events
+  // Clean dismissals, boosts, mutes, ratings, Watch later, topic filters, explore events
   try {
     const dismissed = await db.getDismissedVideoIds(TEST_USER);
     for (const vid of dismissed) await db.undismissVideo(TEST_USER, vid);
@@ -65,8 +66,8 @@ async function cleanupTestData() {
     for (const r of ratings) await db.unrateVideo(TEST_USER, r.video_id);
   } catch { /* ignore */ }
   try {
-    const queued = await db.getQueuedVideoIds(TEST_USER);
-    for (const vid of queued) await db.unqueueVideo(TEST_USER, vid);
+    const watchLaterIds = await getWatchLaterVideoIds(db, TEST_USER);
+    for (const vid of watchLaterIds) await removeFromWatchLater(db, TEST_USER, vid);
   } catch { /* ignore */ }
   try {
     const filters = await db.getTopicFilters(TEST_USER);
@@ -98,7 +99,7 @@ describe('Explore algorithm', () => {
 
   it('2. Basic result structure — has expected shape and bounds', async () => {
     await setupBaseData();
-    await db.setDuration('EX_CH_A_v0', 321, 'not_live');
+    await db.setVideoMetadata('EX_CH_A_v0', 321, 'not_live', 9876);
     const result = await getExploreVideos(TEST_USER);
     assert.ok(Array.isArray(result.videos));
     assert.ok(result.videos.length <= 60);
@@ -112,6 +113,7 @@ describe('Explore algorithm', () => {
     assert.ok(Array.isArray(result.newVideoIds));
     assert.strictEqual(result.durationSeconds.EX_CH_A_v0, 321);
     assert.strictEqual(result.liveStatuses.EX_CH_A_v0, 'not_live');
+    assert.strictEqual(result.viewCounts.EX_CH_A_v0, 9876);
   });
 
   it('3. Watched channels rank higher than unwatched', async () => {

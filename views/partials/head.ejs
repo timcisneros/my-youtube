@@ -7,4 +7,4 @@
 <link rel="stylesheet" href="<%= runtimeAssetUrl('style.css') %>">
 <script src="<%= runtimeAssetUrl('idb-helpers.js') %>" defer></script>
 <script src="<%= runtimeAssetUrl('app.js') %>" defer></script>
-<script>if('serviceWorker' in navigator){var hadServiceWorkerController=!!navigator.serviceWorker.controller;navigator.serviceWorker.register('/sw.js');navigator.serviceWorker.addEventListener('controllerchange',function(){if(hadServiceWorkerController)window.location.reload()})}</script>
+<script>if('serviceWorker' in navigator)navigator.serviceWorker.register('/sw.js').catch(function(){})</script>

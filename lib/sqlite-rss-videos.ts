@@ -48,7 +48,7 @@ const SQLITE_RSS_VIDEOS_FOR_USER_SQL = `
 
 const SQLITE_RSS_VIDEOS_PAGE_FOR_USER_SQL = `
   SELECT rv.channel_id, rv.video_id, rv.title, rv.published_at, s.title AS sub_title,
-    vd.duration, vd.live_status, COUNT(*) OVER() AS _total
+    vd.duration, vd.live_status, vd.view_count, COUNT(*) OVER() AS _total
   FROM rss_videos rv
   JOIN subscriptions s ON s.channel_id = rv.channel_id
   LEFT JOIN video_durations vd ON vd.video_id = rv.video_id
@@ -68,7 +68,7 @@ const SQLITE_RSS_VIDEOS_COUNT_FOR_USER_SQL = `
 
 const SQLITE_RSS_VIDEOS_OLDER_CURSOR_SQL = `
   SELECT rv.channel_id, rv.video_id, rv.title, rv.published_at, s.title AS sub_title,
-    vd.duration, vd.live_status
+    vd.duration, vd.live_status, vd.view_count
   FROM rss_videos rv
   JOIN subscriptions s ON s.channel_id = rv.channel_id
   LEFT JOIN video_durations vd ON vd.video_id = rv.video_id
@@ -81,7 +81,7 @@ const SQLITE_RSS_VIDEOS_OLDER_CURSOR_SQL = `
 
 const SQLITE_RSS_VIDEOS_NEWER_CURSOR_SQL = `
   SELECT rv.channel_id, rv.video_id, rv.title, rv.published_at, s.title AS sub_title,
-    vd.duration, vd.live_status
+    vd.duration, vd.live_status, vd.view_count
   FROM rss_videos rv
   JOIN subscriptions s ON s.channel_id = rv.channel_id
   LEFT JOIN video_durations vd ON vd.video_id = rv.video_id

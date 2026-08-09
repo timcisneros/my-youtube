@@ -8,11 +8,12 @@
             <a href="/watch?v=<%= dl.video_id %>">
               <div class="video-thumb-wrap">
                 <img data-src="/api/stream/<%= dl.video_id %>/thumb" class="video-thumb lazy-thumb">
-                <% if (durations[dl.video_id]) { %><span class="video-duration"><%= durations[dl.video_id] %></span><% } else { %><span class="video-duration" data-video-id="<%= dl.video_id %>"></span><% } %>
+                <% if (liveStatuses[dl.video_id] === 'is_live') { %><span class="video-badge live" data-video-id="<%= dl.video_id %>">LIVE</span><% } else if (liveStatuses[dl.video_id] === 'is_upcoming') { %><span class="video-badge upcoming" data-video-id="<%= dl.video_id %>">UPCOMING</span><% } else if (durations[dl.video_id]) { %><span class="video-duration" data-video-id="<%= dl.video_id %>"><%= durations[dl.video_id] %></span><% } else { %><span class="video-duration" data-video-id="<%= dl.video_id %>"></span><% } %>
               </div>
               <div class="video-info">
                 <div class="video-title"><%= dl.title %></div>
                 <div class="video-channel"><%= dl.channel_title %></div>
+                <div class="video-views" data-video-id="<%= dl.video_id %>" data-view-count-known="<%= Object.prototype.hasOwnProperty.call(viewCounts, dl.video_id) ? 'true' : 'false' %>"><% if (Object.prototype.hasOwnProperty.call(viewCounts, dl.video_id)) { %><%= Number(viewCounts[dl.video_id]).toLocaleString() %> <%= liveStatuses[dl.video_id] === 'is_live' ? 'watching' : 'views' %><% } %></div>
                 <div class="download-meta">
                   <span class="download-size"><%= (dl.total_bytes / 1048576).toFixed(1) %> MB</span>
                   <span class="download-badge <%= dl.status %>"><%= dl.status === 'complete' ? 'Downloaded' : dl.status === 'downloading' ? 'Downloading' : 'Error' %></span>

@@ -1,4 +1,7 @@
     <h1>Explore</h1>
+    <% if (typeof refreshing !== 'undefined' && refreshing) { %>
+      <span data-page-refresh-events="/api/events/subscription-feed" hidden></span>
+    <% } %>
     <div class="topic-filters-section">
       <% if (topicFilters && topicFilters.length > 0) { %>
         <div class="topic-filter-pills">
@@ -34,7 +37,7 @@
               <div class="watch-progress" data-progress-id="<%= v.videoId %>"></div>
               <button class="dismiss-btn" data-dismiss-id="<%= v.videoId %>" title="Not interested">&times;</button>
               <button class="boost-btn<%= boostedSet && boostedSet.has(v.channelId) ? ' boosted' : '' %>" data-boost-channel="<%= v.channelId %>" title="Boost this channel">&#x2B06;</button>
-              <button class="queue-btn<%= queuedSet && queuedSet.has(v.videoId) ? ' queued' : '' %>" data-queue-id="<%= v.videoId %>" data-queue-title="<%= v.title %>" data-queue-channel="<%= v.channelTitle %>" data-queue-channel-id="<%= v.channelId %>" title="Add to queue">&#x1F551;</button>
+              <button type="button" class="watch-later-btn<%= watchLaterSet && watchLaterSet.has(v.videoId) ? ' added' : '' %>" data-watch-later-id="<%= v.videoId %>" data-watch-later-title="<%= v.title %>" data-watch-later-channel="<%= v.channelTitle %>" data-watch-later-channel-id="<%= v.channelId %>" aria-pressed="<%= watchLaterSet && watchLaterSet.has(v.videoId) ? 'true' : 'false' %>" title="<%= watchLaterSet && watchLaterSet.has(v.videoId) ? 'Remove from Watch later' : 'Add to Watch later' %>">&#x1F551;</button>
               <button class="rate-up-btn<%= ratedMap && ratedMap.get(v.videoId) === 1 ? ' rated-up' : '' %>" data-rate-id="<%= v.videoId %>" data-rate-value="1" title="Thumbs up">&#x1F44D;</button>
               <button class="rate-down-btn<%= ratedMap && ratedMap.get(v.videoId) === -1 ? ' rated-down' : '' %>" data-rate-id="<%= v.videoId %>" data-rate-value="-1" title="Thumbs down">&#x1F44E;</button>
             </div>
@@ -43,6 +46,7 @@
               <div class="video-title"><%= v.title %></div>
               <div class="video-channel"><%= v.channelTitle %> <button class="mute-btn<%= mutedSet && mutedSet.has(v.channelId) ? ' muted' : '' %>" data-mute-channel="<%= v.channelId %>" title="Mute this channel">&#x1F507;</button></div>
               <div class="video-time" data-published="<%= v.publishedAt %>"></div>
+              <div class="video-views" data-video-id="<%= v.videoId %>" data-view-count-known="<%= Object.prototype.hasOwnProperty.call(viewCounts, v.videoId) ? 'true' : 'false' %>"><% if (Object.prototype.hasOwnProperty.call(viewCounts, v.videoId)) { %><%= Number(viewCounts[v.videoId]).toLocaleString() %> <%= liveStatuses[v.videoId] === 'is_live' ? 'watching' : 'views' %><% } %></div>
             </div>
           </a>
         <% } %>

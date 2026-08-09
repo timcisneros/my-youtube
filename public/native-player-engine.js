@@ -75,6 +75,10 @@
     this._startupTransaction = null;
     this._startupReadyGeneration = -1;
     this._startupReadyTimeoutMs = Math.max(250, Number(opts.startupReadyTimeoutMs) || STARTUP_READY_TIMEOUT_MS);
+    var configuredLoadDeadline = Number(opts.loadDeadlineTimeoutMs);
+    this._loadDeadlineTimeoutMs = isFinite(configuredLoadDeadline) && configuredLoadDeadline > 0
+      ? Math.max(250, configuredLoadDeadline)
+      : Math.max(90000, this._startupReadyTimeoutMs + 1000);
     this._offlinePlayback = false;
     this._manifestFromServiceWorker = false;
     this._lastOfflineError = '';
@@ -376,14 +380,41 @@
     });
   };
 
+  PlayerEngine.prototype._withLoadDeadline = function (promise, generation) {
+    var self = this;
+    var timer = 0;
+    var deadline = new Promise(function (_resolve, reject) {
+      timer = setTimeout(function () {
+        if (generation !== self._loadGeneration || self.destroyed) {
+          reject(abortError());
+          return;
+        }
+        var err = nativeTerminalError(self._provider, 'startup-load-timeout');
+        err.name = 'TimeoutError';
+        self._telemetry.record('startup-load-timeout', { loadGeneration: generation });
+        reject(err);
+      }, self._loadDeadlineTimeoutMs);
+    });
+    return Promise.race([promise, deadline]).then(function (value) {
+      if (timer) clearTimeout(timer);
+      return value;
+    }, function (err) {
+      if (timer) clearTimeout(timer);
+      throw err;
+    });
+  };
+
   PlayerEngine.prototype.load = function (url, startTime, mimeType) {
     var self = this;
     if (this.destroyed) return Promise.reject(new Error('player-destroyed'));
     var generation = ++this._loadGeneration;
+    this._networkingEngine.abortAll();
     this._beginStartupReadiness(generation);
     this._resetInternalStallWatch();
     url = url || this.manifestUrl;
-    this._pendingLoadStartTime = isFinite(Number(startTime)) && Number(startTime) >= 0 ? Number(startTime) : null;
+    this._pendingLoadStartTime = startTime != null && isFinite(Number(startTime)) && Number(startTime) >= 0
+      ? Number(startTime)
+      : null;
     this.setLive(false);
     this._loadStartedAt = performance.now();
     this._nativeTerminalReason = '';
@@ -392,7 +423,7 @@
     this._terminalErrorPhase = '';
     this._telemetry.record('load-start');
     this._setState('loading');
-    return Promise.resolve().then(function () {
+    var loadWork = Promise.resolve().then(function () {
       return self._loadNative(url, mimeType, generation);
     }).then(function () {
       if (generation !== self._loadGeneration) throw abortError();
@@ -404,7 +435,8 @@
       // explicitly; all built-in providers do so below.
       if (!self._provider || !self._provider._usesStartupReadiness) return value;
       return self.waitForStartupReady(generation).then(function () { return value; });
-    }).catch(function (err) {
+    });
+    return this._withLoadDeadline(loadWork, generation).catch(function (err) {
       if (generation !== self._loadGeneration || err && err.name === 'AbortError') throw abortError();
       if (err && err.serverError) throw err;
       self._recordOfflineLoadFailure(err);
@@ -542,6 +574,7 @@
         console.warn('[player-engine] provider terminal quiesce failed:', quiesceError);
       }
     }
+    this._networkingEngine.abortAll();
     this._recovering = false;
     this._serverDown = false;
     this._stopServerProbe();
@@ -764,6 +797,7 @@
 
   PlayerEngine.prototype.unload = function () {
     this._loadGeneration++;
+    this._networkingEngine.abortAll();
     this._cancelStartupReadiness(abortError());
     this._pendingLoadStartTime = null;
     this._resetInternalStallWatch();
@@ -795,6 +829,7 @@
   PlayerEngine.prototype.destroy = function () {
     if (this.destroyed) return;
     this._loadGeneration++;
+    this._networkingEngine.abortAll();
     this._cancelStartupReadiness(abortError());
     this._pendingLoadStartTime = null;
     this._stopInternalStallWatch();
@@ -1364,6 +1399,10 @@
     if (this.engine && this.engine._setState && !this.engine._serverDown) this.engine._setState('ready');
   };
 
+  PlayerAdapter.prototype.prepareLoopPlayback = function () {
+    return maybePrepareLoopQualityUpgrade(this.engine && this.engine._provider);
+  };
+
   PlayerAdapter.prototype.selectVariantTrack = function (track, clearBuffer) {
     if (this.engine._provider && this.engine._provider.selectVariantTrack) {
       this.engine._provider.selectVariantTrack(track, clearBuffer);
@@ -1425,6 +1464,7 @@
     this.engine = engine;
     this.requestFilters = [];
     this.responseFilters = [];
+    this._activeRequestControllers = [];
     this.stats = {
       requestCount: 0,
       manifestRequestCount: 0,
@@ -1478,6 +1518,14 @@
     this.responseFilters = [];
   };
 
+  NativeNetworkingEngine.prototype.abortAll = function () {
+    var controllers = this._activeRequestControllers.splice(0);
+    for (var i = 0; i < controllers.length; i++) {
+      try { controllers[i].abort(); } catch (e) {}
+    }
+    return controllers.length;
+  };
+
   NativeNetworkingEngine.prototype.request = function (type, request, opts) {
     var self = this;
     opts = opts || {};
@@ -1499,14 +1547,26 @@
       method: request.method || "GET",
       headers: request.headers || {}
     };
-    var timedSignal = createTimedRequestSignal(opts.signal, networkTimeoutFor(type, opts));
+    var requestController = new AbortController();
+    var abortFromCaller = function () { requestController.abort(); };
+    if (opts.signal) {
+      if (opts.signal.aborted) requestController.abort();
+      else opts.signal.addEventListener('abort', abortFromCaller, { once: true });
+    }
+    this._activeRequestControllers.push(requestController);
+    var timedSignal = createTimedRequestSignal(requestController.signal, networkTimeoutFor(type, opts));
+    function cleanupRequest() {
+      timedSignal.cleanup();
+      removeItem(self._activeRequestControllers, requestController);
+      if (opts.signal) opts.signal.removeEventListener('abort', abortFromCaller);
+    }
     init.signal = timedSignal.signal;
     if (request.body != null) init.body = request.body;
     return fetch(fetchUri, init).then(function (resp) {
       var responseStarted = performance.now();
       return resp.arrayBuffer().then(function (data) {
         var completed = performance.now();
-        timedSignal.cleanup();
+        cleanupRequest();
         var elapsed = Math.max(0, completed - started);
         var response = {
           uri: resp.url || fetchUri,
@@ -1527,11 +1587,11 @@
         });
       });
     }).then(function (response) {
-      timedSignal.cleanup();
+      cleanupRequest();
       return response;
     }, function (err) {
       var timedOut = timedSignal.timedOut();
-      timedSignal.cleanup();
+      cleanupRequest();
       if (timedOut) {
         self.stats.networkTimeoutCount++;
         err = networkTimeoutError();
@@ -1944,6 +2004,15 @@
     this.sourceBufferAbortCount = 0;
     this.hlsSegmentLedgerReconcileCount = 0;
     this.hlsSegmentLedgerInvalidationCount = 0;
+    this.videoBufferQualities = [];
+    this.qualityReplacementGeneration = 0;
+    this.qualityReplacementInFlight = null;
+    this.pendingQualityReplacement = null;
+    this.pendingLoopQualityUpgrade = false;
+    this.qualityReplacementCount = 0;
+    this.qualityReplacementFailureCount = 0;
+    this.loopQualityPrewarmCount = 0;
+    this.lastQualityReplacementReason = '';
     this.startupBufferComplete = false;
     this.startupBufferStartedAt = 0;
     this.startupBufferMs = 0;
@@ -2548,14 +2617,13 @@
       })
       : Promise.resolve();
     return Promise.all([videoInitPromise, audioInitPromise]).then(function () {
+      var initialPlaybackTime = hlsInitialPlaybackTime(self);
       if (self.live && self.liveWindow) {
-        self.startupLiveTarget = self._defaultLiveStartTime();
-        if (self.video.currentTime < self.liveWindow.start || self.video.currentTime < self.startupLiveTarget - 0.5) {
-          assignInternalMediaTime(self, self.startupLiveTarget);
+        if (self.video.currentTime < self.liveWindow.start || self.video.currentTime < initialPlaybackTime - 0.5) {
+          assignInternalMediaTime(self, initialPlaybackTime);
         }
-      }
-      if (self.engine._pendingLoadStartTime == null && isFinite(self.manifestStartTime)) {
-        assignInternalMediaTime(self, self.manifestStartTime);
+      } else if (initialPlaybackTime != null && isFinite(initialPlaybackTime)) {
+        assignInternalMediaTime(self, initialPlaybackTime);
       }
       self.startupBufferStartedAt = performance.now();
       if (self.engine && self.engine._markStartupAttached) self.engine._markStartupAttached(self);
@@ -3041,9 +3109,12 @@
     var goal = windowGoal || this._bufferAheadGoal();
     var readyGoal = Math.min(goal, this._bufferAheadGoal());
     // Do not let future media divide the connection with the only video/audio
-    // fragments capable of producing the first frame. Once the current
-    // playhead is buffered, normal concurrent look-ahead resumes.
+    // fragments capable of producing the first frame. Once any media covers
+    // the startup target, allow the following segment through: a resume point
+    // near the end of a segment may otherwise leave less than 100ms ahead and
+    // keep the scheduler pinned to an already-appended segment forever.
     var startupCriticalOnly = (!this.startupBufferComplete || this.seekBufferPending)
+      && getBufferAheadAt(this.video, startupReadinessTarget(this), 0.05) < 0.001
       && getBufferAhead(this.video) < 0.1;
     var candidates = [];
     tracks = tracks || this._mediaTracks();
@@ -3238,6 +3309,7 @@
       if (track._appendOwner !== appendTransaction || next._appendOwner !== appendTransaction) throw abortError();
       next.state = 'appended';
       next.appended = true;
+      recordAppendedVideoQuality(self, appendTransaction, next);
       if (next._hlsPart || next._hlsPreloadHint) self.partialSegmentAppendCount++;
       if (next._parentSegment) markCompletedHlsParent(next._parentSegment, null);
       delete next._appendStartedAt;
@@ -3701,6 +3773,9 @@
       audioSourceBuffer: muxed ? provider.audioSb : null,
       muxed: muxed,
       muxedAppendState: null,
+      videoQuality: kind === 'video'
+        ? videoQualityDescriptor(provider && provider.activeVariant || track)
+        : null,
       staleAbortRecorded: false
     };
     if (muxed) transaction.muxedAppendState = hlsMuxedAppendLedgerEntry(provider, transaction);
@@ -3851,6 +3926,16 @@
 
   NativeHlsProvider.prototype._recoverLiveWindowDrift = function (ahead) {
     if (!this.live || !this.liveWindow || !this.video || this.video.seeking) return false;
+    // Before MSE has accepted its first media timeline, assigning a large
+    // media-sequence-based live time can legitimately leave currentTime at 0.
+    // The startup scheduler already uses startupLiveTarget directly, so do not
+    // misclassify this transient state as an expired playhead or initiate a
+    // redundant seek. Real drift remains recoverable once media is buffered.
+    if (
+      !this.startupBufferComplete
+      && isFinite(this.startupLiveTarget)
+      && (!this.video.buffered || !this.video.buffered.length)
+    ) return false;
     var ct = this.video.currentTime || 0;
     var ranges = bufferedRanges(this.video.buffered);
     var bufferedEnd = ranges.length ? ranges[ranges.length - 1].end : 0;
@@ -4518,10 +4603,17 @@
       || this.liveRefreshInFlight
       || this.playlistRefreshPromise
     ) return;
+    // Readiness and the append callback can schedule adjacent ticks. Give the
+    // newly playable startup range one normal Playlist interval before a
+    // low-buffer refresh is allowed to replace its window or steering path.
+    var now = performance.now();
+    if (
+      this.startupBufferReadyAt
+      && now - this.startupBufferReadyAt < Math.max(250, this._playlistRefreshDelay())
+    ) return;
     var currentTime = this.video.currentTime || 0;
     var nearEdge = this.liveWindow.end - currentTime <= Math.max(MIN_BUFFER_AHEAD, this._targetLiveLatency() + 2);
     if (!nearEdge || ahead >= MIN_BUFFER_AHEAD) return;
-    var now = performance.now();
     var minInterval = Math.max(500, (this.targetDuration || 2) * 500);
     if (this.lastLiveRefreshStartedAt && now - this.lastLiveRefreshStartedAt < minInterval) return;
     this.liveRefreshInFlight = true;
@@ -4549,6 +4641,15 @@
     clearTimeout(this.playlistRefreshTimer);
     this.playlistRefreshTimer = setTimeout(function () {
       if (self.destroyed) return;
+      // The current Playlist is sufficient to satisfy the live-window-capped
+      // startup goal. Keep refreshes (and content-steering pathway changes)
+      // from invalidating that startup transaction before it becomes playable.
+      if (!self.startupBufferComplete) {
+        self.playlistRefreshTimer = setTimeout(function () {
+          self._schedulePlaylistRefresh();
+        }, 100);
+        return;
+      }
       if (self.liveRefreshInFlight) {
         clearTimeout(self.playlistRefreshTimer);
         self.playlistRefreshTimer = setTimeout(function () {
@@ -4620,9 +4721,8 @@
     // Encoded segment boundaries commonly land a few microseconds before their
     // declared EXTINF duration. Treat a 50ms margin as satisfying the goal so
     // startup does not remain pinned to the first live segment forever.
-    var bufferedAhead = this.seekBufferPending
-      ? getBufferAheadAt(this.video, this.lastSeekTarget, 0.05)
-      : getBufferAhead(this.video);
+    var readinessTarget = startupReadinessTarget(this);
+    var bufferedAhead = getBufferAheadAt(this.video, readinessTarget, 0.5);
     var ready = bufferedAhead + 0.05 >= startupBufferRequirement(this, goal);
     if (ready && !this.startupBufferComplete) {
       markStartupBufferReady(this);
@@ -4691,7 +4791,14 @@
     var partTarget = Number(this.partTargetDuration) || 0;
     if (this.lowLatencyPlaylist && partTarget > 0) return partTarget * 3;
     var targetDuration = Number(this.targetDuration) || 0;
-    return targetDuration > 0 ? targetDuration * 3 : LIVE_TARGET_LATENCY;
+    // Without an advertised HOLD-BACK or low-latency parts, regular HLS
+    // requires enough published media to survive playlist publication and
+    // network jitter. RFC 8216 section 6.3.3 recommends staying at least three
+    // Target Durations behind the Playlist end because closer joins can stall.
+    // Explicit server guidance and LL-HLS part guidance above remain fresher.
+    return targetDuration > 0
+      ? Math.max(targetDuration * 3, LIVE_TARGET_LATENCY)
+      : LIVE_TARGET_LATENCY;
   };
 
   NativeHlsProvider.prototype._defaultLiveStartTime = function () {
@@ -4791,6 +4898,8 @@
       try { this.video.currentTime = target; } catch (e) {}
     }
     this.lastSeekTarget = target;
+    abandonVideoQualityReplacementForSeek(this, target);
+    if (beginVideoQualityReplacement(this, target, generation, 'seek')) return;
     if (bufferedContains(this.video.buffered, target)) {
       completeSeekBuffer(this, generation, true);
       return;
@@ -5154,6 +5263,19 @@
 
   NativeHlsProvider.prototype._switchVariant = function (variant, clearBuffer, reason) {
     if (!variant || this.destroyed || this.activeVariant === variant || this.variantSwitchInFlight) return;
+    var qualityReplacement = this.qualityReplacementInFlight;
+    if (qualityReplacement) {
+      this.pendingQualityReplacement = {
+        target: qualityReplacement.target,
+        seekGeneration: qualityReplacement.seekGeneration || 0,
+        reason: qualityReplacement.reason || 'seek'
+      };
+      if (qualityReplacement.state === 'removing') {
+        qualityReplacement.pendingSwitch = { rep: variant, clearBuffer: clearBuffer, reason: reason || 'auto' };
+        return;
+      }
+      this.qualityReplacementInFlight = null;
+    }
     if (this.trackTransitionInFlight) {
       if (reason === 'manual') {
         this.pendingManualVariantSwitch = { variantId: variant.id, clearBuffer: clearBuffer !== false };
@@ -5242,6 +5364,7 @@
       self.variantSwitchInFlight = false;
       self.engine._player.emit('variantchanged');
       if (self._flushPendingTrackSwitch()) return;
+      if (flushPendingVideoQualityReplacement(self) || maybePrepareLoopQualityUpgrade(self)) return;
       self._tick(true);
     }).catch(function (err) {
       if (self.destroyed || !self._ownsTrackTransition(transaction)) {
@@ -5286,7 +5409,7 @@
   };
 
   NativeHlsProvider.prototype._maybeSwitchAuto = function () {
-    if (this.suppressedVideoGapTrack || !this.engine._player.config.abr.enabled || this.variantSwitchInFlight || this.trackTransitionInFlight || this.variants.length < 2 || !this.activeVariant) return;
+    if (this.suppressedVideoGapTrack || this.qualityReplacementInFlight || !this.engine._player.config.abr.enabled || this.variantSwitchInFlight || this.trackTransitionInFlight || this.variants.length < 2 || !this.activeVariant) return;
     var now = performance.now();
     if (sampleFramePressure(this, now)) {
       var smootherVariant = this._lowerVariant();
@@ -5314,7 +5437,10 @@
     if (!chosen || chosen === previous) return;
     var isUpgrade = (chosen.height || 0) > (previous.height || 0);
     var reason = !isUpgrade && ahead < ABR_DOWNGRADE_BUFFER ? 'low-buffer' : 'bandwidth';
-    var upgradeCooldownComplete = !this.lastSwitchAt || now - this.lastSwitchAt >= ABR_SWITCH_COOLDOWN_MS;
+    // Keep the conservative rendition when a short live window cannot satisfy
+    // the normal startup goal. Longer windows can still promote during startup.
+    var upgradeCooldownComplete = startupAbrUpgradeAllowed(this)
+      && (!this.lastSwitchAt || now - this.lastSwitchAt >= ABR_SWITCH_COOLDOWN_MS);
     if (!isUpgrade || (
       upgradeCooldownComplete
       && abrUpgradeIsSafe(this, chosen, ahead)
@@ -5691,6 +5817,12 @@
       bufferedRangeCount: bufferedSummary.count,
       bufferedStart: bufferedSummary.start,
       bufferedEnd: bufferedSummary.end,
+      videoQualityRangeCount: (this.videoBufferQualities || []).length,
+      qualityReplacementInFlight: !!this.qualityReplacementInFlight,
+      qualityReplacementCount: this.qualityReplacementCount || 0,
+      qualityReplacementFailureCount: this.qualityReplacementFailureCount || 0,
+      loopQualityPrewarmCount: this.loopQualityPrewarmCount || 0,
+      lastQualityReplacementReason: this.lastQualityReplacementReason || '',
       activeVariant: this.getActiveVariantTrack(),
       activeAudio: this.getActiveAudioTrack(),
       audioTrackCount: this.getAudioTracks().length,
@@ -6106,6 +6238,15 @@
     this.dashSourceBufferReconcileFailureCount = 0;
     this.dashSegmentLedgerReconcileCount = 0;
     this.dashSegmentLedgerInvalidationCount = 0;
+    this.videoBufferQualities = [];
+    this.qualityReplacementGeneration = 0;
+    this.qualityReplacementInFlight = null;
+    this.pendingQualityReplacement = null;
+    this.pendingLoopQualityUpgrade = false;
+    this.qualityReplacementCount = 0;
+    this.qualityReplacementFailureCount = 0;
+    this.loopQualityPrewarmCount = 0;
+    this.lastQualityReplacementReason = '';
     this.audioSwitchInFlight = false;
     this.pendingAudioSwitch = null;
     this.mediaFetchCompletedCount = 0;
@@ -6620,7 +6761,11 @@
     if (this.live && this.liveWindow && ct < this.liveWindow.start) ct = this.liveWindow.start;
     var target = ct + (windowGoal || this._bufferAheadGoal());
     var readyGoal = Math.min(windowGoal || this._bufferAheadGoal(), this._bufferAheadGoal());
+    // A tiny tail at a resumed segment boundary is enough to prove that the
+    // critical segment was appended, but not enough to satisfy startup. Let
+    // the next segment enter the request window instead of filtering it out.
     var startupCriticalOnly = (!this.startupBufferComplete || this.seekBufferPending)
+      && getBufferAheadAt(this.video, startupReadinessTarget(this), 0.05) < 0.001
       && getBufferAhead(this.video) < 0.1;
     var candidates = [];
     tracks = tracks || [
@@ -6759,6 +6904,7 @@
       audioSourceBuffer: provider && provider.audioSb || (kind === 'audio' ? sourceBuffer : null),
       activeRep: provider && (kind === 'audio' ? provider.audio : provider.activeVideo) || rep || null,
       generationKey: seg && seg.generationKey || rep && rep.generationKey || '',
+      videoQuality: kind === 'video' ? videoQualityDescriptor(rep) : null,
       enforceOwnership: !!enforceOwnership,
       staleAbortRecorded: false
     };
@@ -7202,6 +7348,7 @@
       assertDashAppendTransactionCurrent(self, appendTransaction);
       next.state = 'appended';
       next.appended = true;
+      recordAppendedVideoQuality(self, appendTransaction, next);
       delete next._fetchStartedAt;
       delete next._appendStartedAt;
       delete next._appendOwner;
@@ -7643,7 +7790,7 @@
   };
 
   NativeDashProvider.prototype._maybeSwitchAuto = function () {
-    if (this.dashSourceBufferConfigUncertain || !this.engine._player.config.abr.enabled || this.manualTrackId || this.videoSwitchInFlight || this.dashControlTransitionInFlight) return;
+    if (this.dashSourceBufferConfigUncertain || this.qualityReplacementInFlight || !this.engine._player.config.abr.enabled || this.manualTrackId || this.videoSwitchInFlight || this.dashControlTransitionInFlight) return;
     var ahead = getBufferAhead(this.video);
     var current = this.activeVideo;
     var candidates = this._candidateVideos();
@@ -7671,7 +7818,10 @@
       : sustainChoice;
     var isUpgrade = (chosen.height || 0) > (current.height || 0);
     var reason = !isUpgrade && ahead < ABR_DOWNGRADE_BUFFER ? 'low-buffer' : 'bandwidth';
-    var allowUpgrade = (!this.lastSwitchAt || now - this.lastSwitchAt >= ABR_SWITCH_COOLDOWN_MS)
+    // Do not replace the startup representation when the whole live window is
+    // already shorter than the configured startup goal.
+    var allowUpgrade = startupAbrUpgradeAllowed(this)
+      && (!this.lastSwitchAt || now - this.lastSwitchAt >= ABR_SWITCH_COOLDOWN_MS)
       && abrUpgradeIsSafe(this, chosen, ahead);
     if (chosen.id !== current.id && (!isUpgrade || allowUpgrade)) {
       this._switchVideo(chosen, false, reason);
@@ -7756,6 +7906,19 @@
   NativeDashProvider.prototype._switchVideo = function (rep, clearBuffer, reason) {
     if (!rep || !this.activeVideo || rep.id === this.activeVideo.id || this.destroyed) return Promise.resolve(false);
     var switchReason = reason || (clearBuffer ? 'manual' : 'auto');
+    var qualityReplacement = this.qualityReplacementInFlight;
+    if (qualityReplacement) {
+      this.pendingQualityReplacement = {
+        target: qualityReplacement.target,
+        seekGeneration: qualityReplacement.seekGeneration || 0,
+        reason: qualityReplacement.reason || 'seek'
+      };
+      if (qualityReplacement.state === 'removing') {
+        qualityReplacement.pendingSwitch = { rep: rep, clearBuffer: clearBuffer, reason: switchReason };
+        return Promise.resolve(false);
+      }
+      this.qualityReplacementInFlight = null;
+    }
     if (this.dashSourceBufferConfigUncertain && switchReason !== 'manual') {
       flushPendingDashControlTransition(this);
       return Promise.resolve(false);
@@ -7816,6 +7979,7 @@
       self.engine._player.emit('variantchanged');
       console.log('[native-dash] selected video id=' + rep.id + ' height=' + rep.height + ' codec=' + rep.codecs + ' reason=' + self.lastSwitchReason);
       if (flushPendingDashControlTransition(self)) return true;
+      if (flushPendingVideoQualityReplacement(self) || maybePrepareLoopQualityUpgrade(self)) return true;
       self._tick(true);
       return true;
     }).catch(function (err) {
@@ -8233,6 +8397,12 @@
       bufferedRangeCount: bufferedSummary.count,
       bufferedStart: bufferedSummary.start,
       bufferedEnd: bufferedSummary.end,
+      videoQualityRangeCount: (this.videoBufferQualities || []).length,
+      qualityReplacementInFlight: !!this.qualityReplacementInFlight,
+      qualityReplacementCount: this.qualityReplacementCount || 0,
+      qualityReplacementFailureCount: this.qualityReplacementFailureCount || 0,
+      loopQualityPrewarmCount: this.loopQualityPrewarmCount || 0,
+      lastQualityReplacementReason: this.lastQualityReplacementReason || '',
       effectiveBufferingGoal: this._bufferAheadGoal ? this._bufferAheadGoal() : BUFFER_AHEAD,
       effectiveRebufferingGoal: this._rebufferingGoal ? this._rebufferingGoal() : 0.3,
       effectiveBufferBehind: this._bufferBehindGoal ? this._bufferBehindGoal() : BUFFER_BEHIND,
@@ -8460,6 +8630,8 @@
       try { this.video.currentTime = target; } catch (e) {}
     }
     this.lastSeekTarget = target;
+    abandonVideoQualityReplacementForSeek(this, target);
+    if (beginVideoQualityReplacement(this, target, generation, 'seek')) return;
     if (bufferedContains(this.video.buffered, target)) {
       completeSeekBuffer(this, generation, true);
       return;
@@ -8584,9 +8756,8 @@
     var readyGoal = this.seekBufferPending
       ? (this._seekBufferGoal ? this._seekBufferGoal() : STARTUP_BUFFER_GOAL)
       : (this._startupBufferGoal ? this._startupBufferGoal() : STARTUP_BUFFER_GOAL);
-    var bufferedAhead = this.seekBufferPending
-      ? getBufferAheadAt(this.video, this.lastSeekTarget, 0.05)
-      : getBufferAhead(this.video);
+    var readinessTarget = startupReadinessTarget(this);
+    var bufferedAhead = getBufferAheadAt(this.video, readinessTarget, 0.5);
     var ready = bufferedAhead + 0.05 >= startupBufferRequirement(this, readyGoal);
     if (ready && !this.startupBufferComplete) {
       markStartupBufferReady(this);
@@ -11333,6 +11504,12 @@
       provider.vodEndOfStreamCount = (provider.vodEndOfStreamCount || 0) + 1;
       provider.vodEndOfStreamRefillPending = false;
       provider.vodFinalDuration = providerPlayableEnd(provider);
+      // A terminal all-gap playlist has a valid empty presentation but can
+      // never append media. Resolve startup once MSE has accepted its end so
+      // callers can observe the ended state instead of timing out.
+      if (!provider.startupBufferComplete && provider.vodFinalDuration <= 0) {
+        markStartupBufferReady(provider);
+      }
       return true;
     } catch (e) {
       provider.vodEndOfStreamRetryCount = (provider.vodEndOfStreamRetryCount || 0) + 1;
@@ -11538,6 +11715,25 @@
     return clamp(start, range.start || 0, range.end || Math.max(0, duration || 0));
   }
 
+  function hlsInitialPlaybackTime(provider) {
+    if (!provider) return null;
+    var target = null;
+    if (provider.live && provider.liveWindow) {
+      target = provider._defaultLiveStartTime();
+      provider.startupLiveTarget = target;
+    }
+    if (provider.engine && provider.engine._pendingLoadStartTime != null) return target;
+    if (provider.manifestStartTime == null || !isFinite(provider.manifestStartTime)) return target;
+    // EXT-X-START is useful for VOD and may request an even fresher live
+    // position, but it must never rewind a live startup behind the provider's
+    // latency-aware safe edge.
+    target = isFinite(target)
+      ? Math.max(target, provider.manifestStartTime)
+      : provider.manifestStartTime;
+    if (provider.live) provider.startupLiveTarget = target;
+    return target;
+  }
+
   function pendingLoadStartTime(provider) {
     if (!provider || !provider.engine) return null;
     var pending = provider.engine._pendingLoadStartTime;
@@ -11602,7 +11798,7 @@
       }
       function attempt() {
         if (settled || provider.destroyed) return finish();
-        try { video.currentTime = target; } catch (e) {}
+        assignInternalMediaTime(provider, target);
         if (Math.abs((video.currentTime || 0) - target) <= 0.05) finish();
       }
       video.addEventListener('loadedmetadata', attempt);
@@ -11620,10 +11816,71 @@
     });
   }
 
+  function startupReadinessTarget(provider) {
+    if (!provider) return 0;
+    if (provider.seekBufferPending && isFinite(Number(provider.lastSeekTarget))) {
+      return Number(provider.lastSeekTarget);
+    }
+    if (!provider.startupBufferComplete) {
+      var pending = pendingLoadStartTime(provider);
+      if (pending != null) return pending;
+    }
+    return Number(provider.video && provider.video.currentTime) || 0;
+  }
+
+  function representationPlayableAhead(rep, target) {
+    if (!rep || !rep.segments || !rep.segments.length) return null;
+    var cursor = Number(target) || 0;
+    var found = false;
+    for (var i = 0; i < rep.segments.length; i++) {
+      var segment = rep.segments[i];
+      if (!segment || segment.state === 'expired' || segment.end <= cursor - 0.5) continue;
+      if (segment.gap || segment.start > cursor + 0.5) break;
+      found = true;
+      cursor = Math.max(cursor, Number(segment.end) || cursor);
+    }
+    return found ? Math.max(0, cursor - target) : 0;
+  }
+
+  function startupMediaAvailability(provider, target) {
+    if (!provider) return null;
+    var reps = [];
+    if (provider.activeVideo) {
+      reps.push(provider.activeVideo);
+      if (provider.audio && provider.audioSb) reps.push(provider.audio);
+    } else if (provider.segments) {
+      reps.push(provider);
+      if (provider.activeAudio && provider.audioSb && !provider.suppressedAudioGapTrack) {
+        reps.push(provider.activeAudio);
+      }
+    }
+    if (!reps.length) return null;
+    var available = Infinity;
+    for (var i = 0; i < reps.length; i++) {
+      var trackAvailable = representationPlayableAhead(reps[i], target);
+      if (trackAvailable == null) continue;
+      available = Math.min(available, trackAvailable);
+    }
+    return available === Infinity ? null : Math.max(0, available);
+  }
+
   function startupBufferRequirement(provider, goal) {
     var bufferGoal = provider && provider._bufferAheadGoal ? provider._bufferAheadGoal() : goal;
     var required = Math.max(0, Math.min(Number(goal) || 0, Number(bufferGoal) || 0));
-    if (!provider || provider.live) return required;
+    if (!provider) return required;
+    if (provider.live) {
+      var liveRange = provider._effectiveLiveWindow
+        ? provider._effectiveLiveWindow()
+        : provider.liveWindow;
+      if (!liveRange || !isFinite(liveRange.start) || !isFinite(liveRange.end)) return required;
+      var liveTarget = startupReadinessTarget(provider);
+      if (!isFinite(liveTarget)) liveTarget = liveRange.start;
+      liveTarget = Math.max(liveRange.start, liveTarget);
+      var liveAvailable = Math.max(0, liveRange.end - liveTarget);
+      var liveMediaAvailable = startupMediaAvailability(provider, liveTarget);
+      if (liveMediaAvailable != null) required = Math.min(required, liveMediaAvailable);
+      return liveAvailable > 0 ? Math.min(required, liveAvailable) : required;
+    }
     var duration = 0;
     var durationCandidates = [
       provider.vodFinalDuration,
@@ -11639,11 +11896,30 @@
       }
     }
     if (!duration) return required;
-    var target = provider.seekBufferPending
-      ? Number(provider.lastSeekTarget)
-      : Number(provider.video && provider.video.currentTime);
+    var target = startupReadinessTarget(provider);
     if (!isFinite(target)) target = 0;
+    var mediaAvailable = startupMediaAvailability(provider, target);
+    if (mediaAvailable != null) required = Math.min(required, mediaAvailable);
     return Math.max(0, Math.min(required, Math.max(0, duration - target)));
+  }
+
+  function startupAbrUpgradeAllowed(provider) {
+    if (!provider) return true;
+    // A load resolves before the page asks the media element to play.
+    // Do not spend bandwidth replacing the conservative startup rendition
+    // while playback is still paused; the first playing tick can promote it.
+    if (
+      provider.video
+      && provider.video.paused
+      && provider.name === 'native-dash'
+      && provider.engine
+      && provider.engine._startupTransaction
+    ) return false;
+    if (provider.startupBufferComplete || !provider.live) return true;
+    var goal = provider._startupBufferGoal
+      ? Math.max(0, Number(provider._startupBufferGoal()) || 0)
+      : STARTUP_BUFFER_GOAL;
+    return startupBufferRequirement(provider, goal) + 0.05 >= goal;
   }
 
   function markStartupBufferReady(provider) {
@@ -11652,6 +11928,7 @@
     provider.startupBufferMs = provider.startupBufferStartedAt
       ? performance.now() - provider.startupBufferStartedAt
       : 0;
+    provider.startupBufferReadyAt = performance.now();
     if (provider.engine && provider.engine._telemetry) {
       provider.engine._telemetry.record('startup-buffer-ready', { startupBufferMs: provider.startupBufferMs });
     }
@@ -11663,6 +11940,7 @@
   }
 
   function seekToStartTime(engine, startTime) {
+    if (startTime == null) return Promise.resolve();
     var target = Number(startTime);
     if (!isFinite(target) || target < 0) return Promise.resolve();
     try {
@@ -11670,7 +11948,9 @@
       if (range && range.end >= range.start) {
         target = clamp(target, range.start, range.end);
       }
-      engine.video.currentTime = target;
+      if (!engine._provider || !assignInternalMediaTime(engine._provider, target)) {
+        engine.video.currentTime = target;
+      }
     } catch (e) {}
     return Promise.resolve();
   }
@@ -12158,6 +12438,386 @@
     return seg.end > range.start + 0.001 && seg.start < range.end - 0.001;
   }
 
+  function videoQualityDescriptor(rep) {
+    if (!rep) return null;
+    return {
+      id: String(rep.id || rep.url || rep.baseUrl || ''),
+      height: Math.max(0, Number(rep.height) || 0),
+      bandwidth: Math.max(0, Number(rep.bandwidth) || 0),
+      codecs: String(rep.codecs || rep.rawCodecs || '')
+    };
+  }
+
+  function sameVideoQuality(a, b) {
+    return !!(
+      a
+      && b
+      && a.id === b.id
+      && a.height === b.height
+      && a.bandwidth === b.bandwidth
+      && a.codecs === b.codecs
+    );
+  }
+
+  function inferiorVideoQuality(actual, desired) {
+    if (!actual || !desired || sameVideoQuality(actual, desired)) return false;
+    if (actual.height > 0 && desired.height > 0) return actual.height < desired.height;
+    if (actual.bandwidth > 0 && desired.bandwidth > 0) {
+      return actual.bandwidth < desired.bandwidth * 0.95;
+    }
+    return false;
+  }
+
+  function mergeVideoQualityRanges(ranges) {
+    ranges.sort(function (a, b) { return a.start - b.start || a.end - b.end; });
+    var merged = [];
+    for (var i = 0; i < ranges.length; i++) {
+      var current = ranges[i];
+      if (!isFinite(current.start) || !isFinite(current.end) || current.end <= current.start) continue;
+      var previous = merged[merged.length - 1];
+      if (previous && sameVideoQuality(previous.quality, current.quality) && current.start <= previous.end + 0.01) {
+        previous.end = Math.max(previous.end, current.end);
+      } else {
+        merged.push({ start: current.start, end: current.end, quality: current.quality });
+      }
+    }
+    return merged;
+  }
+
+  function replaceBufferedVideoQualityRange(provider, range, quality) {
+    if (!provider || !range || !isFinite(range.start) || !isFinite(range.end) || range.end <= range.start) return;
+    var existing = provider.videoBufferQualities || [];
+    var next = [];
+    for (var i = 0; i < existing.length; i++) {
+      var item = existing[i];
+      if (item.end <= range.start + 0.001 || item.start >= range.end - 0.001) {
+        next.push(item);
+        continue;
+      }
+      if (item.start < range.start - 0.001) {
+        next.push({ start: item.start, end: range.start, quality: item.quality });
+      }
+      if (item.end > range.end + 0.001) {
+        next.push({ start: range.end, end: item.end, quality: item.quality });
+      }
+    }
+    if (quality) next.push({ start: range.start, end: range.end, quality: quality });
+    provider.videoBufferQualities = mergeVideoQualityRanges(next);
+  }
+
+  function forgetBufferedVideoQuality(provider, range, fullReset) {
+    if (!provider) return;
+    if (fullReset || !range) {
+      provider.videoBufferQualities = [];
+      return;
+    }
+    replaceBufferedVideoQualityRange(provider, range, null);
+  }
+
+  function recordAppendedVideoQuality(provider, appendTransaction, seg) {
+    if (!provider || !appendTransaction || appendTransaction.kind !== 'video' || !appendTransaction.videoQuality || !seg) return;
+    var range = { start: Number(seg.start), end: Number(seg.end) };
+    if (!isFinite(range.start) || !isFinite(range.end) || range.end <= range.start) return;
+    replaceBufferedVideoQualityRange(provider, range, appendTransaction.videoQuality);
+    pruneBufferedVideoQuality(provider);
+    completeVideoQualityReplacementIfReady(provider);
+    queueLoopQualityUpgradeCheck(provider);
+  }
+
+  function queueLoopQualityUpgradeCheck(provider) {
+    if (!provider || provider.loopQualityUpgradeCheckQueued) return;
+    provider.loopQualityUpgradeCheckQueued = true;
+    Promise.resolve().then(function () {
+      provider.loopQualityUpgradeCheckQueued = false;
+      maybePrepareLoopQualityUpgrade(provider);
+    });
+  }
+
+  function bufferedRangeContaining(source, time) {
+    var buffered = source && source.buffered;
+    if (!buffered) return null;
+    for (var i = 0; i < buffered.length; i++) {
+      if (time >= buffered.start(i) - 0.01 && time < buffered.end(i) - 0.001) {
+        return { start: buffered.start(i), end: buffered.end(i) };
+      }
+    }
+    return null;
+  }
+
+  function pruneBufferedVideoQuality(provider) {
+    if (!provider) return;
+    var sourceBuffer = provider.name === 'native-dash' ? provider.videoSb : provider.sb;
+    var buffered = sourceBuffer && sourceBuffer.buffered;
+    if (!buffered) return;
+    var ranges = provider.videoBufferQualities || [];
+    var retained = [];
+    for (var rangeIndex = 0; rangeIndex < ranges.length; rangeIndex++) {
+      var range = ranges[rangeIndex];
+      for (var bufferedIndex = 0; bufferedIndex < buffered.length; bufferedIndex++) {
+        var start = Math.max(range.start, buffered.start(bufferedIndex));
+        var end = Math.min(range.end, buffered.end(bufferedIndex));
+        if (end > start + 0.001) retained.push({ start: start, end: end, quality: range.quality });
+      }
+    }
+    provider.videoBufferQualities = mergeVideoQualityRanges(retained);
+  }
+
+  function desiredVideoRepresentation(provider) {
+    return provider && (provider.activeVideo || provider.activeVariant || null);
+  }
+
+  function desiredVideoSegments(provider) {
+    if (!provider) return [];
+    var rep = desiredVideoRepresentation(provider);
+    return rep && rep.segments || provider.segments || [];
+  }
+
+  function inferiorBufferedVideoRangeAt(provider, target, desiredQuality) {
+    if (!provider || !desiredQuality) return null;
+    pruneBufferedVideoQuality(provider);
+    var physicalRange = bufferedRangeContaining(provider.name === 'native-dash' ? provider.videoSb : provider.sb, target)
+      || bufferedRangeContaining(provider.video, target);
+    if (!physicalRange) return null;
+    var ranges = provider.videoBufferQualities || [];
+    var found = -1;
+    for (var i = 0; i < ranges.length; i++) {
+      if (
+        target >= ranges[i].start - 0.01
+        && target < ranges[i].end - 0.001
+        && inferiorVideoQuality(ranges[i].quality, desiredQuality)
+      ) {
+        found = i;
+        break;
+      }
+    }
+    if (found === -1) return null;
+    var start = ranges[found].start;
+    var end = ranges[found].end;
+    for (var left = found - 1; left >= 0; left--) {
+      if (ranges[left].end < start - 0.05 || !inferiorVideoQuality(ranges[left].quality, desiredQuality)) break;
+      start = Math.min(start, ranges[left].start);
+    }
+    for (var right = found + 1; right < ranges.length; right++) {
+      if (ranges[right].start > end + 0.05 || !inferiorVideoQuality(ranges[right].quality, desiredQuality)) break;
+      end = Math.max(end, ranges[right].end);
+    }
+    var segments = desiredVideoSegments(provider);
+    var alignedStart = Infinity;
+    var alignedEnd = -Infinity;
+    for (var segmentIndex = 0; segmentIndex < segments.length; segmentIndex++) {
+      var segment = segments[segmentIndex];
+      if (segment.gap || segment.end <= start + 0.001 || segment.start >= end - 0.001) continue;
+      alignedStart = Math.min(alignedStart, segment.start);
+      alignedEnd = Math.max(alignedEnd, segment.end);
+    }
+    if (alignedStart !== Infinity && alignedEnd !== -Infinity) {
+      start = alignedStart;
+      end = alignedEnd;
+    }
+    start = Math.max(start, physicalRange.start);
+    end = Math.min(end, physicalRange.end);
+    return end > start + 0.001 ? { start: start, end: end } : null;
+  }
+
+  function qualityReplacementSourceBufferGuard(provider, field, sourceBuffer) {
+    return function () {
+      if (!provider || provider.destroyed || provider[field] !== sourceBuffer) throw abortError();
+    };
+  }
+
+  function abandonVideoQualityReplacementForSeek(provider, target) {
+    var transaction = provider && provider.qualityReplacementInFlight;
+    if (!transaction) return false;
+    if (target >= transaction.range.start - 0.01 && target < transaction.range.end + 0.01) return false;
+    if (transaction.state === 'removing') {
+      transaction.abandoned = true;
+    } else {
+      provider.qualityReplacementInFlight = null;
+    }
+    return true;
+  }
+
+  function flushPendingVideoQualityReplacement(provider) {
+    if (!provider || provider.destroyed || provider.qualityReplacementInFlight) return false;
+    var pending = provider.pendingQualityReplacement;
+    provider.pendingQualityReplacement = null;
+    if (pending) {
+      var started = beginVideoQualityReplacement(provider, pending.target, pending.seekGeneration, pending.reason);
+      if (!started && pending.seekGeneration > 0 && bufferedContains(provider.video && provider.video.buffered, pending.target)) {
+        completeSeekBuffer(provider, pending.seekGeneration, true);
+      }
+      return started;
+    }
+    if (provider.pendingLoopQualityUpgrade) return maybePrepareLoopQualityUpgrade(provider);
+    return false;
+  }
+
+  function completeVideoQualityReplacementIfReady(provider) {
+    var transaction = provider && provider.qualityReplacementInFlight;
+    if (!transaction || transaction.state !== 'refilling') return false;
+    var targetRange = inferiorBufferedVideoRangeAt(provider, transaction.target, transaction.desiredQuality);
+    if (targetRange) return false;
+    var bufferedAhead = getBufferAheadAt(provider.video, transaction.target, 0.05);
+    var goal = provider._seekBufferGoal ? provider._seekBufferGoal() : STARTUP_BUFFER_GOAL;
+    if (bufferedAhead + 0.05 < startupBufferRequirement(provider, goal)) return false;
+    provider.qualityReplacementInFlight = null;
+    provider.qualityReplacementCount = (provider.qualityReplacementCount || 0) + 1;
+    if (transaction.reason === 'loop-prewarm') {
+      provider.loopQualityPrewarmCount = (provider.loopQualityPrewarmCount || 0) + 1;
+    }
+    Promise.resolve().then(function () { flushPendingVideoQualityReplacement(provider); });
+    return true;
+  }
+
+  function beginVideoQualityReplacement(provider, target, seekGeneration, reason) {
+    if (!provider || provider.destroyed) return false;
+    target = Number(target);
+    if (!isFinite(target)) return false;
+    var desiredRep = desiredVideoRepresentation(provider);
+    var desiredQuality = videoQualityDescriptor(desiredRep);
+    var range = inferiorBufferedVideoRangeAt(provider, target, desiredQuality);
+    if (!range) return false;
+    var current = provider.qualityReplacementInFlight;
+    if (current) {
+      if (
+        sameVideoQuality(current.desiredQuality, desiredQuality)
+        && target >= current.range.start - 0.01
+        && target < current.range.end + 0.01
+      ) {
+        if (seekGeneration > 0) current.seekGeneration = seekGeneration;
+        return true;
+      }
+      provider.pendingQualityReplacement = {
+        target: target,
+        seekGeneration: seekGeneration || 0,
+        reason: reason || 'seek'
+      };
+      return true;
+    }
+    if (provider.variantSwitchInFlight || provider.videoSwitchInFlight || provider.trackTransitionInFlight || provider.dashControlTransitionInFlight) {
+      provider.pendingQualityReplacement = {
+        target: target,
+        seekGeneration: seekGeneration || 0,
+        reason: reason || 'seek'
+      };
+      return true;
+    }
+    var field = provider.name === 'native-dash' ? 'videoSb' : 'sb';
+    var sourceBuffer = provider[field];
+    if (!sourceBuffer) return false;
+    var transaction = {
+      generation: (provider.qualityReplacementGeneration || 0) + 1,
+      target: target,
+      range: range,
+      desiredRep: desiredRep,
+      desiredQuality: desiredQuality,
+      seekGeneration: seekGeneration || 0,
+      reason: reason || 'seek',
+      state: 'removing',
+      sourceBuffer: sourceBuffer
+    };
+    provider.qualityReplacementGeneration = transaction.generation;
+    provider.qualityReplacementInFlight = transaction;
+    provider.lastQualityReplacementReason = transaction.reason;
+    provider.pendingLoopQualityUpgrade = false;
+    prepareVodStreamRefill(provider);
+    if (provider.name === 'native-hls') invalidateHlsAppendTransactions(provider, 'quality-replacement');
+    if (provider._abortRequests) provider._abortRequests('quality-replacement');
+    var removal = removeBufferRange(
+      sourceBuffer,
+      range.start,
+      range.end,
+      qualityReplacementSourceBufferGuard(provider, field, sourceBuffer)
+    );
+    var removeMuxedAudio = !!(provider.name === 'native-hls' && provider.muxedTsAudio && provider.audioSb);
+    var audioSourceBuffer = removeMuxedAudio ? provider.audioSb : null;
+    var audioRemoval = audioSourceBuffer
+      ? removeBufferRange(
+        audioSourceBuffer,
+        range.start,
+        range.end,
+        qualityReplacementSourceBufferGuard(provider, 'audioSb', audioSourceBuffer)
+      )
+      : Promise.resolve(null);
+    Promise.all([removal, audioRemoval]).then(function (removedRanges) {
+      if (provider.destroyed || provider.qualityReplacementInFlight !== transaction) return;
+      var removedVideoRange = removedRanges[0] || range;
+      if (provider.name === 'native-dash') {
+        reconcileDashSegmentLedgers(provider, 'video', removedVideoRange, desiredRep, null, false);
+      } else {
+        reconcileHlsSegmentLedgers(provider, 'video', removedVideoRange, provider, null, false);
+        if (audioSourceBuffer) {
+          reconcileHlsSegmentLedgers(provider, 'audio', removedRanges[1] || range, provider._muxedAudioTrack, null, false);
+        }
+      }
+      if (transaction.pendingSwitch) {
+        var pendingSwitch = transaction.pendingSwitch;
+        provider.qualityReplacementInFlight = null;
+        Promise.resolve().then(function () {
+          if (provider.destroyed) return;
+          if (provider.name === 'native-dash') {
+            provider._switchVideo(pendingSwitch.rep, pendingSwitch.clearBuffer, pendingSwitch.reason);
+          } else {
+            provider._switchVariant(pendingSwitch.rep, pendingSwitch.clearBuffer, pendingSwitch.reason);
+          }
+        });
+        return;
+      }
+      if (transaction.abandoned) {
+        provider.qualityReplacementInFlight = null;
+        if (!flushPendingVideoQualityReplacement(provider) && provider._tick) provider._tick(true);
+        return;
+      }
+      transaction.state = 'refilling';
+      if (provider._tick) provider._tick(true);
+    }).catch(function (err) {
+      if (provider.qualityReplacementInFlight !== transaction) return;
+      provider.qualityReplacementInFlight = null;
+      provider.qualityReplacementFailureCount = (provider.qualityReplacementFailureCount || 0) + 1;
+      provider.lastError = err && err.message ? err.message : 'quality-replacement-failed';
+      if (transaction.pendingSwitch) {
+        var pendingSwitch = transaction.pendingSwitch;
+        Promise.resolve().then(function () {
+          if (provider.destroyed) return;
+          if (provider.name === 'native-dash') {
+            provider._switchVideo(pendingSwitch.rep, pendingSwitch.clearBuffer, pendingSwitch.reason);
+          } else {
+            provider._switchVariant(pendingSwitch.rep, pendingSwitch.clearBuffer, pendingSwitch.reason);
+          }
+        });
+        return;
+      }
+      if (bufferedContains(provider.video && provider.video.buffered, target) && seekGeneration > 0) {
+        completeSeekBuffer(provider, seekGeneration, true);
+      }
+      flushPendingVideoQualityReplacement(provider);
+    });
+    return true;
+  }
+
+  function maybePrepareLoopQualityUpgrade(provider) {
+    if (!provider || provider.destroyed || !provider.video || !provider.video.loop) {
+      if (provider) provider.pendingLoopQualityUpgrade = false;
+      return false;
+    }
+    var seekRange = provider.seekRange ? provider.seekRange() : mediaSeekRange(provider.video);
+    var target = seekRange && isFinite(seekRange.start) ? seekRange.start : 0;
+    var desiredQuality = videoQualityDescriptor(desiredVideoRepresentation(provider));
+    var range = inferiorBufferedVideoRangeAt(provider, target, desiredQuality);
+    if (!range) {
+      provider.pendingLoopQualityUpgrade = false;
+      return false;
+    }
+    var currentTime = Number(provider.video.currentTime) || 0;
+    var safeAhead = Math.min(2, provider._bufferAheadGoal ? provider._bufferAheadGoal() : 2);
+    if (currentTime <= range.end + 0.25 || getBufferAhead(provider.video) + 0.05 < safeAhead) {
+      provider.pendingLoopQualityUpgrade = true;
+      return false;
+    }
+    provider.pendingLoopQualityUpgrade = false;
+    return beginVideoQualityReplacement(provider, target, 0, 'loop-prewarm');
+  }
+
   function invalidateRepresentationSegmentLedger(rep, range, preserveSegment, fullReset) {
     if (!rep) return 0;
     if (fullReset) {
@@ -12201,6 +12861,7 @@
 
   function reconcileDashSegmentLedgers(provider, kind, range, primaryRep, preserveSegment, fullReset) {
     if (!provider) return 0;
+    if (kind === 'video') forgetBufferedVideoQuality(provider, range, fullReset);
     var reps = dashRepresentationsForSourceBuffer(provider, kind, primaryRep);
     var invalidated = 0;
     for (var i = 0; i < reps.length; i++) {
@@ -12224,6 +12885,7 @@
 
   function reconcileHlsSegmentLedgers(provider, kind, range, primaryRep, preserveSegment, fullReset) {
     if (!provider) return 0;
+    if (kind === 'video') forgetBufferedVideoQuality(provider, range, fullReset);
     var reps = hlsRepresentationsForSourceBuffer(provider, kind, primaryRep);
     var invalidated = 0;
     for (var i = 0; i < reps.length; i++) {
@@ -15073,7 +15735,10 @@
     parseMPD: parseMPD,
     parseHlsPlaylist: parseHlsPlaylist,
     parseTtmlCues: parseTtmlCues,
-    compareAudioReps: compareAudioReps
+    compareAudioReps: compareAudioReps,
+    applyPendingLoadStartTime: applyPendingLoadStartTime,
+    isInternalMediaSeek: isInternalMediaSeek,
+    seekToStartTime: seekToStartTime
   };
   window.NativeHlsProviderForTest = {
     _open: NativeHlsProvider.prototype._open,
@@ -15092,6 +15757,7 @@
     _flushPendingTrackSwitch: NativeHlsProvider.prototype._flushPendingTrackSwitch,
     _tick: NativeHlsProvider.prototype._tick,
     _scheduleMediaRequests: NativeHlsProvider.prototype._scheduleMediaRequests,
+    _buildSegmentCandidates: NativeHlsProvider.prototype._buildSegmentCandidates,
     _startSegmentFetch: NativeHlsProvider.prototype._startSegmentFetch,
     _drainAppendQueue: NativeHlsProvider.prototype._drainAppendQueue,
     _syncPresentationState: NativeHlsProvider.prototype._syncPresentationState,
@@ -15183,6 +15849,7 @@
     _bufferBehindGoal: NativeHlsProvider.prototype._bufferBehindGoal,
     _targetLiveLatency: NativeHlsProvider.prototype._targetLiveLatency,
     _defaultLiveStartTime: NativeHlsProvider.prototype._defaultLiveStartTime,
+    initialPlaybackTime: hlsInitialPlaybackTime,
     _updateLivePositionStats: NativeHlsProvider.prototype._updateLivePositionStats,
     _checkBufferMilestones: NativeHlsProvider.prototype._checkBufferMilestones,
     _abortRequests: NativeHlsProvider.prototype._abortRequests,
@@ -15194,7 +15861,12 @@
     reset: resetSourceBuffer,
     removeBefore: removeBufferBefore,
     removeAfter: removeBufferAfter,
-    removeRange: removeBufferRange
+    removeRange: removeBufferRange,
+    videoQualityDescriptor: videoQualityDescriptor,
+    replaceBufferedVideoQualityRange: replaceBufferedVideoQualityRange,
+    inferiorBufferedVideoRangeAt: inferiorBufferedVideoRangeAt,
+    beginVideoQualityReplacement: beginVideoQualityReplacement,
+    maybePrepareLoopQualityUpgrade: maybePrepareLoopQualityUpgrade
   };
   window.NativeTsTransmuxerForTest = {
     demuxMpegTs: demuxMpegTs,

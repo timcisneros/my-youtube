@@ -38,14 +38,17 @@ function mountDashRoutes(router) {
         return res.status(429).end('Extraction rate limit exceeded');
       }
       // ?refresh=1 forces fresh extraction (used by client-side recovery)
-      if (req.query.refresh) {
+      const forceRefresh = Boolean(req.query.refresh);
+      if (forceRefresh) {
         // Evict the generated result and extraction data. Existing URL entries
         // remain available to in-flight segments until the rebuilt manifest
         // publishes replacements or their short TTL expires.
-        mpdCache.delete(videoId);
-        formatCache.delete(videoId);
+        await Promise.all([
+          mpdCache.deleteAsync(videoId),
+          formatCache.deleteAsync(videoId),
+        ]);
       }
-      const result = await buildMPD(videoId);
+      const result = await buildMPD(videoId, { forceRefresh });
       if (!result) return res.status(404).json({ error: 'No suitable formats found' });
 
       // Unavailable video (upcoming livestream, premiere, etc.)

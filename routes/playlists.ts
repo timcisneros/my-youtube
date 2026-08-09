@@ -1,7 +1,7 @@
 import { Router } from 'express';
 import crypto from 'crypto';
 import { ensureAuth } from '../auth.js';
-import { extractPlaylistId, getDurationsAndLiveStatuses, getPlaylistContinuation, getPlaylistDetails } from '../youtube/index.js';
+import { extractPlaylistId, getPlaylistContinuation, getPlaylistDetails, getThumbnailMetadata } from '../youtube/index.js';
 import db from '../db.js';
 import {
   buildCursorNavigation,
@@ -11,6 +11,14 @@ import {
   encodeTimestampCursor,
 } from '../lib/cursor-pagination.js';
 import { enqueuePlaylistRefresh, enqueuePlaylistRefreshBatch } from '../lib/playlist-refresh-scheduler.js';
+import {
+  WATCH_LATER_PLAYLIST_ID,
+  addToWatchLater,
+  ensureWatchLaterPlaylist,
+  isSystemPlaylistId,
+  removeFromWatchLater,
+} from '../lib/system-playlists.js';
+import { cache } from '../youtube/shared.js';
 
 const router = Router();
 const PLAYLIST_LIBRARY_PAGE_SIZE = 40;
@@ -27,9 +35,14 @@ router.get('/continuation', ensureAuth, async (req, res) => {
   }
   try {
     const page = await getPlaylistContinuation(playlistId, pageToken, startIndex);
+    const ids = page.items.map(item => item.videoId).filter(Boolean);
+    const { durations, liveStatuses, viewCounts } = await getThumbnailMetadata(ids);
     res.set('Cache-Control', 'private, no-store');
     res.json({
       items: page.items,
+      durations,
+      liveStatuses,
+      viewCounts,
       nextPageToken: page.nextPageToken,
       nextStart: startIndex + page.items.length,
     });
@@ -103,23 +116,29 @@ function refreshStaleSavedPlaylists(userId: string, playlists: Array<{ playlist_
     if (Number.isFinite(updated) && updated > staleCutoff) continue;
     stalePlaylistIds.push(playlist.playlist_id);
   }
-  enqueuePlaylistRefreshBatch(userId, stalePlaylistIds);
+  return enqueuePlaylistRefreshBatch(userId, stalePlaylistIds);
 }
 
 router.get('/', ensureAuth, async (req, res) => {
   const playlistId = extractPlaylistId(req.query.list || req.query.url);
   if (!playlistId && req.baseUrl === '/playlists') {
     await res.flushShell({ activeTab: 'playlists' });
+    const watchLater = await ensureWatchLaterPlaylist(db, req.session.userId);
     const token = decodeTimestampCursor(req.query.cursor);
     const direction = token?.direction || 'next';
     const page = await Promise.resolve(db.getSavedPlaylistsCursorPage(
       req.session.userId, PLAYLIST_LIBRARY_PAGE_SIZE, token, direction,
     ));
     const playlists = page.items;
-    refreshStaleSavedPlaylists(req.session.userId, playlists);
+    const refresh = refreshStaleSavedPlaylists(req.session.userId, playlists);
     const navigation = buildCursorNavigation(playlists, page.hasMore, token !== null, direction,
       (item, nextDirection) => encodeTimestampCursor(item.updated_at, item.playlist_id, nextDirection));
-    return res.streamContent('playlists', { playlists, ...navigation });
+    return res.streamContent('playlists', {
+      watchLater,
+      playlists,
+      ...navigation,
+      refreshTaskId: refresh.taskId,
+    });
   }
   if (!playlistId) return res.status(400).end('Invalid playlist ID');
 
@@ -129,6 +148,9 @@ router.get('/', ensureAuth, async (req, res) => {
 
   await res.flushShell({ activeTab: req.baseUrl === '/playlists' ? 'playlists' : '' });
   try {
+    if (isSystemPlaylistId(playlistId)) {
+      await ensureWatchLaterPlaylist(db, req.session.userId);
+    }
     const localPlaylist = isLocalPlaylistId(playlistId)
       ? await buildLocalPlaylist(req.session.userId, playlistId, req.query.cursor)
       : null;
@@ -141,27 +163,30 @@ router.get('/', ensureAuth, async (req, res) => {
         title: base.title,
         channelTitle: base.channelTitle,
         channelId: base.channelId,
+        channelHandle: base.channelHandle,
         itemCountText: base.itemCountText,
         thumbnailVideoId: base.thumbnailVideoId,
       }) : page)
       : await getPlaylistDetails(playlistId));
     const ids = playlist.items.map((item) => item.videoId).filter(Boolean);
-    const { durations, liveStatuses } = await getDurationsAndLiveStatuses(ids);
+    const { durations, liveStatuses, viewCounts } = await getThumbnailMetadata(ids);
     const saved = await Promise.resolve(db.isPlaylistSaved(req.session.userId, playlistId));
     await res.streamContent('playlist', {
       playlist,
       durations,
       liveStatuses,
+      viewCounts,
       saved,
       pageToken,
       nextStart: startIndex + playlist.items.length,
       isLocal: Boolean(localPlaylist),
+      isSystem: isSystemPlaylistId(playlistId),
       localNextCursor: localPlaylist?.nextCursor || null,
       localPrevCursor: localPlaylist?.prevCursor || null,
     });
   } catch (err) {
     console.error('Playlist error:', err.message);
-    res.end('<p class="error">Failed to load playlist</p></main><script src="/app.js"></script>\n</body>\n</html>');
+    res.streamError('Failed to load playlist');
   }
 });
 
@@ -200,20 +225,30 @@ router.post('/refresh', ensureAuth, async (req, res) => {
     return res.json({ ok: true });
   }
   const youtubePlaylistIds = await Promise.resolve(db.getSavedYoutubePlaylistIds(req.session.userId, 20));
-  const queued = enqueuePlaylistRefreshBatch(
+  const refresh = enqueuePlaylistRefreshBatch(
     req.session.userId,
     youtubePlaylistIds,
   );
-  res.status(202).json({ ok: true, queued });
+  res.status(202).json({ ok: true, ...refresh });
 });
 
 router.post('/:playlistId/items', ensureAuth, async (req, res) => {
   const playlistId = String(req.params.playlistId || '');
   if (!isLocalPlaylistId(playlistId)) return res.status(400).json({ error: 'Invalid local playlist ID' });
-  const saved = await Promise.resolve(db.getSavedPlaylist(req.session.userId, playlistId));
-  if (!saved || saved.playlist_type !== 'local') return res.status(404).json({ error: 'Playlist not found' });
   const videoId = extractVideoId(req.body?.video || req.body?.videoId || req.body?.url);
   if (!videoId) return res.status(400).json({ error: 'Invalid video ID' });
+  if (isSystemPlaylistId(playlistId)) {
+    await addToWatchLater(db, req.session.userId, {
+      videoId,
+      title: String(req.body?.title || videoId).trim().slice(0, 200),
+      channelTitle: String(req.body?.channelTitle || '').trim().slice(0, 120),
+      channelId: String(req.body?.channelId || '').trim().slice(0, 80),
+    });
+    await cache.exploreVideos.deleteAsync(req.session.userId);
+    return res.json({ ok: true });
+  }
+  const saved = await Promise.resolve(db.getSavedPlaylist(req.session.userId, playlistId));
+  if (!saved || saved.playlist_type !== 'local') return res.status(404).json({ error: 'Playlist not found' });
   await Promise.resolve(db.addLocalPlaylistItem(
     req.session.userId,
     playlistId,
@@ -231,6 +266,11 @@ router.delete('/:playlistId/items', ensureAuth, async (req, res) => {
   const playlistId = String(req.params.playlistId || '');
   const videoId = extractVideoId(req.body?.video || req.body?.videoId || req.body?.url);
   if (!isLocalPlaylistId(playlistId) || !videoId) return res.status(400).json({ error: 'Invalid playlist item' });
+  if (isSystemPlaylistId(playlistId)) {
+    await removeFromWatchLater(db, req.session.userId, videoId);
+    await cache.exploreVideos.deleteAsync(req.session.userId);
+    return res.json({ ok: true });
+  }
   const saved = await Promise.resolve(db.getSavedPlaylist(req.session.userId, playlistId));
   if (!saved || saved.playlist_type !== 'local') return res.status(404).json({ error: 'Playlist not found' });
   await Promise.resolve(db.removeLocalPlaylistItem(req.session.userId, playlistId, videoId));
@@ -253,6 +293,9 @@ router.patch('/:playlistId/items', ensureAuth, async (req, res) => {
 router.delete('/', ensureAuth, async (req, res) => {
   const playlistId = extractPlaylistId(req.body?.list || req.body?.url || req.query.list || req.query.url);
   if (!playlistId) return res.status(400).json({ error: 'Invalid playlist ID' });
+  if (playlistId === WATCH_LATER_PLAYLIST_ID) {
+    return res.status(409).json({ error: 'Watch later is a built-in playlist' });
+  }
   await db.unsavePlaylist(req.session.userId, playlistId);
   res.json({ ok: true });
 });

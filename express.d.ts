@@ -9,6 +9,7 @@ declare global {
     interface Response {
       flushShell(opts?: Record<string, unknown>): Promise<void>;
       streamContent(template: string, data?: Record<string, unknown>): Promise<void>;
+      streamError(message: string): boolean;
     }
   }
 }

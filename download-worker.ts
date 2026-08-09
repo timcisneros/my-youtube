@@ -8,7 +8,14 @@ import { Worker } from 'bullmq';
 import { Redis } from 'ioredis';
 import db from './db.js';
 import { fetchWithBodyTimeout } from './lib/bounded-fetch.js';
-import { cancelKey, type DownloadJobData, type DownloadJobFormat } from './lib/download-queue.js';
+import {
+  DOWNLOAD_CANCELLATION_CHANNEL,
+  cancelKey,
+  downloadProgressTopic,
+  type DownloadJobData,
+  type DownloadJobFormat,
+} from './lib/download-queue.js';
+import { publishTaskEvent } from './lib/task-events.js';
 import {
   DOWNLOADS_DIR,
   downloadedFormatPath,
@@ -49,6 +56,20 @@ const cancellationRedis = new Redis(queueRedisUrl, {
   enableOfflineQueue: false,
   connectTimeout: Math.max(500, Number(process.env.REDIS_CONNECT_TIMEOUT_MS) || 2500),
 });
+const cancellationSubscriber = new Redis(queueRedisUrl, {
+  maxRetriesPerRequest: null,
+  enableOfflineQueue: false,
+  connectTimeout: Math.max(500, Number(process.env.REDIS_CONNECT_TIMEOUT_MS) || 2500),
+  retryStrategy(times) {
+    return Math.min(times * 200, 2_000);
+  },
+});
+const eventRedisUrl = process.env.REDIS_URL || queueRedisUrl;
+const eventRedis = eventRedisUrl === queueRedisUrl ? cancellationRedis : new Redis(eventRedisUrl, {
+  maxRetriesPerRequest: 1,
+  enableOfflineQueue: false,
+  connectTimeout: Math.max(500, Number(process.env.REDIS_CONNECT_TIMEOUT_MS) || 2500),
+});
 const concurrency = Math.max(1, Number(process.env.DOWNLOAD_JOB_CONCURRENCY) || 2);
 const globalFormatConcurrency = Math.max(1, Number(process.env.DOWNLOAD_FORMAT_GLOBAL_CONCURRENCY) || 4);
 const formatSlotLeaseMs = Math.max(30_000, Number(process.env.DOWNLOAD_FORMAT_SLOT_LEASE_MS) || 120_000);
@@ -57,12 +78,60 @@ const downloadJobMaxAgeMs = Math.max(
   60_000,
   Number(process.env.DOWNLOAD_QUEUE_JOB_MAX_AGE_MS) || 10 * 60_000,
 );
+const activeDownloadControllers = new Map<string, Set<AbortController>>();
 
 function abortError() {
   const error = new Error('download-cancelled');
   error.name = 'AbortError';
   return error;
 }
+
+function abortActiveDownload(videoId: string) {
+  const controllers = activeDownloadControllers.get(videoId);
+  if (!controllers) return;
+  for (const controller of controllers) {
+    if (!controller.signal.aborted) controller.abort(abortError());
+  }
+}
+
+function registerActiveDownload(videoId: string, controller: AbortController) {
+  let controllers = activeDownloadControllers.get(videoId);
+  if (!controllers) {
+    controllers = new Set();
+    activeDownloadControllers.set(videoId, controllers);
+  }
+  controllers.add(controller);
+  return () => {
+    controllers!.delete(controller);
+    if (controllers!.size === 0) activeDownloadControllers.delete(videoId);
+  };
+}
+
+async function recheckActiveDownloadCancellations() {
+  for (const videoId of activeDownloadControllers.keys()) {
+    const cancelled = await cancellationRedis.exists(cancelKey(videoId)).catch(() => 0);
+    if (cancelled) abortActiveDownload(videoId);
+  }
+}
+
+cancellationSubscriber.on('error', error => {
+  logger.warn('download cancellation subscriber error', { error: error.message });
+});
+cancellationRedis.on('error', error => {
+  logger.warn('download cancellation state error', { error: error.message });
+});
+cancellationSubscriber.on('message', (channel, videoId) => {
+  if (channel === DOWNLOAD_CANCELLATION_CHANNEL && /^[A-Za-z0-9_-]{11}$/.test(videoId)) {
+    abortActiveDownload(videoId);
+  }
+});
+cancellationSubscriber.on('ready', () => {
+  void recheckActiveDownloadCancellations();
+});
+cancellationRedis.on('ready', () => {
+  void recheckActiveDownloadCancellations();
+});
+await cancellationSubscriber.subscribe(DOWNLOAD_CANCELLATION_CHANNEL);
 
 async function downloadFormat(
   videoId: string,
@@ -165,27 +234,29 @@ async function processDownload(data: DownloadJobData) {
   await fs.promises.mkdir(DOWNLOADS_DIR, { recursive: true });
 
   const controller = new AbortController();
-  let checkingCancellation = false;
-  const cancelTimer = setInterval(() => {
-    if (checkingCancellation || controller.signal.aborted) return;
-    checkingCancellation = true;
-    void cancellationRedis.exists(cancelKey(videoId)).then(exists => {
-      if (exists) controller.abort(abortError());
-    }).catch(() => {}).finally(() => { checkingCancellation = false; });
-  }, 1000);
-  cancelTimer.unref?.();
+  const unregisterActiveDownload = registerActiveDownload(videoId, controller);
+  const alreadyCancelled = await cancellationRedis.exists(cancelKey(videoId)).catch(() => 0);
+  if (alreadyCancelled) controller.abort(abortError());
 
   const existingBytes = Math.max(0, Number(data.existingBytes) || 0);
   let downloadedBytes = existingBytes;
   let totalBytes = existingBytes;
   let lastProgressAt = 0;
   let progressWrite: Promise<unknown> = Promise.resolve();
+  await publishTaskEvent(downloadProgressTopic(videoId), 'progress', {
+    status: 'downloading', downloadedBytes, totalBytes, percent: 0,
+  }, eventRedis);
   const persistProgress = (force = false) => {
     if (!force && Date.now() - lastProgressAt < 1000) return;
     lastProgressAt = Date.now();
     const downloaded = downloadedBytes;
     const total = totalBytes;
-    progressWrite = progressWrite.then(() => db.updateDownloadProgress(videoId, downloaded, total));
+    const percent = total > 0 ? Math.min(100, Math.round(downloaded / total * 100)) : 0;
+    progressWrite = progressWrite
+      .then(() => db.updateDownloadProgress(videoId, downloaded, total))
+      .then(() => publishTaskEvent(downloadProgressTopic(videoId), 'progress', {
+        status: 'downloading', downloadedBytes: downloaded, totalBytes: total, percent,
+      }, eventRedis));
   };
   const onBytes = (bytes: number, declaredTotal?: number) => {
     downloadedBytes += bytes;
@@ -230,6 +301,9 @@ async function processDownload(data: DownloadJobData) {
       size: entry.bytes,
     })));
     await db.completeDownload(videoId);
+    await publishTaskEvent(downloadProgressTopic(videoId), 'complete', {
+      status: 'complete', downloadedBytes: totalBytes, totalBytes, percent: 100,
+    }, eventRedis);
     logger.info('download worker completed', { videoId, formats: completed.length, bytes: totalBytes });
     return { videoId, formats: completed.length, bytes: totalBytes };
   } catch (error) {
@@ -242,9 +316,10 @@ async function processDownload(data: DownloadJobData) {
     await removeDownloadedFormatRecords(videoId, committed.map(entry => entry.formatId))
       .catch(() => { invalidateDownloadedVideo(videoId); });
     await db.failDownload(videoId);
+    await publishTaskEvent(downloadProgressTopic(videoId), 'failed', { status: 'error', percent: 0 }, eventRedis);
     throw error;
   } finally {
-    clearInterval(cancelTimer);
+    unregisterActiveDownload();
   }
 }
 
@@ -268,6 +343,9 @@ const worker = new Worker<DownloadJobData>('downloads', async job => {
     return await processDownload(job.data);
   } catch (error) {
     await Promise.resolve(db.failDownload(job.data.videoId)).catch(() => {});
+    await publishTaskEvent(downloadProgressTopic(job.data.videoId), 'failed', {
+      status: 'error', percent: 0,
+    }, eventRedis);
     throw error;
   } finally {
     if (releaseStorage) {
@@ -304,7 +382,12 @@ logger.info('download worker listening', {
 });
 
 async function shutdown() {
-  await Promise.allSettled([worker.close(), cancellationRedis.quit()]);
+  await Promise.allSettled([
+    worker.close(),
+    cancellationRedis.quit(),
+    cancellationSubscriber.quit(),
+    ...(eventRedis === cancellationRedis ? [] : [eventRedis.quit()]),
+  ]);
   process.exit(0);
 }
 process.on('SIGINT', () => void shutdown());

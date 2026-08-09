@@ -41,7 +41,7 @@ const extractionJobMaxAgeMs = Math.max(
 );
 
 const worker = new Worker('extraction', async (job) => {
-  const { videoId, priority = 'playback' } = job.data;
+  const { videoId, priority = 'playback', forceRefresh = false } = job.data;
   const jobId = String(job.id || `extract:${videoId}`);
   try {
     const queueAgeMs = Date.now() - job.timestamp;
@@ -55,7 +55,7 @@ const worker = new Worker('extraction', async (job) => {
     }
     logger.debug('extraction worker started', { videoId, priority, jobId });
 
-    const info = await extractVideo(videoId, { priority });
+    const info = await extractVideo(videoId, { priority, forceRefresh });
 
     if (!info) {
       logger.warn('extraction worker backends failed', { videoId, priority });

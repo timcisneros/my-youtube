@@ -1,7 +1,7 @@
 import { Readable } from 'stream';
 import { pipeline } from 'stream/promises';
 import { isYouTubeCdnUrl } from '../../extractors.js';
-import { appendHlsReloadParams, rewriteHlsManifest } from '../../lib/hls-manifest.js';
+import { appendHlsReloadParams, rewriteHlsManifest, trimLiveHlsManifest } from '../../lib/hls-manifest.js';
 import { incrementMetric } from '../../lib/performance-metrics.js';
 import {
   fetchWithConnTimeout,
@@ -24,7 +24,8 @@ import {
   serveFixtureTsSegment,
 } from './player-fixture.js';
 
-const MAX_HLS_MANIFEST_BYTES = Math.max(64 * 1024, Number(process.env.MAX_HLS_MANIFEST_BYTES) || 2 * 1024 * 1024);
+const MAX_HLS_MANIFEST_BYTES = Math.max(64 * 1024, Number(process.env.MAX_HLS_MANIFEST_BYTES) || 8 * 1024 * 1024);
+const LIVE_HLS_WINDOW_SEGMENTS = Math.max(12, Number(process.env.LIVE_HLS_WINDOW_SEGMENTS) || 360);
 
 async function refreshHlsEntry(videoId) {
   const info = await extractFormats(videoId);
@@ -207,6 +208,7 @@ function mountHlsRoutes(router) {
         const token = typeof req.query.token === 'string' ? req.query.token : '';
         let body = await readBoundedHlsManifest(upstream);
         const live = !body.includes('#EXT-X-ENDLIST');
+        if (live) body = trimLiveHlsManifest(body, LIVE_HLS_WINDOW_SEGMENTS);
         body = rewriteHlsManifest(body, req.params.videoId, url, token);
         incrementMetric('hls_manifests_total', { kind: 'media', live: String(live) });
         res.set('Content-Type', 'application/vnd.apple.mpegurl');

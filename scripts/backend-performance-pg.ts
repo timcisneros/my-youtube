@@ -115,7 +115,7 @@ try {
     CREATE TABLE video_durations (
       video_id TEXT PRIMARY KEY, duration DOUBLE PRECISION NOT NULL,
       live_status TEXT NOT NULL DEFAULT 'not_live', tags TEXT NOT NULL DEFAULT '',
-      description TEXT NOT NULL DEFAULT ''
+      description TEXT NOT NULL DEFAULT '', view_count BIGINT
     );
     CREATE TABLE watch_time (
       user_id TEXT NOT NULL, video_id TEXT NOT NULL, last_position DOUBLE PRECISION NOT NULL,
@@ -153,7 +153,13 @@ try {
     CREATE TABLE dismissals (user_id TEXT NOT NULL, video_id TEXT NOT NULL, channel_id TEXT NOT NULL DEFAULT '', PRIMARY KEY(user_id, video_id));
     CREATE TABLE channel_boosts (user_id TEXT NOT NULL, channel_id TEXT NOT NULL, PRIMARY KEY(user_id, channel_id));
     CREATE TABLE channel_mutes (user_id TEXT NOT NULL, channel_id TEXT NOT NULL, PRIMARY KEY(user_id, channel_id));
-    CREATE TABLE watch_queue (user_id TEXT NOT NULL, video_id TEXT NOT NULL, channel_id TEXT NOT NULL DEFAULT '', PRIMARY KEY(user_id, video_id));
+    CREATE TABLE local_playlist_items (
+      user_id TEXT NOT NULL, playlist_id TEXT NOT NULL, video_id TEXT NOT NULL,
+      title TEXT NOT NULL DEFAULT '', channel_title TEXT NOT NULL DEFAULT '',
+      channel_id TEXT NOT NULL DEFAULT '', position INTEGER NOT NULL,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      PRIMARY KEY(user_id, playlist_id, video_id)
+    );
     CREATE TABLE video_ratings (user_id TEXT NOT NULL, video_id TEXT NOT NULL, rating INTEGER NOT NULL, PRIMARY KEY(user_id, video_id));
     CREATE INDEX idx_video_ratings_video_user ON video_ratings(video_id, user_id);
     CREATE TABLE topic_filters (user_id TEXT NOT NULL, topic TEXT NOT NULL, filter TEXT NOT NULL, PRIMARY KEY(user_id, topic));
@@ -196,8 +202,9 @@ try {
     [`INSERT INTO dismissals SELECT $1, 'video-' || LPAD(value::text, 7, '0'),
         'channel-' || LPAD((value % $2::integer)::text, 6, '0')
       FROM generate_series(0, $3::integer - 1, 31) AS value`, [userId, subscriptionCount, historyCount]],
-    [`INSERT INTO watch_queue SELECT $1, 'video-' || LPAD(value::text, 7, '0'),
-        'channel-' || LPAD((value % $2::integer)::text, 6, '0')
+    [`INSERT INTO local_playlist_items (user_id, playlist_id, video_id, channel_id, position)
+      SELECT $1, 'local_watch_later', 'video-' || LPAD(value::text, 7, '0'),
+        'channel-' || LPAD((value % $2::integer)::text, 6, '0'), value + 1
       FROM generate_series(0, $3::integer - 1, 23) AS value`, [userId, subscriptionCount, historyCount]],
     [`INSERT INTO video_ratings SELECT $1, 'video-' || LPAD(value::text, 7, '0'),
         CASE WHEN value % 38 = 0 THEN -1 ELSE 1 END
@@ -253,7 +260,7 @@ try {
     ANALYZE dismissals;
     ANALYZE channel_boosts;
     ANALYZE channel_mutes;
-    ANALYZE watch_queue;
+    ANALYZE local_playlist_items;
     ANALYZE video_ratings;
     ANALYZE topic_filters;
     ANALYZE downloads;

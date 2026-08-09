@@ -2,16 +2,20 @@ import { Router } from 'express';
 import { Readable } from 'stream';
 import { pipeline } from 'stream/promises';
 import { ensureAuth } from '../auth.js';
-import { getChannelInfo, getChannelVideos, getDurationsAndLiveStatuses, resolveChannelHandle } from '../youtube/index.js';
+import { getChannelInfo, getChannelVideos, getThumbnailMetadata, resolveChannelHandle } from '../youtube/index.js';
 import { isYouTubeCdnUrl } from '../extractors.js';
 import { fetchWithBodyTimeout } from '../lib/bounded-fetch.js';
+import { normalizeChannelHandle } from '../lib/channel-handle.js';
 
 const router = Router();
+const channelHandleRouter = Router();
 
 // Proxy channel avatar to avoid browser-side blocking of yt3.googleusercontent.com
 router.get('/:channelId/avatar', async (req, res) => {
   try {
-    const { channelId } = req.params;
+    const requestedId = req.params.channelId;
+    if (requestedId.startsWith('@')) return res.status(404).end();
+    const channelId = requestedId;
     const info = await getChannelInfo(channelId);
     if (!info || !info.thumbnail) return res.status(404).end();
     if (!isYouTubeCdnUrl(info.thumbnail)) {
@@ -33,8 +37,7 @@ router.get('/:channelId/avatar', async (req, res) => {
   }
 });
 
-router.get('/:channelId', ensureAuth, async (req, res) => {
-  const originalId = req.params.channelId;
+async function renderChannelPage(req, res, originalId: string) {
   const resolutionP = originalId.startsWith('@')
     ? resolveChannelHandle(originalId)
     : Promise.resolve(originalId);
@@ -50,7 +53,8 @@ router.get('/:channelId', ensureAuth, async (req, res) => {
   try {
     const channelId = await resolutionP;
     if (!channelId) {
-      return res.end('<p class="error">Channel not found</p></main><script src="/app.js"></script>\n</body>\n</html>');
+      res.streamError('Channel not found');
+      return;
     }
     let channelInfo;
     let result;
@@ -71,19 +75,34 @@ router.get('/:channelId', ensureAuth, async (req, res) => {
     }
     const displayId = result.handle || originalId;
     const ids = result.items.map(v => v.videoId);
-    const { durations, liveStatuses } = await getDurationsAndLiveStatuses(ids);
+    const { durations, liveStatuses, viewCounts } = await getThumbnailMetadata(ids);
     await res.streamContent('channel', {
       channelInfo: { ...channelInfo, displayId }, tab: activeTab,
       items: result.items,
-      durations, liveStatuses,
+      durations, liveStatuses, viewCounts,
       nextPageToken: result.nextPageToken,
       prevPageToken: null,
       availableTabs: result.availableTabs
     });
   } catch (err) {
     console.error('Channel error:', err.message);
-    res.end('<p class="error">Failed to load channel</p></main><script src="/app.js"></script>\n</body>\n</html>');
+    res.streamError('Failed to load channel');
   }
+}
+
+router.get('/:channelId', ensureAuth, async (req, res) => {
+  const originalId = req.params.channelId;
+  if (originalId.startsWith('@')) return res.status(404).end();
+  return renderChannelPage(req, res, originalId);
+});
+
+channelHandleRouter.get('/:channelHandle', (req, res, next) => {
+  const handle = normalizeChannelHandle(req.params.channelHandle);
+  if (!handle) return next();
+  return ensureAuth(req, res, () => {
+    void renderChannelPage(req, res, handle).catch(next);
+  });
 });
 
 export default router;
+export { channelHandleRouter };

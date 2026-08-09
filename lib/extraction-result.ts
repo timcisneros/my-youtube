@@ -13,7 +13,8 @@ const FORMAT_FIELDS = [
 ] as const;
 
 const TOP_LEVEL_FIELDS = [
-  'id', 'title', 'uploader', 'channel_id', 'description', 'duration', 'language',
+  'id', 'title', 'uploader', 'uploader_id', 'uploader_url', 'channel_id', 'channel_url',
+  'description', 'duration', 'language',
   'live_status', 'is_live', 'was_live', 'upload_date', 'timestamp', 'release_timestamp',
   'view_count', 'concurrent_view_count', 'like_count', 'channel_follower_count',
   '_unavailable', '_pending', '_overloaded', '_permanent', '_scheduledStart', '_extractedVia', '_extractionTimings',
@@ -78,7 +79,8 @@ function compactExtractionResult(info) {
   if (!info || typeof info !== 'object') return info;
   const result = copyDefined(info, TOP_LEVEL_FIELDS);
   const stringLimits = {
-    id: 100, title: 1000, uploader: 500, channel_id: 200,
+    id: 100, title: 1000, uploader: 500, uploader_id: 200, uploader_url: 1000,
+    channel_id: 200, channel_url: 1000,
     description: 20_000, language: 100, live_status: 100,
     upload_date: 20, _unavailable: 2_000, _scheduledStart: 100, _extractedVia: 200,
   };

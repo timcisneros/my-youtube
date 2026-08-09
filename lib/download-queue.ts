@@ -1,5 +1,6 @@
-import { Queue } from 'bullmq';
+import { Queue, QueueEvents } from 'bullmq';
 import { incrementMetric, setMetricGauge } from './performance-metrics.js';
+import { watchQueueMetricEvents } from './queue-metrics-events.js';
 import {
   releaseQueueJob,
   reserveQueueJob,
@@ -20,7 +21,14 @@ type DownloadJobData = {
   ownerId?: string;
 };
 
+function downloadProgressTopic(videoId: string) {
+  return `download-progress:${videoId}`;
+}
+
+const DOWNLOAD_CANCELLATION_CHANNEL = 'my-youtube:download-cancellation:v1';
+
 let queue: Queue<DownloadJobData> | null = null;
+let queueEvents: QueueEvents | null = null;
 let queueReady = false;
 let queueCircuitUntil = 0;
 const OPERATION_TIMEOUT_MS = Math.max(250, Number(process.env.REDIS_OPERATION_TIMEOUT_MS) || 2000);
@@ -37,9 +45,8 @@ const DOWNLOAD_QUEUE_JOB_MAX_AGE_MS = Math.max(
   60_000,
   Number(process.env.DOWNLOAD_QUEUE_JOB_MAX_AGE_MS) || 10 * 60_000,
 );
-const QUEUE_METRICS_INTERVAL_MS = Math.max(10_000, Number(process.env.QUEUE_METRICS_INTERVAL_MS) || 30_000);
+const QUEUE_METRICS_DEBOUNCE_MS = Math.max(25, Number(process.env.QUEUE_METRICS_DEBOUNCE_MS) || 100);
 const ownsQueueMetrics = !process.env.CLUSTER_WORKER_COUNT || process.env.CLUSTER_WORKER_SLOT === '0';
-let queueMetricsTimer: NodeJS.Timeout | null = null;
 let stalePrunePromise: Promise<number> | null = null;
 
 function withDeadline<T>(promise: Promise<T>, timeoutMs: number, label: string): Promise<T> {
@@ -83,13 +90,6 @@ async function updateQueueMetrics() {
   }
 }
 
-function scheduleQueueMetrics() {
-  if (queueMetricsTimer || !ownsQueueMetrics) return;
-  void updateQueueMetrics();
-  queueMetricsTimer = setInterval(() => void updateQueueMetrics(), QUEUE_METRICS_INTERVAL_MS);
-  queueMetricsTimer.unref?.();
-}
-
 async function pruneStaleJobs(client: QueueAdmissionClient) {
   if (!queue) return 0;
   if (stalePrunePromise !== null) return stalePrunePromise;
@@ -126,22 +126,46 @@ async function initDownloadQueue() {
   const redisUrl = process.env.QUEUE_REDIS_URL || process.env.REDIS_URL;
   if (!redisUrl) return false;
   let candidate: Queue<DownloadJobData> | null = null;
+  let candidateEvents: QueueEvents | null = null;
   try {
-    candidate = new Queue<DownloadJobData>('downloads', { connection: queueConnection(redisUrl) });
-    candidate.on('error', error => {
+    const connection = queueConnection(redisUrl);
+    candidate = new Queue<DownloadJobData>('downloads', { connection });
+    if (ownsQueueMetrics) candidateEvents = new QueueEvents('downloads', { connection });
+    candidate.on('error', (error: Error) => {
       queueCircuitUntil = Date.now() + 5_000;
       setMetricGauge('download_queue_ready', 0);
       console.warn('[download-queue] Redis error:', error.message);
     });
-    await withDeadline(candidate.waitUntilReady(), Math.max(500, Number(process.env.REDIS_CONNECT_TIMEOUT_MS) || 2500), 'Download queue connection');
+    candidateEvents?.on('error', (error: Error) => {
+      console.warn('[download-queue] Metrics event stream error:', error.message);
+    });
+    await withDeadline(
+      candidate.waitUntilReady(),
+      Math.max(500, Number(process.env.REDIS_CONNECT_TIMEOUT_MS) || 2500),
+      'Download queue connection',
+    );
+    if (candidateEvents) {
+      const eventsReady = await withDeadline(
+        candidateEvents.waitUntilReady().then(() => true),
+        Math.max(500, Number(process.env.REDIS_CONNECT_TIMEOUT_MS) || 2500),
+        'Download queue metrics events',
+      ).catch(async error => {
+        console.warn('[download-queue] Event-driven queue metrics unavailable:', (error as Error).message);
+        await candidateEvents?.disconnect().catch(() => {});
+        return false;
+      });
+      if (!eventsReady) candidateEvents = null;
+    }
     queue = candidate;
+    queueEvents = candidateEvents;
+    if (queueEvents) watchQueueMetricEvents(queueEvents, updateQueueMetrics, QUEUE_METRICS_DEBOUNCE_MS);
     queueReady = true;
     setMetricGauge('download_queue_ready', 1);
-    scheduleQueueMetrics();
     return true;
   } catch (error) {
-    await candidate?.disconnect().catch(() => {});
+    await Promise.allSettled([candidate?.disconnect(), candidateEvents?.disconnect()]);
     queue = null;
+    queueEvents = null;
     queueReady = false;
     setMetricGauge('download_queue_ready', 0);
     console.warn('[download-queue] Queue unavailable; single-process downloads will use the local fallback:', (error as Error).message);
@@ -157,6 +181,19 @@ function hasDownloadQueue() {
 
 function cancelKey(videoId: string) {
   return `download:cancel:${videoId}`;
+}
+
+async function publishDownloadCancellation(client: QueueAdmissionClient, videoId: string) {
+  if (!/^[A-Za-z0-9_-]{11}$/.test(videoId)) throw new Error('Invalid download cancellation ID');
+  return client.eval(
+    `redis.call('set', KEYS[1], '1', 'EX', ARGV[1])
+     return redis.call('publish', ARGV[2], ARGV[3])`,
+    1,
+    cancelKey(videoId),
+    '7200',
+    DOWNLOAD_CANCELLATION_CHANNEL,
+    videoId,
+  );
 }
 
 async function enqueueDownload(data: DownloadJobData) {
@@ -243,7 +280,13 @@ async function enqueueDownload(data: DownloadJobData) {
 
 async function cancelQueuedDownload(videoId: string) {
   const coordination = queue ? await queue.client.catch(() => null) : null;
-  await coordination?.set(cancelKey(videoId), '1', 'EX', 7200).catch(() => {});
+  if (queue && !coordination) throw new Error('Download cancellation coordination unavailable');
+  if (coordination) {
+    await publishDownloadCancellation(
+      coordination as unknown as QueueAdmissionClient,
+      videoId,
+    );
+  }
   if (!queue) return;
   const job = await queue.getJob(`download:${videoId}`).catch(() => null);
   if (!job) return;
@@ -262,10 +305,13 @@ async function cancelQueuedDownload(videoId: string) {
 }
 
 export {
+  DOWNLOAD_CANCELLATION_CHANNEL,
   cancelKey,
   cancelQueuedDownload,
+  downloadProgressTopic,
   enqueueDownload,
   hasDownloadQueue,
   initDownloadQueue,
+  publishDownloadCancellation,
 };
 export type { DownloadJobData, DownloadJobFormat };

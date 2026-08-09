@@ -1,7 +1,8 @@
 import type { ExploreUserSignals } from '../types.js';
+import { WATCH_LATER_PLAYLIST_ID } from './system-playlists.js';
 
 interface ExploreUserSignalRow {
-  kind: 'event' | 'tag' | 'dismissal' | 'boost' | 'mute' | 'queue' | 'rating' | 'topic' | 'return' | 'behavior';
+  kind: 'event' | 'tag' | 'dismissal' | 'boost' | 'mute' | 'watch_later' | 'rating' | 'topic' | 'return' | 'behavior';
   video_id: string | null;
   channel_id: string | null;
   text_value: string | null;
@@ -55,10 +56,10 @@ const SQLITE_EXPLORE_USER_SIGNALS_SQL = `
   WHERE mutes.user_id = ?
     AND mutes.channel_id IN (SELECT channel_id FROM relevant_channel_ids)
   UNION ALL
-  SELECT 'queue', queue.video_id, queue.channel_id, NULL, NULL, NULL, NULL, NULL, NULL, NULL
-  FROM watch_queue queue
-  WHERE queue.user_id = ?
-    AND queue.video_id IN (SELECT video_id FROM relevant_video_ids)
+  SELECT 'watch_later', items.video_id, items.channel_id, NULL, NULL, NULL, NULL, NULL, NULL, NULL
+  FROM local_playlist_items items
+  WHERE items.user_id = ? AND items.playlist_id = '${WATCH_LATER_PLAYLIST_ID}'
+    AND items.video_id IN (SELECT video_id FROM relevant_video_ids)
   UNION ALL
   SELECT 'rating', ratings.video_id, NULL, NULL,
     CAST(ratings.rating AS REAL), NULL, NULL, NULL, NULL, NULL
@@ -92,7 +93,7 @@ function emptyExploreUserSignals(): ExploreUserSignals {
     dismissedVideoIds: [],
     boostedChannelIdRows: [],
     mutedChannelIdRows: [],
-    queuedVideoIdRows: [],
+    watchLaterVideoIdRows: [],
     ratingRows: [],
     returnChannelCounts: {},
     channelBehaviors: {},
@@ -133,8 +134,8 @@ function mapExploreUserSignalRows(rows: ExploreUserSignalRow[]): ExploreUserSign
       result.boostedChannelIdRows.push(row.channel_id);
     } else if (row.kind === 'mute' && row.channel_id) {
       result.mutedChannelIdRows.push(row.channel_id);
-    } else if (row.kind === 'queue' && row.video_id) {
-      result.queuedVideoIdRows.push(row.video_id);
+    } else if (row.kind === 'watch_later' && row.video_id) {
+      result.watchLaterVideoIdRows.push(row.video_id);
     } else if (row.kind === 'rating' && row.video_id) {
       result.ratingRows.push({ video_id: row.video_id, rating: Number(row.numeric_value) || 0 });
     } else if (row.kind === 'topic' && row.video_id && row.text_value) {

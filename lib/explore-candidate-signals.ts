@@ -20,6 +20,7 @@ interface SignalRow {
   entity_id: string;
   duration: number | null;
   live_status: string | null;
+  view_count: number | null;
   tags: string | null;
   description: string | null;
   popularity: number | null;
@@ -78,7 +79,7 @@ const SQLITE_EXPLORE_CANDIDATE_SIGNALS_SQL = `
       LEFT JOIN explore_channel_rollups rollup ON rollup.channel_id = candidate.channel_id
     )
   SELECT 'video' AS entity_type, metadata.video_id AS entity_id,
-    details.duration, details.live_status,
+    details.duration, details.live_status, details.view_count,
     CASE WHEN rich.video_id IS NOT NULL THEN details.tags ELSE NULL END AS tags,
     CASE WHEN rich.video_id IS NOT NULL THEN details.description ELSE NULL END AS description,
     popularity.popularity, recent.recent_popularity,
@@ -92,7 +93,7 @@ const SQLITE_EXPLORE_CANDIDATE_SIGNALS_SQL = `
   LEFT JOIN community_ratings ratings ON ratings.video_id = metadata.video_id
   UNION ALL
   SELECT 'channel' AS entity_type, candidate.channel_id AS entity_id,
-    NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL,
+    NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL,
     subscribers.subscriber_count, impressions.impression_count
   FROM candidate_channel_ids candidate
   LEFT JOIN subscriber_counts subscribers ON subscribers.channel_id = candidate.channel_id
@@ -101,7 +102,7 @@ const SQLITE_EXPLORE_CANDIDATE_SIGNALS_SQL = `
 
 function emptyExploreCandidateSignals(): ExploreCandidateSignals {
   return {
-    videoMetadata: { durations: {}, liveStatuses: {}, tags: {}, descriptions: {} },
+    videoMetadata: { durations: {}, liveStatuses: {}, viewCounts: {}, tags: {}, descriptions: {} },
     videoPopularity: {},
     recentVideoPopularity: {},
     communityRatings: {},
@@ -121,6 +122,7 @@ function mapExploreCandidateSignalRows(rows: SignalRow[]): ExploreCandidateSigna
     }
     if (row.duration !== null) metadata.durations[row.entity_id] = Number(row.duration);
     if (row.live_status !== null) metadata.liveStatuses[row.entity_id] = row.live_status || 'not_live';
+    if (row.view_count != null) metadata.viewCounts[row.entity_id] = Number(row.view_count);
     if (row.tags) {
       try { metadata.tags[row.entity_id] = JSON.parse(row.tags); } catch { /* skip malformed metadata */ }
     }

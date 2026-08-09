@@ -32,7 +32,6 @@
             else container.requestFullscreen();
             break;
           case 'm':
-            autoplayPolicyMuted = false;
             video.muted = !video.muted;
             break;
           case 'c':
@@ -97,11 +96,11 @@
         if (stallTimer) { clearInterval(stallTimer); stallTimer = null; }
         if (bufferTimer) { clearPlayerTimeout(bufferTimer); bufferTimer = 0; }
         if (window._watchTimeSaveTimer) { clearInterval(window._watchTimeSaveTimer); window._watchTimeSaveTimer = null; }
-        if (window._detailsTimer) { clearInterval(window._detailsTimer); window._detailsTimer = null; }
-        if (dlPollTimer) { clearInterval(dlPollTimer); dlPollTimer = null; }
+        stopDetailsRefresh();
+        stopDlEvents();
         runPlayerCleanupTasks();
         stopCaptionLoop();
-        stopStatusPoll();
+        stopStatusEvents();
         if (window._playerEngine) { window._playerEngine.destroy(); window._playerEngine = null; }
         window._playerSeekTo = null;
         window._player = null;

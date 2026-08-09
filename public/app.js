@@ -634,24 +634,148 @@ function loadThumbnails() {
   }
 }
 
-// Load video durations for all thumbnail badges on the page via SSE
-// Badges with durations already rendered server-side are skipped.
-// Missing durations stream in live as yt-dlp resolves them.
+// Load duration, live state, and view count for visible video cards through a
+// bounded one-shot stream. Only time-sensitive live/upcoming cards retain a
+// demand-driven status stream after this enrichment completes.
 var _durationSources = [];
 var _durationObserver = null;
+var _videoStatusSources = [];
+var _videoStatusIds = {};
+var _videoStatusObserver = null;
+var _pendingVideoStatusIds = {};
+var _videoStatusFetchTimer = null;
 function _closeDurationSources() {
   _durationSources.forEach(function (source) { source.close(); });
   _durationSources = [];
+}
+function _closeVideoStatusSources() {
+  _videoStatusSources.forEach(function (entry) { entry.source.close(); });
+  _videoStatusSources = [];
+  _videoStatusIds = {};
+  _pendingVideoStatusIds = {};
+  clearTimeout(_videoStatusFetchTimer);
+  _videoStatusFetchTimer = null;
+  if (_videoStatusObserver) _videoStatusObserver.disconnect();
+  _videoStatusObserver = null;
+}
+function _formatThumbnailViewCount(viewCount, liveStatus) {
+  var count = Number(viewCount);
+  if (!Number.isFinite(count) || count < 0) return '';
+  return Math.floor(count).toLocaleString()
+    + (liveStatus === 'is_live' ? ' watching' : ' views');
+}
+function _applyThumbnailMetadata(videoId, duration, liveStatus, viewCount, viewCountKnown) {
+  document.querySelectorAll('.video-duration[data-video-id="' + videoId + '"], .video-badge[data-video-id="' + videoId + '"]').forEach(function (badge) {
+    if (liveStatus === 'is_live') {
+      badge.className = 'video-badge live';
+      badge.textContent = 'LIVE';
+    } else if (liveStatus === 'is_upcoming') {
+      badge.className = 'video-badge upcoming';
+      badge.textContent = 'UPCOMING';
+    } else {
+      badge.className = 'video-duration';
+      badge.textContent = duration > 0 ? formatDuration(duration) : '';
+    }
+  });
+  if (viewCountKnown) {
+    document.querySelectorAll('.video-views[data-video-id="' + videoId + '"]').forEach(function (views) {
+      views.dataset.viewCountKnown = 'true';
+      views.textContent = _formatThumbnailViewCount(viewCount, liveStatus);
+    });
+  }
+}
+function _applyVideoBadgeState(videoId, duration, liveStatus) {
+  _applyThumbnailMetadata(videoId, duration, liveStatus, null, false);
+}
+function _openVideoStatusSources(ids) {
+  if (!window.EventSource || document.hidden) return;
+  var freshIds = ids.filter(function (id) {
+    if (!/^[A-Za-z0-9_-]{11}$/.test(id) || _videoStatusIds[id]) return false;
+    _videoStatusIds[id] = true;
+    return true;
+  });
+  for (var i = 0; i < freshIds.length; i += 20) {
+    (function (chunk) {
+      var source = new EventSource('/api/events/video-status?ids=' + chunk.join(','));
+      var entry = { source: source, ids: {} };
+      chunk.forEach(function (id) { entry.ids[id] = true; });
+      _videoStatusSources.push(entry);
+      function removeSource() {
+        source.close();
+        var index = _videoStatusSources.indexOf(entry);
+        if (index !== -1) _videoStatusSources.splice(index, 1);
+        Object.keys(entry.ids).forEach(function (id) { delete _videoStatusIds[id]; });
+        entry.ids = {};
+      }
+      source.addEventListener('status', function (event) {
+        try {
+          var status = JSON.parse(event.data);
+          if (!entry.ids[status.id]) return;
+          _applyThumbnailMetadata(
+            status.id,
+            Number(status.duration) || 0,
+            status.liveStatus,
+            status.viewCount,
+            true
+          );
+          if (status.liveStatus !== 'is_live' && status.liveStatus !== 'is_upcoming') {
+            delete entry.ids[status.id];
+            delete _videoStatusIds[status.id];
+            if (!Object.keys(entry.ids).length) removeSource();
+          }
+        } catch (err) {}
+      });
+      source.addEventListener('expired', function () {
+        removeSource();
+        _monitorVideoStatuses();
+      });
+    })(freshIds.slice(i, i + 20));
+  }
+}
+function _flushVideoStatusIds() {
+  _videoStatusFetchTimer = null;
+  var ids = Object.keys(_pendingVideoStatusIds);
+  _pendingVideoStatusIds = {};
+  if (ids.length) _openVideoStatusSources(ids);
+}
+function _monitorVideoStatuses() {
+  if (!window.EventSource || document.hidden) return;
+  var badges = Array.from(document.querySelectorAll('.video-badge.live[data-video-id], .video-badge.upcoming[data-video-id]'));
+  badges = badges.filter(function (badge) { return !_videoStatusIds[badge.dataset.videoId]; });
+  if (!badges.length) return;
+  if ('IntersectionObserver' in window) {
+    if (!_videoStatusObserver) {
+      _videoStatusObserver = new IntersectionObserver(function (entries) {
+        entries.forEach(function (entry) {
+          if (!entry.isIntersecting) return;
+          var videoId = entry.target.dataset.videoId;
+          if (videoId && !_videoStatusIds[videoId]) _pendingVideoStatusIds[videoId] = true;
+          _videoStatusObserver.unobserve(entry.target);
+        });
+        clearTimeout(_videoStatusFetchTimer);
+        _videoStatusFetchTimer = setTimeout(_flushVideoStatusIds, 100);
+      }, { rootMargin: '300px' });
+    }
+    badges.forEach(function (badge) { _videoStatusObserver.observe(badge); });
+  } else {
+    _openVideoStatusSources(badges.map(function (badge) { return badge.dataset.videoId; }));
+  }
 }
 function loadDurations(refreshAll) {
   // A fresh page/runtime owns a fresh set of streams. Individual chunks opened
   // by this invocation must coexist, otherwise the 51st visible badge cancels
   // the first 50-item request before it can finish.
   _closeDurationSources();
+  _closeVideoStatusSources();
+  _monitorVideoStatuses();
   var badges = Array.from(document.querySelectorAll('.video-duration[data-video-id], .video-badge[data-video-id]'));
-  var pending = refreshAll
-    ? badges.filter(function (b) { return b.dataset.videoId; })
-    : badges.filter(function (b) { return b.dataset.videoId && !b.textContent.trim(); });
+  var pending = badges.filter(function (badge) {
+    if (!badge.dataset.videoId) return false;
+    if (refreshAll || !badge.textContent.trim()) return true;
+    return Boolean(document.querySelector(
+      '.video-views[data-video-id="' + badge.dataset.videoId + '"]'
+    ));
+  });
   if (!pending.length) return;
 
   // Use Intersection Observer to only fetch durations for visible badges
@@ -720,18 +844,14 @@ function _fetchDurations(ids, badgeMap) {
   es.onmessage = function (e) {
     try {
       var d = JSON.parse(e.data);
-      (badgeMap[d.id] || []).forEach(function (badge) {
-        if (d.live_status === 'is_live') {
-          badge.className = 'video-badge live';
-          badge.textContent = 'LIVE';
-        } else if (d.live_status === 'is_upcoming') {
-          badge.className = 'video-badge upcoming';
-          badge.textContent = 'UPCOMING';
-        } else {
-          badge.className = 'video-duration';
-          badge.textContent = formatDuration(d.duration);
-        }
-      });
+      _applyThumbnailMetadata(
+        d.id,
+        Number(d.duration) || 0,
+        d.live_status || 'not_live',
+        d.view_count,
+        d.view_count_known === true || d.view_count !== undefined
+      );
+      if (d.live_status === 'is_live' || d.live_status === 'is_upcoming') _monitorVideoStatuses();
     } catch (err) {}
   };
   es.addEventListener('done', function () {
@@ -743,6 +863,12 @@ function _fetchDurations(ids, badgeMap) {
     removeSource();
   };
 }
+
+document.addEventListener('visibilitychange', function () {
+  if (document.hidden) _closeVideoStatusSources();
+  else _monitorVideoStatuses();
+});
+window.addEventListener('pagehide', _closeVideoStatusSources);
 
 // Load watch progress bars for video thumbnails
 function loadWatchProgress(root) {
@@ -775,6 +901,44 @@ function loadWatchProgress(root) {
       }).catch(function () {});
     })(chunk);
   }
+}
+
+// A page opens one bounded event stream only while it has background work.
+// Native EventSource reconnects a broken transport; this is not an application
+// poll, and the deadline below prevents a permanently orphaned connection.
+function initPageRefresh() {
+  if (window._pageRefreshCleanup) window._pageRefreshCleanup();
+  var marker = document.querySelector('[data-page-refresh-events]');
+  if (!marker || !window.EventSource) return;
+  var source = new EventSource(marker.dataset.pageRefreshEvents);
+  var settled = false;
+  var maxAgeMs = Number(window.__pageRefreshMaxAgeMs) || 11 * 60 * 1000;
+  var deadline = setTimeout(cleanup, maxAgeMs);
+  window._pageRefreshSource = source;
+  function cleanup() {
+    if (settled) return;
+    settled = true;
+    clearTimeout(deadline);
+    source.close();
+    window.removeEventListener('pagehide', cleanup);
+    if (window._pageRefreshSource === source) window._pageRefreshSource = null;
+    if (window._pageRefreshCleanup === cleanup) window._pageRefreshCleanup = null;
+  }
+  function refreshPage() {
+    cleanup();
+    if (!marker.isConnected) return;
+    if (window._refreshCurrentPage) window._refreshCurrentPage();
+    else window.location.reload();
+  }
+  window._pageRefreshCleanup = cleanup;
+  source.addEventListener('changed', refreshPage);
+  source.addEventListener('ready', refreshPage);
+  source.addEventListener('failed', cleanup);
+  source.addEventListener('expired', cleanup);
+  // Let EventSource recover a transient disconnect and resume the same
+  // one-shot task stream. Terminal events and the deadline still close it.
+  source.onerror = function () {};
+  window.addEventListener('pagehide', cleanup, { once: true });
 }
 
 // Pjax navigation + loading bar
@@ -890,10 +1054,15 @@ function loadWatchProgress(root) {
       clearInterval(window._stallTimer);
       window._stallTimer = null;
     }
-    if (window._detailsTimer) {
-      clearInterval(window._detailsTimer);
-      window._detailsTimer = null;
+    if (window._detailsSource) {
+      window._detailsSource.close();
+      window._detailsSource = null;
     }
+    if (window._detailsVisibilityHandler) {
+      document.removeEventListener('visibilitychange', window._detailsVisibilityHandler);
+      window._detailsVisibilityHandler = null;
+    }
+    _closeVideoStatusSources();
     if (window._watchTimeSaveTimer) {
       clearInterval(window._watchTimeSaveTimer);
       window._watchTimeSaveTimer = null;
@@ -902,7 +1071,7 @@ function loadWatchProgress(root) {
     window._subtitleList = null;
     window._captionCues = null;
     window._linkifyDescriptionTimestamps = null;
-    if (window._stopStatusPoll) { window._stopStatusPoll(); window._stopStatusPoll = null; }
+    if (window._stopStatusEvents) { window._stopStatusEvents(); window._stopStatusEvents = null; }
     _closeDurationSources();
   }
 
@@ -980,6 +1149,34 @@ function loadWatchProgress(root) {
 
   var navigationSeq = 0;
   var navigationController = null;
+  var navigationTimeoutId = 0;
+
+  function clearNavigationRequest(controller, timeoutId) {
+    if (timeoutId) clearTimeout(timeoutId);
+    if (navigationTimeoutId === timeoutId) navigationTimeoutId = 0;
+    if (navigationController === controller) navigationController = null;
+  }
+
+  function abortNavigationRequest() {
+    if (navigationTimeoutId) {
+      clearTimeout(navigationTimeoutId);
+      navigationTimeoutId = 0;
+    }
+    if (navigationController) {
+      try { navigationController.abort(); } catch (e) {}
+      navigationController = null;
+    }
+  }
+
+  function invalidateNavigation() {
+    navigationSeq++;
+    abortNavigationRequest();
+  }
+
+  function resetNavigationLoadState() {
+    if (window._resetLoadingBar) window._resetLoadingBar();
+    resetShellLoadState();
+  }
 
   function isWatchDocumentUrl(url) {
     return url.pathname === '/watch'
@@ -1010,7 +1207,7 @@ function loadWatchProgress(root) {
       initTags();
       initDismiss();
       initBoost();
-      initQueue();
+      initWatchLater();
       initMute();
       initRating();
       initTopicFilters();
@@ -1020,6 +1217,7 @@ function loadWatchProgress(root) {
       loadThumbnails();
       loadDurations();
       loadWatchProgress();
+      initPageRefresh();
       startTimestampRefresh();
       var scripts = document.querySelectorAll('main script');
       scripts.forEach(function (s) {
@@ -1031,16 +1229,15 @@ function loadWatchProgress(root) {
     });
   }
 
-  async function navigate(href) {
+  async function navigate(href, options) {
+    options = options || {};
     var targetUrl = new URL(href, window.location.origin);
     if (isWatchDocumentUrl(targetUrl)) {
       window.location.assign(targetUrl.href);
       return;
     }
+    abortNavigationRequest();
     var seq = ++navigationSeq;
-    if (navigationController) {
-      try { navigationController.abort(); } catch (e) {}
-    }
     var controller = window.AbortController ? new AbortController() : null;
     navigationController = controller;
     var navigationTimedOut = false;
@@ -1048,6 +1245,7 @@ function loadWatchProgress(root) {
       navigationTimedOut = true;
       controller.abort();
     }, navigationTimeoutMs) : 0;
+    navigationTimeoutId = navigationTimeout;
     startBar();
     try {
       var fetchOpts = { headers: { 'Accept': 'text/html' } };
@@ -1055,15 +1253,18 @@ function loadWatchProgress(root) {
       var res = await fetch(href, fetchOpts);
       if (seq !== navigationSeq) return;
       if (!res.ok) {
+        clearNavigationRequest(controller, navigationTimeout);
         finishShellLoad();
         window.location.href = href;
         return;
       }
       var isFallback = res.headers.get('X-SW-Fallback') === '1';
       var html = await res.text();
-      if (navigationTimeout) { clearTimeout(navigationTimeout); navigationTimeout = 0; }
+      clearNavigationRequest(controller, navigationTimeout);
+      navigationTimeout = 0;
       if (seq !== navigationSeq) return;
-      history.pushState({}, '', href);
+      if (options.replaceHistory) history.replaceState({}, '', href);
+      else history.pushState({}, '', href);
       if (isFallback) {
         finishBar();
         destroyPlayer();
@@ -1079,9 +1280,9 @@ function loadWatchProgress(root) {
         var svel = document.getElementById('stream-via');
         if (svel) svel.textContent = '';
       }
-      window.scrollTo(0, 0);
+      if (!options.preserveScroll) window.scrollTo(0, 0);
     } catch (e) {
-      if (navigationTimeout) clearTimeout(navigationTimeout);
+      clearNavigationRequest(controller, navigationTimeout);
       if (e && e.name === 'AbortError' && !navigationTimedOut) return;
       if (seq !== navigationSeq) return;
       if (navigationTimedOut) {
@@ -1092,13 +1293,20 @@ function loadWatchProgress(root) {
         return;
       }
       finishBar();
-      history.pushState({}, '', href);
+      if (options.replaceHistory) history.replaceState({}, '', href);
+      else history.pushState({}, '', href);
       destroyPlayer();
       updateActiveNav();
       handleFallback('');
-      window.scrollTo(0, 0);
+      if (!options.preserveScroll) window.scrollTo(0, 0);
     }
   }
+
+  // Event-driven feed changes use the regular bounded navigation pipeline,
+  // replacing the current document in place without growing browser history.
+  window._refreshCurrentPage = function () {
+    return navigate(window.location.href, { replaceHistory: true, preserveScroll: true });
+  };
 
   document.addEventListener('click', function (e) {
     if (e.defaultPrevented || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
@@ -1130,10 +1338,8 @@ function loadWatchProgress(root) {
       window.location.reload();
       return;
     }
+    abortNavigationRequest();
     var seq = ++navigationSeq;
-    if (navigationController) {
-      try { navigationController.abort(); } catch (e) {}
-    }
     var controller = window.AbortController ? new AbortController() : null;
     navigationController = controller;
     var navigationTimedOut = false;
@@ -1141,6 +1347,7 @@ function loadWatchProgress(root) {
       navigationTimedOut = true;
       controller.abort();
     }, navigationTimeoutMs) : 0;
+    navigationTimeoutId = navigationTimeout;
     destroyPlayer();
     startBar();
     var fetchOpts = { headers: { 'Accept': 'text/html' } };
@@ -1152,7 +1359,8 @@ function loadWatchProgress(root) {
         return r.ok ? r.text().then(function (t) { return { html: t, fallback: fallback }; }) : null;
       })
       .then(function (result) {
-        if (navigationTimeout) { clearTimeout(navigationTimeout); navigationTimeout = 0; }
+        clearNavigationRequest(controller, navigationTimeout);
+        navigationTimeout = 0;
         if (seq !== navigationSeq) return;
         if (!result) {
           finishShellLoad();
@@ -1176,7 +1384,7 @@ function loadWatchProgress(root) {
         }
       })
       .catch(function (err) {
-        if (navigationTimeout) clearTimeout(navigationTimeout);
+        clearNavigationRequest(controller, navigationTimeout);
         if (err && err.name === 'AbortError' && !navigationTimedOut) return;
         if (seq !== navigationSeq) return;
         if (navigationTimedOut) {
@@ -1189,6 +1397,21 @@ function loadWatchProgress(root) {
         handleFallback('');
       });
   });
+
+  // A full-document watch navigation can preserve the page being left in the
+  // browser's back-forward cache. Cancel this document's request generation
+  // and loading UI before it is frozen, then defensively reset it again if the
+  // document is restored. Player BFCache handling remains separate so a watch
+  // page can preserve and resume playback without reviving stale shell state.
+  window.addEventListener('pagehide', function () {
+    invalidateNavigation();
+    resetNavigationLoadState();
+  });
+  window.addEventListener('pageshow', function (event) {
+    if (!event.persisted) return;
+    invalidateNavigation();
+    resetNavigationLoadState();
+  });
 })();
 
 // Comments
@@ -1200,7 +1423,7 @@ function ytUrlToLocal(url) {
       var v = u.searchParams.get('v');
       if (u.pathname === '/watch' && v) return '/watch?v=' + v + (u.searchParams.get('t') ? '&t=' + u.searchParams.get('t') : '');
       if (u.pathname.startsWith('/channel/')) return u.pathname;
-      if (u.pathname.startsWith('/@')) return '/channel/' + u.pathname.slice(1);
+      if (u.pathname.startsWith('/@')) return u.pathname;
       if (u.pathname.startsWith('/shorts/')) return '/watch?v=' + u.pathname.slice(8);
       if (u.pathname.startsWith('/live/') && u.pathname.length > 6) return '/watch?v=' + u.pathname.slice(6) + (u.searchParams.get('t') ? '&t=' + u.searchParams.get('t') : '');
     }
@@ -1277,6 +1500,13 @@ function _initCommentsInner(section) {
   btn = newBtn;
   btn.style.display = 'none';
 
+  function showCommentLoadFailure(temporary) {
+    status.textContent = temporary
+      ? 'Comments are temporarily unavailable.'
+      : 'Comments are unavailable.';
+    btn.style.display = 'none';
+  }
+
   async function loadComments(pageToken) {
     var url = '/api/comments/' + videoId + (pageToken ? '?pageToken=' + pageToken : '');
     var res = await fetch(url);
@@ -1288,8 +1518,7 @@ function _initCommentsInner(section) {
       return;
     }
     if (data.error) {
-      status.textContent = 'Could not load comments (' + data.error + ')';
-      btn.style.display = 'none';
+      showCommentLoadFailure(data.error === 'temporarily_unavailable');
       return;
     }
 
@@ -1378,8 +1607,10 @@ function _initCommentsInner(section) {
     btn.style.display = nextPageToken ? 'block' : 'none';
   }
 
-  btn.addEventListener('click', function () { loadComments(nextPageToken); });
-  loadComments(null);
+  btn.addEventListener('click', function () {
+    loadComments(nextPageToken).catch(function () { showCommentLoadFailure(true); });
+  });
+  loadComments(null).catch(function () { showCommentLoadFailure(true); });
 }
 
 // Dismiss — "Not interested" button on Explore cards
@@ -1442,38 +1673,39 @@ function initBoost() {
   });
 }
 
-// Queue — save-for-later button on Explore cards
-function initQueue() {
-  var btns = document.querySelectorAll('.queue-btn[data-queue-id]');
+// Watch later — the pinned local playlist quick action on Explore cards
+function initWatchLater() {
+  var btns = document.querySelectorAll('.watch-later-btn[data-watch-later-id]');
   btns.forEach(function (btn) {
-    if (btn.dataset.queueBound) return;
-    btn.dataset.queueBound = '1';
+    if (btn.dataset.watchLaterBound) return;
+    btn.dataset.watchLaterBound = '1';
     btn.addEventListener('click', function (e) {
       e.preventDefault();
       e.stopPropagation();
-      var videoId = btn.dataset.queueId;
-      var isQueued = btn.classList.contains('queued');
-      if (isQueued) {
-        fetch('/queue', {
-          method: 'DELETE',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ videoId: videoId })
-        }).catch(function () {});
-      } else {
-        fetch('/queue', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            videoId: videoId,
-            title: btn.dataset.queueTitle || '',
-            channelTitle: btn.dataset.queueChannel || '',
-            channelId: btn.dataset.queueChannelId || ''
-          })
-        }).catch(function () {});
-      }
-      // Toggle all queue buttons for this video
-      document.querySelectorAll('.queue-btn[data-queue-id="' + videoId + '"]').forEach(function (b) {
-        b.classList.toggle('queued');
+      var videoId = btn.dataset.watchLaterId;
+      var isAdded = btn.classList.contains('added');
+      var matchingButtons = document.querySelectorAll('.watch-later-btn[data-watch-later-id="' + videoId + '"]');
+      matchingButtons.forEach(function (b) { b.disabled = true; });
+      fetch('/playlists/local_watch_later/items', {
+        method: isAdded ? 'DELETE' : 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          videoId: videoId,
+          title: btn.dataset.watchLaterTitle || '',
+          channelTitle: btn.dataset.watchLaterChannel || '',
+          channelId: btn.dataset.watchLaterChannelId || ''
+        })
+      }).then(function (response) {
+        if (!response.ok) throw new Error('Watch later update failed');
+        matchingButtons.forEach(function (b) {
+          b.classList.toggle('added', !isAdded);
+          b.setAttribute('aria-pressed', isAdded ? 'false' : 'true');
+          b.title = isAdded ? 'Add to Watch later' : 'Remove from Watch later';
+        });
+      }).catch(function () {
+        // Keep the rendered state unchanged when the server rejects the mutation.
+      }).finally(function () {
+        matchingButtons.forEach(function (b) { b.disabled = false; });
       });
     });
   });
@@ -1700,7 +1932,7 @@ function initExploreClickTracking() {
 
   grid.addEventListener('click', function (e) {
     // Skip dismiss, boost, queue, and mute button clicks
-    if (e.target.closest('.dismiss-btn') || e.target.closest('.boost-btn') || e.target.closest('.queue-btn') || e.target.closest('.mute-btn')) return;
+    if (e.target.closest('.dismiss-btn') || e.target.closest('.boost-btn') || e.target.closest('.watch-later-btn') || e.target.closest('.mute-btn')) return;
     var card = e.target.closest('.video-card');
     if (!card) return;
     var href = card.getAttribute('href');
@@ -1795,7 +2027,7 @@ function escapeHtml(str) {
 
 // Load timer — measures time from click/navigation to video ready
 (function () {
-  var timerEl, rafId, startTime;
+  var timerEl, rafId, startTime = null;
 
   function getEl() {
     if (!timerEl || !document.contains(timerEl)) timerEl = document.getElementById('load-timer');
@@ -1803,8 +2035,13 @@ function escapeHtml(str) {
   }
 
   function tick() {
+    if (startTime === null) { rafId = 0; return; }
     var el = getEl();
-    if (!el) { rafId = requestAnimationFrame(tick); return; }
+    if (!el) {
+      rafId = 0;
+      startTime = null;
+      return;
+    }
     if (el.className.indexOf('running') === -1) el.className = 'load-timer running';
     var elapsed = ((performance.now() - startTime) / 1000).toFixed(2);
     el.textContent = elapsed + 's';
@@ -1821,19 +2058,19 @@ function escapeHtml(str) {
 
   window._stopLoadTimer = function () {
     var el = getEl();
-    if (!startTime) return;
+    if (startTime === null) return;
     if (rafId) { cancelAnimationFrame(rafId); rafId = 0; }
-    if (!el) { startTime = 0; return; }
+    if (!el) { startTime = null; return; }
     var secs = (performance.now() - startTime) / 1000;
     el.textContent = secs.toFixed(2) + 's';
     var grade = secs < 4 ? 'green' : secs < 17 ? 'yellow' : 'red';
     el.className = 'load-timer done-' + grade;
-    startTime = 0;
+    startTime = null;
   };
 
   window._resetLoadTimer = function () {
     if (rafId) { cancelAnimationFrame(rafId); rafId = 0; }
-    startTime = 0;
+    startTime = null;
     var el = getEl();
     if (el) {
       el.textContent = '';
@@ -1869,7 +2106,7 @@ if (document.readyState === 'loading') {
     initTags();
     initDismiss();
     initBoost();
-    initQueue();
+    initWatchLater();
     initMute();
     initRating();
     initTopicFilters();
@@ -1878,6 +2115,7 @@ if (document.readyState === 'loading') {
     loadThumbnails();
     loadDurations();
     loadWatchProgress();
+    initPageRefresh();
     startTimestampRefresh();
     cacheDownloadMetadata();
   });
@@ -1887,7 +2125,7 @@ if (document.readyState === 'loading') {
   initComments();
   initTags();
   initBoost();
-  initQueue();
+  initWatchLater();
   initMute();
   initRating();
   initTopicFilters();
@@ -1896,6 +2134,7 @@ if (document.readyState === 'loading') {
   loadThumbnails();
   loadDurations();
   loadWatchProgress();
+  initPageRefresh();
   startTimestampRefresh();
   cacheDownloadMetadata();
 }

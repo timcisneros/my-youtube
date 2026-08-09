@@ -6,9 +6,9 @@
  * result wins; losing work is aborted. This caps the previous multi-minute
  * serial failure path without launching every backend for healthy videos.
  */
-import { extractViaInnertube, extractViaInvidious } from '../extractors.js';
+import { extractViaInnertube } from '../extractors.js';
 import { extractViaYtdlp, extractViaYtdlpAlt } from './ytdlp-extract.js';
-import type { SlotRunner } from './ytdlp-extract.js';
+import type { ExtractionInfo, SlotRunner } from './ytdlp-extract.js';
 
 const configuredDeadline = parseInt(process.env.EXTRACTION_DEADLINE_MS || '', 10);
 const EXTRACTION_DEADLINE_MS = Number.isFinite(configuredDeadline)
@@ -20,6 +20,7 @@ interface ExtractionStrategyOptions {
   deadlineMs?: number;
   priority?: 'playback' | 'background' | 'prefetch';
   signal?: AbortSignal;
+  forceRefresh?: boolean;
   onStep?: (step: string) => void;
   logTag?: string;
 }
@@ -94,7 +95,11 @@ async function firstUsable<T>(
   });
 }
 
-async function extractWithStrategy(videoId: string, withSlot: SlotRunner, options: ExtractionStrategyOptions = {}) {
+async function extractWithStrategy(
+  videoId: string,
+  withSlot: SlotRunner,
+  options: ExtractionStrategyOptions = {},
+): Promise<ExtractionInfo | null> {
   const startedAt = Date.now();
   const deadlineMs = Math.max(1, options.deadlineMs || EXTRACTION_DEADLINE_MS);
   const deadlineAt = startedAt + deadlineMs;
@@ -110,10 +115,34 @@ async function extractWithStrategy(videoId: string, withSlot: SlotRunner, option
     signal: controller.signal,
     deadlineAt,
     priority: options.priority || 'playback',
+    bypassCircuitBreaker: options.forceRefresh === true,
   } as const;
   const logTag = options.logTag || 'extract';
 
   try {
+    // An explicit player recovery must be independent from the attempt that
+    // just failed. Try the lightweight direct-format backend first and bypass
+    // its aggregate circuit state; only fall back to the full chain if this
+    // video's fresh request is genuinely unusable.
+    if (options.forceRefresh) {
+      options.onStep?.('innertube');
+      const recoveryStartedAt = Date.now();
+      const recovery = await extractViaInnertube(videoId, attemptOptions);
+      if (usable(recovery)) {
+        const recovered: ExtractionInfo = {
+          ...recovery,
+          _extractionTimings: {
+            totalMs: Date.now() - startedAt,
+            primaryMs: 0,
+            fallbackMs: Date.now() - recoveryStartedAt,
+            deadlineMs,
+          },
+        };
+        return recovered;
+      }
+      if (controller.signal.aborted) return null;
+    }
+
     options.onStep?.('yt-dlp');
     const primaryStartedAt = Date.now();
     const primary = await extractViaYtdlp(videoId, withSlot, logTag, attemptOptions);
@@ -138,13 +167,6 @@ async function extractWithStrategy(videoId: string, withSlot: SlotRunner, option
         run: (signal) => {
           options.onStep?.('innertube');
           return extractViaInnertube(videoId, { ...attemptOptions, signal });
-        },
-      },
-      {
-        delayMs: FALLBACK_STAGGER_MS * 2,
-        run: (signal) => {
-          options.onStep?.('invidious');
-          return extractViaInvidious(videoId, { ...attemptOptions, signal });
         },
       },
     ], controller.signal);

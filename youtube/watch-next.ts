@@ -1,17 +1,19 @@
 import { getClientVersion } from '../extractors.js';
-import { fetchWithBodyTimeout, readJsonBounded } from '../lib/bounded-fetch.js';
+import { fetchWithBodyTimeout, readJsonBounded, retryTransientUpstream } from '../lib/bounded-fetch.js';
 import { runBoundedSingleFlight } from '../lib/bounded-singleflight.js';
 import { acquireLock, hasCacheRedis, hasRedis, releaseLock, renewLock } from '../lib/cache.js';
 import { incrementMetric, observeMetric } from '../lib/performance-metrics.js';
+import { channelHandleFromEndpoint, normalizeChannelHandle } from '../lib/channel-handle.js';
 import { cache, withYtSlot } from './shared.js';
 
-type DescriptionLink = { text: string; channelId: string };
+type DescriptionLink = { text: string; channelId: string; channelHandle?: string };
 type RelatedVideo = {
   videoId: string;
   title: string;
   channelTitle: string;
   channelId: string;
   publishedText: string;
+  liveStatus: 'not_live' | 'is_live' | 'is_upcoming';
 };
 
 interface WatchNextSnapshot {
@@ -23,6 +25,7 @@ interface WatchNextSnapshot {
   description: string;
   descriptionLinks: DescriptionLink[];
   channelId: string;
+  channelHandle: string;
   channelTitle: string;
   subscriberCount: string | null;
   relatedVideos: RelatedVideo[];
@@ -31,6 +34,9 @@ interface WatchNextSnapshot {
 
 const WATCH_NEXT_URL = 'https://www.youtube.com/youtubei/v1/next';
 const WATCH_NEXT_TTL_MS = Math.max(30_000, Number(process.env.WATCH_NEXT_TTL_MS) || 60_000);
+const WATCH_NEXT_STALE_TTL_MS = Math.max(WATCH_NEXT_TTL_MS,
+  Number(process.env.WATCH_NEXT_STALE_TTL_MS) || 30 * 60_000);
+const WATCH_NEXT_TIMEOUT_MS = Math.max(6_000, Number(process.env.WATCH_NEXT_TIMEOUT_MS) || 10_000);
 const WATCH_NEXT_LOCK_LEASE_MS = 30_000;
 const WATCH_NEXT_LOCK_WAIT_MS = 20_000;
 const watchNextInflight = new Map<string, Promise<WatchNextSnapshot>>();
@@ -42,6 +48,24 @@ function cleanText(value: string) {
 
 function textFromRuns(value) {
   return (value?.runs || []).map((run) => run.text || '').join('') || value?.simpleText || '';
+}
+
+function relatedVideoLiveStatus(renderer): RelatedVideo['liveStatus'] {
+  if (renderer?.upcomingEventData?.startTime) return 'is_upcoming';
+  const overlays = Array.isArray(renderer?.thumbnailOverlays) ? renderer.thumbnailOverlays : [];
+  const timeStatus = overlays
+    .map(overlay => overlay?.thumbnailOverlayTimeStatusRenderer)
+    .find(Boolean);
+  const style = String(timeStatus?.style || '').toUpperCase();
+  const labels = [
+    textFromRuns(timeStatus?.text),
+    ...(Array.isArray(renderer?.badges)
+      ? renderer.badges.map(badge => badge?.metadataBadgeRenderer?.label || badge?.metadataBadgeRenderer?.tooltip || '')
+      : []),
+  ].join(' ').toUpperCase();
+  if (style.includes('UPCOMING') || labels.includes('UPCOMING')) return 'is_upcoming';
+  if (style.includes('LIVE') || labels.includes('LIVE NOW')) return 'is_live';
+  return 'not_live';
 }
 
 function initialCommentContinuation(data): string | null {
@@ -80,6 +104,7 @@ function parseWatchNextSnapshot(data): WatchNextSnapshot {
     description: '',
     descriptionLinks: [],
     channelId: '',
+    channelHandle: '',
     channelTitle: '',
     subscriberCount: null,
     relatedVideos: [],
@@ -121,12 +146,20 @@ function parseWatchNextSnapshot(data): WatchNextSnapshot {
         const channelId = run.onTap?.innertubeCommand?.browseEndpoint?.browseId;
         if (!String(channelId || '').startsWith('UC')) continue;
         const text = rawDescription.slice(run.startIndex, run.startIndex + run.length);
-        snapshot.descriptionLinks.push({ text: cleanText(text).trim(), channelId });
+        const cleanLinkText = cleanText(text).trim();
+        const channelHandle = channelHandleFromEndpoint(run.onTap?.innertubeCommand)
+          || normalizeChannelHandle(cleanLinkText);
+        snapshot.descriptionLinks.push({
+          text: cleanLinkText,
+          channelId,
+          ...(channelHandle ? { channelHandle } : {}),
+        });
       }
     }
     const owner = secondary.owner?.videoOwnerRenderer;
     if (owner) {
       snapshot.channelId = owner.navigationEndpoint?.browseEndpoint?.browseId || '';
+      snapshot.channelHandle = channelHandleFromEndpoint(owner.navigationEndpoint);
       snapshot.channelTitle = textFromRuns(owner.title);
       const match = String(owner.subscriberCountText?.simpleText || '').match(/([\d.]+[KMB]?)/);
       if (match) snapshot.subscriberCount = match[1];
@@ -145,46 +178,63 @@ function parseWatchNextSnapshot(data): WatchNextSnapshot {
       channelTitle: textFromRuns(renderer.longBylineText),
       channelId,
       publishedText: renderer.publishedTimeText?.simpleText || '',
+      liveStatus: relatedVideoLiveStatus(renderer),
     });
     if (snapshot.relatedVideos.length >= 20) break;
   }
   return snapshot;
 }
 
-async function cachedWatchNext(videoId: string) {
-  const entry = await cache.watchNext.getAsync(videoId);
-  return entry && Date.now() < entry.expires ? entry.data as WatchNextSnapshot : null;
+async function cachedWatchNextEntry(videoId: string) {
+  return await cache.watchNext.getAsync(videoId) as {
+    data: WatchNextSnapshot;
+    freshUntil?: number;
+    expires: number;
+  } | undefined;
+}
+
+function freshWatchNext(entry: Awaited<ReturnType<typeof cachedWatchNextEntry>>) {
+  if (!entry) return null;
+  // `expires` was the fresh deadline before stale-on-error caching was added.
+  const freshUntil = Number(entry.freshUntil ?? entry.expires);
+  return Date.now() < freshUntil ? entry.data : null;
 }
 
 async function fetchWatchNextSnapshot(videoId: string) {
-  const response = await withYtSlot(() => fetchWithBodyTimeout(WATCH_NEXT_URL, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      'User-Agent': 'Mozilla/5.0',
-      'Accept-Language': '*',
-      'Referer': '',
-      'Cookie': '',
-    },
-    body: JSON.stringify({
-      videoId,
-      context: { client: { clientName: 'WEB', clientVersion: getClientVersion(), hl: 'en', gl: 'US' } },
-    }),
-  }, { headerTimeoutMs: 6000, bodyIdleMs: 6000 }));
-  if (!response.ok) {
-    await response.body?.cancel().catch(() => {});
-    throw new Error(`YouTube Watch Next returned ${response.status}`);
-  }
-  const data = await readJsonBounded(response, 4 * 1024 * 1024, 'watch-next-response-too-large');
-  return parseWatchNextSnapshot(data);
+  return retryTransientUpstream(() => withYtSlot(async () => {
+    const response = await fetchWithBodyTimeout(WATCH_NEXT_URL, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'User-Agent': 'Mozilla/5.0',
+        'Accept-Language': '*',
+        'Referer': '',
+        'Cookie': '',
+      },
+      body: JSON.stringify({
+        videoId,
+        context: { client: { clientName: 'WEB', clientVersion: getClientVersion(), hl: 'en', gl: 'US' } },
+      }),
+    }, { headerTimeoutMs: WATCH_NEXT_TIMEOUT_MS, bodyIdleMs: WATCH_NEXT_TIMEOUT_MS });
+    if (!response.ok) {
+      await response.body?.cancel().catch(() => {});
+      throw new Error(`YouTube Watch Next returned ${response.status}`);
+    }
+    const data = await readJsonBounded(response, 4 * 1024 * 1024, 'watch-next-response-too-large');
+    return parseWatchNextSnapshot(data);
+  }), { attempts: 2, baseDelayMs: 200 });
 }
 
 async function getWatchNextSnapshot(videoId: string) {
-  const cached = await cachedWatchNext(videoId);
+  const initialEntry = await cachedWatchNextEntry(videoId);
+  const cached = freshWatchNext(initialEntry);
   if (cached) return cached;
+  let staleSnapshot = initialEntry?.data || null;
   return runBoundedSingleFlight(watchNextInflight, videoId, async () => {
-    const doubleChecked = await cachedWatchNext(videoId);
+    const doubleCheckedEntry = await cachedWatchNextEntry(videoId);
+    const doubleChecked = freshWatchNext(doubleCheckedEntry);
     if (doubleChecked) return doubleChecked;
+    staleSnapshot = doubleCheckedEntry?.data || staleSnapshot;
 
     const lockKey = `watch-next:${videoId}`;
     let lockToken: string | null = null;
@@ -192,15 +242,23 @@ async function getWatchNextSnapshot(videoId: string) {
     if (hasRedis() && hasCacheRedis()) {
       lockToken = await acquireLock(lockKey, WATCH_NEXT_LOCK_LEASE_MS);
       if (!lockToken) {
+        // Another worker is already refreshing this video. A complete stale
+        // snapshot is preferable to making this request wait and poll Redis.
+        if (staleSnapshot) {
+          incrementMetric('watch_next_stale_fallbacks_total', { reason: 'refresh_in_progress' });
+          return staleSnapshot;
+        }
         const waitStartedAt = Date.now();
         const deadline = waitStartedAt + WATCH_NEXT_LOCK_WAIT_MS;
         while (Date.now() < deadline) {
           await new Promise(resolve => setTimeout(resolve, 250 + Math.random() * 250));
-          const shared = await cachedWatchNext(videoId);
+          const sharedEntry = await cachedWatchNextEntry(videoId);
+          const shared = freshWatchNext(sharedEntry);
           if (shared) {
             observeMetric('watch_next_lock_wait_seconds', (Date.now() - waitStartedAt) / 1000, { result: 'cache_hit' });
             return shared;
           }
+          staleSnapshot = sharedEntry?.data || staleSnapshot;
         }
         incrementMetric('watch_next_coordination_fallbacks_total', { reason: 'wait_timeout' });
       } else if (lockToken !== 'local') {
@@ -213,12 +271,27 @@ async function getWatchNextSnapshot(videoId: string) {
 
     try {
       if (lockToken) {
-        const afterLock = await cachedWatchNext(videoId);
+        const afterLockEntry = await cachedWatchNextEntry(videoId);
+        const afterLock = freshWatchNext(afterLockEntry);
         if (afterLock) return afterLock;
+        staleSnapshot = afterLockEntry?.data || staleSnapshot;
       }
-      const snapshot = await fetchWatchNextSnapshot(videoId);
-      await cache.watchNext.setAsync(videoId, { data: snapshot, expires: Date.now() + WATCH_NEXT_TTL_MS });
-      return snapshot;
+      try {
+        const snapshot = await fetchWatchNextSnapshot(videoId);
+        const now = Date.now();
+        await cache.watchNext.setAsync(videoId, {
+          data: snapshot,
+          freshUntil: now + WATCH_NEXT_TTL_MS,
+          expires: now + WATCH_NEXT_STALE_TTL_MS,
+        });
+        return snapshot;
+      } catch (error) {
+        if (staleSnapshot) {
+          incrementMetric('watch_next_stale_fallbacks_total', { reason: 'upstream_error' });
+          return staleSnapshot;
+        }
+        throw error;
+      }
     } finally {
       if (renewTimer) clearInterval(renewTimer);
       if (lockToken) await releaseLock(lockKey, lockToken);

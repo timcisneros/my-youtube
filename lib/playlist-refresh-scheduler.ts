@@ -1,8 +1,10 @@
 import db from '../db.js';
+import { randomUUID } from 'node:crypto';
 import { getPlaylistDetails } from '../youtube/playlists.js';
 import { acquireLock, getRedisClient, releaseLock, renewLock } from './cache.js';
 import { acquireRedisSemaphore } from './distributed-semaphore.js';
 import { incrementMetric, observeMetric, setMetricGauge } from './performance-metrics.js';
+import { publishTaskEvent } from './task-events.js';
 
 type PlaylistRefreshResult = 'refreshed' | 'deduplicated';
 type QueuedTask = {
@@ -34,6 +36,10 @@ function updateMetrics() {
 
 function taskKey(userId: string, playlistId: string) {
   return `${userId}\u0000${playlistId}`;
+}
+
+function playlistRefreshTopic(userId: string, taskId: string) {
+  return `playlist-refresh:${userId}:${taskId}`;
 }
 
 async function runRefresh(userId: string, playlistId: string): Promise<PlaylistRefreshResult> {
@@ -136,13 +142,23 @@ function enqueuePlaylistRefresh(userId: string, playlistId: string) {
 
 function enqueuePlaylistRefreshBatch(userId: string, playlistIds: string[]) {
   const uniqueIds = [...new Set(playlistIds)].filter(Boolean);
-  for (const playlistId of uniqueIds) {
-    void enqueuePlaylistRefresh(userId, playlistId).catch((error) => {
-      console.warn('[playlists] metadata refresh failed for', playlistId, (error as Error).message);
+  if (uniqueIds.length === 0) return { queued: 0, taskId: null };
+  const taskId = randomUUID();
+  const topic = playlistRefreshTopic(userId, taskId);
+  void publishTaskEvent(topic, 'pending', { queued: uniqueIds.length });
+  const completions = uniqueIds.map(playlistId => enqueuePlaylistRefresh(userId, playlistId));
+  void Promise.allSettled(completions).then(async results => {
+    const failed = results.filter(result => result.status === 'rejected').length;
+    if (failed > 0) {
+      console.warn('[playlists] metadata refresh batch completed with failures', { failed, total: results.length });
+    }
+    await publishTaskEvent(topic, failed === results.length ? 'failed' : 'complete', {
+      queued: uniqueIds.length,
+      failed,
     });
-  }
-  return uniqueIds.length;
+  });
+  return { queued: uniqueIds.length, taskId };
 }
 
-export { enqueuePlaylistRefresh, enqueuePlaylistRefreshBatch };
+export { enqueuePlaylistRefresh, enqueuePlaylistRefreshBatch, playlistRefreshTopic };
 export type { PlaylistRefreshResult };

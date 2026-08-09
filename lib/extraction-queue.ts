@@ -4,6 +4,7 @@
  */
 import { Queue, QueueEvents, type Job } from 'bullmq';
 import { incrementMetric, setMetricGauge } from './performance-metrics.js';
+import { watchQueueMetricEvents } from './queue-metrics-events.js';
 import {
   queueAdmissionKeys,
   releaseQueueJob,
@@ -33,9 +34,8 @@ const EXTRACTION_QUEUE_JOB_MAX_AGE_MS = Math.max(
   30_000,
   Number(process.env.EXTRACTION_QUEUE_JOB_MAX_AGE_MS) || 3 * 60_000,
 );
-const QUEUE_METRICS_INTERVAL_MS = Math.max(10_000, Number(process.env.QUEUE_METRICS_INTERVAL_MS) || 30_000);
+const QUEUE_METRICS_DEBOUNCE_MS = Math.max(25, Number(process.env.QUEUE_METRICS_DEBOUNCE_MS) || 100);
 const ownsQueueMetrics = !process.env.CLUSTER_WORKER_COUNT || process.env.CLUSTER_WORKER_SLOT === '0';
-let queueMetricsTimer: NodeJS.Timeout | null = null;
 let stalePrunePromise: Promise<number> | null = null;
 
 function withDeadline<T>(promise: Promise<T>, timeoutMs: number, label: string): Promise<T> {
@@ -65,13 +65,6 @@ async function updateQueueMetrics() {
   } catch {
     // Readiness/circuit handling owns Redis outage logging.
   }
-}
-
-function scheduleQueueMetrics() {
-  if (queueMetricsTimer || !ownsQueueMetrics) return;
-  void updateQueueMetrics();
-  queueMetricsTimer = setInterval(() => void updateQueueMetrics(), QUEUE_METRICS_INTERVAL_MS);
-  queueMetricsTimer.unref?.();
 }
 
 async function admissionClient() {
@@ -150,9 +143,11 @@ async function initQueue() {
     );
     queue = candidateQueue;
     queueEvents = candidateEvents;
+    if (ownsQueueMetrics) {
+      watchQueueMetricEvents(queueEvents, updateQueueMetrics, QUEUE_METRICS_DEBOUNCE_MS);
+    }
     queueReady = true;
     setMetricGauge('extraction_queue_ready', 1);
-    scheduleQueueMetrics();
     console.log('[extraction-queue] Queue initialized');
     return true;
   } catch (err) {
@@ -232,9 +227,20 @@ async function enqueueExtraction(videoId, timeoutMs) {
     admissionStatus = admission.status;
 
     job = await withDeadline(queue.getJob(jobId), QUEUE_OPERATION_TIMEOUT_MS, 'BullMQ getJob');
+    if (job && options.forceRefresh) {
+      const state = await withDeadline(job.getState(), QUEUE_OPERATION_TIMEOUT_MS, 'BullMQ refresh state');
+      if (state === 'completed' || state === 'failed') {
+        await withDeadline(job.remove(), QUEUE_OPERATION_TIMEOUT_MS, 'BullMQ remove retained result');
+        job = undefined;
+      }
+    }
     if (!job) {
       try {
-        job = await withDeadline(queue.add('extract', { videoId, priority: priorityName }, {
+        job = await withDeadline(queue.add('extract', {
+          videoId,
+          priority: priorityName,
+          forceRefresh: options.forceRefresh === true,
+        }, {
           jobId, // dedup by videoId
           priority,
           removeOnComplete: { age: 300 }, // keep results 5 min
@@ -260,7 +266,11 @@ async function enqueueExtraction(videoId, timeoutMs) {
       // changePriority is harmlessly rejected once a job is already active.
       await withDeadline(Promise.all([
         job.changePriority({ priority }).catch(() => {}),
-        job.updateData({ ...job.data, priority: 'playback' }).catch(() => {}),
+        job.updateData({
+          ...job.data,
+          priority: 'playback',
+          forceRefresh: job.data.forceRefresh === true || options.forceRefresh === true,
+        }).catch(() => {}),
       ]), QUEUE_OPERATION_TIMEOUT_MS, 'BullMQ promote');
       const keys = queueAdmissionKeys('extraction');
       await client.zrem(keys.background, jobId).catch(() => {});

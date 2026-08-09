@@ -2,11 +2,13 @@ import db from '../db.js';
 import { fetchVideoMeta } from '../yt-meta.js';
 import { acquireLock, renewLock, releaseLock, SharedLRUMap } from './cache.js';
 import { incrementMetric, setMetricGauge } from './performance-metrics.js';
+import { publishVideoStatus } from './video-status-topic.js';
 
 interface VideoMetadata {
   id: string;
   duration: number;
   liveStatus: string;
+  viewCount: number | null;
 }
 
 interface ActiveMetadataRequest {
@@ -57,11 +59,16 @@ async function isNegativeCached(videoId: string) {
 }
 
 async function readStoredMetadata(videoId: string): Promise<VideoMetadata | null> {
-  const stored = await db.getDurationsAndLiveStatuses([videoId]);
+  const stored = await db.getThumbnailMetadata([videoId]);
   const duration = stored.durations[videoId];
   const liveStatus = stored.liveStatuses[videoId];
   if (duration === undefined && liveStatus === undefined) return null;
-  return { id: videoId, duration: duration || 0, liveStatus: liveStatus || 'not_live' };
+  return {
+    id: videoId,
+    duration: duration || 0,
+    liveStatus: liveStatus || 'not_live',
+    viewCount: stored.viewCounts[videoId] ?? null,
+  };
 }
 
 async function resolveOwned(
@@ -74,7 +81,7 @@ async function resolveOwned(
     const stored = await readStoredMetadata(videoId);
     if (stored) return stored;
   }
-  if (await isNegativeCached(videoId)) return null;
+  if (!options.skipStoredLookup && await isNegativeCached(videoId)) return null;
 
   const lockKey = `duration-meta:${videoId}`;
   let token = await acquireLock(lockKey, METADATA_LEASE_MS);
@@ -83,12 +90,18 @@ async function resolveOwned(
     // launching the same API/scrape/yt-dlp fallback chain again.
     for (let attempt = 0; attempt < 40; attempt++) {
       await abortableDelay(250, signal);
-      const value = await readStoredMetadata(videoId);
-      if (value) return value;
-      if (await isNegativeCached(videoId)) return null;
+      if (!options.skipStoredLookup) {
+        const value = await readStoredMetadata(videoId);
+        if (value) return value;
+        if (await isNegativeCached(videoId)) return null;
+      }
       if ((options.mode || 'full') === 'full') {
         token = await acquireLock(lockKey, METADATA_LEASE_MS);
         if (token) break;
+      } else if (options.skipStoredLookup) {
+        // The lock owner will publish its fresh result. Do not mistake the
+        // pre-existing database row for completion of this forced refresh.
+        return null;
       }
     }
     // A lightweight badge lookup may have released the lease without finding
@@ -116,7 +129,8 @@ async function resolveOwned(
       return null;
     }
     metadataNegativeCache.delete(videoId);
-    await db.setDuration(videoId, value.duration, value.liveStatus);
+    await db.setVideoMetadata(videoId, value.duration, value.liveStatus, value.viewCount);
+    await publishVideoStatus(value);
     return value;
   } finally {
     clearInterval(renewTimer);
@@ -150,7 +164,7 @@ function subscribe(active: ActiveMetadataRequest, signal?: AbortSignal): Promise
 
 function resolveOne(videoId: string, options: ResolveMetadataOptions): Promise<VideoMetadata | null> {
   const mode = options.mode || 'full';
-  const inflightKey = `${mode}:${videoId}`;
+  const inflightKey = `${mode}:${options.skipStoredLookup ? 'fresh' : 'cached'}:${videoId}`;
   const existing = metadataInflight.get(inflightKey);
   if (existing !== undefined) return subscribe(existing, options.signal);
   if (metadataInflight.size >= MAX_METADATA_INFLIGHT) {
@@ -193,4 +207,12 @@ async function resolveVideoMetadata(videoIds: string[], concurrency = 3, options
   return results;
 }
 
-export { resolveVideoMetadata };
+async function refreshVideoMetadata(
+  videoId: string,
+  options: Omit<ResolveMetadataOptions, 'skipStoredLookup'> = {},
+) {
+  return resolveOne(videoId, { ...options, skipStoredLookup: true });
+}
+
+export { refreshVideoMetadata, resolveVideoMetadata };
+export type { VideoMetadata };

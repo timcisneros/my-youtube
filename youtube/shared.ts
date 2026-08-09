@@ -14,8 +14,8 @@ import { insertPriorityItem } from '../lib/ordered-priority-queue.js';
 const cache = {
   subscriptions: new SharedLRUMap(100, 'subscriptions', { maxL1Bytes: 8 * 1024 * 1024 }),
   todayVideos: new SharedLRUMap(500, 'today-pages-v2', { maxL1Bytes: 16 * 1024 * 1024 }),
-  todayVersions: new SharedLRUMap(1000, 'today-versions-v1', { maxL1Bytes: 2 * 1024 * 1024 }),
-  todayRefreshState: new SharedLRUMap(1000, 'today-refresh-state-v1', { maxL1Bytes: 2 * 1024 * 1024 }),
+  feedVersions: new SharedLRUMap(1000, 'subscription-feed-versions-v1', { maxL1Bytes: 2 * 1024 * 1024 }),
+  feedRefreshState: new SharedLRUMap(1000, 'subscription-feed-refresh-state-v1', { maxL1Bytes: 2 * 1024 * 1024 }),
   exploreVideos: new SharedLRUMap(100, 'explore-v2', { maxL1Bytes: 16 * 1024 * 1024 }), // userId -> { data, expires }
   channelHandles: new SharedLRUMap(1000, 'chh-v1', { maxL1Bytes: 2 * 1024 * 1024 }),
   channelInfo: new SharedLRUMap(500, 'ch', { maxL1Bytes: 8 * 1024 * 1024 }),   // channelId -> { data, expires }
@@ -252,11 +252,11 @@ const cacheSweepTimer = setInterval(() => {
   for (const [key, entry] of cache.todayVideos) {
     if (now > entry.expires) cache.todayVideos.deleteLocal(key);
   }
-  for (const [key, entry] of cache.todayVersions) {
-    if (now > entry.expires) cache.todayVersions.deleteLocal(key);
+  for (const [key, entry] of cache.feedVersions) {
+    if (now > entry.expires) cache.feedVersions.deleteLocal(key);
   }
-  for (const [key, entry] of cache.todayRefreshState) {
-    if (now > entry.expires) cache.todayRefreshState.deleteLocal(key);
+  for (const [key, entry] of cache.feedRefreshState) {
+    if (now > entry.expires) cache.feedRefreshState.deleteLocal(key);
   }
   for (const [key, entry] of cache.exploreVideos) {
     if (now > entry.expires) cache.exploreVideos.deleteLocal(key);

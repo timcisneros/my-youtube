@@ -1,4 +1,5 @@
 import type { RSSChannelStatsRow, RSSData, RSSVideoRow } from '../types.js';
+import { WATCH_LATER_PLAYLIST_ID } from './system-playlists.js';
 
 interface SQLiteQueryDatabase {
   prepare(sql: string): { all(...params: unknown[]): unknown[] };
@@ -31,7 +32,10 @@ const SQLITE_EXPLORE_RSS_CANDIDATES_SQL = `
       OR (wt.last_position != 0 AND wt.last_position / wt.duration < 0.5)
       OR ((wt.last_position = 0 OR wt.last_position / wt.duration > 0.9) AND (
         EXISTS (SELECT 1 FROM channel_boosts b WHERE b.user_id = ? AND b.channel_id = rv.channel_id)
-        OR EXISTS (SELECT 1 FROM watch_queue q WHERE q.user_id = ? AND q.channel_id = rv.channel_id)
+        OR EXISTS (SELECT 1 FROM local_playlist_items watch_later
+          WHERE watch_later.user_id = ?
+            AND watch_later.playlist_id = '${WATCH_LATER_PLAYLIST_ID}'
+            AND watch_later.channel_id = rv.channel_id)
       ))
     )
   ORDER BY rv.published_at DESC

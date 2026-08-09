@@ -18,7 +18,7 @@ router.get('/', ensureAuth, async (req, res) => {
     });
   } catch (err) {
     console.error('Subscriptions error:', err.message);
-    res.end('<p class="error">Failed to load subscriptions</p></main><script src="/app.js"></script>\n</body>\n</html>');
+    res.streamError('Failed to load subscriptions');
   }
 });
 

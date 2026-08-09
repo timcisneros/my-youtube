@@ -49,8 +49,15 @@ function rewriteHlsManifest(body: string, videoId: string, baseUrl: string, toke
     }
   }
 
+  // The first-party MPEG-TS remuxer emits a two-byte AudioSpecificConfig,
+  // which is correct for AAC-LC but not HE-AAC/SBR (object types 5 and 29).
+  // YouTube masters normally pair HE-AAC with only the 144p/240p renditions
+  // and provide AAC-LC alternatives. Do not advertise a rendition the local
+  // remuxer cannot represent correctly.
+  const aacLcVariants = variants.filter(variant => !/mp4a\.40\.(?:5|29)(?:[^\d]|$)/i.test(variant.infoLine));
+  const compatibleVariants = aacLcVariants.length ? aacLcVariants : variants;
   const bestByHeight = new Map<number, typeof variants[number]>();
-  for (const variant of variants) {
+  for (const variant of compatibleVariants) {
     const key = variant.height || variant.bandwidth;
     const current = bestByHeight.get(key);
     if (!current || variant.bandwidth > current.bandwidth) bestByHeight.set(key, variant);
@@ -101,4 +108,79 @@ function appendHlsReloadParams(url: string, query: HlsReloadQuery) {
   return upstream.href;
 }
 
-export { appendHlsReloadParams, rewriteHlsManifest };
+/**
+ * Bound a live DVR playlist before it reaches the browser. YouTube can return
+ * thousands of signed segment URLs (multiple megabytes) on every five-second
+ * refresh. The player only needs a useful recent seek window, and retaining
+ * the entire DVR history makes live refreshes unnecessarily expensive.
+ */
+function trimLiveHlsManifest(body: string, maxSegments: number) {
+  if (body.includes('#EXT-X-ENDLIST') || body.includes('#EXT-X-STREAM-INF')) return body;
+  maxSegments = Math.max(2, Math.floor(Number(maxSegments) || 0));
+  const lines = body.split(/\r?\n/);
+  const segmentUriLines: number[] = [];
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i].trim();
+    if (line && !line.startsWith('#')) segmentUriLines.push(i);
+  }
+  if (segmentUriLines.length <= maxSegments) return body;
+
+  const droppedSegments = segmentUriLines.length - maxSegments;
+  const retainedStart = segmentUriLines[droppedSegments - 1] + 1;
+  const firstRetainedUri = segmentUriLines[droppedSegments];
+  const retainedPrefix = lines.slice(retainedStart, firstRetainedUri);
+  const oldMediaSequence = Number((body.match(/^#EXT-X-MEDIA-SEQUENCE:(\d+)/m) || [])[1]) || 0;
+  const oldDiscontinuitySequence = Number((body.match(/^#EXT-X-DISCONTINUITY-SEQUENCE:(\d+)/m) || [])[1]) || 0;
+  const droppedLines = lines.slice(0, retainedStart);
+  const droppedDiscontinuities = droppedLines.filter(line => line.trim() === '#EXT-X-DISCONTINUITY').length;
+
+  const globalTag = /^#EXT(?:M3U|-X-(?:VERSION|TARGETDURATION|MEDIA-SEQUENCE|DISCONTINUITY-SEQUENCE|PLAYLIST-TYPE|I-FRAMES-ONLY|INDEPENDENT-SEGMENTS|START|DEFINE|SERVER-CONTROL|PART-INF|ALLOW-CACHE))(?::|$)/;
+  const header = lines
+    .slice(0, segmentUriLines[0])
+    .filter(line => globalTag.test(line.trim()));
+
+  function replaceOrAppend(tag: string, value: number) {
+    const prefix = `#EXT-X-${tag}:`;
+    const index = header.findIndex(line => line.trim().startsWith(prefix));
+    const next = prefix + value;
+    if (index === -1) header.push(next);
+    else header[index] = next;
+  }
+
+  replaceOrAppend('MEDIA-SEQUENCE', oldMediaSequence + droppedSegments);
+  replaceOrAppend('DISCONTINUITY-SEQUENCE', oldDiscontinuitySequence + droppedDiscontinuities);
+
+  // Carry the encryption/init state across the cut boundary.
+  for (const tag of ['#EXT-X-KEY:', '#EXT-X-MAP:']) {
+    if (retainedPrefix.some(line => line.trim().startsWith(tag))) continue;
+    for (let i = retainedStart - 1; i >= 0; i--) {
+      if (lines[i].trim().startsWith(tag)) {
+        header.push(lines[i]);
+        break;
+      }
+    }
+  }
+
+  if (!retainedPrefix.some(line => line.trim().startsWith('#EXT-X-PROGRAM-DATE-TIME:'))) {
+    let programDateTimeMs = NaN;
+    let pendingSegmentDuration = 0;
+    for (let i = 0; i < retainedStart; i++) {
+      const line = lines[i].trim();
+      if (line.startsWith('#EXT-X-PROGRAM-DATE-TIME:')) {
+        programDateTimeMs = Date.parse(line.slice('#EXT-X-PROGRAM-DATE-TIME:'.length));
+      } else if (line.startsWith('#EXTINF:')) {
+        pendingSegmentDuration = Number((line.match(/^#EXTINF:([\d.]+)/) || [])[1]) || 0;
+      } else if (line && !line.startsWith('#')) {
+        if (Number.isFinite(programDateTimeMs)) programDateTimeMs += pendingSegmentDuration * 1000;
+        pendingSegmentDuration = 0;
+      }
+    }
+    if (Number.isFinite(programDateTimeMs)) {
+      header.push('#EXT-X-PROGRAM-DATE-TIME:' + new Date(programDateTimeMs).toISOString());
+    }
+  }
+
+  return [...header, ...lines.slice(retainedStart)].join('\n');
+}
+
+export { appendHlsReloadParams, rewriteHlsManifest, trimLiveHlsManifest };

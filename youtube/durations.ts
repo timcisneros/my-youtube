@@ -30,14 +30,19 @@ async function getDurationsForVideos(videoIds: string[]) {
 }
 
 // Single query returning both formatted durations and live statuses.
-async function getDurationsAndLiveStatuses(videoIds: string[]) {
+async function getThumbnailMetadata(videoIds: string[]) {
   const unique = [...new Set(videoIds)];
-  const raw = await db.getDurationsAndLiveStatuses(unique);
+  const raw = await db.getThumbnailMetadata(unique);
   const durations: Record<string, string> = {};
   for (const id of unique) {
     if (raw.durations[id]) durations[id] = formatDuration(raw.durations[id]);
   }
-  return { durations, liveStatuses: raw.liveStatuses };
+  return {
+    durations,
+    liveStatuses: raw.liveStatuses,
+    viewCounts: raw.viewCounts,
+    viewCountUpdatedAt: raw.viewCountUpdatedAt,
+  };
 }
 
-export { formatDuration, getCachedDuration, getDurationsForVideos, getDurationsAndLiveStatuses };
+export { formatDuration, getCachedDuration, getDurationsForVideos, getThumbnailMetadata };

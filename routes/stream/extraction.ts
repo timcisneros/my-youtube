@@ -40,9 +40,12 @@ function setCache(videoId, data) {
   return formatCache.setAsync(videoId, { data, expires: Date.now() + CACHE_TTL });
 }
 
-async function extractFormats(videoId, options: { priority?: 'playback' | 'background' | 'prefetch' } = {}) {
+async function extractFormats(videoId, options: {
+  priority?: 'playback' | 'background' | 'prefetch';
+  forceRefresh?: boolean;
+} = {}) {
   const priority = options.priority || 'playback';
-  const cached = getCached(videoId);
+  const cached = options.forceRefresh ? null : getCached(videoId);
   if (cached) return cached;
   const localRequest = extractionInflight.get(videoId);
   if (localRequest) return localRequest;
@@ -50,7 +53,7 @@ async function extractFormats(videoId, options: { priority?: 'playback' | 'backg
   // Cross-worker dedup: check if another worker already has the result in Redis
   let extractionLockToken: string | null = null;
   let lockRenewTimer: NodeJS.Timeout | null = null;
-  if (hasCacheRedis()) {
+  if (hasCacheRedis() && !options.forceRefresh) {
     const redisEntry = await formatCache.getAsync(videoId);
     if (redisEntry && redisEntry.data && Date.now() < redisEntry.expires) return redisEntry.data;
   }
@@ -103,6 +106,7 @@ async function extractFormats(videoId, options: { priority?: 'playback' | 'backg
         const queued = await enqueueExtraction(videoId, {
           timeoutMs: EXTRACTION_WAIT_MS,
           priority,
+          forceRefresh: options.forceRefresh === true,
         });
         queueWaitMs = queued?.waitMs || 0;
         if (queued?.status === 'completed' && queued.result) {
@@ -116,6 +120,9 @@ async function extractFormats(videoId, options: { priority?: 'playback' | 'backg
             await cacheVideoDetailsFromInfo(videoId, result);
           } else {
             await formatCache.setAsync(videoId, { data: result, expires: Date.now() + 15_000 });
+            if (result.live_status && result.live_status !== 'not_live') {
+              await cacheVideoDetailsFromInfo(videoId, result);
+            }
           }
           metricResult = fmts.length > 0 ? 'success' : 'unavailable';
           logger.sampledInfo('extraction-perf', 'extraction-perf', {
@@ -156,6 +163,7 @@ async function extractFormats(videoId, options: { priority?: 'playback' | 'backg
 
       const extractedInfo = await extractWithStrategy(videoId, withYtdlpSlot, {
         priority,
+        forceRefresh: options.forceRefresh === true,
         onStep: (step) => notifyExtractionStep(videoId, step),
         logTag: 'yt-dlp',
       });
@@ -174,6 +182,9 @@ async function extractFormats(videoId, options: { priority?: 'playback' | 'backg
         metricResult = 'permanent';
         const { _permanent, ...result } = info;
         await setCache(videoId, result);
+        if (result.live_status && result.live_status !== 'not_live') {
+          await cacheVideoDetailsFromInfo(videoId, result);
+        }
         return result;
       }
 

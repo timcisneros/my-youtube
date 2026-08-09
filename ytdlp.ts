@@ -18,7 +18,8 @@ try {
 
 const COOKIES_FILE = projectPath('cookies.txt');
 const BROWSER = process.env.YT_COOKIES_FROM_BROWSER || '';
-const YTDLP_BIN = process.env.YTDLP_BIN || developmentYtdlpBin || 'yt-dlp';
+const YTDLP_BIN = process.env.YTDLP_BIN
+  || (developmentYtdlpBin && fs.existsSync(developmentYtdlpBin) ? developmentYtdlpBin : 'yt-dlp');
 const home = os.homedir();
 
 // Known browser cookie DB locations. Chromium-compatible apps can use an

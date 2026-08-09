@@ -1,13 +1,18 @@
 import { incrementMetric, setMetricGauge } from './performance-metrics.js';
 
-type StatusTransport = 'sse' | 'duration_sse' | 'websocket';
+type StatusTransport = 'sse' | 'duration_sse' | 'task_sse' | 'websocket';
 
 const workerCount = Math.max(1, Number(process.env.CLUSTER_WORKER_COUNT) || 1);
 const globalConnectionBudget = Math.max(1, Number(process.env.STATUS_MAX_CONNECTIONS) || 1_000);
 const localConnectionBudget = Math.max(1, Math.ceil(globalConnectionBudget / workerCount));
 const perIpConnectionBudget = Math.max(1, Number(process.env.STATUS_MAX_CONNECTIONS_PER_IP) || 8);
 const activeByIp = new Map<string, number>();
-const activeByTransport: Record<StatusTransport, number> = { sse: 0, duration_sse: 0, websocket: 0 };
+const activeByTransport: Record<StatusTransport, number> = {
+  sse: 0,
+  duration_sse: 0,
+  task_sse: 0,
+  websocket: 0,
+};
 let activeConnections = 0;
 
 function updateStatusConnectionMetrics() {

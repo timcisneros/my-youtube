@@ -6,13 +6,16 @@ import { cache, withYtSlot, VIDEO_DETAILS_TTL } from './shared.js';
 import { readJsonBounded } from '../lib/bounded-fetch.js';
 import { runBoundedSingleFlight } from '../lib/bounded-singleflight.js';
 import { getWatchNextSnapshot } from './watch-next.js';
+import { refreshVideoMetadata } from '../lib/duration-metadata.js';
+import { publishVideoStatus } from '../lib/video-status-topic.js';
+import { channelHandleFromUrl } from '../lib/channel-handle.js';
 
 const inFlightVideoDetails = new Map<string, ReturnType<typeof fetchInitialVideoDetails>>();
 const inFlightEnrichment = new Map<string, Promise<unknown>>();
 const videoDetailsSingleFlight = { name: 'video_details', maxEntries: 500 } as const;
 const videoEnrichmentSingleFlight = { name: 'video_enrichment', maxEntries: 300 } as const;
 const VIDEO_ENRICHMENT_RETRY_MS = Math.max(60_000,
-  Number(process.env.VIDEO_ENRICHMENT_RETRY_MS) || 5 * 60_000);
+  Number(process.env.VIDEO_ENRICHMENT_RETRY_MS) || 60_000);
 const LIVE_VIDEO_DETAILS_TTL_MS = Math.max(30_000,
   Number(process.env.LIVE_VIDEO_DETAILS_TTL_MS) || 2 * 60_000);
 
@@ -82,6 +85,9 @@ async function cacheVideoDetailsFromInfo(videoId, info) {
   const title = (cached?.data?.title) || info.title || '';
   const channelTitle = (cached?.data?.channelTitle) || info.uploader || '';
   const channelId = info.channel_id || '';
+  const channelHandle = channelHandleFromUrl(info.uploader_id)
+    || channelHandleFromUrl(info.uploader_url)
+    || channelHandleFromUrl(info.channel_url);
   const description = info.description || '';
   const isLive = info.live_status === 'is_live' || info.is_live;
   // For live streams, use release_timestamp (stream start) over timestamp (upload)
@@ -102,14 +108,28 @@ async function cacheVideoDetailsFromInfo(videoId, info) {
   if (channelId && channelTitle) {
     const existing = await db.getChannel(channelId);
     if (!existing || !existing.title) {
-      await db.upsertChannel(channelId, channelTitle, existing?.thumbnail || '');
+      await db.upsertChannel(channelId, channelTitle, existing?.thumbnail || '', channelHandle);
+    } else if (channelHandle && existing.channelHandle !== channelHandle) {
+      await db.upsertChannel(channelId, channelTitle, existing.thumbnail || '', channelHandle);
     }
   }
 
   const duration = info.duration || null;
   const liveStatus = info.live_status || (info.is_live ? 'is_live' : 'not_live');
-  if (duration != null) void Promise.resolve(db.setDuration(videoId, duration, liveStatus)).catch(() => {});
-  else if (liveStatus !== 'not_live') void Promise.resolve(db.setDuration(videoId, 0, liveStatus)).catch(() => {});
+  const persistedDuration = duration != null ? duration : 0;
+  const numericViewCount = viewCount === null ? null : Number(viewCount);
+  const hasViewCount = numericViewCount !== null && Number.isFinite(numericViewCount) && numericViewCount >= 0;
+  if (duration != null || liveStatus !== 'not_live' || hasViewCount) {
+    const metadataViewCount = hasViewCount ? Math.floor(numericViewCount) : null;
+    void Promise.resolve(db.setVideoMetadata(videoId, persistedDuration, liveStatus, metadataViewCount))
+      .then(() => publishVideoStatus({
+        id: videoId,
+        duration: persistedDuration,
+        liveStatus,
+        viewCount: metadataViewCount,
+      }))
+      .catch(() => {});
+  }
   const videoTags = info.tags || info.keywords || [];
   if (Array.isArray(videoTags) && videoTags.length > 0) {
     void Promise.resolve(db.setVideoTags(videoId, videoTags.slice(0, 50))).catch(() => {});
@@ -117,7 +137,10 @@ async function cacheVideoDetailsFromInfo(videoId, info) {
   if (description) {
     void Promise.resolve(db.setVideoDescription(videoId, description.slice(0, 2000))).catch(() => {});
   }
-  const data = { videoId, title, description, channelTitle, channelId, publishedAt, viewCount, likeCount, subscriberCount, duration, liveStatus };
+  const data = {
+    videoId, title, description, channelTitle, channelId, channelHandle,
+    publishedAt, viewCount, likeCount, subscriberCount, duration, liveStatus,
+  };
   // Live streams get a short TTL — viewer count changes constantly
   const ttl = isLive ? LIVE_VIDEO_DETAILS_TTL_MS : VIDEO_DETAILS_TTL;
   await cache.videoDetails.setAsync(videoId, { data, expires: Date.now() + ttl });
@@ -125,8 +148,12 @@ async function cacheVideoDetailsFromInfo(videoId, info) {
 }
 
 function shouldEnrichVideoDetails(videoData, now = Date.now()) {
-  if (videoData.detailsComplete === true) return false;
-  if (videoData.likeCount != null && videoData.viewCount != null && videoData.publishedAt && videoData.descriptionLinks) return false;
+  const handleResolved = videoData.channelHandleResolved === true
+    || Boolean(videoData.channelHandle)
+    || !videoData.channelId;
+  if (videoData.detailsComplete === true && handleResolved) return false;
+  if (videoData.likeCount != null && videoData.viewCount != null
+      && videoData.publishedAt && videoData.descriptionLinks && handleResolved) return false;
   const attemptedAt = Number(videoData.enrichmentAttemptedAt) || 0;
   return attemptedAt === 0 || now - attemptedAt >= VIDEO_ENRICHMENT_RETRY_MS;
 }
@@ -158,6 +185,31 @@ async function enrichFromNext(videoData) {
     return videoData;
   }, videoEnrichmentSingleFlight);
 }
+
+async function refreshLiveVideoDetails(videoId: string) {
+  const [cachedVideo, snapshot, metadata] = await Promise.all([
+    getVideoDetails(videoId),
+    getWatchNextSnapshot(videoId),
+    refreshVideoMetadata(videoId, { mode: 'lightweight' }),
+  ]);
+  const video = { ...cachedVideo };
+  if (snapshot.title) video.title = snapshot.title;
+  if (snapshot.channelTitle) video.channelTitle = snapshot.channelTitle;
+  if (snapshot.channelId) video.channelId = snapshot.channelId;
+  if (snapshot.channelHandle) video.channelHandle = snapshot.channelHandle;
+  if (snapshot.description) video.description = snapshot.description;
+  if (snapshot.descriptionLinks.length > 0) video.descriptionLinks = snapshot.descriptionLinks.map(link => ({ ...link }));
+  if (snapshot.viewCount != null) video.viewCount = snapshot.viewCount;
+  if (snapshot.likeCount != null) video.likeCount = snapshot.likeCount;
+  if (snapshot.subscriberCount != null) video.subscriberCount = snapshot.subscriberCount;
+  if (snapshot.publishedAt) video.publishedAt = snapshot.publishedAt;
+  if (metadata) video.liveStatus = metadata.liveStatus;
+  await cache.videoDetails.setAsync(videoId, {
+    data: video,
+    expires: Date.now() + LIVE_VIDEO_DETAILS_TTL_MS,
+  });
+  return video;
+}
 async function _enrichFromNextInner(videoData) {
   try {
     const snapshot = await getWatchNextSnapshot(videoData.videoId);
@@ -168,10 +220,20 @@ async function _enrichFromNextInner(videoData) {
     if (!videoData.description && snapshot.description) videoData.description = snapshot.description;
     if (!videoData.descriptionLinks) videoData.descriptionLinks = snapshot.descriptionLinks.map(link => ({ ...link }));
     if (!videoData.channelId) videoData.channelId = snapshot.channelId;
+    if (!videoData.channelHandle) videoData.channelHandle = snapshot.channelHandle;
+    videoData.channelHandleResolved = true;
     if (!videoData.channelTitle) videoData.channelTitle = snapshot.channelTitle;
     if (videoData.subscriberCount == null) videoData.subscriberCount = snapshot.subscriberCount;
     if (snapshot.relatedVideos.length > 0) {
       void Promise.resolve(db.upsertRelatedVideos(videoData.videoId, snapshot.relatedVideos)).catch(() => {});
+    }
+    if (snapshot.channelId && snapshot.channelHandle) {
+      void Promise.resolve(db.upsertChannel(
+        snapshot.channelId,
+        snapshot.channelTitle,
+        '',
+        snapshot.channelHandle,
+      )).catch(() => {});
     }
     return snapshot.detailsFound;
   } catch (err) {
@@ -180,4 +242,11 @@ async function _enrichFromNextInner(videoData) {
   }
 }
 
-export { getVideoDetails, getCachedVideoDetails, cacheVideoDetailsFromInfo, enrichFromNext, shouldEnrichVideoDetails };
+export {
+  getVideoDetails,
+  getCachedVideoDetails,
+  cacheVideoDetailsFromInfo,
+  enrichFromNext,
+  refreshLiveVideoDetails,
+  shouldEnrichVideoDetails,
+};

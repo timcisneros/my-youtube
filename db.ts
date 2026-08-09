@@ -6,6 +6,7 @@ import { calculateRssChannelStats, querySqliteExploreRssSnapshot, rankedRssItems
 import { emptyExploreCandidateSignals, querySqliteExploreCandidateSignals } from './lib/explore-candidate-signals.js';
 import { emptyExploreUserSignals, querySqliteExploreUserSignals } from './lib/explore-user-signals.js';
 import { createSqliteReadWorker } from './lib/sqlite-explore-reader.js';
+import { WATCH_LATER_PLAYLIST_ID, WATCH_LATER_PLAYLIST_TITLE } from './lib/system-playlists.js';
 import {
   querySqliteRssVideosCursorPageForUser,
   querySqliteRssVideosForUser,
@@ -79,6 +80,7 @@ db.exec(`
 
   CREATE TABLE IF NOT EXISTS channels (
     channel_id TEXT PRIMARY KEY,
+    handle TEXT NOT NULL DEFAULT '',
     title TEXT NOT NULL DEFAULT '',
     thumbnail TEXT NOT NULL DEFAULT '',
     updated_at TEXT DEFAULT (datetime('now'))
@@ -120,6 +122,8 @@ db.exec(`
     video_id TEXT PRIMARY KEY,
     duration REAL NOT NULL,
     live_status TEXT NOT NULL DEFAULT 'not_live',
+    view_count INTEGER,
+    view_count_updated_at TEXT,
     tags TEXT NOT NULL DEFAULT '',
     description TEXT NOT NULL DEFAULT ''
   );
@@ -162,19 +166,6 @@ db.exec(`
   CREATE INDEX IF NOT EXISTS idx_watch_time_video ON watch_time(video_id);
   CREATE INDEX IF NOT EXISTS idx_watch_time_video_updated ON watch_time(video_id, updated_at DESC);
   CREATE INDEX IF NOT EXISTS idx_watch_time_user_updated ON watch_time(user_id, updated_at DESC);
-
-  CREATE TABLE IF NOT EXISTS watch_queue (
-    user_id TEXT NOT NULL,
-    video_id TEXT NOT NULL,
-    title TEXT NOT NULL DEFAULT '',
-    channel_title TEXT NOT NULL DEFAULT '',
-    channel_id TEXT NOT NULL DEFAULT '',
-    created_at TEXT DEFAULT (datetime('now')),
-    PRIMARY KEY(user_id, video_id)
-  );
-  CREATE INDEX IF NOT EXISTS idx_watch_queue_user_channel ON watch_queue(user_id, channel_id);
-  CREATE INDEX IF NOT EXISTS idx_watch_queue_user_created ON watch_queue(user_id, created_at DESC);
-  CREATE INDEX IF NOT EXISTS idx_watch_queue_user_created_video ON watch_queue(user_id, created_at DESC, video_id);
 
   CREATE TABLE IF NOT EXISTS saved_playlists (
     user_id TEXT NOT NULL,
@@ -250,6 +241,14 @@ db.exec(`
     applied_at TEXT NOT NULL DEFAULT (datetime('now'))
   );
 `);
+
+try {
+  db.prepare('SELECT handle FROM channels LIMIT 1').get();
+} catch {
+  if (shouldRunDatabaseMigrations) {
+    db.exec("ALTER TABLE channels ADD COLUMN handle TEXT NOT NULL DEFAULT ''");
+  }
+}
 
 const hasSchemaMigrationStatement = db.prepare('SELECT 1 FROM schema_migrations WHERE name = ?');
 const recordSchemaMigrationStatement = db.prepare(
@@ -357,6 +356,16 @@ try {
   db.exec("ALTER TABLE video_durations ADD COLUMN description TEXT NOT NULL DEFAULT ''");
 }
 
+// View counts are cosmetic metadata with an explicit freshness marker. The
+// marker records successful metadata lookups even when YouTube hides a count,
+// preventing repeated upstream work for the same visible thumbnail.
+try {
+  db.prepare("SELECT view_count, view_count_updated_at FROM video_durations LIMIT 1").get();
+} catch {
+  try { db.exec('ALTER TABLE video_durations ADD COLUMN view_count INTEGER'); } catch { /* already added */ }
+  try { db.exec('ALTER TABLE video_durations ADD COLUMN view_count_updated_at TEXT'); } catch { /* already added */ }
+}
+
 // Migrate: add playlist_type column if missing (existing DBs)
 try {
   db.prepare("SELECT playlist_type FROM saved_playlists LIMIT 1").get();
@@ -364,6 +373,62 @@ try {
   db.exec("ALTER TABLE saved_playlists ADD COLUMN playlist_type TEXT NOT NULL DEFAULT 'youtube'");
 }
 db.exec("CREATE INDEX IF NOT EXISTS idx_saved_playlists_youtube_refresh ON saved_playlists(user_id, updated_at DESC) WHERE playlist_type = 'youtube'");
+
+// Queue was historically a second persistent save-for-later collection. Move
+// it into the canonical ordered local playlist, then remove the duplicate
+// table. Oldest queued items become the first Watch later items.
+runSqliteSchemaMigration('watch-queue-to-watch-later-v1', () => {
+  const legacyQueue = db.prepare(
+    "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'watch_queue'",
+  ).get();
+  if (!legacyQueue) return;
+  db.exec(`
+    INSERT OR IGNORE INTO saved_playlists (
+      user_id, playlist_id, playlist_type, title, channel_title, channel_id,
+      thumbnail_video_id, item_count_text, updated_at
+    )
+    SELECT DISTINCT user_id, '${WATCH_LATER_PLAYLIST_ID}', 'local',
+      '${WATCH_LATER_PLAYLIST_TITLE}', '', '', '', '0 videos', datetime('now')
+    FROM watch_queue;
+
+    UPDATE saved_playlists SET playlist_type = 'local',
+      title = '${WATCH_LATER_PLAYLIST_TITLE}'
+    WHERE playlist_id = '${WATCH_LATER_PLAYLIST_ID}';
+
+    INSERT OR IGNORE INTO local_playlist_items (
+      user_id, playlist_id, video_id, title, channel_title, channel_id, position, created_at
+    )
+    SELECT queue.user_id, '${WATCH_LATER_PLAYLIST_ID}', queue.video_id,
+      queue.title, queue.channel_title, queue.channel_id,
+      COALESCE((
+        SELECT MAX(existing.position) FROM local_playlist_items existing
+        WHERE existing.user_id = queue.user_id
+          AND existing.playlist_id = '${WATCH_LATER_PLAYLIST_ID}'
+      ), 0) + ROW_NUMBER() OVER (
+        PARTITION BY queue.user_id ORDER BY queue.created_at ASC, queue.video_id ASC
+      ),
+      queue.created_at
+    FROM watch_queue queue;
+
+    UPDATE saved_playlists SET
+      thumbnail_video_id = COALESCE((
+        SELECT items.video_id FROM local_playlist_items items
+        WHERE items.user_id = saved_playlists.user_id
+          AND items.playlist_id = '${WATCH_LATER_PLAYLIST_ID}'
+        ORDER BY items.position ASC, items.created_at ASC, items.video_id ASC LIMIT 1
+      ), ''),
+      item_count_text = (
+        SELECT COUNT(*) || CASE WHEN COUNT(*) = 1 THEN ' video' ELSE ' videos' END
+        FROM local_playlist_items items
+        WHERE items.user_id = saved_playlists.user_id
+          AND items.playlist_id = '${WATCH_LATER_PLAYLIST_ID}'
+      ),
+      updated_at = datetime('now')
+    WHERE playlist_id = '${WATCH_LATER_PLAYLIST_ID}';
+
+    DROP TABLE watch_queue;
+  `);
+});
 
 // Migrate: add position column to explore_events if missing
 try {
@@ -707,52 +772,72 @@ const stmts = {
   upsertSub: db.prepare(`INSERT INTO subscriptions (user_id, channel_id, title, thumbnail, description, updated_at)
     VALUES (?, ?, ?, ?, ?, datetime('now'))
     ON CONFLICT(user_id, channel_id) DO UPDATE SET title=excluded.title, thumbnail=excluded.thumbnail, description=excluded.description, updated_at=datetime('now')`),
-  getSubs: db.prepare('SELECT channel_id AS channelId, title, thumbnail, description FROM subscriptions WHERE user_id = ? ORDER BY title COLLATE NOCASE'),
+  getSubs: db.prepare(`SELECT s.channel_id AS channelId, c.handle AS channelHandle,
+      s.title, s.thumbnail, s.description
+    FROM subscriptions s LEFT JOIN channels c ON c.channel_id = s.channel_id
+    WHERE s.user_id = ? ORDER BY s.title COLLATE NOCASE`),
   countSearchSubs: db.prepare(
     'SELECT COUNT(*) AS total FROM subscriptions WHERE user_id = ? AND instr(lower(title), lower(?)) > 0'
   ),
-  searchSubs: db.prepare(`SELECT channel_id AS channelId, title, thumbnail, description
-    FROM subscriptions
-    WHERE user_id = ? AND instr(lower(title), lower(?)) > 0
-    ORDER BY title COLLATE NOCASE
+  searchSubs: db.prepare(`SELECT s.channel_id AS channelId, c.handle AS channelHandle,
+      s.title, s.thumbnail, s.description
+    FROM subscriptions s LEFT JOIN channels c ON c.channel_id = s.channel_id
+    WHERE s.user_id = ? AND instr(lower(s.title), lower(?)) > 0
+    ORDER BY s.title COLLATE NOCASE
     LIMIT ? OFFSET ?`),
-  subscriptionsCursorFirst: db.prepare(`SELECT channel_id AS channelId, title, thumbnail, description
-    FROM subscriptions WHERE user_id = ?
-    ORDER BY title COLLATE NOCASE, channel_id LIMIT ?`),
-  subscriptionsCursorNext: db.prepare(`SELECT channel_id AS channelId, title, thumbnail, description
-    FROM subscriptions WHERE user_id = ?
-      AND (title COLLATE NOCASE > ? COLLATE NOCASE
-        OR (title COLLATE NOCASE = ? COLLATE NOCASE AND channel_id > ?))
-    ORDER BY title COLLATE NOCASE, channel_id LIMIT ?`),
-  subscriptionsCursorPrevious: db.prepare(`SELECT channel_id AS channelId, title, thumbnail, description
-    FROM subscriptions WHERE user_id = ?
-      AND (title COLLATE NOCASE < ? COLLATE NOCASE
-        OR (title COLLATE NOCASE = ? COLLATE NOCASE AND channel_id < ?))
-    ORDER BY title COLLATE NOCASE DESC, channel_id DESC LIMIT ?`),
-  subscriptionSearchCursorFirst: db.prepare(`SELECT s.channel_id AS channelId, s.title, s.thumbnail, s.description
+  subscriptionsCursorFirst: db.prepare(`SELECT s.channel_id AS channelId, c.handle AS channelHandle,
+      s.title, s.thumbnail, s.description
+    FROM subscriptions s LEFT JOIN channels c ON c.channel_id = s.channel_id
+    WHERE s.user_id = ?
+    ORDER BY s.title COLLATE NOCASE, s.channel_id LIMIT ?`),
+  subscriptionsCursorNext: db.prepare(`SELECT s.channel_id AS channelId, c.handle AS channelHandle,
+      s.title, s.thumbnail, s.description
+    FROM subscriptions s LEFT JOIN channels c ON c.channel_id = s.channel_id
+    WHERE s.user_id = ?
+      AND (s.title COLLATE NOCASE > ? COLLATE NOCASE
+        OR (s.title COLLATE NOCASE = ? COLLATE NOCASE AND s.channel_id > ?))
+    ORDER BY s.title COLLATE NOCASE, s.channel_id LIMIT ?`),
+  subscriptionsCursorPrevious: db.prepare(`SELECT s.channel_id AS channelId, c.handle AS channelHandle,
+      s.title, s.thumbnail, s.description
+    FROM subscriptions s LEFT JOIN channels c ON c.channel_id = s.channel_id
+    WHERE s.user_id = ?
+      AND (s.title COLLATE NOCASE < ? COLLATE NOCASE
+        OR (s.title COLLATE NOCASE = ? COLLATE NOCASE AND s.channel_id < ?))
+    ORDER BY s.title COLLATE NOCASE DESC, s.channel_id DESC LIMIT ?`),
+  subscriptionSearchCursorFirst: db.prepare(`SELECT s.channel_id AS channelId, c.handle AS channelHandle,
+      s.title, s.thumbnail, s.description
     FROM subscription_search search
     JOIN subscriptions s ON s.user_id = search.user_id AND s.channel_id = search.channel_id
+    LEFT JOIN channels c ON c.channel_id = s.channel_id
     WHERE subscription_search MATCH ? AND s.user_id = ?
     ORDER BY s.title COLLATE NOCASE, s.channel_id LIMIT ?`),
-  subscriptionSearchCursorNext: db.prepare(`SELECT s.channel_id AS channelId, s.title, s.thumbnail, s.description
+  subscriptionSearchCursorNext: db.prepare(`SELECT s.channel_id AS channelId, c.handle AS channelHandle,
+      s.title, s.thumbnail, s.description
     FROM subscription_search search
     JOIN subscriptions s ON s.user_id = search.user_id AND s.channel_id = search.channel_id
+    LEFT JOIN channels c ON c.channel_id = s.channel_id
     WHERE subscription_search MATCH ? AND s.user_id = ?
       AND (s.title COLLATE NOCASE > ? COLLATE NOCASE
         OR (s.title COLLATE NOCASE = ? COLLATE NOCASE AND s.channel_id > ?))
     ORDER BY s.title COLLATE NOCASE, s.channel_id LIMIT ?`),
-  subscriptionSearchCursorPrevious: db.prepare(`SELECT s.channel_id AS channelId, s.title, s.thumbnail, s.description
+  subscriptionSearchCursorPrevious: db.prepare(`SELECT s.channel_id AS channelId, c.handle AS channelHandle,
+      s.title, s.thumbnail, s.description
     FROM subscription_search search
     JOIN subscriptions s ON s.user_id = search.user_id AND s.channel_id = search.channel_id
+    LEFT JOIN channels c ON c.channel_id = s.channel_id
     WHERE subscription_search MATCH ? AND s.user_id = ?
       AND (s.title COLLATE NOCASE < ? COLLATE NOCASE
         OR (s.title COLLATE NOCASE = ? COLLATE NOCASE AND s.channel_id < ?))
     ORDER BY s.title COLLATE NOCASE DESC, s.channel_id DESC LIMIT ?`),
   deleteSub: db.prepare('DELETE FROM subscriptions WHERE user_id = ? AND channel_id = ?'),
-  upsertChannel: db.prepare(`INSERT INTO channels (channel_id, title, thumbnail, updated_at)
-    VALUES (?, ?, ?, datetime('now'))
-    ON CONFLICT(channel_id) DO UPDATE SET title=excluded.title, thumbnail=excluded.thumbnail, updated_at=datetime('now')`),
-  getChannel: db.prepare('SELECT channel_id AS channelId, title, thumbnail FROM channels WHERE channel_id = ?'),
+  upsertChannel: db.prepare(`INSERT INTO channels (channel_id, title, thumbnail, handle, updated_at)
+    VALUES (?, ?, ?, ?, datetime('now'))
+    ON CONFLICT(channel_id) DO UPDATE SET
+      title=CASE WHEN excluded.title != '' THEN excluded.title ELSE channels.title END,
+      thumbnail=CASE WHEN excluded.thumbnail != '' THEN excluded.thumbnail ELSE channels.thumbnail END,
+      handle=CASE WHEN excluded.handle != '' THEN excluded.handle ELSE channels.handle END,
+      updated_at=datetime('now')`),
+  getChannel: db.prepare('SELECT channel_id AS channelId, handle AS channelHandle, title, thumbnail FROM channels WHERE channel_id = ?'),
   getSubByChannel: db.prepare('SELECT channel_id AS channelId, title, thumbnail FROM subscriptions WHERE channel_id = ? LIMIT 1'),
   getRssCache: db.prepare('SELECT data, fetched_at, etag, last_modified FROM rss_cache WHERE channel_id = ?'),
   upsertRssCache: db.prepare(`INSERT INTO rss_cache (channel_id, data, etag, last_modified, fetched_at)
@@ -830,8 +915,17 @@ const stmts = {
     WHERE singleton = 1 AND mutation_version = ?`),
   upsertDuration: db.prepare(`INSERT INTO video_durations (video_id, duration, live_status) VALUES (?, ?, ?)
     ON CONFLICT(video_id) DO UPDATE SET duration=excluded.duration, live_status=excluded.live_status`),
+  upsertVideoMetadata: db.prepare(`INSERT INTO video_durations (
+      video_id, duration, live_status, view_count, view_count_updated_at
+    ) VALUES (?, ?, ?, ?, ?)
+    ON CONFLICT(video_id) DO UPDATE SET
+      duration=excluded.duration,
+      live_status=excluded.live_status,
+      view_count=excluded.view_count,
+      view_count_updated_at=excluded.view_count_updated_at`),
   getDuration: db.prepare('SELECT duration, live_status FROM video_durations WHERE video_id = ?'),
   getVideoDisplayMetadata: db.prepare(`SELECT rv.title, rv.channel_id AS channelId,
+    c.handle AS channelHandle,
     COALESCE(
       (SELECT NULLIF(title, '') FROM subscriptions
        WHERE channel_id = rv.channel_id ORDER BY updated_at DESC LIMIT 1),
@@ -845,7 +939,7 @@ const stmts = {
   getPlayerBootstrapData: db.prepare(`WITH input(user_id, video_id, include_watch_time) AS (
       VALUES (?, ?, ?)
     ), display AS (
-      SELECT rv.title, rv.channel_id AS channel_id,
+      SELECT rv.title, rv.channel_id AS channel_id, c.handle AS channel_handle,
         COALESCE(
           (SELECT NULLIF(title, '') FROM subscriptions
            WHERE channel_id = rv.channel_id ORDER BY updated_at DESC LIMIT 1),
@@ -859,6 +953,7 @@ const stmts = {
     )
     SELECT display.title AS display_title,
       display.channel_id AS display_channel_id,
+      display.channel_handle AS display_channel_handle,
       display.channel_title AS display_channel_title,
       downloads.video_id AS download_video_id,
       downloads.title AS download_title,
@@ -915,19 +1010,6 @@ const stmts = {
   boostChannel: db.prepare('INSERT OR IGNORE INTO channel_boosts (user_id, channel_id) VALUES (?, ?)'),
   unboostChannel: db.prepare('DELETE FROM channel_boosts WHERE user_id = ? AND channel_id = ?'),
   getBoostedChannelIds: db.prepare('SELECT channel_id FROM channel_boosts WHERE user_id = ?'),
-  queueVideo: db.prepare('INSERT OR IGNORE INTO watch_queue (user_id, video_id, title, channel_title, channel_id) VALUES (?, ?, ?, ?, ?)'),
-  unqueueVideo: db.prepare('DELETE FROM watch_queue WHERE user_id = ? AND video_id = ?'),
-  getQueuedVideos: db.prepare('SELECT video_id, title, channel_title, channel_id, created_at FROM watch_queue WHERE user_id = ? ORDER BY created_at DESC'),
-  getQueuedVideosPage: db.prepare('SELECT video_id, title, channel_title, channel_id, created_at FROM watch_queue WHERE user_id = ? ORDER BY created_at DESC LIMIT ? OFFSET ?'),
-  getQueuedVideosCursorFirst: db.prepare('SELECT video_id, title, channel_title, channel_id, created_at FROM watch_queue WHERE user_id = ? ORDER BY created_at DESC, video_id ASC LIMIT ?'),
-  getQueuedVideosCursorNext: db.prepare(`SELECT video_id, title, channel_title, channel_id, created_at FROM watch_queue
-    WHERE user_id = ? AND (created_at < ? OR (created_at = ? AND video_id > ?))
-    ORDER BY created_at DESC, video_id ASC LIMIT ?`),
-  getQueuedVideosCursorPrevious: db.prepare(`SELECT video_id, title, channel_title, channel_id, created_at FROM watch_queue
-    WHERE user_id = ? AND (created_at > ? OR (created_at = ? AND video_id < ?))
-    ORDER BY created_at ASC, video_id DESC LIMIT ?`),
-  countQueuedVideos: db.prepare('SELECT COUNT(*) AS total FROM watch_queue WHERE user_id = ?'),
-  getQueuedVideoIds: db.prepare('SELECT video_id FROM watch_queue WHERE user_id = ?'),
   savePlaylist: db.prepare(`INSERT INTO saved_playlists (user_id, playlist_id, playlist_type, title, channel_title, channel_id, thumbnail_video_id, item_count_text, updated_at)
     VALUES (?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
     ON CONFLICT(user_id, playlist_id) DO UPDATE SET playlist_type=excluded.playlist_type, title=excluded.title, channel_title=excluded.channel_title, channel_id=excluded.channel_id, thumbnail_video_id=excluded.thumbnail_video_id, item_count_text=excluded.item_count_text, updated_at=datetime('now')`),
@@ -935,15 +1017,22 @@ const stmts = {
   deleteLocalPlaylistItems: db.prepare('DELETE FROM local_playlist_items WHERE user_id = ? AND playlist_id = ?'),
   getSavedPlaylists: db.prepare('SELECT playlist_id, playlist_type, title, channel_title, channel_id, thumbnail_video_id, item_count_text, updated_at FROM saved_playlists WHERE user_id = ? ORDER BY updated_at DESC'),
   getSavedYoutubePlaylistIds: db.prepare("SELECT playlist_id FROM saved_playlists WHERE user_id = ? AND playlist_type = 'youtube' ORDER BY updated_at DESC LIMIT ?"),
-  getSavedPlaylistsPage: db.prepare('SELECT playlist_id, playlist_type, title, channel_title, channel_id, thumbnail_video_id, item_count_text, updated_at FROM saved_playlists WHERE user_id = ? ORDER BY updated_at DESC LIMIT ? OFFSET ?'),
-  getSavedPlaylistsCursorFirst: db.prepare('SELECT playlist_id, playlist_type, title, channel_title, channel_id, thumbnail_video_id, item_count_text, updated_at FROM saved_playlists WHERE user_id = ? ORDER BY updated_at DESC, playlist_id ASC LIMIT ?'),
+  getSavedPlaylistsPage: db.prepare(`SELECT playlist_id, playlist_type, title, channel_title, channel_id, thumbnail_video_id, item_count_text, updated_at
+    FROM saved_playlists WHERE user_id = ? AND playlist_id != '${WATCH_LATER_PLAYLIST_ID}'
+    ORDER BY updated_at DESC LIMIT ? OFFSET ?`),
+  getSavedPlaylistsCursorFirst: db.prepare(`SELECT playlist_id, playlist_type, title, channel_title, channel_id, thumbnail_video_id, item_count_text, updated_at FROM saved_playlists
+    WHERE user_id = ? AND playlist_id != '${WATCH_LATER_PLAYLIST_ID}'
+    ORDER BY updated_at DESC, playlist_id ASC LIMIT ?`),
   getSavedPlaylistsCursorNext: db.prepare(`SELECT playlist_id, playlist_type, title, channel_title, channel_id, thumbnail_video_id, item_count_text, updated_at FROM saved_playlists
-    WHERE user_id = ? AND (updated_at < ? OR (updated_at = ? AND playlist_id > ?))
+    WHERE user_id = ? AND playlist_id != '${WATCH_LATER_PLAYLIST_ID}'
+      AND (updated_at < ? OR (updated_at = ? AND playlist_id > ?))
     ORDER BY updated_at DESC, playlist_id ASC LIMIT ?`),
   getSavedPlaylistsCursorPrevious: db.prepare(`SELECT playlist_id, playlist_type, title, channel_title, channel_id, thumbnail_video_id, item_count_text, updated_at FROM saved_playlists
-    WHERE user_id = ? AND (updated_at > ? OR (updated_at = ? AND playlist_id < ?))
+    WHERE user_id = ? AND playlist_id != '${WATCH_LATER_PLAYLIST_ID}'
+      AND (updated_at > ? OR (updated_at = ? AND playlist_id < ?))
     ORDER BY updated_at ASC, playlist_id DESC LIMIT ?`),
-  countSavedPlaylists: db.prepare('SELECT COUNT(*) AS total FROM saved_playlists WHERE user_id = ?'),
+  countSavedPlaylists: db.prepare(`SELECT COUNT(*) AS total FROM saved_playlists
+    WHERE user_id = ? AND playlist_id != '${WATCH_LATER_PLAYLIST_ID}'`),
   getSavedPlaylist: db.prepare('SELECT playlist_id, playlist_type, title, channel_title, channel_id, thumbnail_video_id, item_count_text, updated_at FROM saved_playlists WHERE user_id = ? AND playlist_id = ?'),
   getLocalPlaylistNextPosition: db.prepare('SELECT COALESCE(MAX(position), 0) + 1 AS pos FROM local_playlist_items WHERE user_id = ? AND playlist_id = ?'),
   addLocalPlaylistItem: db.prepare(`INSERT INTO local_playlist_items (user_id, playlist_id, video_id, title, channel_title, channel_id, position)
@@ -1191,8 +1280,8 @@ api = {
     for (const row of rows) result.set(row.channel_id, row.updated_at);
     return result;
   },
-  upsertChannel(channelId, title, thumbnail) {
-    stmts.upsertChannel.run(channelId, title || '', normalizeThumbnail(thumbnail));
+  upsertChannel(channelId, title, thumbnail, channelHandle = '') {
+    stmts.upsertChannel.run(channelId, title || '', normalizeThumbnail(thumbnail), channelHandle || '');
   },
   getChannel(channelId) {
     // eslint-disable-next-line @typescript-eslint/no-explicit-any -- better-sqlite3 returns unknown
@@ -1342,6 +1431,11 @@ api = {
   setDuration(videoId, duration, liveStatus) {
     stmts.upsertDuration.run(videoId, duration, liveStatus || 'not_live');
   },
+  setVideoMetadata(videoId, duration, liveStatus, viewCount) {
+    stmts.upsertVideoMetadata.run(
+      videoId, duration, liveStatus || 'not_live', viewCount, new Date().toISOString(),
+    );
+  },
   getDuration(videoId) {
     // eslint-disable-next-line @typescript-eslint/no-explicit-any -- better-sqlite3 returns unknown
     const row: any = stmts.getDuration.get(videoId);
@@ -1354,13 +1448,14 @@ api = {
   },
   getVideoDisplayMetadata(videoId) {
     return (stmts.getVideoDisplayMetadata.get(videoId) as {
-      title: string; channelTitle: string; channelId: string;
+      title: string; channelTitle: string; channelId: string; channelHandle?: string;
     } | undefined) || null;
   },
   getPlayerBootstrapData(userId, videoId, includeWatchTime) {
     const row = stmts.getPlayerBootstrapData.get(userId, videoId, includeWatchTime ? 1 : 0) as {
       display_title: string | null;
       display_channel_id: string | null;
+      display_channel_handle: string | null;
       display_channel_title: string | null;
       download_video_id: string | null;
       download_title: string | null;
@@ -1389,6 +1484,7 @@ api = {
           title: row.display_title,
           channelTitle: row.display_channel_title || '',
           channelId: row.display_channel_id || '',
+          channelHandle: row.display_channel_handle || '',
         };
     const download = row.download_video_id && row.download_status
       ? {
@@ -1431,18 +1527,23 @@ api = {
     for (const r of rows) result[r.video_id] = r.live_status || 'not_live';
     return result;
   },
-  getDurationsAndLiveStatuses(videoIds) {
-    if (!videoIds.length) return { durations: {}, liveStatuses: {} };
+  getThumbnailMetadata(videoIds) {
+    if (!videoIds.length) return { durations: {}, liveStatuses: {}, viewCounts: {}, viewCountUpdatedAt: {} };
     const placeholders = videoIds.map(() => '?').join(',');
     // eslint-disable-next-line @typescript-eslint/no-explicit-any -- better-sqlite3 returns unknown
-    const rows: any[] = db.prepare(`SELECT video_id, duration, live_status FROM video_durations WHERE video_id IN (${placeholders})`).all(...videoIds);
+    const rows: any[] = db.prepare(`SELECT video_id, duration, live_status, view_count, view_count_updated_at
+      FROM video_durations WHERE video_id IN (${placeholders})`).all(...videoIds);
     const durations = {};
     const liveStatuses = {};
+    const viewCounts = {};
+    const viewCountUpdatedAt = {};
     for (const r of rows) {
       durations[r.video_id] = r.duration;
       liveStatuses[r.video_id] = r.live_status || 'not_live';
+      if (r.view_count != null) viewCounts[r.video_id] = Number(r.view_count);
+      if (r.view_count_updated_at) viewCountUpdatedAt[r.video_id] = String(r.view_count_updated_at);
     }
-    return { durations, liveStatuses };
+    return { durations, liveStatuses, viewCounts, viewCountUpdatedAt };
   },
   setWatchTime(userId, videoId, position, duration) {
     stmts.upsertWatchTime.run(userId, videoId, position, duration);
@@ -1515,48 +1616,11 @@ api = {
     // eslint-disable-next-line @typescript-eslint/no-explicit-any -- better-sqlite3 returns unknown
     return (stmts.getBoostedChannelIds.all(userId) as any[]).map((r: any) => r.channel_id);
   },
-  queueVideo(userId, videoId, title, channelTitle, channelId) {
-    stmts.queueVideo.run(userId, videoId, title, channelTitle, channelId);
-  },
-  unqueueVideo(userId, videoId) {
-    stmts.unqueueVideo.run(userId, videoId);
-  },
-  getQueuedVideos(userId) {
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any -- better-sqlite3 returns unknown
-    return stmts.getQueuedVideos.all(userId) as any[];
-  },
-  getQueuedVideosPage(userId, limit, offset) {
-    const boundedLimit = Math.min(100, Math.max(1, Number(limit) || 40));
-    const boundedOffset = Math.max(0, Number(offset) || 0);
-    const totalResults = Number((stmts.countQueuedVideos.get(userId) as { total: number }).total || 0);
-    return {
-      items: stmts.getQueuedVideosPage.all(userId, boundedLimit, boundedOffset) as Array<{
-        video_id: string; title: string; channel_title: string; channel_id: string; created_at: string;
-      }>,
-      totalResults,
-    };
-  },
-  getQueuedVideosCursorPage(userId, limit, cursor, direction) {
-    const boundedLimit = Math.min(100, Math.max(1, Number(limit) || 40));
-    type QueueRow = { video_id: string; title: string; channel_title: string; channel_id: string; created_at: string };
-    let rows: QueueRow[];
-    if (!cursor) rows = stmts.getQueuedVideosCursorFirst.all(userId, boundedLimit + 1) as QueueRow[];
-    else rows = (direction === 'previous'
-      ? stmts.getQueuedVideosCursorPrevious.all(userId, cursor.timestamp, cursor.timestamp, cursor.id, boundedLimit + 1)
-      : stmts.getQueuedVideosCursorNext.all(userId, cursor.timestamp, cursor.timestamp, cursor.id, boundedLimit + 1)) as QueueRow[];
-    const hasMore = rows.length > boundedLimit;
-    const items = rows.slice(0, boundedLimit);
-    if (direction === 'previous' && cursor) items.reverse();
-    return { items, hasMore };
-  },
-  getQueuedVideoIds(userId) {
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any -- better-sqlite3 returns unknown
-    return (stmts.getQueuedVideoIds.all(userId) as any[]).map((r: any) => r.video_id);
-  },
   savePlaylist(userId, playlistId, title, channelTitle, channelId, thumbnailVideoId, itemCountText, playlistType) {
     stmts.savePlaylist.run(userId, playlistId, playlistType || 'youtube', title || '', channelTitle || '', channelId || '', thumbnailVideoId || '', itemCountText || '');
   },
   unsavePlaylist(userId, playlistId) {
+    if (playlistId === WATCH_LATER_PLAYLIST_ID) return;
     const run = db.transaction(() => {
       stmts.unsavePlaylist.run(userId, playlistId);
       stmts.deleteLocalPlaylistItems.run(userId, playlistId);
@@ -1961,25 +2025,34 @@ api = {
     return result;
   },
   getVideoMetadata(videoIds) {
-    if (!videoIds.length) return { durations: {}, liveStatuses: {}, tags: {}, descriptions: {} };
+    if (!videoIds.length) return { durations: {}, liveStatuses: {}, viewCounts: {}, tags: {}, descriptions: {} };
     const placeholders = videoIds.map(() => '?').join(',');
     const rows = db.prepare(
-      `SELECT video_id, duration, live_status, tags, description
+      `SELECT video_id, duration, live_status, view_count, tags, description
        FROM video_durations WHERE video_id IN (${placeholders})`
-    ).all(...videoIds) as Array<{ video_id: string; duration: number; live_status: string; tags: string; description: string }>;
+    ).all(...videoIds) as Array<{
+      video_id: string;
+      duration: number;
+      live_status: string;
+      view_count: number | null;
+      tags: string;
+      description: string;
+    }>;
     const durations: Record<string, number> = {};
     const liveStatuses: Record<string, string> = {};
+    const viewCounts: Record<string, number> = {};
     const tags: Record<string, string[]> = {};
     const descriptions: Record<string, string> = {};
     for (const row of rows) {
       durations[row.video_id] = row.duration;
       liveStatuses[row.video_id] = row.live_status || 'not_live';
+      if (row.view_count != null) viewCounts[row.video_id] = Number(row.view_count);
       if (row.tags) {
         try { tags[row.video_id] = JSON.parse(row.tags); } catch { /* skip malformed metadata */ }
       }
       if (row.description) descriptions[row.video_id] = row.description;
     }
-    return { durations, liveStatuses, tags, descriptions };
+    return { durations, liveStatuses, viewCounts, tags, descriptions };
   },
   async getExploreCandidateSignals(metadataVideoIds, richMetadataVideoIds, candidateVideoIds, candidateChannelIds, excludeUserId, recentWithinHours) {
     const args = {
@@ -2018,7 +2091,10 @@ api = {
     db.prepare('DELETE FROM channel_mutes WHERE user_id = ?').run(userId);
     db.prepare('DELETE FROM video_ratings WHERE user_id = ?').run(userId);
     db.prepare('DELETE FROM topic_filters WHERE user_id = ?').run(userId);
-    db.prepare('DELETE FROM watch_queue WHERE user_id = ?').run(userId);
+    db.prepare('DELETE FROM local_playlist_items WHERE user_id = ? AND playlist_id = ?')
+      .run(userId, WATCH_LATER_PLAYLIST_ID);
+    db.prepare(`UPDATE saved_playlists SET thumbnail_video_id = '', item_count_text = '0 videos', updated_at = datetime('now')
+      WHERE user_id = ? AND playlist_id = ?`).run(userId, WATCH_LATER_PLAYLIST_ID);
     db.prepare('DELETE FROM tags WHERE user_id = ?').run(userId);
     db.prepare('DELETE FROM explore_user_channel_rollups WHERE user_id = ?').run(userId);
   },

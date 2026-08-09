@@ -12,17 +12,30 @@
           <button class="import-btn import-btn-secondary" type="submit">Create</button>
           <span class="import-status" id="local-playlist-status"></span>
         </form>
-        <div class="fetch-form">
-          <button class="import-btn import-btn-secondary" id="playlist-refresh-btn" type="button">Refresh saved playlists</button>
-          <span class="import-status" id="playlist-refresh-status"></span>
-        </div>
       </div>
     </details>
+    <% if (typeof refreshTaskId !== 'undefined' && refreshTaskId) { %>
+      <span data-page-refresh-events="/api/events/playlist-refresh/<%= encodeURIComponent(refreshTaskId) %>" hidden></span>
+    <% } %>
 
-    <% if (playlists.length === 0) { %>
-      <p class="empty">No saved playlists yet.</p>
-    <% } else { %>
-      <div class="playlist-library">
+    <div class="playlist-library">
+      <% if (watchLater) { %>
+        <div class="playlist-library-card playlist-library-card-system" data-playlist-id="<%= watchLater.playlist_id %>">
+          <a href="/playlist?list=<%= watchLater.playlist_id %>">
+            <div class="video-thumb-wrap">
+              <% if (watchLater.thumbnail_video_id) { %>
+                <img data-src="/api/stream/<%= watchLater.thumbnail_video_id %>/thumb" alt="" class="video-thumb lazy-thumb" width="320" height="180">
+              <% } %>
+            </div>
+            <div class="video-info">
+              <div class="video-title"><%= watchLater.title %></div>
+              <div class="reason-badge reason-topic">watch later</div>
+              <div class="video-time"><%= watchLater.item_count_text || '0 videos' %></div>
+            </div>
+          </a>
+        </div>
+      <% } %>
+      <% if (playlists.length > 0) { %>
         <% for (const pl of playlists) { %>
           <div class="playlist-library-card" data-playlist-id="<%= pl.playlist_id %>">
             <a href="/playlist?list=<%= pl.playlist_id %>">
@@ -41,8 +54,8 @@
             <button class="playlist-remove" title="Remove playlist">&times;</button>
           </div>
         <% } %>
-      </div>
-    <% } %>
+      <% } %>
+    </div>
     <% if (prevCursor || nextCursor) { %>
       <nav class="pagination" aria-label="Saved playlist pages">
         <% if (prevCursor) { %><a href="/playlists?cursor=<%= encodeURIComponent(prevCursor) %>">&larr; Previous</a><% } %>
@@ -56,8 +69,6 @@
       var status = document.getElementById('playlist-save-status');
       var localForm = document.getElementById('local-playlist-form');
       var localStatus = document.getElementById('local-playlist-status');
-      var refreshBtn = document.getElementById('playlist-refresh-btn');
-      var refreshStatus = document.getElementById('playlist-refresh-status');
       if (form) {
         form.addEventListener('submit', function(e) {
           e.preventDefault();
@@ -72,7 +83,7 @@
           }).then(function(r) { return r.json(); }).then(function(data) {
             if (data.error) { status.textContent = data.error; return; }
             status.textContent = 'Saved';
-            setTimeout(function() { location.reload(); }, 500);
+            location.reload();
           }).catch(function() { status.textContent = 'Save failed'; });
         });
       }
@@ -91,26 +102,6 @@
             if (data.error) { localStatus.textContent = data.error; return; }
             window.location.href = '/playlist?list=' + encodeURIComponent(data.playlistId);
           }).catch(function() { localStatus.textContent = 'Create failed'; });
-        });
-      }
-      if (refreshBtn) {
-        refreshBtn.addEventListener('click', function() {
-          refreshBtn.disabled = true;
-          refreshStatus.innerHTML = '<span class="import-spinner"></span>Refreshing...';
-          fetch('/playlists/refresh', { method: 'POST' })
-            .then(function(r) { return r.json(); })
-            .then(function(data) {
-              if (data.error) { refreshStatus.textContent = data.error; return; }
-              if (data.queued) {
-                refreshStatus.textContent = 'Refresh queued';
-                setTimeout(function() { location.reload(); }, 3000);
-              } else {
-                refreshStatus.textContent = 'Refreshed';
-                setTimeout(function() { location.reload(); }, 500);
-              }
-            })
-            .catch(function() { refreshStatus.textContent = 'Refresh failed'; })
-            .finally(function() { refreshBtn.disabled = false; });
         });
       }
       document.querySelectorAll('.playlist-remove').forEach(function(btn) {

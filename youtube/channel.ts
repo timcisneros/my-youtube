@@ -9,11 +9,13 @@ import { getClientVersion } from '../extractors.js';
 import { fetchWithBodyTimeout, readJsonBounded, readTextBounded } from '../lib/bounded-fetch.js';
 import { runBoundedSingleFlight } from '../lib/bounded-singleflight.js';
 import { parseChannelBrowseMetadata } from './channel-metadata.js';
+import { channelHandleFromUrl, normalizeChannelHandle } from '../lib/channel-handle.js';
 
 const CHANNEL_NEGATIVE_TTL = 5 * 60 * 1000;
 const CHANNEL_CONTINUATION_TTL = 60 * 1000;
 const channelInfoInflight = new Map<string, Promise<{
   channelId: string;
+  channelHandle?: string;
   title: string;
   thumbnail: string;
 }>>();
@@ -31,7 +33,14 @@ function publishBrowseChannelInfo(channelInfo) {
     channelInfo.channelId,
     channelInfo.title,
     channelInfo.thumbnail,
+    channelInfo.channelHandle || '',
   )).catch(() => {});
+  if (channelInfo.channelHandle) {
+    void cache.channelHandles.setAsync(channelInfo.channelHandle.toLocaleLowerCase('en-US'), {
+      data: { channelId: channelInfo.channelId },
+      expires: Date.now() + CHANNEL_HANDLE_TTL,
+    }).catch(() => {});
+  }
 }
 
 // Fetch channel avatar via Innertube browse API (lightweight JSON, ~15KB)
@@ -87,8 +96,8 @@ async function _getChannelInfo(channelId) {
 
   // Try DB subscriptions table
   if (sub && sub.title && sub.thumbnail) {
-    const data = { channelId, title: sub.title, thumbnail: sub.thumbnail };
-    await db.upsertChannel(channelId, data.title, data.thumbnail);
+    const data = { channelId, title: sub.title, thumbnail: sub.thumbnail, channelHandle: ch?.channelHandle || '' };
+    await db.upsertChannel(channelId, data.title, data.thumbnail, data.channelHandle);
     cache.channelInfo.set(channelId, { data, expires: Date.now() + CHANNEL_TTL });
     return data;
   }
@@ -102,8 +111,8 @@ async function _getChannelInfo(channelId) {
   ]);
   const title = (ch && ch.title) || (sub && sub.title) || fetchedTitle || 'Unknown Channel';
   const thumbnail = (ch && ch.thumbnail) || (sub && sub.thumbnail) || fetchedThumb;
-  const data = { channelId, title, thumbnail };
-  await db.upsertChannel(channelId, title, thumbnail);
+  const data = { channelId, title, thumbnail, channelHandle: ch?.channelHandle || '' };
+  await db.upsertChannel(channelId, title, thumbnail, data.channelHandle);
   const ttl = thumbnail && title !== 'Unknown Channel' ? CHANNEL_TTL : CHANNEL_NEGATIVE_TTL;
   cache.channelInfo.set(channelId, { data, expires: Date.now() + ttl });
   return data;
@@ -116,8 +125,8 @@ async function getChannelInfo(channelId) {
 }
 
 async function resolveChannelHandle(rawHandle: string) {
-  const handle = rawHandle.normalize('NFKC');
-  if (!/^@[\p{L}\p{N}._-]{1,50}$/u.test(handle)) return null;
+  const handle = normalizeChannelHandle(rawHandle);
+  if (!handle) return null;
   const cacheKey = handle.toLocaleLowerCase('en-US');
   const cached = await cache.channelHandles.getAsync(cacheKey);
   if (cached && Date.now() < cached.expires) return cached.data.channelId || null;
@@ -147,7 +156,7 @@ async function resolveChannelHandle(rawHandle: string) {
     } catch {
       channelId = null;
     }
-    cache.channelHandles.set(cacheKey, {
+    await cache.channelHandles.setAsync(cacheKey, {
       data: { channelId },
       expires: Date.now() + (channelId ? CHANNEL_HANDLE_TTL : CHANNEL_NEGATIVE_TTL),
     });
@@ -250,8 +259,9 @@ async function _getChannelVideos(channelId, pageToken, tab) {
           break;
         }
       }
-      const vanity = data?.metadata?.channelMetadataRenderer?.vanityChannelUrl;
-      const handle = vanity ? vanity.split('/').pop() : null;
+      const handle = channelHandleFromUrl(data?.metadata?.channelMetadataRenderer?.vanityChannelUrl)
+        || firstPageChannelInfo?.channelHandle
+        || '';
       const result = _parseChannelVideos(contents);
       if (result.items.length > 0) return {
         items: result.items,

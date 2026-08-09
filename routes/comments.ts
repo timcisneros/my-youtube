@@ -3,11 +3,21 @@ import { Readable } from 'stream';
 import { pipeline } from 'stream/promises';
 import { createHash } from 'crypto';
 import { getClientVersion, isYouTubeCdnUrl } from '../extractors.js';
-import { fetchWithBodyTimeout } from '../lib/bounded-fetch.js';
-import { readJsonBounded } from '../lib/bounded-fetch.js';
+import {
+  fetchWithBodyTimeout,
+  isTransientUpstreamError,
+  readJsonBounded,
+  retryTransientUpstream,
+} from '../lib/bounded-fetch.js';
 import { runBoundedSingleFlight } from '../lib/bounded-singleflight.js';
+import { incrementMetric } from '../lib/performance-metrics.js';
 import { cache, withYtSlot } from '../youtube/shared.js';
 import { getWatchNextSnapshot } from '../youtube/watch-next.js';
+import {
+  channelHandleFromEndpoint,
+  channelHandleFromUrl,
+  normalizeChannelHandle,
+} from '../lib/channel-handle.js';
 
 const router = Router();
 
@@ -32,12 +42,29 @@ interface Reply {
   isReply: true;
 }
 
+function channelUrl(channelId: unknown, endpoint?: unknown, author?: {
+  canonicalChannelUrl?: unknown;
+  channelPageUrl?: unknown;
+  displayName?: unknown;
+}) {
+  const handle = channelHandleFromEndpoint(endpoint)
+    || channelHandleFromUrl(author?.canonicalChannelUrl)
+    || channelHandleFromUrl(author?.channelPageUrl)
+    || normalizeChannelHandle(author?.displayName);
+  const target = handle || (typeof channelId === 'string' ? channelId : '');
+  return handle ? `/${handle}` : target ? `/channel/${target}` : '';
+}
+
 function escapeHtml(s) {
   return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
 }
 
 const INNERTUBE_URL = 'https://www.youtube.com/youtubei/v1/next';
 const COMMENT_CACHE_TTL_MS = 60_000;
+const COMMENT_STALE_TTL_MS = Math.max(COMMENT_CACHE_TTL_MS,
+  Number(process.env.COMMENT_STALE_TTL_MS) || 10 * 60_000);
+const COMMENT_UPSTREAM_TIMEOUT_MS = Math.max(6_000,
+  Number(process.env.COMMENT_UPSTREAM_TIMEOUT_MS) || 10_000);
 const commentInflight = new Map<string, Promise<unknown>>();
 const commentSingleFlight = { name: 'comments', maxEntries: 300 } as const;
 
@@ -45,22 +72,28 @@ function compactCommentCacheKey(key: string) {
   return createHash('sha256').update(key).digest('base64url');
 }
 
-function fetchWithTimeout(url: string, opts: RequestInit, ms?: number) {
-  const timeoutMs = ms || 10000;
-  return withYtSlot(() => fetchWithBodyTimeout(url, opts, {
-    headerTimeoutMs: timeoutMs,
-    bodyIdleMs: timeoutMs,
-  }));
-}
-
 async function cachedCommentRequest<T>(key: string, fn: () => Promise<T>): Promise<T> {
   const compactKey = compactCommentCacheKey(key);
   const cached = await cache.comments.getAsync(compactKey);
-  if (cached && Date.now() < cached.expires) return cached.data;
+  const freshUntil = Number(cached?.freshUntil ?? cached?.expires);
+  if (cached && Date.now() < freshUntil) return cached.data;
   return runBoundedSingleFlight(commentInflight as Map<string, Promise<T>>, compactKey, async () => {
-    const data = await fn();
-    cache.comments.set(compactKey, { data, expires: Date.now() + COMMENT_CACHE_TTL_MS });
-    return data;
+    try {
+      const data = await fn();
+      const now = Date.now();
+      await cache.comments.setAsync(compactKey, {
+        data,
+        freshUntil: now + COMMENT_CACHE_TTL_MS,
+        expires: now + COMMENT_STALE_TTL_MS,
+      });
+      return data;
+    } catch (error) {
+      if (cached) {
+        incrementMetric('comment_stale_fallbacks_total', { reason: 'upstream_error' });
+        return cached.data;
+      }
+      throw error;
+    }
   }, commentSingleFlight);
 }
 function getInnertubeContext() {
@@ -76,6 +109,24 @@ function getInnertubeContext() {
 
 async function getInitialContinuationToken(videoId) {
   return (await getWatchNextSnapshot(videoId)).commentContinuation;
+}
+
+async function fetchInnertubeContinuation(token: string, label: 'comments' | 'replies') {
+  return retryTransientUpstream(() => withYtSlot(async () => {
+    const response = await fetchWithBodyTimeout(INNERTUBE_URL, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'User-Agent': 'Mozilla/5.0', 'Accept-Language': '*', 'Referer': '', 'Cookie': '' },
+      body: JSON.stringify({ context: getInnertubeContext(), continuation: token }),
+    }, {
+      headerTimeoutMs: COMMENT_UPSTREAM_TIMEOUT_MS,
+      bodyIdleMs: COMMENT_UPSTREAM_TIMEOUT_MS,
+    });
+    if (!response.ok) {
+      await response.body?.cancel().catch(() => {});
+      throw new Error(`YouTube ${label} returned ${response.status}`);
+    }
+    return readJsonBounded(response, 4 * 1024 * 1024, `${label}-response-too-large`);
+  }), { attempts: 2, baseDelayMs: 200 });
 }
 
 function parseCommentItems(continuationItems, mutations) {
@@ -125,7 +176,11 @@ function parseCommentItems(continuationItems, mutations) {
       const browseId = renderer.authorEndpoint?.browseEndpoint?.browseId || '';
       comments.push({
         author: renderer.authorText?.simpleText || '',
-        authorUrl: browseId ? '/channel/' + browseId : '',
+        authorUrl: channelUrl(
+          browseId,
+          renderer.authorEndpoint,
+          { displayName: renderer.authorText?.simpleText || '' },
+        ),
         authorImage: renderer.authorThumbnail?.thumbnails?.slice(-1)[0]?.url || '',
         text: escapeHtml((renderer.contentText?.runs || []).map(r => r.text).join('')),
         likeCount: renderer.voteCount?.simpleText || '0',
@@ -153,7 +208,7 @@ function parseCommentItems(continuationItems, mutations) {
     if (!replyCount && toolbar?.replyCount) replyCount = parseInt(toolbar.replyCount, 10);
     comments.push({
       author: author?.displayName || '',
-      authorUrl: channelId ? '/channel/' + channelId : '',
+      authorUrl: channelUrl(channelId, undefined, author),
       authorImage: author?.avatarThumbnailUrl || '',
       text: escapeHtml(props?.content?.content || ''),
       likeCount: toolbar?.likeCountNotliked || toolbar?.likeCountLiked || '0',
@@ -186,7 +241,11 @@ function parseReplyItems(items, mutations) {
       const browseId = renderer.authorEndpoint?.browseEndpoint?.browseId || '';
       replies.push({
         author: renderer.authorText?.simpleText || '',
-        authorUrl: browseId ? '/channel/' + browseId : '',
+        authorUrl: channelUrl(
+          browseId,
+          renderer.authorEndpoint,
+          { displayName: renderer.authorText?.simpleText || '' },
+        ),
         authorImage: renderer.authorThumbnail?.thumbnails?.slice(-1)[0]?.url || '',
         text: escapeHtml((renderer.contentText?.runs || []).map(r => r.text).join('')),
         likeCount: renderer.voteCount?.simpleText || '0',
@@ -205,7 +264,7 @@ function parseReplyItems(items, mutations) {
     const channelId = author?.channelId || '';
     replies.push({
       author: author?.displayName || '',
-      authorUrl: channelId ? '/channel/' + channelId : '',
+      authorUrl: channelUrl(channelId, undefined, author),
       authorImage: author?.avatarThumbnailUrl || '',
       text: escapeHtml(props?.content?.content || ''),
       likeCount: toolbar?.likeCountNotliked || toolbar?.likeCountLiked || '0',
@@ -217,16 +276,7 @@ function parseReplyItems(items, mutations) {
 }
 
 async function fetchReplies(token) {
-  const res = await fetchWithTimeout(INNERTUBE_URL, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', 'User-Agent': 'Mozilla/5.0', 'Accept-Language': '*', 'Referer': '', 'Cookie': '' },
-    body: JSON.stringify({ context: getInnertubeContext(), continuation: token })
-  });
-  if (!res.ok) {
-    await res.body?.cancel().catch(() => {});
-    throw new Error(`YouTube replies returned ${res.status}`);
-  }
-  const data = await readJsonBounded(res, 4 * 1024 * 1024, 'replies-response-too-large');
+  const data = await fetchInnertubeContinuation(token, 'replies');
   const endpoints = data?.onResponseReceivedEndpoints || [];
   let allItems = [];
   for (const ep of endpoints) {
@@ -242,16 +292,7 @@ async function fetchReplies(token) {
 async function fetchCommentsContinuation(token, hop = 0, seen = new Set<string>()) {
   if (hop >= 3 || seen.has(token)) return { comments: [], nextPageToken: null };
   seen.add(token);
-  const res = await fetchWithTimeout(INNERTUBE_URL, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', 'User-Agent': 'Mozilla/5.0', 'Accept-Language': '*', 'Referer': '', 'Cookie': '' },
-    body: JSON.stringify({ context: getInnertubeContext(), continuation: token })
-  });
-  if (!res.ok) {
-    await res.body?.cancel().catch(() => {});
-    throw new Error(`YouTube comments returned ${res.status}`);
-  }
-  const data = await readJsonBounded(res, 4 * 1024 * 1024, 'comments-response-too-large');
+  const data = await fetchInnertubeContinuation(token, 'comments');
   const endpoints = data?.onResponseReceivedEndpoints || [];
   let allItems = [];
   for (const ep of endpoints) {
@@ -294,7 +335,11 @@ router.get('/replies', async (req, res) => {
     res.json(result);
   } catch (err) {
     console.error('Replies error:', err.message);
-    res.json({ replies: [], nextReplyToken: null, error: err.message });
+    res.json({
+      replies: [],
+      nextReplyToken: null,
+      error: isTransientUpstreamError(err) ? 'temporarily_unavailable' : 'unavailable',
+    });
   }
 });
 
@@ -308,7 +353,11 @@ router.get('/:videoId', async (req, res) => {
     res.json(data);
   } catch (err) {
     console.error('Comments error:', err.code || '', err.errors?.[0]?.reason || '', err.message);
-    res.json({ comments: [], nextPageToken: null, error: err.errors?.[0]?.reason || err.message });
+    res.json({
+      comments: [],
+      nextPageToken: null,
+      error: isTransientUpstreamError(err) ? 'temporarily_unavailable' : 'unavailable',
+    });
   }
 });
 

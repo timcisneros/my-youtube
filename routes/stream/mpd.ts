@@ -262,11 +262,16 @@ async function hasCachedPlayback(videoId) {
 }
 
 // Build (or return cached) MPD for a videoId
-async function buildMPD(videoId, options: { priority?: 'playback' | 'background' | 'prefetch'; preferLocal?: boolean } = {}) {
+async function buildMPD(videoId, options: {
+  priority?: 'playback' | 'background' | 'prefetch';
+  preferLocal?: boolean;
+  forceRefresh?: boolean;
+} = {}) {
   const priority = options.priority || 'playback';
   const preferLocal = options.preferLocal === true;
+  const forceRefresh = options.forceRefresh === true;
   const buildStartedAt = Date.now();
-  if (!preferLocal) {
+  if (!preferLocal && !forceRefresh) {
     const cached = mpdCache.get(videoId);
     if (cached && Date.now() < cached.expires) {
       incrementMetric('manifest_requests_total', { result: 'l1_hit' });
@@ -275,7 +280,7 @@ async function buildMPD(videoId, options: { priority?: 'playback' | 'background'
   }
 
   // Check Redis for cross-worker cache hit before rebuilding
-  if (!preferLocal && hasCacheRedis()) {
+  if (!preferLocal && !forceRefresh && hasCacheRedis()) {
     const redisEntry = await mpdCache.getAsync(videoId);
     if (redisEntry && redisEntry.data && Date.now() < redisEntry.expires) {
       incrementMetric('manifest_requests_total', { result: 'l2_hit' });
@@ -286,7 +291,7 @@ async function buildMPD(videoId, options: { priority?: 'playback' | 'background'
 
   if (priority === 'playback') void promoteExtraction(videoId);
 
-  return dedup(mpdInflight, `${videoId}:${preferLocal ? 'local' : 'default'}`, async () => {
+  return dedup(mpdInflight, `${videoId}:${preferLocal ? 'local' : forceRefresh ? 'refresh' : 'default'}`, async () => {
     const manifestLockKey = `manifest:${videoId}`;
     let manifestLockToken: string | null = null;
     let manifestLockRenewTimer: NodeJS.Timeout | null = null;
@@ -428,7 +433,7 @@ async function buildMPD(videoId, options: { priority?: 'playback' | 'background'
 
     let info;
     try {
-      info = await extractFormats(videoId, { priority });
+      info = await extractFormats(videoId, { priority, forceRefresh });
     } catch (err) {
       // Always close WebSocket/SSE status listeners when extraction itself
       // fails before manifest construction begins.
@@ -459,6 +464,39 @@ async function buildMPD(videoId, options: { priority?: 'playback' | 'background'
     const mp4Audio = audioFmts.filter(f => f.ext === 'm4a');
     let dashProbeMs = 0;
     let probedFormatsCount = 0;
+
+    const publishHls = async (hlsFmt) => {
+      const via = info._extractedVia || 'yt-dlp';
+      console.log(`[stream ${videoId}] using HLS (${hlsFmt.height || '?'}p), duration=${info.duration}s via ${via}`);
+      const expires = Date.now() + CACHE_TTL;
+      const hlsResult = { hls: `/api/stream/${videoId}/hls.m3u8`, via };
+      await Promise.all([
+        hlsCache.setAsync(videoId, { url: hlsFmt.manifest_url || hlsFmt.url, headers: sanitizeHeaders(hlsFmt.http_headers), expires }),
+        mpdCache.setAsync(videoId, { data: hlsResult, meta: { playback: 'hls', via }, expires }),
+      ]);
+      logger.sampledInfo('manifest-perf', 'manifest-perf', {
+        videoId,
+        priority,
+        playback: 'hls',
+        via,
+        probeMs: dashProbeMs,
+        probedFormats: probedFormatsCount,
+        sourceFormats: mp4Video.length + mp4Audio.length,
+        totalMs: Date.now() - buildStartedAt,
+      });
+      recordManifestBuild(priority, 'hls', buildStartedAt, {
+        probeMs: dashProbeMs,
+        probedFormats: probedFormatsCount,
+      });
+      return hlsResult;
+    };
+
+    // A live master manifest is authoritative about the moving window. Direct
+    // adaptive MP4 URLs can look like VOD SegmentBase resources, but probing
+    // them loses live-edge and refresh semantics and eventually stalls.
+    const isLive = info.live_status === 'is_live' || info.is_live === true;
+    const liveHls = isLive ? selectBestHlsFormat(info.formats || [], info.language) : null;
+    if (liveHls) return publishHls(liveHls);
 
     if (mp4Video.length && mp4Audio.length) {
       // Probe a representative, broadly-compatible startup ladder. Probing
@@ -536,31 +574,7 @@ async function buildMPD(videoId, options: { priority?: 'playback' | 'background'
     // HLS fallback
     const hlsFmt = selectBestHlsFormat(info.formats || [], info.language);
 
-    if (hlsFmt) {
-      const via = info._extractedVia || 'yt-dlp';
-      console.log(`[stream ${videoId}] using HLS (${hlsFmt.height || '?'}p), duration=${info.duration}s via ${via}`);
-      const expires = Date.now() + CACHE_TTL;
-      const hlsResult = { hls: `/api/stream/${videoId}/hls.m3u8`, via };
-      await Promise.all([
-        hlsCache.setAsync(videoId, { url: hlsFmt.manifest_url || hlsFmt.url, headers: sanitizeHeaders(hlsFmt.http_headers), expires }),
-        mpdCache.setAsync(videoId, { data: hlsResult, meta: { playback: 'hls', via }, expires }),
-      ]);
-      logger.sampledInfo('manifest-perf', 'manifest-perf', {
-        videoId,
-        priority,
-        playback: 'hls',
-        via,
-        probeMs: dashProbeMs,
-        probedFormats: probedFormatsCount,
-        sourceFormats: mp4Video.length + mp4Audio.length,
-        totalMs: Date.now() - buildStartedAt,
-      });
-      recordManifestBuild(priority, 'hls', buildStartedAt, {
-        probeMs: dashProbeMs,
-        probedFormats: probedFormatsCount,
-      });
-      return hlsResult;
-    }
+    if (hlsFmt) return publishHls(hlsFmt);
 
     // Progressive fallback
     const muxed = allFmts

@@ -3,7 +3,7 @@
         <h1><%= playlist.title %></h1>
         <div class="playlist-meta">
           <% if (playlist.channelId && playlist.channelTitle) { %>
-            <a href="/channel/<%= playlist.channelId %>"><%= playlist.channelTitle %></a>
+            <a href="<%= playlist.channelHandle ? '/' + playlist.channelHandle : '/channel/' + playlist.channelId %>"><%= playlist.channelTitle %></a>
           <% } else if (playlist.channelTitle) { %>
             <span><%= playlist.channelTitle %></span>
           <% } %>
@@ -11,10 +11,12 @@
         </div>
       </div>
       <div class="playlist-actions">
-        <% if (saved) { %>
-          <button class="playlist-save-toggle saved" data-playlist-id="<%= playlist.playlistId %>">Saved</button>
-        <% } else { %>
-          <button class="playlist-save-toggle" data-playlist-id="<%= playlist.playlistId %>">Save</button>
+        <% if (!isSystem) { %>
+          <% if (saved) { %>
+            <button class="playlist-save-toggle saved" data-playlist-id="<%= playlist.playlistId %>">Saved</button>
+          <% } else { %>
+            <button class="playlist-save-toggle" data-playlist-id="<%= playlist.playlistId %>">Save</button>
+          <% } %>
         <% } %>
         <% const firstPlayable = playlist.items.find((item) => item.available && item.videoId); %>
         <% if (firstPlayable) { %>
@@ -106,8 +108,14 @@
             image.decoding = 'async';
             thumb.appendChild(image);
             var duration = document.createElement('span');
-            duration.className = 'video-duration';
-            duration.textContent = item.lengthText || '';
+            var liveStatus = item.liveStatus || 'not_live';
+            duration.className = liveStatus === 'is_live'
+              ? 'video-badge live'
+              : liveStatus === 'is_upcoming' ? 'video-badge upcoming' : 'video-duration';
+            duration.dataset.videoId = item.videoId;
+            duration.textContent = liveStatus === 'is_live'
+              ? 'LIVE'
+              : liveStatus === 'is_upcoming' ? 'UPCOMING' : (item.cachedDuration || item.lengthText || '');
             thumb.appendChild(duration);
             var progress = document.createElement('div');
             progress.className = 'watch-progress';
@@ -120,6 +128,15 @@
           info.className = 'playlist-row-info';
           addText(info, 'video-title', item.title || 'Untitled video');
           if (item.channelTitle) addText(info, 'video-channel', item.channelTitle);
+          var views = document.createElement('div');
+          views.className = 'video-views';
+          if (item.videoId) views.dataset.videoId = item.videoId;
+          views.dataset.viewCountKnown = item.cachedViewCount == null ? 'false' : 'true';
+          if (item.cachedViewCount != null) {
+            views.textContent = Number(item.cachedViewCount).toLocaleString()
+              + (item.liveStatus === 'is_live' ? ' watching' : ' views');
+          }
+          info.appendChild(views);
           if (!item.available) addText(info, 'video-time', item.unavailableReason || 'Unavailable');
           row.appendChild(info);
           return row;
@@ -147,9 +164,15 @@
             var remaining = Math.max(0, maxItems - loaded);
             var items = Array.isArray(data.items) ? data.items.slice(0, remaining) : [];
             var fragment = document.createDocumentFragment();
-            items.forEach(function(item) { fragment.appendChild(buildRow(item)); });
+            items.forEach(function(item) {
+              item.liveStatus = data.liveStatuses && data.liveStatuses[item.videoId];
+              item.cachedDuration = data.durations && data.durations[item.videoId];
+              item.cachedViewCount = data.viewCounts && data.viewCounts[item.videoId];
+              fragment.appendChild(buildRow(item));
+            });
             loadWatchProgress(fragment);
             playlistList.appendChild(fragment);
+            loadDurations();
             loaded += items.length;
             loadMore.dataset.loadedItems = loaded;
             loadMore.dataset.pageToken = data.nextPageToken || '';
@@ -213,7 +236,7 @@
     </script>
 
     <% if (playlist.items.length === 0) { %>
-      <p class="empty">No videos found for this playlist.</p>
+      <p class="empty"><%= isSystem ? 'No videos in Watch later yet. Add videos from Explore.' : 'No videos found for this playlist.' %></p>
     <% } else { %>
       <div class="playlist-list">
         <% for (const v of playlist.items) { %>
@@ -227,7 +250,7 @@
                 <% if (v.videoId) { %>
                   <img data-src="/api/stream/<%= v.videoId %>/thumb" alt="" class="video-thumb lazy-thumb" width="160" height="90">
                 <% } %>
-                <% if (v.videoId && typeof liveStatuses !== 'undefined' && liveStatuses[v.videoId] === 'is_live') { %><span class="video-badge live" data-video-id="<%= v.videoId %>">LIVE</span><% } else if (v.videoId && typeof liveStatuses !== 'undefined' && liveStatuses[v.videoId] === 'is_upcoming') { %><span class="video-badge upcoming" data-video-id="<%= v.videoId %>">UPCOMING</span><% } else if (v.lengthText) { %><span class="video-duration"><%= v.lengthText %></span><% } else if (v.videoId && typeof durations !== 'undefined' && durations[v.videoId]) { %><span class="video-duration" data-video-id="<%= v.videoId %>"><%= durations[v.videoId] %></span><% } else if (v.videoId) { %><span class="video-duration" data-video-id="<%= v.videoId %>"></span><% } %>
+                <% if (v.videoId && typeof liveStatuses !== 'undefined' && liveStatuses[v.videoId] === 'is_live') { %><span class="video-badge live" data-video-id="<%= v.videoId %>">LIVE</span><% } else if (v.videoId && typeof liveStatuses !== 'undefined' && liveStatuses[v.videoId] === 'is_upcoming') { %><span class="video-badge upcoming" data-video-id="<%= v.videoId %>">UPCOMING</span><% } else if (v.lengthText) { %><span class="video-duration" data-video-id="<%= v.videoId %>"><%= v.lengthText %></span><% } else if (v.videoId && typeof durations !== 'undefined' && durations[v.videoId]) { %><span class="video-duration" data-video-id="<%= v.videoId %>"><%= durations[v.videoId] %></span><% } else if (v.videoId) { %><span class="video-duration" data-video-id="<%= v.videoId %>"></span><% } %>
                 <% if (v.videoId) { %><div class="watch-progress" data-progress-id="<%= v.videoId %>"></div><% } %>
               </div>
               <div class="playlist-row-info">
@@ -239,6 +262,7 @@
                   <% } %>
                 </div>
                 <% if (v.channelTitle) { %><div class="video-channel"><%= v.channelTitle %></div><% } %>
+                <% if (v.videoId) { %><div class="video-views" data-video-id="<%= v.videoId %>" data-view-count-known="<%= typeof viewCounts !== 'undefined' && Object.prototype.hasOwnProperty.call(viewCounts, v.videoId) ? 'true' : 'false' %>"><% if (typeof viewCounts !== 'undefined' && Object.prototype.hasOwnProperty.call(viewCounts, v.videoId)) { %><%= Number(viewCounts[v.videoId]).toLocaleString() %> <%= typeof liveStatuses !== 'undefined' && liveStatuses[v.videoId] === 'is_live' ? 'watching' : 'views' %><% } %></div><% } %>
                 <% if (!v.available) { %><div class="video-time"><%= v.unavailableReason || 'Unavailable' %></div><% } %>
               </div>
               <% if (isLocal && v.videoId) { %>

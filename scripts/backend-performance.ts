@@ -79,7 +79,10 @@ try {
     CREATE TABLE rss_channel_stats (
       channel_id TEXT PRIMARY KEY, video_count INTEGER, newest_published_at TEXT, median_interval_ms REAL
     );
-    CREATE TABLE video_durations (video_id TEXT PRIMARY KEY, duration REAL NOT NULL, live_status TEXT NOT NULL DEFAULT 'not_live');
+    CREATE TABLE video_durations (
+      video_id TEXT PRIMARY KEY, duration REAL NOT NULL,
+      live_status TEXT NOT NULL DEFAULT 'not_live', view_count INTEGER
+    );
     CREATE TABLE watch_time (
       user_id TEXT, video_id TEXT, last_position REAL, duration REAL, updated_at TEXT,
       PRIMARY KEY(user_id, video_id)
@@ -90,7 +93,11 @@ try {
     CREATE TABLE dismissals (user_id TEXT, video_id TEXT, channel_id TEXT, PRIMARY KEY(user_id, video_id));
     CREATE TABLE channel_boosts (user_id TEXT, channel_id TEXT, PRIMARY KEY(user_id, channel_id));
     CREATE TABLE channel_mutes (user_id TEXT, channel_id TEXT, PRIMARY KEY(user_id, channel_id));
-    CREATE TABLE watch_queue (user_id TEXT, video_id TEXT, channel_id TEXT, PRIMARY KEY(user_id, video_id));
+    CREATE TABLE local_playlist_items (
+      user_id TEXT, playlist_id TEXT, video_id TEXT, title TEXT, channel_title TEXT,
+      channel_id TEXT, position INTEGER, created_at TEXT,
+      PRIMARY KEY(user_id, playlist_id, video_id)
+    );
     CREATE TABLE video_ratings (user_id TEXT, video_id TEXT, rating INTEGER, PRIMARY KEY(user_id, video_id));
     CREATE TABLE topic_filters (user_id TEXT, topic TEXT, filter TEXT, PRIMARY KEY(user_id, topic));
     CREATE TABLE explore_events (
@@ -118,7 +125,9 @@ try {
   const insertEvent = db.prepare('INSERT INTO explore_events VALUES (?, ?, ?, ?, ?, ?, ?, ?)');
   const insertTag = db.prepare('INSERT INTO tags VALUES (?, ?, ?)');
   const insertDismissal = db.prepare('INSERT INTO dismissals VALUES (?, ?, ?)');
-  const insertQueue = db.prepare('INSERT INTO watch_queue VALUES (?, ?, ?)');
+  const insertWatchLater = db.prepare(
+    "INSERT INTO local_playlist_items VALUES (?, 'local_watch_later', ?, '', '', ?, ?, datetime('now'))",
+  );
   const insertRating = db.prepare('INSERT INTO video_ratings VALUES (?, ?, ?)');
   const insertBoost = db.prepare('INSERT INTO channel_boosts VALUES (?, ?)');
   const insertMute = db.prepare('INSERT INTO channel_mutes VALUES (?, ?)');
@@ -168,7 +177,7 @@ try {
       );
       if (index % 17 === 0) insertTag.run(userId, videoId, 'saved');
       if (index % 31 === 0) insertDismissal.run(userId, videoId, channelId);
-      if (index % 23 === 0) insertQueue.run(userId, videoId, channelId);
+      if (index % 23 === 0) insertWatchLater.run(userId, videoId, channelId, index + 1);
       if (index % 19 === 0) insertRating.run(userId, videoId, index % 38 === 0 ? -1 : 1);
       if (index % 97 === 0) {
         insertWatchTime.run(userId, videoId, 290, 300, new Date(now - index * 1_000).toISOString());

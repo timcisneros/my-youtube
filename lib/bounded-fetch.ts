@@ -3,11 +3,18 @@
  * deadlines. Native fetch resolves as soon as headers arrive, which otherwise
  * lets a stalled JSON/image body pin a request indefinitely.
  */
+import { incrementMetric, observeMetric } from './performance-metrics.js';
 import { parseJsonBuffer } from './upstream-parser.js';
 
 interface BoundedFetchOptions {
   headerTimeoutMs?: number;
   bodyIdleMs?: number;
+}
+
+interface TransientRetryOptions {
+  attempts?: number;
+  baseDelayMs?: number;
+  signal?: AbortSignal;
 }
 
 async function readBodyBounded(response: Response, maxBytes: number, label = 'upstream-body-too-large') {
@@ -42,8 +49,6 @@ async function readJsonBounded(response: Response, maxBytes: number, label?: str
   return parseJsonBuffer(await readBodyBounded(response, maxBytes, label));
 }
 
-import { incrementMetric, observeMetric } from './performance-metrics.js';
-
 function upstreamHostLabel(hostname: string) {
   const host = hostname.toLowerCase().replace(/\.$/, '');
   if (host === 'googlevideo.com' || host.endsWith('.googlevideo.com')) return 'youtube_media';
@@ -55,6 +60,66 @@ function upstreamHostLabel(hostname: string) {
   // one bounded label. Raw hostnames (especially Googlevideo POP names) can
   // otherwise consume the entire metric-series budget.
   return 'other';
+}
+
+function upstreamErrorText(error: unknown) {
+  if (!(error instanceof Error)) return String(error || '');
+  const code = 'code' in error ? String(error.code || '') : '';
+  const cause = error.cause instanceof Error
+    ? `${error.cause.message} ${'code' in error.cause ? String(error.cause.code || '') : ''}`
+    : '';
+  return `${error.message} ${code} ${cause}`;
+}
+
+function isTransientUpstreamError(error: unknown) {
+  const message = upstreamErrorText(error);
+  return /upstream-(?:header|body-idle)-timeout/i.test(message)
+    || /\b(?:ECONNRESET|ECONNREFUSED|EHOSTUNREACH|ENETUNREACH|ETIMEDOUT|EAI_AGAIN|UND_ERR_(?:CONNECT|HEADERS|SOCKET|BODY)_TIMEOUT|fetch failed)\b/i.test(message)
+    || /returned (?:408|425|429|5\d\d)\b/i.test(message);
+}
+
+function retryDelay(ms: number, signal?: AbortSignal) {
+  if (ms <= 0) return Promise.resolve();
+  if (signal?.aborted) return Promise.reject(signal.reason || new Error('upstream-request-aborted'));
+  return new Promise<void>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(signal?.reason || new Error('upstream-request-aborted'));
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+/**
+ * Retry a transient upstream failure a small, fixed number of times in the
+ * active request. This is deliberately bounded and never schedules recurring
+ * or background work.
+ */
+async function retryTransientUpstream<T>(
+  operation: () => Promise<T>,
+  options: TransientRetryOptions = {},
+): Promise<T> {
+  const attempts = Math.min(3, Math.max(1, Math.floor(options.attempts ?? 2)));
+  const baseDelayMs = Math.max(0, options.baseDelayMs ?? 200);
+  for (let attempt = 1; ; attempt++) {
+    if (options.signal?.aborted) throw options.signal.reason || new Error('upstream-request-aborted');
+    try {
+      return await operation();
+    } catch (error) {
+      const transient = isTransientUpstreamError(error);
+      if (!transient || attempt >= attempts) {
+        if (transient) incrementMetric('upstream_retries_total', { result: 'exhausted' });
+        throw error;
+      }
+      incrementMetric('upstream_retries_total', { result: 'retry' });
+      const jitteredDelay = baseDelayMs * attempt * (0.8 + Math.random() * 0.4);
+      await retryDelay(jitteredDelay, options.signal);
+    }
+  }
 }
 
 async function fetchWithBodyTimeout(
@@ -131,5 +196,13 @@ async function fetchWithBodyTimeout(
   }
 }
 
-export { fetchWithBodyTimeout, readBodyBounded, readJsonBounded, readTextBounded, upstreamHostLabel };
-export type { BoundedFetchOptions };
+export {
+  fetchWithBodyTimeout,
+  isTransientUpstreamError,
+  readBodyBounded,
+  readJsonBounded,
+  readTextBounded,
+  retryTransientUpstream,
+  upstreamHostLabel,
+};
+export type { BoundedFetchOptions, TransientRetryOptions };

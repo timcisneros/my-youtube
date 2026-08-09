@@ -172,7 +172,7 @@ a { color: #3ea6ff; text-decoration: none; }
 .video-card:hover .boost-btn { display: flex; }
 .boost-btn:hover { background: rgba(0, 150, 0, 0.8); color: #fff; }
 .boost-btn.boosted { display: flex; color: #4caf50; background: rgba(0, 0, 0, 0.8); }
-.queue-btn {
+.watch-later-btn {
   position: absolute;
   bottom: 6px;
   left: 6px;
@@ -189,9 +189,9 @@ a { color: #3ea6ff; text-decoration: none; }
   justify-content: center;
   z-index: 2;
 }
-.video-card:hover .queue-btn { display: flex; }
-.queue-btn:hover { background: rgba(0, 100, 200, 0.8); color: #fff; }
-.queue-btn.queued { display: flex; color: #42a5f5; background: rgba(0, 0, 0, 0.8); }
+.video-card:hover .watch-later-btn { display: flex; }
+.watch-later-btn:hover { background: rgba(0, 100, 200, 0.8); color: #fff; }
+.watch-later-btn.added { display: flex; color: #42a5f5; background: rgba(0, 0, 0, 0.8); }
 .rate-up-btn {
   position: absolute;
   bottom: 6px;
@@ -282,32 +282,16 @@ a { color: #3ea6ff; text-decoration: none; }
 .reason-discover { background: #1a2a4a; color: #7986cb; }
 .reason-deep-cut { background: #3a2a1a; color: #d4a373; }
 .reason-explore { background: #2a2a3a; color: #9e9e9e; }
-.queue-remove {
-  position: absolute;
-  top: 8px;
-  right: 8px;
-  background: rgba(0,0,0,0.7);
-  color: #aaa;
-  border: none;
-  border-radius: 50%;
-  width: 28px;
-  height: 28px;
-  font-size: 1.1rem;
-  cursor: pointer;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  z-index: 2;
-  transition: background 0.2s, color 0.2s;
-}
-.queue-remove:hover { background: rgba(200,0,0,0.8); color: #fff; }
-.queue-card { position: relative; }
 .video-info { padding: 0.75rem; }
 .video-title { font-weight: 600; font-size: 0.95rem; margin-bottom: 0.25rem; }
 .video-channel { color: #aaa; font-size: 0.85rem; }
-.video-time { color: #888; font-size: 0.8rem; }
+.video-time, .video-views { color: #888; font-size: 0.8rem; }
+.video-views:empty { display: none; }
 
 /* Playlists */
+.playlist-library-card-system {
+  border-color: #315b7d;
+}
 .playlist-header {
   display: flex;
   align-items: flex-end;

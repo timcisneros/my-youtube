@@ -26,6 +26,7 @@ interface ExtractionAttemptOptions {
   signal?: AbortSignal;
   deadlineAt?: number;
   priority?: 'playback' | 'background' | 'prefetch';
+  bypassCircuitBreaker?: boolean;
 }
 
 interface ExtractionFormat {
@@ -202,4 +203,4 @@ async function extractViaYtdlpAlt(
 }
 
 export { extractViaYtdlp, extractViaYtdlpAlt };
-export type { ExtractionAttemptOptions, SlotRunner };
+export type { ExtractionAttemptOptions, ExtractionInfo, SlotRunner };

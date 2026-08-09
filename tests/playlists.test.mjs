@@ -79,7 +79,10 @@ describe('playlist parsing', () => {
               ownerText: {
                 runs: [{
                   text: 'Owner Channel',
-                  navigationEndpoint: { browseEndpoint: { browseId: 'UCuAXFkgsw1L7xaCfnd5JJOw' } },
+                  navigationEndpoint: { browseEndpoint: {
+                    browseId: 'UCuAXFkgsw1L7xaCfnd5JJOw',
+                    canonicalBaseUrl: '/@OwnerChannel',
+                  } },
                 }],
               },
             },
@@ -94,6 +97,7 @@ describe('playlist parsing', () => {
     assert.strictEqual(playlist.title, 'Offline Playback Queue');
     assert.strictEqual(playlist.channelTitle, 'Owner Channel');
     assert.strictEqual(playlist.channelId, 'UCuAXFkgsw1L7xaCfnd5JJOw');
+    assert.strictEqual(playlist.channelHandle, '@OwnerChannel');
     assert.strictEqual(playlist.itemCountText, '2 videos');
     assert.strictEqual(playlist.thumbnailVideoId, 'dQw4w9WgXcQ');
     assert.strictEqual(playlist.nextPageToken, 'CONTINUE_TOKEN');
@@ -206,6 +210,7 @@ describe('channel browse metadata', () => {
       metadata: {
         channelMetadataRenderer: {
           title: 'Performance Channel',
+          vanityChannelUrl: 'https://www.youtube.com/@PerformanceChannel',
           avatar: {
             thumbnails: [
               { url: 'https://yt3.googleusercontent.com/small' },
@@ -218,6 +223,7 @@ describe('channel browse metadata', () => {
 
     assert.deepStrictEqual(info, {
       channelId: 'UCperformance',
+      channelHandle: '@PerformanceChannel',
       title: 'Performance Channel',
       thumbnail: 'https://yt3.googleusercontent.com/large',
     });

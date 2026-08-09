@@ -394,3 +394,8 @@
           });
         return _subtitleListPromise;
       };
+
+      // Resolve availability once during startup so an available-but-disabled
+      // caption track uses the full-opacity outline before the first click.
+      // This only lists tracks; caption content remains lazy until enabled.
+      window._loadSubtitles();

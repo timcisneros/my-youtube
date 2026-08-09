@@ -374,7 +374,8 @@ function mountBatchRoutes(router) {
     res.json(result);
   });
 
-  // SSE endpoint — streams durations as yt-dlp resolves them, one by one
+  // One-shot SSE endpoint for visible-card duration, live state, and view count.
+  // It closes after cached values and any bounded stale enrichment are sent.
   router.get('/durations-live', async (req, res) => {
     const raw = (req.query.ids || '').toString();
     const ids = raw.split(',').filter(id => /^[A-Za-z0-9_-]{11}$/.test(id)).slice(0, 20);
@@ -383,11 +384,19 @@ function mountBatchRoutes(router) {
     // Do the bounded database lookup before reserving a long-lived connection.
     // Fully cached batches can complete immediately without consuming SSE
     // capacity while upstream metadata work is protected by the shared lease.
-    const stored = await db.getDurationsAndLiveStatuses(ids);
+    const stored = await db.getThumbnailMetadata(ids);
     const dbDurations = stored.durations;
     const dbStatuses = stored.liveStatuses;
-    const missing = ids.filter(id => dbDurations[id] === undefined);
-    const releaseConnection = missing.length > 0
+    const dbViewCounts = stored.viewCounts;
+    const viewCountUpdatedAt = stored.viewCountUpdatedAt;
+    const viewCountMaxAgeMs = Math.max(60_000,
+      Number(process.env.THUMBNAIL_VIEW_COUNT_TTL_MS) || 6 * 60 * 60_000);
+    const refreshIds = ids.filter(id => {
+      if (dbDurations[id] === undefined) return true;
+      const updatedAt = Date.parse(viewCountUpdatedAt[id] || '');
+      return !Number.isFinite(updatedAt) || Date.now() - updatedAt >= viewCountMaxAgeMs;
+    });
+    const releaseConnection = refreshIds.length > 0
       ? acquireStatusConnection(req.ip, 'duration_sse')
       : () => {};
     if (!releaseConnection) {
@@ -430,13 +439,18 @@ function mountBatchRoutes(router) {
     // Immediately send durations already in DB.
     for (const id of ids) {
       if (dbDurations[id] !== undefined) {
-        const msg: { id: string; duration: number; live_status?: string } = { id, duration: dbDurations[id] };
+        const msg: { id: string; duration: number; live_status?: string; view_count?: number; view_count_known?: boolean } = {
+          id,
+          duration: dbDurations[id],
+        };
         if (dbStatuses[id] && dbStatuses[id] !== 'not_live') msg.live_status = dbStatuses[id];
+        if (dbViewCounts[id] !== undefined) msg.view_count = dbViewCounts[id];
+        if (viewCountUpdatedAt[id]) msg.view_count_known = true;
         if (!writeEvent(`data: ${JSON.stringify(msg)}\n\n`)) return;
       }
     }
 
-    if (!missing.length) {
+    if (!refreshIds.length) {
       writeEvent('event: done\ndata: {}\n\n');
       return res.end();
     }
@@ -454,19 +468,24 @@ function mountBatchRoutes(router) {
       try {
         // YouTube and yt-dlp admission queues already prioritize playback over
         // this background metadata work, so no polling loop is needed here.
-        const results = await resolveVideoMetadata(missing, 3, {
+        const results = await resolveVideoMetadata(refreshIds, 3, {
           signal: controller.signal,
           mode: 'lightweight',
           // The route already performed one batch lookup for every id. Avoid
           // turning the missing subset back into one query per badge.
           skipStoredLookup: true,
         });
-        for (const id of missing) {
+        for (const id of refreshIds) {
           if (closed) return;
           const meta = results.get(id);
           if (meta) {
-            const msg: { id: string; duration: number; live_status?: string } = { id, duration: meta.duration };
+            const msg: { id: string; duration: number; live_status?: string; view_count?: number; view_count_known: boolean } = {
+              id,
+              duration: meta.duration,
+              view_count_known: true,
+            };
             if (meta.liveStatus !== 'not_live') msg.live_status = meta.liveStatus;
+            if (meta.viewCount !== null) msg.view_count = meta.viewCount;
             if (!writeEvent(`data: ${JSON.stringify(msg)}\n\n`)) return;
           }
         }

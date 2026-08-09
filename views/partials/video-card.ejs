@@ -1,4 +1,4 @@
-<a href="/watch?v=<%= vid %>" class="video-card"<%= typeof cardAttrs !== 'undefined' ? ' ' + cardAttrs : '' %>>
+<a href="<%= typeof watchHref !== 'undefined' ? watchHref : '/watch?v=' + vid %>" class="video-card"<%= typeof cardAttrs !== 'undefined' ? ' ' + cardAttrs : '' %>>
   <div class="video-thumb-wrap">
     <img data-src="/api/stream/<%= vid %>/thumb" alt="" class="video-thumb lazy-thumb" width="320" height="180">
     <% if (typeof liveStatuses !== 'undefined' && liveStatuses[vid] === 'is_live') { %><span class="video-badge live" data-video-id="<%= vid %>">LIVE</span><% } else if (typeof liveStatuses !== 'undefined' && liveStatuses[vid] === 'is_upcoming') { %><span class="video-badge upcoming" data-video-id="<%= vid %>">UPCOMING</span><% } else if (typeof durations !== 'undefined' && durations[vid]) { %><span class="video-duration" data-video-id="<%= vid %>"><%= durations[vid] %></span><% } else { %><span class="video-duration" data-video-id="<%= vid %>"></span><% } %>
@@ -14,5 +14,6 @@
 <% if (typeof published !== 'undefined' && published) { %>
     <div class="video-time" data-published="<%= published %>"></div>
 <% } %>
+    <div class="video-views" data-video-id="<%= vid %>" data-view-count-known="<%= typeof viewCounts !== 'undefined' && Object.prototype.hasOwnProperty.call(viewCounts, vid) ? 'true' : 'false' %>"><% if (typeof viewCounts !== 'undefined' && Object.prototype.hasOwnProperty.call(viewCounts, vid)) { %><%= Number(viewCounts[vid]).toLocaleString() %> <%= typeof liveStatuses !== 'undefined' && liveStatuses[vid] === 'is_live' ? 'watching' : 'views' %><% } %></div>
   </div>
 </a>

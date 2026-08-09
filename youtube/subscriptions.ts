@@ -8,7 +8,7 @@ import {
   encodeSubscriptionCursor,
 } from '../lib/cursor-pagination.js';
 import { cache } from './shared.js';
-import { invalidateTodayCache } from './today.js';
+import { invalidateSubscriptionFeed } from './feed-refresh.js';
 
 const SUBSCRIPTIONS_PAGE_SIZE = 20;
 
@@ -47,8 +47,7 @@ async function getSubscriptionSearchPage(userId: string, query: string, cursor: 
 async function invalidateSubCaches(userId: string) {
   await Promise.all([
     cache.subscriptions.deleteAsync(userId),
-    invalidateTodayCache(userId),
-    cache.exploreVideos.deleteAsync(userId),
+    invalidateSubscriptionFeed(userId),
   ]);
 }
 

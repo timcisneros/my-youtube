@@ -9,7 +9,9 @@ import { tokenize, computeExploreMetrics, ensureTopicDiversity } from './explore
 import { performance } from 'node:perf_hooks';
 import { observeMetric, setMetricGauge } from '../lib/performance-metrics.js';
 import { runBoundedSingleFlight, SingleFlightCapacityError } from '../lib/bounded-singleflight.js';
+import { getLatestTaskEvent, publishTaskEvent, subscribeTaskEvents } from '../lib/task-events.js';
 import type { DatabaseAPI } from '../types.js';
+import { getSubscriptionFeedVersion } from './feed-refresh.js';
 
 interface ExploreVideo {
   videoId: string;
@@ -26,12 +28,13 @@ interface ExploreResult {
   continueWatching: ExploreVideo[]; // deprecated — kept for interface compat
   newVideoIds: string[];
   boostedChannelIds: string[];
-  queuedVideoIds: string[];
+  watchLaterVideoIds: string[];
   mutedChannelIds: string[];
   ratings: Array<{ video_id: string; rating: number }>;
   topicFilters: Array<{ topic: string; filter: string }>;
   durationSeconds: Record<string, number>;
   liveStatuses: Record<string, string>;
+  viewCounts: Record<string, number>;
 }
 
 function shuffledCopy<T>(values: readonly T[]) {
@@ -84,8 +87,8 @@ interface ExploreConfig {
   momentumWeight: number;
   urgencyMax: number;
   returnBoost: number;
-  queueChannelBoost: number;
-  queueChannelCap: number;
+  watchLaterChannelBoost: number;
+  watchLaterChannelCap: number;
   rewatchPenalty: number;
   rewatchPenaltySlow: number;
   // Half-lives
@@ -155,8 +158,8 @@ const DEFAULT_EXPLORE_CONFIG: ExploreConfig = {
   momentumWeight: 0.05,
   urgencyMax: 0.06,
   returnBoost: 0.04,
-  queueChannelBoost: 0.08,
-  queueChannelCap: 0.24,
+  watchLaterChannelBoost: 0.08,
+  watchLaterChannelCap: 0.24,
   rewatchPenalty: -0.15,
   rewatchPenaltySlow: -0.05,
   // Half-lives
@@ -277,6 +280,7 @@ interface ExploreBuildOptions {
   database?: DatabaseAPI;
   useCache?: boolean;
   instrument?: boolean;
+  feedVersion?: string;
 }
 
 let defaultDatabasePromise: Promise<DatabaseAPI> | null = null;
@@ -297,8 +301,9 @@ async function _buildExploreVideos(
   const database = options.database || await getDefaultDatabase();
   const useCache = options.useCache !== false;
   const instrument = options.instrument !== false;
+  const feedVersion = options.feedVersion || (useCache ? await getSubscriptionFeedVersion(userId) : 'benchmark');
   const cached = useCache ? await cache.exploreVideos.getAsync(userId) : null;
-  if (cached && Date.now() < cached.expires) return cached.data;
+  if (cached && cached.feedVersion === feedVersion && Date.now() < cached.expires) return cached.data;
 
   // Performance instrumentation — t0: start after cache miss
   const t0 = performance.now();
@@ -406,14 +411,19 @@ async function _buildExploreVideos(
     const empty: ExploreResult = {
       videos: [], continueWatching: [], newVideoIds: [],
       boostedChannelIds: emptySignals.boostedChannelIdRows,
-      queuedVideoIds: [],
+      watchLaterVideoIds: [],
       mutedChannelIds: emptySignals.mutedChannelIdRows,
       ratings: [],
       topicFilters: emptySignals.topicFilterRows,
       durationSeconds: {},
       liveStatuses: {},
+      viewCounts: {},
     };
-    if (useCache) cache.exploreVideos.set(userId, { data: empty, expires: Date.now() + EXPLORE_TTL });
+    if (useCache) cache.exploreVideos.set(userId, {
+      data: empty,
+      expires: Date.now() + EXPLORE_TTL,
+      feedVersion,
+    });
     return empty;
   }
 
@@ -722,7 +732,7 @@ async function _buildExploreVideos(
     dismissedVideoIds,
     boostedChannelIdRows,
     mutedChannelIdRows,
-    queuedVideoIdRows,
+    watchLaterVideoIdRows,
     ratingRows,
     returnChannelCounts,
     channelBehaviors,
@@ -897,12 +907,12 @@ async function _buildExploreVideos(
   // 3c2. Channel mutes — hard exclude
   const mutedChannelIds = new Set(mutedChannelIdRows);
 
-  // 3c3. Queue channel affinity boost
-  const queuedVideoIds = new Set(queuedVideoIdRows);
-  const queuedChannelCount = new Map<string, number>();
-  for (const vid of queuedVideoIds) {
+  // 3c3. Watch later channel affinity boost
+  const watchLaterVideoIds = new Set(watchLaterVideoIdRows);
+  const watchLaterChannelCount = new Map<string, number>();
+  for (const vid of watchLaterVideoIds) {
     const chId = videoChannelMap.get(vid);
-    if (chId) queuedChannelCount.set(chId, (queuedChannelCount.get(chId) || 0) + 1);
+    if (chId) watchLaterChannelCount.set(chId, (watchLaterChannelCount.get(chId) || 0) + 1);
   }
 
   // 3c5. Video ratings — explicit per-video thumbs up/down
@@ -921,7 +931,7 @@ async function _buildExploreVideos(
   for (const [chId, raw] of channelRawCompletion) {
     if (raw.count < REWATCH_MIN_WATCHES) continue;
     if (raw.totalCompletion / raw.count < REWATCH_COMPLETION_THRESHOLD) continue;
-    if (boostedChannelIds.has(chId) || queuedChannelCount.has(chId)) {
+    if (boostedChannelIds.has(chId) || watchLaterChannelCount.has(chId)) {
       rewatchEligibleChannels.add(chId);
     }
   }
@@ -973,7 +983,7 @@ async function _buildExploreVideos(
         ? Math.min(2, watchStats.decayedCount / totalDecayedWatches * 10)
         : 0;
       const explicitIntent = (boostedChannelIds.has(video.channelId) ? 5 : 0)
-        + (queuedChannelCount.has(video.channelId) ? 4 : 0)
+        + (watchLaterChannelCount.has(video.channelId) ? 4 : 0)
         + (ratedUpChannels.has(video.channelId) ? 3 : 0)
         + (sessionRelatedIds.has(video.videoId) ? 6 : 0);
       const coverage = isChannelHead ? 0.35 : 0;
@@ -1019,6 +1029,7 @@ async function _buildExploreVideos(
   const {
     durations: candidateDurations,
     liveStatuses: candidateLiveStatuses,
+    viewCounts: candidateViewCounts,
     tags: videoTagsMap,
     descriptions: videoDescMap,
   } = videoMetadata;
@@ -1188,10 +1199,13 @@ async function _buildExploreVideos(
       affinity *= BOOST_MULTIPLIER;
     }
 
-    // Queue channel affinity — queued videos signal interest in that channel
-    const queuedCount = queuedChannelCount.get(v.channelId) || 0;
-    if (queuedCount > 0) {
-      affinity += Math.min(config.queueChannelCap, queuedCount * config.queueChannelBoost);
+    // Watch later affinity — saved videos signal interest in that channel.
+    const watchLaterCount = watchLaterChannelCount.get(v.channelId) || 0;
+    if (watchLaterCount > 0) {
+      affinity += Math.min(
+        config.watchLaterChannelCap,
+        watchLaterCount * config.watchLaterChannelBoost,
+      );
     }
 
     // Thumbs-up channel boost — channels with upvoted videos get additive affinity
@@ -1864,23 +1878,27 @@ async function _buildExploreVideos(
     .map(v => v.videoId);
   const durationSeconds: Record<string, number> = {};
   const finalLiveStatuses: Record<string, string> = {};
+  const finalViewCounts: Record<string, number> = {};
   for (const video of finalVideoList) {
     const duration = candidateDurations[video.videoId];
     const liveStatus = candidateLiveStatuses[video.videoId];
+    const viewCount = candidateViewCounts[video.videoId];
     if (duration !== undefined) durationSeconds[video.videoId] = duration;
     if (liveStatus !== undefined) finalLiveStatuses[video.videoId] = liveStatus;
+    if (viewCount !== undefined) finalViewCounts[video.videoId] = viewCount;
   }
   const result: ExploreResult = {
     videos: finalVideoList,
     continueWatching: [],
     newVideoIds,
     boostedChannelIds: boostedChannelIdRows,
-    queuedVideoIds: queuedVideoIdRows,
+    watchLaterVideoIds: watchLaterVideoIdRows,
     mutedChannelIds: mutedChannelIdRows,
     ratings: ratingRows,
     topicFilters: topicFilterRows,
     durationSeconds,
     liveStatuses: finalLiveStatuses,
+    viewCounts: finalViewCounts,
   };
 
   // Performance instrumentation — t3: post-processing complete
@@ -1906,7 +1924,14 @@ async function _buildExploreVideos(
   }
 
   if (useCache) {
-    await cache.exploreVideos.setAsync(userId, { data: result, expires: Date.now() + EXPLORE_TTL });
+    const currentFeedVersion = await getSubscriptionFeedVersion(userId);
+    if (currentFeedVersion === feedVersion) {
+      await cache.exploreVideos.setAsync(userId, {
+        data: result,
+        expires: Date.now() + EXPLORE_TTL,
+        feedVersion,
+      });
+    }
   }
 
   return result;
@@ -1925,12 +1950,14 @@ async function buildExploreVideosForBenchmark(
 }
 
 async function getExploreVideos(userId: string, sessionStartMs?: number, config: ExploreConfig = DEFAULT_EXPLORE_CONFIG): Promise<ExploreResult> {
+  const feedVersion = await getSubscriptionFeedVersion(userId);
   const cached = await cache.exploreVideos.getAsync(userId);
-  if (cached && Date.now() < cached.expires) return cached.data;
+  if (cached && cached.feedVersion === feedVersion && Date.now() < cached.expires) return cached.data;
   const stale = cached?.data;
   try {
     return await runBoundedSingleFlight(exploreInflight, userId, async () => {
     const lockKey = `explore-build:${userId}`;
+    const eventTopic = `explore-build:${userId}`;
     const leaseMs = 30_000;
     let token = await acquireLock(lockKey, leaseMs);
     if (!token) {
@@ -1938,12 +1965,30 @@ async function getExploreVideos(userId: string, sessionStartMs?: number, config:
       // same database/scoring build across every worker.
       if (stale) return stale;
       const waitStartedAt = performance.now();
-      for (let attempt = 0; attempt < 60 && !token; attempt++) {
-        await new Promise(resolve => setTimeout(resolve, 500));
+      let wake!: () => void;
+      const awakened = new Promise<void>(resolve => { wake = resolve; });
+      const unsubscribe = await subscribeTaskEvents(eventTopic, event => {
+        if (event.data?.feedVersion === feedVersion) wake();
+      });
+      try {
         const shared = await cache.exploreVideos.getAsync(userId);
-        if (shared && Date.now() < shared.expires) return shared.data;
-        token = await acquireLock(lockKey, leaseMs);
+        if (shared && shared.feedVersion === feedVersion && Date.now() < shared.expires) return shared.data;
+        const latest = await getLatestTaskEvent(eventTopic);
+        if (latest?.data?.feedVersion !== feedVersion) {
+          await Promise.race([
+            awakened,
+            new Promise<void>(resolve => {
+              const timer = setTimeout(resolve, leaseMs);
+              timer.unref?.();
+            }),
+          ]);
+        }
+      } finally {
+        unsubscribe();
       }
+      const shared = await cache.exploreVideos.getAsync(userId);
+      if (shared && shared.feedVersion === feedVersion && Date.now() < shared.expires) return shared.data;
+      token = await acquireLock(lockKey, leaseMs);
       observeMetric('explore_lock_wait_seconds', (performance.now() - waitStartedAt) / 1000);
       if (!token) throw new Error('explore-build-lock-timeout');
     }
@@ -1952,7 +1997,12 @@ async function getExploreVideos(userId: string, sessionStartMs?: number, config:
     }, 10_000);
     renewTimer.unref?.();
     try {
-      return await _buildExploreVideos(userId, sessionStartMs, config);
+      const result = await _buildExploreVideos(userId, sessionStartMs, config, { feedVersion });
+      await publishTaskEvent(eventTopic, 'complete', { feedVersion });
+      return result;
+    } catch (error) {
+      await publishTaskEvent(eventTopic, 'failed', { feedVersion });
+      throw error;
     } finally {
       clearInterval(renewTimer);
       await releaseLock(lockKey, token);

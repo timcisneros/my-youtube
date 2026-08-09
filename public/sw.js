@@ -1,5 +1,5 @@
 // RUNTIME_ASSET_URLS_START
-var RUNTIME_ASSET_URLS = {"idbHelpers":"/idb-helpers.js?v=f509fbe85d8f0f5d","app":"/app.js?v=5edeb2d1c7587568","style":"/style.css?v=62271afa29cabc1c","nativePlayer":"/native-player-engine.min.js?v=37d6fa388cca6b61","playerTelemetry":"/player-telemetry.min.js?v=38f6d2ea55cc9638","playerPage":"/player-page.min.js?v=3810de4333900e54","revision":"d4da007e480dd675"};
+var RUNTIME_ASSET_URLS = {"idbHelpers":"/idb-helpers.js?v=f509fbe85d8f0f5d","app":"/app.js?v=5a13dbc54a27dd45","style":"/style.css?v=bc95ac66fdc155e3","nativePlayer":"/native-player-engine.min.js?v=3271c815dc8725ce","playerTelemetry":"/player-telemetry.min.js?v=38f6d2ea55cc9638","playerPage":"/player-page.min.js?v=3486743bc5787cf1","revision":"df805ffe4a76c122"};
 // RUNTIME_ASSET_URLS_END
 importScripts(RUNTIME_ASSET_URLS.idbHelpers);
 // Service Worker — cache-first for static assets, segment caching for video proxy
@@ -304,7 +304,6 @@ self.addEventListener('install', function (event) {
       })
     ])
   );
-  self.skipWaiting();
 });
 
 self.addEventListener('activate', function (event) {
@@ -421,8 +420,8 @@ function buildOfflineWatchPage(bundle) {
     + '    <a href="/">Today</a>\n'
     + '    <a href="/explore">Explore</a>\n'
     + '    <a href="/subscriptions">Subscriptions</a>\n'
+    + '    <a href="/playlists">Playlists</a>\n'
     + '    <a href="/downloads">Downloads</a>\n'
-    + '    <a href="/queue">Queue</a>\n'
     + '  </div>\n'
     + '  <div class="nav-right"><div class="nav-status"></div></div>\n'
     + '</nav>\n'

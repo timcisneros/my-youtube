@@ -26,6 +26,7 @@ import {
   scheduleDownloadStorageReconciliation,
 } from './lib/download-storage.js';
 import { runtimeAssetUrl } from './lib/runtime-assets.js';
+import { createStreamingHtmlMiddleware } from './lib/streaming-html.js';
 
 const app = express();
 const proxyHops = trustedProxyHops();
@@ -347,38 +348,10 @@ app.use(session({
 }));
 
 
-// Streaming HTML helpers — flush shell (head+nav) before data is ready
-app.use((req, res, next) => {
-  // Flush the common shell (doctype, head, nav, <main> open) immediately
-  res.flushShell = function (opts = {}) {
-    return new Promise<void>((resolve, reject) => {
-      res.set('Content-Type', 'text/html; charset=utf-8');
-      // Preserve early shell delivery through nginx; its default proxy
-      // buffering would otherwise wait for most of the EJS response.
-      res.set('X-Accel-Buffering', 'no');
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any -- Express render callback signature
-      req.app.render('partials/shell-start', { ...res.locals, ...opts }, (err: any, html: string) => {
-        if (err) return reject(err);
-        res.write(html);
-        // Force compression middleware to send this chunk now
-        if (typeof res.flush === 'function') res.flush();
-        resolve();
-      });
-    });
-  };
-  // Render a content-only template and end the response
-  res.streamContent = function (template: string, data = {}) {
-    return new Promise<void>((resolve, reject) => {
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any -- Express render callback signature
-      req.app.render(template, { ...res.locals, ...data }, (err: any, html: string) => {
-        if (err) return reject(err);
-        res.end(html + '\n</body>\n</html>');
-        resolve();
-      });
-    });
-  };
-  next();
-});
+// Streaming HTML helpers — flush shell (head+nav) before data is ready. Once
+// the shell is visible, every response retains a bounded terminal path so a
+// stalled data source cannot leave the browser's document request open.
+app.use(createStreamingHtmlMiddleware());
 
 // Offline fallback page — no auth needed (SW caches this for offline use)
 app.get('/offline', (_req, res) => {
@@ -648,9 +621,9 @@ typeof stats.atLiveEdge === 'boolean';
 stats.liveLatency;
 function playerSeekTo(target, opts) {}
 window._playerSeekTo = playerSeekTo;
-navigator.mediaSession.setActionHandler('seekbackward', function () { playerSeekTo(Math.max(0, (engine.recovering ? engine.lastGoodTime : video.currentTime) - 5)); });
-navigator.mediaSession.setActionHandler('seekforward', function () { playerSeekTo(Math.min(video.duration || Infinity, (engine.recovering ? engine.lastGoodTime : video.currentTime) + 5)); });
-navigator.mediaSession.setActionHandler('seekto', function (d) { if (d.seekTime != null) playerSeekTo(d.seekTime); });
+setMediaSessionAction('seekbackward', function () { playerSeekTo(Math.max(0, (engine.recovering ? engine.lastGoodTime : video.currentTime) - 5)); });
+setMediaSessionAction('seekforward', function () { playerSeekTo(Math.min(video.duration || Infinity, (engine.recovering ? engine.lastGoodTime : video.currentTime) + 5)); });
+setMediaSessionAction('seekto', function (d) { if (d.seekTime != null) playerSeekTo(d.seekTime); });
 playerSeekTo(dur * pct);
 playerSeekTo(chapters[idx].start_time);
 playerSeekTo(parseFloat(link.dataset.time));
@@ -671,8 +644,11 @@ function requestIFramePreview(time) {
   });
 }
 function runPlayerCleanupTasks() {}
-window._cleanupPlayer = function () {};
-if (window._detailsTimer) clearInterval(window._detailsTimer);
+function stopDetailsRefresh() {
+  if (window._detailsSource) window._detailsSource.close();
+}
+window._cleanupPlayer = function () { stopDetailsRefresh(); };
+stopDetailsRefresh();
 runPlayerCleanupTasks();
 }
 var video = document.getElementById('player');
@@ -693,7 +669,7 @@ engine.init()
     { default: authRouter },
     { default: todayRouter },
     { default: subscriptionsRouter },
-    { default: channelRouter },
+    { default: channelRouter, channelHandleRouter },
     { default: playerRouter, redirectPathVideoId },
     { default: playlistRouter },
     { default: tagsRouter },
@@ -706,9 +682,10 @@ engine.init()
     { default: boostsRouter },
     { default: mutesRouter },
     { default: exploreEventsRouter },
-    { default: queueRouter },
+    { default: legacyQueueRouter },
     { default: ratingsRouter },
     { default: topicFiltersRouter },
+    { default: eventsRouter },
   ] = await Promise.all([
     import('./auth.js'),
     import('./routes/today.js'),
@@ -729,6 +706,7 @@ engine.init()
     import('./routes/queue.js'),
     import('./routes/ratings.js'),
     import('./routes/topic-filters.js'),
+    import('./routes/events.js'),
   ]);
 
   // Mount route modules
@@ -737,6 +715,7 @@ engine.init()
   app.use('/', todayRouter);
   app.use('/explore', exploreRouter);
   app.use('/subscriptions', subscriptionsRouter);
+  app.use('/', channelHandleRouter);
   app.use('/channel', channelRouter);
   app.use('/watch', playerRouter);
   // YouTube /live/:videoId share links → /watch?v=videoId
@@ -753,7 +732,8 @@ engine.init()
   app.use('/api/explore-events', exploreEventsRouter);
   app.use('/api/ratings', ratingsRouter);
   app.use('/api/topic-filters', topicFiltersRouter);
-  app.use('/queue', queueRouter);
+  app.use('/api/events', eventsRouter);
+  app.use('/queue', legacyQueueRouter);
 }
 
 // Initialize optional infrastructure before accepting traffic. Each initializer
@@ -877,7 +857,8 @@ const PLAYER_EVENT_TYPES = new Set([
   'playback-started', 'quality-switch', 'rebuffer-end', 'rebuffer-start',
   'recovery', 'request-cancel', 'scheduler-backpressure', 'scheduler-drain',
   'seek-buffer-ready', 'seek-complete', 'server-down', 'server-up',
-  'stall-report', 'startup-buffer-ready', 'unload-summary', 'video-error',
+  'stall-report', 'startup-buffer-ready', 'startup-buffer-timeout',
+  'startup-load-timeout', 'unload-summary', 'video-error',
 ]);
 const PLAYER_DIAGNOSTIC_EVENT_TYPES = new Set([
   'fatal-error', 'native-unsupported', 'recovery', 'server-down', 'video-error',
@@ -1017,6 +998,9 @@ app.get('/health/ready', async (_req, res) => {
 const PORT = process.env.PORT || 3000;
 const server = app.listen(PORT, () => logger.info('my-youtube running', { port: PORT }));
 import { attach, closeAll as closeAllWebSockets } from './lib/ws-status.js';
+import { closeTaskEvents } from './lib/task-events.js';
+import { closeLiveDetailsUpdates } from './lib/live-details-events.js';
+import { closeVideoStatusUpdates } from './lib/video-status-events.js';
 await attach(server);
 
 // Graceful shutdown — finish in-flight requests before exiting
@@ -1024,6 +1008,9 @@ function gracefulShutdown(signal) {
   logger.info('Shutting down gracefully', { signal });
   // Close WebSocket connections so they don't hold the server open
   closeAllWebSockets();
+  closeLiveDetailsUpdates();
+  closeVideoStatusUpdates();
+  closeTaskEvents();
   server.close(() => {
     void flushAllPendingWatchTimes().finally(() => {
       logger.info('All connections closed, exiting');

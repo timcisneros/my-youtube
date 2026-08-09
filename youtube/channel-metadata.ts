@@ -1,5 +1,8 @@
+import { channelHandleFromUrl } from '../lib/channel-handle.js';
+
 interface ChannelBrowseInfo {
   channelId: string;
+  channelHandle?: string;
   title: string;
   thumbnail: string;
 }
@@ -12,6 +15,7 @@ interface ChannelBrowsePayload {
   metadata?: {
     channelMetadataRenderer?: {
       title?: string;
+      vanityChannelUrl?: string;
       avatar?: { thumbnails?: ThumbnailSource[] };
     };
   };
@@ -59,7 +63,8 @@ function parseChannelBrowseMetadata(data: unknown, channelId: string): ChannelBr
     || legacyThumbnails.at(-1)?.url
     || '';
   if (!title && !thumbnail) return null;
-  return { channelId, title, thumbnail };
+  const channelHandle = channelHandleFromUrl(metadata?.vanityChannelUrl);
+  return { channelId, title, thumbnail, ...(channelHandle ? { channelHandle } : {}) };
 }
 
 export { parseChannelBrowseMetadata };
