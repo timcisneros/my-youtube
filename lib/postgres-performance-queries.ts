@@ -58,71 +58,54 @@ const POSTGRES_TODAY_NEWER_CURSOR_SQL = `
   LIMIT $6
 `;
 
+// Join input arrays and rollups directly. Layering popularity/rating/channel
+// CTEs makes PostgreSQL repeatedly sort and rejoin the same candidate arrays.
 const POSTGRES_EXPLORE_CANDIDATE_SIGNALS_SQL = `
-  WITH
-    metadata_ids(video_id) AS (SELECT UNNEST($1::text[])),
-    rich_metadata_ids(video_id) AS (SELECT UNNEST($2::text[])),
-    candidate_video_ids(video_id) AS (SELECT UNNEST($3::text[])),
-    candidate_channel_ids(channel_id) AS (SELECT UNNEST($4::text[])),
-    video_popularity AS (
-      SELECT candidate.video_id,
-        GREATEST(0, COALESCE(rollup.engaged_users, 0) - CASE WHEN own.video_id IS NOT NULL
-          AND own.duration > 0 AND (own.last_position = 0 OR own.last_position / own.duration > 0.3)
-          THEN 1 ELSE 0 END)::int AS popularity
-      FROM candidate_video_ids candidate
-      LEFT JOIN explore_video_rollups rollup ON rollup.video_id = candidate.video_id
-      LEFT JOIN watch_time own ON own.user_id = $5 AND own.video_id = candidate.video_id
-    ),
-    recent_popularity AS (
+  WITH recent_popularity AS (
       SELECT wt.video_id, COUNT(DISTINCT wt.user_id)::int AS recent_popularity
       FROM watch_time wt
-      INNER JOIN candidate_video_ids candidate ON candidate.video_id = wt.video_id
+      INNER JOIN UNNEST($3::text[]) AS candidate(video_id) ON candidate.video_id = wt.video_id
       WHERE wt.user_id != $5
         AND wt.updated_at > NOW() - INTERVAL '1 hour' * $6
         AND wt.duration > 0 AND (wt.last_position = 0 OR wt.last_position / wt.duration > 0.3)
       GROUP BY wt.video_id
-    ),
-    community_ratings AS (
-      SELECT candidate.video_id,
-        GREATEST(0, COALESCE(rollup.rating_up, 0) - CASE WHEN own.rating = 1 THEN 1 ELSE 0 END)::int AS rating_up,
-        GREATEST(0, COALESCE(rollup.rating_down, 0) - CASE WHEN own.rating = -1 THEN 1 ELSE 0 END)::int AS rating_down
-      FROM candidate_video_ids candidate
-      LEFT JOIN explore_video_rollups rollup ON rollup.video_id = candidate.video_id
-      LEFT JOIN video_ratings own ON own.user_id = $5 AND own.video_id = candidate.video_id
-    ),
-    subscriber_counts AS (
-      SELECT candidate.channel_id,
-        GREATEST(0, COALESCE(rollup.subscriber_users, 0) - CASE WHEN own.channel_id IS NOT NULL THEN 1 ELSE 0 END)::int
-          AS subscriber_count
-      FROM candidate_channel_ids candidate
-      LEFT JOIN explore_channel_rollups rollup ON rollup.channel_id = candidate.channel_id
-      LEFT JOIN subscriptions own ON own.user_id = $5 AND own.channel_id = candidate.channel_id
-    ),
-    impression_counts AS (
-      SELECT candidate.channel_id, COALESCE(rollup.total_impressions, 0) AS impression_count
-      FROM candidate_channel_ids candidate
-      LEFT JOIN explore_channel_rollups rollup ON rollup.channel_id = candidate.channel_id
     )
   SELECT 'video' AS entity_type, metadata.video_id AS entity_id,
     details.duration, details.live_status, details.view_count,
     CASE WHEN rich.video_id IS NOT NULL THEN details.tags ELSE NULL END AS tags,
     CASE WHEN rich.video_id IS NOT NULL THEN details.description ELSE NULL END AS description,
-    popularity.popularity, recent.recent_popularity,
-    ratings.rating_up, ratings.rating_down,
-    NULL::int AS subscriber_count, NULL::int AS impression_count
-  FROM metadata_ids metadata
+    CASE WHEN candidate.video_id IS NOT NULL THEN
+      GREATEST(0, COALESCE(rollup.engaged_users, 0) - CASE WHEN own_watch.video_id IS NOT NULL
+        AND own_watch.duration > 0
+        AND (own_watch.last_position = 0 OR own_watch.last_position / own_watch.duration > 0.3)
+        THEN 1 ELSE 0 END)::int
+      ELSE NULL::int END AS popularity,
+    recent.recent_popularity,
+    CASE WHEN candidate.video_id IS NOT NULL THEN
+      GREATEST(0, COALESCE(rollup.rating_up, 0) - CASE WHEN own_rating.rating = 1 THEN 1 ELSE 0 END)::int
+      ELSE NULL::int END AS rating_up,
+    CASE WHEN candidate.video_id IS NOT NULL THEN
+      GREATEST(0, COALESCE(rollup.rating_down, 0) - CASE WHEN own_rating.rating = -1 THEN 1 ELSE 0 END)::int
+      ELSE NULL::int END AS rating_down,
+    NULL::int AS subscriber_count, NULL::bigint AS impression_count
+  FROM UNNEST($1::text[]) AS metadata(video_id)
   LEFT JOIN video_durations details ON details.video_id = metadata.video_id
-  LEFT JOIN rich_metadata_ids rich ON rich.video_id = metadata.video_id
-  LEFT JOIN video_popularity popularity ON popularity.video_id = metadata.video_id
+  LEFT JOIN UNNEST($2::text[]) AS rich(video_id) ON rich.video_id = metadata.video_id
+  LEFT JOIN UNNEST($3::text[]) AS candidate(video_id) ON candidate.video_id = metadata.video_id
+  LEFT JOIN explore_video_rollups rollup ON rollup.video_id = metadata.video_id
+  LEFT JOIN watch_time own_watch ON own_watch.user_id = $5 AND own_watch.video_id = metadata.video_id
+  LEFT JOIN video_ratings own_rating ON own_rating.user_id = $5 AND own_rating.video_id = metadata.video_id
   LEFT JOIN recent_popularity recent ON recent.video_id = metadata.video_id
-  LEFT JOIN community_ratings ratings ON ratings.video_id = metadata.video_id
   UNION ALL
   SELECT 'channel', candidate.channel_id,
-    NULL::double precision, NULL, NULL::bigint, NULL, NULL, NULL, NULL, NULL, NULL,
-    subscribers.subscriber_count, impressions.impression_count
-  FROM candidate_channel_ids candidate
-  LEFT JOIN subscriber_counts subscribers ON subscribers.channel_id = candidate.channel_id
-  LEFT JOIN impression_counts impressions ON impressions.channel_id = candidate.channel_id
+    NULL::double precision, NULL::text, NULL::bigint, NULL::text, NULL::text,
+    NULL::int, NULL::int, NULL::int, NULL::int,
+    GREATEST(0, COALESCE(rollup.subscriber_users, 0)
+      - CASE WHEN own.channel_id IS NOT NULL THEN 1 ELSE 0 END)::int AS subscriber_count,
+    COALESCE(rollup.total_impressions, 0)::bigint AS impression_count
+  FROM UNNEST($4::text[]) AS candidate(channel_id)
+  LEFT JOIN explore_channel_rollups rollup ON rollup.channel_id = candidate.channel_id
+  LEFT JOIN subscriptions own ON own.user_id = $5 AND own.channel_id = candidate.channel_id
 `;
 
 const POSTGRES_EXPLORE_USER_SIGNALS_SQL = `
