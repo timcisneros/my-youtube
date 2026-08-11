@@ -2,6 +2,7 @@ import type { DatabaseAPI } from '../types.js';
 
 const WATCH_LATER_PLAYLIST_ID = 'local_watch_later';
 const WATCH_LATER_PLAYLIST_TITLE = 'Watch later';
+const LIKED_VIDEOS_PLAYLIST_ID = 'local_liked_videos';
 
 type SystemPlaylistDatabase = Pick<DatabaseAPI,
   | 'addLocalPlaylistItem'
@@ -13,7 +14,7 @@ type SystemPlaylistDatabase = Pick<DatabaseAPI,
 >;
 
 function isSystemPlaylistId(playlistId: string) {
-  return playlistId === WATCH_LATER_PLAYLIST_ID;
+  return playlistId === WATCH_LATER_PLAYLIST_ID || playlistId === LIKED_VIDEOS_PLAYLIST_ID;
 }
 
 async function writeWatchLaterSummary(database: SystemPlaylistDatabase, userId: string) {
@@ -69,6 +70,7 @@ async function getWatchLaterVideoIds(database: SystemPlaylistDatabase, userId: s
 export {
   WATCH_LATER_PLAYLIST_ID,
   WATCH_LATER_PLAYLIST_TITLE,
+  LIKED_VIDEOS_PLAYLIST_ID,
   addToWatchLater,
   ensureWatchLaterPlaylist,
   getWatchLaterVideoIds,

@@ -72,7 +72,7 @@ function extractVideoId(value: unknown): string {
 
 async function buildLocalPlaylist(userId: string, playlistId: string, requestedCursor: unknown) {
   const saved = await Promise.resolve(db.getSavedPlaylist(userId, playlistId));
-  if (!saved || saved.playlist_type !== 'local') return null;
+  if (!saved || (saved.playlist_type !== 'local' && saved.playlist_type !== 'imported')) return null;
   const token = decodeLocalPlaylistCursor(requestedCursor);
   const direction = token?.direction || 'next';
   const page = await Promise.resolve(db.getLocalPlaylistItemsCursorPage(
@@ -91,6 +91,7 @@ async function buildLocalPlaylist(userId: string, playlistId: string, requestedC
   }));
   return {
     playlistId,
+    playlistType: saved.playlist_type,
     title: saved.title,
     channelTitle: saved.channel_title || '',
     channelId: saved.channel_id || '',
@@ -109,7 +110,7 @@ function refreshStaleSavedPlaylists(userId: string, playlists: Array<{ playlist_
   const staleCutoff = Date.now() - 6 * 60 * 60 * 1000;
   const stalePlaylistIds: string[] = [];
   for (const playlist of playlists) {
-    if (playlist.playlist_type === 'local') continue;
+    if (playlist.playlist_type !== 'youtube') continue;
     const updated = playlist.updated_at ? new Date(playlist.updated_at).getTime() : 0;
     if (Number.isFinite(updated) && updated > staleCutoff) continue;
     stalePlaylistIds.push(playlist.playlist_id);
@@ -146,12 +147,10 @@ router.get('/', ensureAuth, async (req, res) => {
 
   await res.flushShell({ activeTab: req.baseUrl === '/playlists' ? 'playlists' : '' });
   try {
-    if (isSystemPlaylistId(playlistId)) {
+    if (playlistId === WATCH_LATER_PLAYLIST_ID) {
       await ensureWatchLaterPlaylist(db, req.session.userId);
     }
-    const localPlaylist = isLocalPlaylistId(playlistId)
-      ? await buildLocalPlaylist(req.session.userId, playlistId, req.query.cursor)
-      : null;
+    const localPlaylist = await buildLocalPlaylist(req.session.userId, playlistId, req.query.cursor);
     const playlist = localPlaylist || (pageToken
       ? await Promise.all([
         getPlaylistDetails(playlistId).catch(() => null),
@@ -176,6 +175,8 @@ router.get('/', ensureAuth, async (req, res) => {
       pageToken,
       nextStart: startIndex + playlist.items.length,
       isLocal: Boolean(localPlaylist),
+      isEditable: localPlaylist?.playlistType === 'local'
+        && (!isSystemPlaylistId(playlistId) || playlistId === WATCH_LATER_PLAYLIST_ID),
       isSystem: isSystemPlaylistId(playlistId),
       localNextCursor: localPlaylist?.nextCursor || null,
       localPrevCursor: localPlaylist?.prevCursor || null,
@@ -233,7 +234,7 @@ router.post('/:playlistId/items', ensureAuth, async (req, res) => {
   if (!isLocalPlaylistId(playlistId)) return res.status(400).json({ error: 'Invalid local playlist ID' });
   const videoId = extractVideoId(req.body?.video || req.body?.videoId || req.body?.url);
   if (!videoId) return res.status(400).json({ error: 'Invalid video ID' });
-  if (isSystemPlaylistId(playlistId)) {
+  if (playlistId === WATCH_LATER_PLAYLIST_ID) {
     await addToWatchLater(db, req.session.userId, {
       videoId,
       title: String(req.body?.title || videoId).trim().slice(0, 200),
@@ -243,6 +244,7 @@ router.post('/:playlistId/items', ensureAuth, async (req, res) => {
     await cache.exploreVideos.deleteAsync(req.session.userId);
     return res.json({ ok: true });
   }
+  if (isSystemPlaylistId(playlistId)) return res.status(409).json({ error: 'Imported playlist is read-only' });
   const saved = await Promise.resolve(db.getSavedPlaylist(req.session.userId, playlistId));
   if (!saved || saved.playlist_type !== 'local') return res.status(404).json({ error: 'Playlist not found' });
   await Promise.resolve(db.addLocalPlaylistItem(
@@ -262,11 +264,12 @@ router.delete('/:playlistId/items', ensureAuth, async (req, res) => {
   const playlistId = String(req.params.playlistId || '');
   const videoId = extractVideoId(req.body?.video || req.body?.videoId || req.body?.url);
   if (!isLocalPlaylistId(playlistId) || !videoId) return res.status(400).json({ error: 'Invalid playlist item' });
-  if (isSystemPlaylistId(playlistId)) {
+  if (playlistId === WATCH_LATER_PLAYLIST_ID) {
     await removeFromWatchLater(db, req.session.userId, videoId);
     await cache.exploreVideos.deleteAsync(req.session.userId);
     return res.json({ ok: true });
   }
+  if (isSystemPlaylistId(playlistId)) return res.status(409).json({ error: 'Imported playlist is read-only' });
   const saved = await Promise.resolve(db.getSavedPlaylist(req.session.userId, playlistId));
   if (!saved || saved.playlist_type !== 'local') return res.status(404).json({ error: 'Playlist not found' });
   await Promise.resolve(db.removeLocalPlaylistItem(req.session.userId, playlistId, videoId));
@@ -280,6 +283,7 @@ router.patch('/:playlistId/items', ensureAuth, async (req, res) => {
   const videoId = extractVideoId(req.body?.video || req.body?.videoId || req.body?.url);
   const direction = req.body?.direction === 'down' ? 'down' : 'up';
   if (!isLocalPlaylistId(playlistId) || !videoId) return res.status(400).json({ error: 'Invalid playlist item' });
+  if (isSystemPlaylistId(playlistId)) return res.status(409).json({ error: 'Built-in playlist cannot be reordered' });
   const saved = await Promise.resolve(db.getSavedPlaylist(req.session.userId, playlistId));
   if (!saved || saved.playlist_type !== 'local') return res.status(404).json({ error: 'Playlist not found' });
   await Promise.resolve(db.moveLocalPlaylistItem(req.session.userId, playlistId, videoId, direction));
@@ -289,8 +293,8 @@ router.patch('/:playlistId/items', ensureAuth, async (req, res) => {
 router.delete('/', ensureAuth, async (req, res) => {
   const playlistId = extractPlaylistId(req.body?.list || req.body?.url || req.query.list || req.query.url);
   if (!playlistId) return res.status(400).json({ error: 'Invalid playlist ID' });
-  if (playlistId === WATCH_LATER_PLAYLIST_ID) {
-    return res.status(409).json({ error: 'Watch later is a built-in playlist' });
+  if (isSystemPlaylistId(playlistId)) {
+    return res.status(409).json({ error: 'Built-in playlists cannot be removed' });
   }
   await db.unsavePlaylist(req.session.userId, playlistId);
   res.json({ ok: true });

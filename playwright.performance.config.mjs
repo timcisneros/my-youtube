@@ -23,7 +23,7 @@ export default defineConfig({
     screenshot: 'off',
   },
   webServer: process.env.PLAYWRIGHT_PERF_BASE_URL ? undefined : {
-    command: 'PORT=3012 PLAYER_FIXTURES=1 WIDEVINE_LICENSE_URL=/widevine-license npm run start:single',
+    command: 'PORT=3012 PLAYER_FIXTURES=1 WIDEVINE_LICENSE_URL=/widevine-license pnpm run start:single',
     url: 'http://127.0.0.1:3012/auth/login',
     reuseExistingServer: true,
     timeout: 30_000,

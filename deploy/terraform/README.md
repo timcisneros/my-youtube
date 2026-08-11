@@ -103,9 +103,10 @@ sudo -u myyoutube git clone <repo_url> /opt/myyoutube/app
 
 # 4. Install dependencies and build
 cd /opt/myyoutube/app
-sudo -u myyoutube env YOUTUBE_DL_SKIP_DOWNLOAD=1 npm ci
-sudo -u myyoutube npm run build
-sudo -u myyoutube npm prune --omit=dev
+sudo corepack enable
+sudo -u myyoutube env YOUTUBE_DL_SKIP_DOWNLOAD=1 pnpm install --frozen-lockfile
+sudo -u myyoutube pnpm run build
+sudo -u myyoutube pnpm prune --prod
 
 # 5. Set up systemd service (or use the Ansible playbook)
 # See deploy/ansible/ for automated deployment

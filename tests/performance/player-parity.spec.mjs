@@ -18,7 +18,7 @@ const MUX_BUNDLE_PATH = new URL('../../node_modules/@mux/mux-player/dist/mux-pla
 const FIXTURE_PATH = new URL('../fixtures/player-performance.html', import.meta.url);
 const RUNNER_PATH = new URL('./player-parity.spec.mjs', import.meta.url);
 const FIXTURE_GENERATOR_PATH = new URL('../../routes/stream/player-fixture.ts', import.meta.url);
-const PACKAGE_LOCK_PATH = new URL('../../package-lock.json', import.meta.url);
+const PNPM_LOCK_PATH = new URL('../../pnpm-lock.yaml', import.meta.url);
 const MIN_PROOF_SAMPLES = 200;
 const MIN_PROOF_SEEK_SAMPLES = 500;
 const MIN_PROOF_BOOTSTRAPS = 100_000;
@@ -1677,7 +1677,7 @@ test('native player has universal p50/p95 non-inferiority to Mux', async ({
         benchmarkFixture: fileEvidence(FIXTURE_PATH),
         benchmarkRunner: fileEvidence(RUNNER_PATH),
         fixtureGenerator: fileEvidence(FIXTURE_GENERATOR_PATH),
-        packageLock: fileEvidence(PACKAGE_LOCK_PATH),
+        pnpmLock: fileEvidence(PNPM_LOCK_PATH),
       },
     },
     matrix,

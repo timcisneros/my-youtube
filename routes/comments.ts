@@ -107,8 +107,12 @@ function getInnertubeContext() {
   };
 }
 
-async function getInitialContinuationToken(videoId) {
-  return (await getWatchNextSnapshot(videoId)).commentContinuation;
+async function getInitialCommentsState(videoId) {
+  let snapshot = await getWatchNextSnapshot(videoId);
+  if (!snapshot.commentContinuation && snapshot.commentsState === 'unknown') {
+    snapshot = await getWatchNextSnapshot(videoId, { forceRefresh: true });
+  }
+  return snapshot;
 }
 
 async function fetchInnertubeContinuation(token: string, label: 'comments' | 'replies') {
@@ -321,9 +325,27 @@ async function getComments(videoId, pageToken) {
   const key = pageToken ? `page:${pageToken}` : `video:${videoId}`;
   return cachedCommentRequest(key, async () => {
     if (pageToken) return fetchCommentsContinuation(pageToken);
-    const token = await getInitialContinuationToken(videoId);
-    if (!token) return { comments: [], nextPageToken: null };
-    return fetchCommentsContinuation(token);
+    const snapshot = await getInitialCommentsState(videoId);
+    if (snapshot.commentsState === 'disabled') {
+      return { comments: [], nextPageToken: null, disabled: true };
+    }
+    if (!snapshot.commentContinuation) {
+      const error = new Error('comments-continuation-temporarily-unavailable');
+      (error as Error & { code?: string }).code = 'COMMENTS_CONTINUATION_UNAVAILABLE';
+      throw error;
+    }
+    try {
+      return await fetchCommentsContinuation(snapshot.commentContinuation);
+    } catch (error) {
+      // A cached Watch Next page can outlive its opaque continuation. Refresh
+      // the producer once and retry only when YouTube issued a different token.
+      const refreshed = await getWatchNextSnapshot(videoId, { forceRefresh: true }).catch(() => null);
+      if (refreshed?.commentContinuation
+        && refreshed.commentContinuation !== snapshot.commentContinuation) {
+        return fetchCommentsContinuation(refreshed.commentContinuation);
+      }
+      throw error;
+    }
   });
 }
 
@@ -338,7 +360,9 @@ router.get('/replies', async (req, res) => {
     res.json({
       replies: [],
       nextReplyToken: null,
-      error: isTransientUpstreamError(err) ? 'temporarily_unavailable' : 'unavailable',
+      error: isTransientUpstreamError(err) || err.code === 'COMMENTS_CONTINUATION_UNAVAILABLE'
+        ? 'temporarily_unavailable'
+        : 'unavailable',
     });
   }
 });
@@ -356,7 +380,9 @@ router.get('/:videoId', async (req, res) => {
     res.json({
       comments: [],
       nextPageToken: null,
-      error: isTransientUpstreamError(err) ? 'temporarily_unavailable' : 'unavailable',
+      error: isTransientUpstreamError(err) || err.code === 'COMMENTS_CONTINUATION_UNAVAILABLE'
+        ? 'temporarily_unavailable'
+        : 'unavailable',
     });
   }
 });

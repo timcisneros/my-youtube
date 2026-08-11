@@ -39,6 +39,7 @@
   var STARTUP_READY_TIMEOUT_MS = 30000;
   var BUFFERED_SEEK_PADDING = 0.05;
   var TS_STARTUP_ALIGNMENT_MIN_GAP = 0.1;
+  var DYNAMIC_TEMPLATE_SEGMENT_LIMIT = 360;
 
   function PlayerEngine(videoElement, opts) {
     this.video = videoElement;
@@ -493,8 +494,6 @@
   PlayerEngine.prototype.setAudioOnly = function (enabled) {
     var self = this;
     enabled = !!enabled;
-    var previousEnabled = !!this._player.config.streaming.audioOnly;
-    this._player.config.streaming.audioOnly = enabled;
 
     if (this.destroyed) return Promise.reject(new Error('player-destroyed'));
     if (this._audioOnlyTransition) {
@@ -507,6 +506,13 @@
         return self.setAudioOnly(enabled);
       });
     }
+
+    // Do not mutate the provider-facing preference while another load is
+    // choosing its topology. Queue the mode change behind that transaction so
+    // the current generation finishes with the configuration it started with,
+    // then perform one explicit audio/video reload at the preserved position.
+    var previousEnabled = !!this._player.config.streaming.audioOnly;
+    this._player.config.streaming.audioOnly = enabled;
 
     var provider = this._provider;
     var currentState = this.getAudioOnlyState();
@@ -2433,6 +2439,7 @@
       return hlsTrackRefreshOutcome('video', false, true, false, false);
     }
     applyHlsPlaylistEpoch(this, url, parsed, this.segments, 'video');
+    if (!parsed._hlsEpochReset) alignHlsPlaylistTimeline(parsed, this.segments);
     assignHlsTimestampGenerations(this, url, parsed, 'video');
     if (parsed._hlsEpochReset) clearHlsPreloadHintEpochState(this);
     else reconcileHlsPreloadHints(this, this, parsed);
@@ -2532,6 +2539,9 @@
       return hlsTrackRefreshOutcome('audio', false, true, false, false);
     }
     applyHlsPlaylistEpoch(this, url, parsed, this.activeAudio.segments, 'audio');
+    if (!parsed._hlsEpochReset) {
+      alignHlsPlaylistTimeline(parsed, this.activeAudio.segments, this.live ? this.segments : null);
+    }
     assignHlsTimestampGenerations(this, url, parsed, 'audio');
     if (parsed._hlsEpochReset) clearHlsPreloadHintEpochState(this);
     else reconcileHlsPreloadHints(this, this.activeAudio, parsed);
@@ -4874,7 +4884,10 @@
     var currentTime = this.video.currentTime || 0;
     var nearEdge = this.liveWindow.end - currentTime <= Math.max(MIN_BUFFER_AHEAD, this._targetLiveLatency() + 2);
     if (!nearEdge || ahead >= MIN_BUFFER_AHEAD) return;
-    var minInterval = Math.max(500, (this.targetDuration || 2) * 500);
+    var targetInterval = Math.max(500, (this.targetDuration || 2) * 1000);
+    var minInterval = this.lowLatencyPlaylist && this.serverControl && this.serverControl.canBlockReload
+      ? 0
+      : (this.lastPlaylistRefreshAdvanced ? targetInterval : targetInterval / 2);
     if (this.lastLiveRefreshStartedAt && now - this.lastLiveRefreshStartedAt < minInterval) return;
     this.liveRefreshInFlight = true;
     this.lastLiveRefreshStartedAt = now;
@@ -4901,10 +4914,13 @@
     clearTimeout(this.playlistRefreshTimer);
     this.playlistRefreshTimer = setTimeout(function () {
       if (self.destroyed) return;
-      // The current Playlist is sufficient to satisfy the live-window-capped
-      // startup goal. Keep refreshes (and content-steering pathway changes)
-      // from invalidating that startup transaction before it becomes playable.
-      if (!self.startupBufferComplete) {
+      // Do not replace playlist state while the startup fragment transaction is
+      // actively fetching or appending. Once that work drains, however, the
+      // current playlist may genuinely be unable to satisfy readiness (for
+      // example when EXTINF is longer than the decoded A/V timeline). Allow a
+      // refresh then so newly published media can complete startup instead of
+      // waiting for the startup-stall recovery deadline.
+      if (!self.startupBufferComplete && hlsStartupMediaWorkInFlight(self)) {
         self.playlistRefreshTimer = setTimeout(function () {
           self._schedulePlaylistRefresh();
         }, 100);
@@ -4947,11 +4963,26 @@
       return this.lastPlaylistRefreshAdvanced ? 0 : Math.max(500, targetMs / 2);
     }
     if (!this.lastPlaylistRefreshAdvanced) return Math.max(500, targetMs / 2);
-    var refreshSegments = this.audioOnly ? this.audioSegments : this.segments;
-    var tail = refreshSegments && refreshSegments.length ? refreshSegments[refreshSegments.length - 1] : null;
-    var tailMs = tail && tail.duration > 0 ? tail.duration * 1000 : targetMs;
-    return Math.max(250, Math.min(targetMs, tailMs));
+    // RFC 8216 section 6.3.4 measures the next reload from the beginning of
+    // the last request: wait at least one Target Duration after an advancing
+    // response. EXTINF is commonly shorter than the rounded Target Duration
+    // and must not be used as the reload interval.
+    return targetMs;
   };
+
+  function hlsStartupMediaWorkInFlight(provider) {
+    if (!provider) return false;
+    if (countKeys(provider.activeRanges) > 0) return true;
+    var videoTrack = provider._videoTrack;
+    var audioTrack = provider.activeAudio;
+    return !!(
+      provider._appending
+      || videoTrack && (videoTrack._appending || videoTrack._appendOwner)
+      || audioTrack && (audioTrack._appending || audioTrack._appendOwner)
+      || provider.sb && provider.sb.updating
+      || provider.audioSb && provider.audioSb.updating
+    );
+  }
 
   NativeHlsProvider.prototype._evictExpiredLiveSegmentState = function () {
     if (!this.liveWindow) return;
@@ -6451,6 +6482,8 @@
     this.unsupportedAudioCount = 0;
     this.live = false;
     this.liveWindow = null;
+    this.startupLiveTarget = NaN;
+    this.followLiveEdge = true;
     this.liveLatency = 0;
     this.atLiveEdge = false;
     this.manifestRefreshCount = 0;
@@ -6820,6 +6853,7 @@
     }
     if (rep.initUrl && rep.templateSegments) {
       return this._fetchRange(rep.initUrl, null, { measureBandwidth: false, phase: 'metadata' }).then(function (initData) {
+        if (isSequenceLivePart(rep.initUrl, 'init')) initData = sequenceLiveMp4Payload(initData, 'init');
         rep.initData = initData;
         cacheInitData(rep, rep.generationKey || generationKeyForRep(rep), initData);
         rep.segments = rep.templateSegments.slice();
@@ -7039,8 +7073,9 @@
 
   NativeDashProvider.prototype._buildSegmentCandidates = function (windowGoal, tracks) {
     if (this.dashSourceBufferConfigUncertain || this.dashControlTransitionInFlight) return [];
-    var pendingStart = pendingLoadStartTime(this);
-    var ct = !this.startupBufferComplete && pendingStart != null ? pendingStart : (this.video.currentTime || 0);
+    var ct = !this.startupBufferComplete
+      ? startupReadinessTarget(this)
+      : (this.video.currentTime || 0);
     if (this.live && this.liveWindow && ct < this.liveWindow.start) ct = this.liveWindow.start;
     var target = ct + (windowGoal || this._bufferAheadGoal());
     var readyGoal = Math.min(windowGoal || this._bufferAheadGoal(), this._bufferAheadGoal());
@@ -7083,7 +7118,9 @@
   NativeDashProvider.prototype._startSegmentFetch = function (rep, sb, next) {
     var self = this;
     if (!rep || !sb || !next) return false;
-    var ct = this.video.currentTime || 0;
+    var ct = !this.startupBufferComplete
+      ? startupReadinessTarget(this)
+      : (this.video.currentTime || 0);
     if (next.state === 'expired' || next.end <= ct - 0.5 || isSegmentBusyOrDone(next)) return false;
     var rangeKey = next.range
       ? rep.id + ':' + next.range.start + '-' + next.range.end
@@ -7786,6 +7823,7 @@
 
   NativeDashProvider.prototype._appendSegmentData = function (rep, sb, seg, data, appendTransaction) {
     var self = this;
+    if (seg && isSequenceLivePart(seg.url, 'media')) data = sequenceLiveMp4Payload(data, 'media');
     appendTransaction = appendTransaction || createDashAppendTransaction(this, rep, seg, sb, false);
     var guard = dashAppendTransactionGuard(this, appendTransaction);
     var prepare = this._prepareSegmentGeneration
@@ -8786,6 +8824,7 @@
     if (!this.live) return;
     var range = this._effectiveLiveWindow ? this._effectiveLiveWindow() : this.liveWindow;
     if (!range) return;
+    this.followLiveEdge = true;
     this.commitSeek(Math.max(range.start, range.end - LIVE_TARGET_LATENCY));
     this._updateLivePositionStats();
   };
@@ -8957,6 +8996,7 @@
       liveWindowStart: this._effectiveLiveWindow && this._effectiveLiveWindow() ? this._effectiveLiveWindow().start : (this.liveWindow ? this.liveWindow.start : 0),
       liveWindowEnd: this._effectiveLiveWindow && this._effectiveLiveWindow() ? this._effectiveLiveWindow().end : (this.liveWindow ? this.liveWindow.end : 0),
       atLiveEdge: this.atLiveEdge,
+      followingLiveEdge: this.followLiveEdge !== false,
       manifestRefreshCount: this.manifestRefreshCount,
       manifestRefreshFailed: this.manifestRefreshFailed,
       manifestRefreshInFlight: !!this.manifestRefreshPromise,
@@ -9029,6 +9069,10 @@
   NativeDashProvider.prototype._onSeek = function (targetTime, generation) {
     if (this.destroyed) return;
     var target = this._clampSeekTarget(targetTime == null ? this.video.currentTime : targetTime);
+    var liveRange = this._effectiveLiveWindow ? this._effectiveLiveWindow() : this.liveWindow;
+    if (this.live && liveRange) {
+      this.followLiveEdge = target >= liveRange.end - LIVE_TARGET_LATENCY - 1;
+    }
     if (
       !(generation > 0)
       || generation !== this.activeSeekGeneration
@@ -9225,6 +9269,9 @@
     this._updateLiveWindowFromReps();
     if (!this.liveWindow) return;
     var start = Math.max(this.liveWindow.start, this.liveWindow.end - LIVE_TARGET_LATENCY);
+    this.startupLiveTarget = start;
+    var pendingStart = pendingLoadStartTime(this);
+    this.followLiveEdge = pendingStart == null || pendingStart >= this.liveWindow.end - LIVE_TARGET_LATENCY - 1;
     if (!this.video.currentTime || this.video.currentTime < this.liveWindow.start || this.video.currentTime > this.liveWindow.end) {
       assignInternalMediaTime(this, start);
     }
@@ -9251,12 +9298,17 @@
     var liveRange = this._effectiveLiveWindow();
     if (!liveRange) return;
     var edge = liveRange.end;
+    var startupTarget = !this.startupBufferComplete ? startupReadinessTarget(this) : NaN;
+    if (isFinite(startupTarget) && Math.abs((this.video.currentTime || 0) - startupTarget) > 0.5) {
+      assignInternalMediaTime(this, clamp(startupTarget, liveRange.start, liveRange.end));
+    }
     this.liveLatency = Math.max(0, edge - (this.video.currentTime || 0));
     this.atLiveEdge = this.liveLatency <= LIVE_TARGET_LATENCY + 1;
-    if ((this.video.currentTime || 0) < liveRange.start - 0.1) {
+    if (this.atLiveEdge) this.followLiveEdge = true;
+    if (!isFinite(startupTarget) && (this.video.currentTime || 0) < liveRange.start - 0.1) {
       assignInternalMediaTime(this, liveRange.start);
     }
-    if (!this.video.seeking && getBufferAhead(this.video) > 2 && this.liveLatency > LIVE_MAX_LATENCY) {
+    if (this.followLiveEdge !== false && !this.video.seeking && getBufferAhead(this.video) > 2 && this.liveLatency > LIVE_MAX_LATENCY) {
       try {
         assignInternalMediaTime(this, Math.max(liveRange.start, edge - LIVE_TARGET_LATENCY));
         this.liveLatency = Math.max(0, edge - (this.video.currentTime || 0));
@@ -9335,6 +9387,7 @@
       self.liveWindow = nextLive ? (parsed.liveWindow || self.liveWindow) : null;
       self.manifestCompatibilityWarnings = mergeUnique(self.manifestCompatibilityWarnings || [], parsed.warnings || []);
       addTimelineRegions(self, parsed.timelineRegions || []);
+      var textTracksChanged = reconcileDashTextRepresentations(self, parsed.text || []);
       if (parsed.type === 'dynamic') {
         mergeLiveReps(self.videoReps, parsed.video);
         mergeLiveReps(self.audioReps, parsed.audio);
@@ -9349,6 +9402,7 @@
       }
       self.manifestRefreshCount++;
       self.manifestRefreshFailed = false;
+      if (textTracksChanged) self.engine._player.emit('trackschanged');
       self.engine._telemetry.record('manifest-refresh', {
         manifestRefreshReason: self.manifestRefreshReason,
         liveLatency: self.liveLatency,
@@ -10689,7 +10743,8 @@
     var mediaPattern = node.getAttribute('media') || '';
     if (!mediaPattern || (!initPattern && rep.kind !== 'image')) return null;
     var timescale = parseInt(node.getAttribute('timescale') || '1', 10) || 1;
-    var startNumber = parseInt(node.getAttribute('startNumber') || '1', 10) || 1;
+    var parsedStartNumber = parseInt(node.getAttribute('startNumber') || '1', 10);
+    var startNumber = isFinite(parsedStartNumber) && parsedStartNumber >= 0 ? parsedStartNumber : 1;
     var pto = parseInt(node.getAttribute('presentationTimeOffset') || '0', 10) || 0;
     var base = resolveUrl(baseText || '', manifestUrl);
     var timeline = directChild(node, 'SegmentTimeline');
@@ -10835,7 +10890,9 @@
     var windowStart = Math.max(periodStart, windowEnd - windowDepth);
     var firstIndex = Math.max(0, Math.floor((windowStart - periodStart) / seconds));
     var lastIndex = Math.max(firstIndex, Math.ceil((windowEnd - periodStart) / seconds) - 1);
-    if (lastIndex - firstIndex > 59) firstIndex = lastIndex - 59;
+    if (lastIndex - firstIndex >= DYNAMIC_TEMPLATE_SEGMENT_LIMIT) {
+      firstIndex = lastIndex - DYNAMIC_TEMPLATE_SEGMENT_LIMIT + 1;
+    }
     var segments = [];
     for (var i = firstIndex; i <= lastIndex; i++) {
       var start = periodStart + i * seconds;
@@ -11340,6 +11397,49 @@
       start = Math.max(start, end - timeShiftBufferDepth);
     }
     return { start: start, end: end };
+  }
+
+  function isSequenceLivePart(url, part) {
+    return new RegExp('[?&]livePart=' + part + '(?:&|$)').test(String(url || ''));
+  }
+
+  function sequenceLiveMp4Payload(data, part) {
+    if (!data) return data;
+    var view;
+    try {
+      view = data instanceof ArrayBuffer
+        ? new DataView(data)
+        : new DataView(data.buffer, data.byteOffset, data.byteLength);
+    } catch (e) {
+      return data;
+    }
+    var pos = 0;
+    var moofOffset = -1;
+    while (pos + 8 <= view.byteLength) {
+      var size = view.getUint32(pos);
+      var headerSize = 8;
+      var type = readType(view, pos + 4);
+      if (size === 1) {
+        if (pos + 16 > view.byteLength) break;
+        var high = view.getUint32(pos + 8);
+        var low = view.getUint32(pos + 12);
+        size = high * 4294967296 + low;
+        headerSize = 16;
+      } else if (size === 0) {
+        size = view.byteLength - pos;
+      }
+      if (!isFinite(size) || size < headerSize || pos + size > view.byteLength) break;
+      if (type === 'moof') {
+        moofOffset = pos;
+        break;
+      }
+      pos += size;
+    }
+    if (moofOffset <= 0) return data;
+    var start = part === 'media' ? moofOffset : 0;
+    var end = part === 'init' ? moofOffset : view.byteLength;
+    if (data instanceof ArrayBuffer) return data.slice(start, end);
+    return data.buffer.slice(data.byteOffset + start, data.byteOffset + end);
   }
 
   function parseSidx(buffer, indexEnd) {
@@ -12244,6 +12344,9 @@
     if (!provider.startupBufferComplete) {
       var pending = pendingLoadStartTime(provider);
       if (pending != null) return pending;
+      if (isFinite(Number(provider.startupLiveTarget))) {
+        return Number(provider.startupLiveTarget);
+      }
     }
     return Number(provider.video && provider.video.currentTime) || 0;
   }
@@ -12268,6 +12371,8 @@
     if (provider.activeVideo) {
       reps.push(provider.activeVideo);
       if (provider.audio && provider.audioSb) reps.push(provider.audio);
+    } else if (provider.audioOnly && provider.audio && provider.audioSb) {
+      reps.push(provider.audio);
     } else if (provider.segments) {
       reps.push(provider);
       if (provider.activeAudio && provider.audioSb && !provider.suppressedAudioGapTrack) {
@@ -13518,6 +13623,28 @@
     return count;
   }
 
+  function dashTextRepresentationSignature(reps) {
+    return (reps || []).map(function (rep) {
+      return [
+        rep.id || '', rep.language || '', rep.label || '', rep.mimeType || '',
+        rep.url || rep.baseUrl || '', (rep.roles || []).join(','), rep.supported === false ? '0' : '1'
+      ].join('|');
+    }).sort().join('\n');
+  }
+
+  function reconcileDashTextRepresentations(provider, fresh) {
+    var before = dashTextRepresentationSignature(provider.textReps);
+    provider.textReps = fresh || [];
+    if (provider.activeTextTrackId && !provider.textReps.some(function (rep) {
+      return rep.id === provider.activeTextTrackId;
+    })) {
+      provider.activeTextTrackId = '';
+      provider.textTrackVisibility = false;
+      clearNativeTextOverlay(provider);
+    }
+    return before !== dashTextRepresentationSignature(provider.textReps);
+  }
+
   function mergeLiveReps(existing, fresh) {
     var byId = {};
     for (var i = 0; i < fresh.length; i++) byId[fresh[i].id] = fresh[i];
@@ -13610,6 +13737,81 @@
       }
       return seg;
     });
+  }
+
+  function shiftHlsPlaylistTimeline(parsed, offset) {
+    if (!parsed || !parsed.segments || !isFinite(offset) || Math.abs(offset) < 0.000001) return 0;
+    for (var i = 0; i < parsed.segments.length; i++) {
+      var segment = parsed.segments[i];
+      segment.start += offset;
+      segment.end += offset;
+      var parts = segment.parts || [];
+      for (var p = 0; p < parts.length; p++) {
+        parts[p].start += offset;
+        parts[p].end += offset;
+      }
+    }
+    if (isFinite(parsed.duration)) parsed.duration += offset;
+    parsed._hlsTimelineOffset = (Number(parsed._hlsTimelineOffset) || 0) + offset;
+    return offset;
+  }
+
+  /**
+   * Keep a reloaded Media Playlist on the existing presentation timeline.
+   * EXT-X-MEDIA-SEQUENCE identifies segments; it is not a media timestamp,
+   * and EXT-X-TARGETDURATION is only a ceiling. Deriving time as MSN * TD
+   * moves overlapping segments whenever actual EXTINF values differ from TD.
+   */
+  function alignHlsPlaylistTimeline(parsed, previousSegments, referenceSegments) {
+    if (!parsed || parsed.endList || !parsed.segments || !parsed.segments.length) return 0;
+    previousSegments = previousSegments || [];
+    referenceSegments = referenceSegments || [];
+    var oldBySequence = {};
+    for (var i = 0; i < previousSegments.length; i++) {
+      var oldSegment = previousSegments[i];
+      if (!oldSegment || oldSegment.mediaSequence == null) continue;
+      oldBySequence[String(oldSegment.mediaSequence) + ':' + (oldSegment.discontinuitySequence || 0)] = oldSegment;
+    }
+    for (var j = 0; j < parsed.segments.length; j++) {
+      var freshSegment = parsed.segments[j];
+      var overlap = oldBySequence[String(freshSegment.mediaSequence) + ':' + (freshSegment.discontinuitySequence || 0)];
+      if (overlap && isFinite(overlap.start) && isFinite(freshSegment.start)) {
+        return shiftHlsPlaylistTimeline(parsed, overlap.start - freshSegment.start);
+      }
+    }
+
+    // If a stalled client missed the whole prior window, wall-clock metadata
+    // provides the strongest continuity signal available.
+    var previousOrigin = hlsProgramDateOrigin(previousSegments);
+    var freshOrigin = hlsProgramDateOrigin(parsed.segments);
+    if (previousOrigin && freshOrigin) {
+      var wallClockTime = previousOrigin.time + (freshOrigin.ms - previousOrigin.ms) / 1000;
+      return shiftHlsPlaylistTimeline(parsed, wallClockTime - freshOrigin.time);
+    }
+
+    // Audio and video Renditions may have unrelated Media Sequence Numbers.
+    // Without PROGRAM-DATE-TIME, align their concurrently loaded live edges by
+    // relative playlist position instead of comparing their sequence values.
+    if (!previousSegments.length && referenceSegments.length) {
+      var referenceTail = referenceSegments[referenceSegments.length - 1];
+      var freshTail = parsed.segments[parsed.segments.length - 1];
+      if (isFinite(referenceTail.end) && isFinite(freshTail.end)) {
+        return shiftHlsPlaylistTimeline(parsed, referenceTail.end - freshTail.end);
+      }
+    }
+
+    // Normal reloads overlap. This fallback covers a window that advanced
+    // completely between requests and has no wall-clock tags.
+    if (previousSegments.length) {
+      var previousTail = previousSegments[previousSegments.length - 1];
+      var firstFresh = parsed.segments[0];
+      if (isFinite(previousTail.end) && isFinite(firstFresh.start)) {
+        var missingSegments = Math.max(0, Number(firstFresh.mediaSequence) - Number(previousTail.mediaSequence) - 1);
+        var missingDuration = missingSegments * (Number(parsed.targetDuration) || 0);
+        return shiftHlsPlaylistTimeline(parsed, previousTail.end + missingDuration - firstFresh.start);
+      }
+    }
+    return 0;
   }
 
   function mergeHlsPartState(oldSeg, freshSeg) {
@@ -16220,9 +16422,13 @@
     _refreshAudioOnlyPlaylist: NativeHlsProvider.prototype._refreshAudioOnlyPlaylist,
     _recoverMediaRequest: NativeHlsProvider.prototype._recoverMediaRequest,
     _fetchReloadPlaylist: NativeHlsProvider.prototype._fetchReloadPlaylist,
+    _schedulePlaylistRefresh: NativeHlsProvider.prototype._schedulePlaylistRefresh,
     _playlistRefreshDelay: NativeHlsProvider.prototype._playlistRefreshDelay,
+    hlsStartupMediaWorkInFlight: hlsStartupMediaWorkInFlight,
     hlsBlockingReloadUrl: hlsBlockingReloadUrl,
     hlsDeliveryCursor: hlsDeliveryCursor,
+    parseHlsPlaylist: parseHlsPlaylist,
+    alignHlsPlaylistTimeline: alignHlsPlaylistTimeline,
     acceptHlsPlaylistCursor: acceptHlsPlaylistCursor,
     applyHlsPlaylistEpoch: applyHlsPlaylistEpoch,
     assignHlsTimestampGenerations: assignHlsTimestampGenerations,
@@ -16294,7 +16500,8 @@
     replaceBufferedVideoQualityRange: replaceBufferedVideoQualityRange,
     inferiorBufferedVideoRangeAt: inferiorBufferedVideoRangeAt,
     beginVideoQualityReplacement: beginVideoQualityReplacement,
-    maybePrepareLoopQualityUpgrade: maybePrepareLoopQualityUpgrade
+    maybePrepareLoopQualityUpgrade: maybePrepareLoopQualityUpgrade,
+    sequenceLiveMp4Payload: sequenceLiveMp4Payload
   };
   window.NativeTsTransmuxerForTest = {
     demuxMpegTs: demuxMpegTs,

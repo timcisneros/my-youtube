@@ -20,9 +20,10 @@ import {
   type ChannelPostContent,
 } from '../types.js';
 import { publishBrowseChannelInfo } from './channel.js';
+import { getChannelAboutMetadata } from './channel-about.js';
 import { parseChannelBrowseMetadata, type ChannelBrowseInfo } from './channel-metadata.js';
 import { fetchChannelRSS } from './rss.js';
-import { cache, CHANNEL_CONTENT_TTL, withYtSlot } from './shared.js';
+import { cache, CHANNEL_CONTENT_TTL, CHANNEL_TTL, withYtSlot } from './shared.js';
 
 const CHANNEL_TAB_PARAMS: Record<ChannelContentTab, string> = {
   videos: 'EgZ2aWRlb3PyBgQKAjoA',
@@ -42,6 +43,7 @@ type ChannelContentLoadState = 'ok' | 'rss-fallback' | 'unavailable';
 interface ChannelContentPage {
   items: ChannelContentItem[];
   nextPageToken: string | null;
+  availableTabs: ChannelContentTab[] | null;
   handle: string;
   channelInfo: ChannelBrowseInfo | null;
   loadState: ChannelContentLoadState;
@@ -343,7 +345,6 @@ function selectedTabContents(data: unknown, requestedTab: ChannelContentTab) {
     else if (Array.isArray(grid?.items)) contents = grid.items;
     else if (Array.isArray(sectionList?.contents)) contents = sectionList.contents;
     else if (content) contents = [content];
-    break;
   }
   return { availableTabs, contents, selected };
 }
@@ -416,7 +417,10 @@ async function loadChannelContent(
   tab: ChannelContentTab,
 ): Promise<ChannelContentPage> {
   let channelInfo: ChannelBrowseInfo | null = null;
-  let availableTabs: ChannelContentTab[] = [];
+  const cachedTabs = pageToken ? await cache.channelTabs.getAsync(channelId) : null;
+  let availableTabs: ChannelContentTab[] | null = Array.isArray(cachedTabs?.data)
+    ? cachedTabs.data.filter(isChannelContentTab)
+    : null;
   let handle = '';
   try {
     const data = await fetchChannelBrowse(channelId, pageToken, tab);
@@ -426,11 +430,17 @@ async function loadChannelContent(
       contents = extractChannelContinuationItems(data);
     } else {
       channelInfo = parseChannelBrowseMetadata(data, channelId);
+      const aboutInfo = await getChannelAboutMetadata(channelId, data).catch(() => null);
+      if (channelInfo && aboutInfo) channelInfo = { ...channelInfo, ...aboutInfo };
       if (channelInfo) publishBrowseChannelInfo(channelInfo);
       const firstPage = selectedTabContents(data, tab);
       contents = firstPage.contents;
       selected = firstPage.selected;
       availableTabs = firstPage.availableTabs;
+      cache.channelTabs.set(channelId, {
+        data: availableTabs,
+        expires: Date.now() + CHANNEL_TTL,
+      });
       const payload = asObject(data);
       const metadata = asObject(asObject(payload?.metadata)?.channelMetadataRenderer);
       handle = channelHandleFromUrl(metadata?.vanityChannelUrl)
@@ -441,6 +451,7 @@ async function loadChannelContent(
       return {
         items: parseChannelContentItems(contents, tab),
         nextPageToken: extractChannelContinuationToken(contents),
+        availableTabs,
         handle,
         channelInfo,
         loadState: 'ok',
@@ -448,10 +459,11 @@ async function loadChannelContent(
     }
     // A successful browse response that does not advertise the requested tab
     // is an authoritative empty result, not an infrastructure failure.
-    if (!availableTabs.includes(tab)) {
+    if (availableTabs && !availableTabs.includes(tab)) {
       return {
         items: [],
         nextPageToken: null,
+        availableTabs,
         handle,
         channelInfo,
         loadState: 'ok',
@@ -476,6 +488,7 @@ async function loadChannelContent(
           canonicalPath: `/watch?v=${encodeURIComponent(entry.videoId)}`,
         })),
         nextPageToken: null,
+        availableTabs,
         handle: '',
         channelInfo,
         loadState: 'rss-fallback',
@@ -486,6 +499,7 @@ async function loadChannelContent(
   return {
     items: [],
     nextPageToken: null,
+    availableTabs,
     handle,
     channelInfo,
     loadState: 'unavailable',
@@ -520,6 +534,7 @@ export {
   getChannelContent,
   isChannelContentTab,
   parseChannelContentItems,
+  selectedTabContents,
   tabFromTitle,
 };
 export type { ChannelContentLoadState, ChannelContentPage };

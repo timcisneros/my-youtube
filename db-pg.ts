@@ -25,6 +25,7 @@ import {
   normalizeSubscriptionActivity,
   subscriptionActivityContentHash,
 } from './lib/subscription-activity.js';
+import { buildRssFeedReconciliationPlan } from './lib/rss-feed-reconciliation.js';
 
 /**
  * PostgreSQL database backend — used when DATABASE_URL is set.
@@ -1123,7 +1124,7 @@ const api: DatabaseAPI = {
     } catch { return null; }
   },
 
-  async setRssCache(channelId, data, validators = {}) {
+  async setRssCache(channelId, data, validators = {}, reconciliation?) {
     await api.runInSavepoint(async () => {
       await q(
         `INSERT INTO rss_cache (channel_id, data, etag, last_modified, fetched_at)
@@ -1161,6 +1162,29 @@ const api: DatabaseAPI = {
             items.map(item => item.canonicalPath || `/watch?v=${encodeURIComponent(item.videoId)}`),
             items.map((_item, index) => index + 1),
           ]
+        );
+      }
+      const reconciliationPlan = buildRssFeedReconciliationPlan(items, reconciliation);
+      if (reconciliationPlan) {
+        const reconciliationParams = [
+          channelId,
+          reconciliationPlan.complete,
+          reconciliationPlan.oldestPublishedAt,
+          reconciliationPlan.currentVideoIds,
+        ];
+        await q(
+          `DELETE FROM rss_videos
+           WHERE channel_id = $1
+             AND ($2::boolean OR published_at >= $3)
+             AND NOT (video_id = ANY($4::text[]))`,
+          reconciliationParams,
+        );
+        await q(
+          `DELETE FROM subscription_activities
+           WHERE channel_id = $1 AND source = 'rss' AND video_id != ''
+             AND ($2::boolean OR occurred_at >= $3)
+             AND NOT (video_id = ANY($4::text[]))`,
+          reconciliationParams,
         );
       }
       await q(
@@ -2093,6 +2117,47 @@ const api: DatabaseAPI = {
            channel_id = EXCLUDED.channel_id`,
         [userId, playlistId, videoId, title || '', channelTitle || '', channelId || '', rows[0]?.pos || 1],
       );
+      await client.query('COMMIT');
+    } catch (error) {
+      await client.query('ROLLBACK').catch(() => {});
+      throw error;
+    } finally {
+      client.release();
+    }
+  },
+
+  async replaceLocalPlaylistItems(userId, playlistId, items) {
+    const unique = [...new Map(items
+      .filter(item => /^[A-Za-z0-9_-]{11}$/.test(item.videoId))
+      .map(item => [item.videoId, item])).values()];
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+      await client.query(
+        'SELECT pg_advisory_xact_lock(hashtextextended($1 || chr(31) || $2, 0))',
+        [userId, playlistId],
+      );
+      await client.query(
+        'DELETE FROM local_playlist_items WHERE user_id = $1 AND playlist_id = $2',
+        [userId, playlistId],
+      );
+      if (unique.length > 0) {
+        await client.query(
+          `INSERT INTO local_playlist_items
+             (user_id, playlist_id, video_id, title, channel_title, channel_id, position)
+           SELECT $1, $2, input.video_id, input.title, input.channel_title, input.channel_id, input.position
+           FROM UNNEST($3::text[], $4::text[], $5::text[], $6::text[], $7::integer[])
+             AS input(video_id, title, channel_title, channel_id, position)`,
+          [
+            userId, playlistId,
+            unique.map(item => item.videoId),
+            unique.map(item => item.title || item.videoId),
+            unique.map(item => item.channelTitle || ''),
+            unique.map(item => item.channelId || ''),
+            unique.map((_item, index) => index + 1),
+          ],
+        );
+      }
       await client.query('COMMIT');
     } catch (error) {
       await client.query('ROLLBACK').catch(() => {});

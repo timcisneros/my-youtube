@@ -19,8 +19,14 @@ const cache = {
   exploreVideos: new SharedLRUMap(100, 'explore-v2', { maxL1Bytes: 16 * 1024 * 1024 }), // userId -> { data, expires }
   channelHandles: new SharedLRUMap(1000, 'chh-v1', { maxL1Bytes: 2 * 1024 * 1024 }),
   channelInfo: new SharedLRUMap(500, 'ch', { maxL1Bytes: 8 * 1024 * 1024 }),   // channelId -> { data, expires }
-  channelContent: new SharedLRUMap(1000, 'channel-content-v2', { maxL1Bytes: 32 * 1024 * 1024 }), // channelId:tab:cursor browse page
+  channelTabs: new SharedLRUMap(1000, 'channel-tabs-v1', { maxL1Bytes: 2 * 1024 * 1024 }), // channelId -> advertised public tabs
+  channelContent: new SharedLRUMap(1000, 'channel-content-v6', { maxL1Bytes: 32 * 1024 * 1024 }), // channelId:tab:cursor browse page
+  channelAbout: new SharedLRUMap(1000, 'channel-about-v3', { maxL1Bytes: 4 * 1024 * 1024 }), // channelId -> bounded About panel metadata
   videoDetails: new SharedLRUMap(2000, 'vid', { maxL1Bytes: 32 * 1024 * 1024 }), // videoId -> { data, expires }
+  // Extraction and Watch Next/oEmbed are independent producers. Keeping their
+  // envelopes separate prevents whichever finishes last from erasing fields
+  // (notably likes, subscriber count, and description) owned by the other.
+  videoDetailsExtraction: new SharedLRUMap(2000, 'vid-extraction-v1', { maxL1Bytes: 32 * 1024 * 1024 }),
   watchNext: new SharedLRUMap(1000, 'watch-next-v1', {
     maxL1Bytes: 8 * 1024 * 1024,
     maxL1ValueBytes: 256 * 1024,
@@ -267,11 +273,20 @@ const cacheSweepTimer = setInterval(() => {
   for (const [key, entry] of cache.channelHandles) {
     if (now > entry.expires) cache.channelHandles.deleteLocal(key);
   }
+  for (const [key, entry] of cache.channelTabs) {
+    if (now > entry.expires) cache.channelTabs.deleteLocal(key);
+  }
   for (const [key, entry] of cache.channelContent) {
     if (now > entry.expires) cache.channelContent.deleteLocal(key);
   }
+  for (const [key, entry] of cache.channelAbout) {
+    if (now > entry.expires) cache.channelAbout.deleteLocal(key);
+  }
   for (const [key, entry] of cache.videoDetails) {
     if (now > entry.expires) cache.videoDetails.deleteLocal(key);
+  }
+  for (const [key, entry] of cache.videoDetailsExtraction) {
+    if (now > entry.expires) cache.videoDetailsExtraction.deleteLocal(key);
   }
   for (const [key, entry] of cache.watchNext) {
     if (now > entry.expires) cache.watchNext.deleteLocal(key);

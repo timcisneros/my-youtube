@@ -16,6 +16,7 @@ import {
   normalizeSubscriptionActivity,
   subscriptionActivityContentHash,
 } from './lib/subscription-activity.js';
+import { buildRssFeedReconciliationPlan } from './lib/rss-feed-reconciliation.js';
 
 let api: DatabaseAPI | SyncDatabaseAPI;
 
@@ -952,6 +953,20 @@ const stmts = {
       OR rss_videos.content_kind != excluded.content_kind
       OR rss_videos.source_url != excluded.source_url
       OR rss_videos.channel_rank != excluded.channel_rank`),
+  deleteMissingRssVideos: db.prepare(`DELETE FROM rss_videos
+    WHERE channel_id = ?
+      AND (? = 1 OR published_at >= ?)
+      AND NOT EXISTS (
+        SELECT 1 FROM json_each(?) current
+        WHERE current.value = rss_videos.video_id
+      )`),
+  deleteMissingRssActivities: db.prepare(`DELETE FROM subscription_activities
+    WHERE channel_id = ? AND source = 'rss' AND video_id != ''
+      AND (? = 1 OR occurred_at >= ?)
+      AND NOT EXISTS (
+        SELECT 1 FROM json_each(?) current
+        WHERE current.value = subscription_activities.video_id
+      )`),
   rerankRssVideosForChannel: db.prepare(`WITH ranked AS (
       SELECT rowid AS target_rowid,
         ROW_NUMBER() OVER (ORDER BY published_at DESC, video_id) AS next_rank
@@ -1216,6 +1231,9 @@ const stmts = {
   addLocalPlaylistItem: db.prepare(`INSERT INTO local_playlist_items (user_id, playlist_id, video_id, title, channel_title, channel_id, position)
     VALUES (?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(user_id, playlist_id, video_id) DO UPDATE SET title=excluded.title, channel_title=excluded.channel_title, channel_id=excluded.channel_id`),
+  insertLocalPlaylistItemAtPosition: db.prepare(`INSERT INTO local_playlist_items
+    (user_id, playlist_id, video_id, title, channel_title, channel_id, position)
+    VALUES (?, ?, ?, ?, ?, ?, ?)`),
   removeLocalPlaylistItem: db.prepare('DELETE FROM local_playlist_items WHERE user_id = ? AND playlist_id = ? AND video_id = ?'),
   getLocalPlaylistItems: db.prepare('SELECT playlist_id, video_id, title, channel_title, channel_id, position, created_at FROM local_playlist_items WHERE user_id = ? AND playlist_id = ? ORDER BY position ASC, created_at ASC'),
   getLocalPlaylistItemsPage: db.prepare('SELECT playlist_id, video_id, title, channel_title, channel_id, position, created_at FROM local_playlist_items WHERE user_id = ? AND playlist_id = ? ORDER BY position ASC, created_at ASC LIMIT ? OFFSET ?'),
@@ -1323,7 +1341,11 @@ function upsertSubscriptionActivities(
   return { changed };
 }
 
-function writeNormalizedRssRows(channelId: string, data: import('./types.js').RSSData) {
+function writeNormalizedRssRows(
+  channelId: string,
+  data: import('./types.js').RSSData,
+  reconciliation?: import('./types.js').RSSFeedReconciliation,
+) {
   const items = rankedRssItems(data);
   for (const [index, item] of items.entries()) {
     stmts.upsertRssVideo.run(
@@ -1334,6 +1356,17 @@ function writeNormalizedRssRows(channelId: string, data: import('./types.js').RS
       item.kind || 'video',
       item.canonicalPath || `/watch?v=${encodeURIComponent(item.videoId)}`,
       index + 1,
+    );
+  }
+  const reconciliationPlan = buildRssFeedReconciliationPlan(items, reconciliation);
+  if (reconciliationPlan) {
+    const currentVideoIds = JSON.stringify(reconciliationPlan.currentVideoIds);
+    const complete = reconciliationPlan.complete ? 1 : 0;
+    stmts.deleteMissingRssVideos.run(
+      channelId, complete, reconciliationPlan.oldestPublishedAt, currentVideoIds,
+    );
+    stmts.deleteMissingRssActivities.run(
+      channelId, complete, reconciliationPlan.oldestPublishedAt, currentVideoIds,
     );
   }
   stmts.rerankRssVideosForChannel.run(channelId, channelId);
@@ -1361,6 +1394,7 @@ const replaceRssCache = db.transaction((
   channelId: string,
   data: import('./types.js').RSSData,
   validators: import('./types.js').RSSCacheValidators = {},
+  reconciliation?: import('./types.js').RSSFeedReconciliation,
 ) => {
   stmts.upsertRssCache.run(
     channelId,
@@ -1368,7 +1402,7 @@ const replaceRssCache = db.transaction((
     validators.etag || '',
     validators.lastModified || '',
   );
-  writeNormalizedRssRows(channelId, data);
+  writeNormalizedRssRows(channelId, data, reconciliation);
 });
 const replaceSubscriptionActivities = db.transaction(upsertSubscriptionActivities);
 
@@ -1543,8 +1577,8 @@ api = {
       };
     } catch { return null; }
   },
-  setRssCache(channelId, data, validators = {}) {
-    replaceRssCache(channelId, data, validators);
+  setRssCache(channelId, data, validators = {}, reconciliation?) {
+    replaceRssCache(channelId, data, validators, reconciliation);
   },
   touchRssCache(channelId, validators = {}) {
     stmts.touchRssCache.run(
@@ -1979,6 +2013,21 @@ api = {
   addLocalPlaylistItem(userId, playlistId, videoId, title, channelTitle, channelId) {
     const row = stmts.getLocalPlaylistNextPosition.get(userId, playlistId) as { pos?: number } | undefined;
     stmts.addLocalPlaylistItem.run(userId, playlistId, videoId, title || '', channelTitle || '', channelId || '', row?.pos || 1);
+  },
+  replaceLocalPlaylistItems(userId, playlistId, items) {
+    const replace = db.transaction(() => {
+      stmts.deleteLocalPlaylistItems.run(userId, playlistId);
+      const seen = new Set<string>();
+      for (const item of items) {
+        if (!/^[A-Za-z0-9_-]{11}$/.test(item.videoId) || seen.has(item.videoId)) continue;
+        seen.add(item.videoId);
+        stmts.insertLocalPlaylistItemAtPosition.run(
+          userId, playlistId, item.videoId, item.title || item.videoId,
+          item.channelTitle || '', item.channelId || '', seen.size,
+        );
+      }
+    });
+    replace();
   },
   removeLocalPlaylistItem(userId, playlistId, videoId) {
     stmts.removeLocalPlaylistItem.run(userId, playlistId, videoId);

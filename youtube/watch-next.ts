@@ -18,6 +18,8 @@ type RelatedVideo = {
 
 interface WatchNextSnapshot {
   detailsFound: boolean;
+  primaryFound: boolean;
+  secondaryFound: boolean;
   title: string;
   likeCount: string | null;
   viewCount: string | null;
@@ -28,9 +30,13 @@ interface WatchNextSnapshot {
   channelHandle: string;
   channelTitle: string;
   subscriberCount: string | null;
+  subscriberCountResolved: boolean;
   relatedVideos: RelatedVideo[];
   commentContinuation: string | null;
+  commentsState: 'available' | 'disabled' | 'unknown';
 }
+
+type WatchNextOptions = { forceRefresh?: boolean };
 
 const WATCH_NEXT_URL = 'https://www.youtube.com/youtubei/v1/next';
 const WATCH_NEXT_TTL_MS = Math.max(30_000, Number(process.env.WATCH_NEXT_TTL_MS) || 60_000);
@@ -48,6 +54,52 @@ function cleanText(value: string) {
 
 function textFromRuns(value) {
   return (value?.runs || []).map((run) => run.text || '').join('') || value?.simpleText || '';
+}
+
+function compactCount(value: unknown): string | null {
+  if (value == null) return null;
+  const text = String(value).trim();
+  if (!text) return null;
+  const abbreviated = text.match(/[\d.,]+\s*[KMBT]/i)?.[0]?.replace(/\s+/g, '');
+  if (abbreviated) return abbreviated;
+  const exact = text.replace(/[^\d]/g, '');
+  if (exact) return exact;
+  return null;
+}
+
+function likeCountFromButton(button): string | null {
+  const candidates = [
+    button?.segmentedLikeDislikeButtonViewModel?.likeButtonViewModel
+      ?.likeButtonViewModel?.toggleButtonViewModel?.toggleButtonViewModel
+      ?.defaultButtonViewModel?.buttonViewModel?.title,
+    button?.segmentedLikeDislikeButtonRenderer?.likeButton?.toggleButtonRenderer?.defaultText,
+    button?.toggleButtonRenderer?.defaultText,
+    button?.likeButtonViewModel?.likeButtonViewModel?.toggleButtonViewModel
+      ?.toggleButtonViewModel?.defaultButtonViewModel?.buttonViewModel?.title,
+  ];
+  for (const candidate of candidates) {
+    const count = compactCount(typeof candidate === 'object' ? textFromRuns(candidate) : candidate);
+    if (count !== null) return count;
+  }
+
+  // YouTube moves counts between button view-model fields regularly. Limit
+  // this fallback to like-labelled accessibility/title text so dislike counts
+  // and unrelated toolbar numbers cannot be selected accidentally.
+  const stack: unknown[] = [button];
+  let visited = 0;
+  while (stack.length && visited++ < 250) {
+    const value = stack.pop();
+    if (!value || typeof value !== 'object') continue;
+    for (const [key, child] of Object.entries(value)) {
+      if (typeof child === 'string' && /(?:like|thumbs up)/i.test(child)) {
+        const count = compactCount(child);
+        if (count !== null) return count;
+      } else if (child && typeof child === 'object' && !/dislike/i.test(key)) {
+        stack.push(child);
+      }
+    }
+  }
+  return null;
 }
 
 function relatedVideoLiveStatus(renderer): RelatedVideo['liveStatus'] {
@@ -94,9 +146,30 @@ function initialCommentContinuation(data): string | null {
   return null;
 }
 
+function commentsState(data, continuation: string | null): WatchNextSnapshot['commentsState'] {
+  if (continuation) return 'available';
+  const contents = data?.contents?.twoColumnWatchNextResults?.results?.results?.contents || [];
+  const commentSections = contents.filter(item => {
+    const section = item?.itemSectionRenderer;
+    const id = String(section?.sectionIdentifier || section?.targetId || '');
+    return section && id.includes('comment');
+  });
+  const messages = commentSections.flatMap(item => item.itemSectionRenderer?.contents || [])
+    .map(item => textFromRuns(item?.messageRenderer?.text)
+      || textFromRuns(item?.itemSectionRenderer?.contents?.[0]?.messageRenderer?.text))
+    .filter(Boolean)
+    .join(' ');
+  return /comments? (?:are )?(?:turned off|disabled|unavailable)/i.test(messages)
+    ? 'disabled'
+    : 'unknown';
+}
+
 function parseWatchNextSnapshot(data): WatchNextSnapshot {
+  const commentContinuation = initialCommentContinuation(data);
   const snapshot: WatchNextSnapshot = {
     detailsFound: false,
+    primaryFound: false,
+    secondaryFound: false,
     title: '',
     likeCount: null,
     viewCount: null,
@@ -107,28 +180,30 @@ function parseWatchNextSnapshot(data): WatchNextSnapshot {
     channelHandle: '',
     channelTitle: '',
     subscriberCount: null,
+    subscriberCountResolved: false,
     relatedVideos: [],
-    commentContinuation: initialCommentContinuation(data),
+    commentContinuation,
+    commentsState: commentsState(data, commentContinuation),
   };
   const contents = data?.contents?.twoColumnWatchNextResults?.results?.results?.contents || [];
   for (const item of contents) {
     const primary = item.videoPrimaryInfoRenderer;
     if (primary) {
       snapshot.detailsFound = true;
+      snapshot.primaryFound = true;
       snapshot.title ||= textFromRuns(primary.title);
       const buttons = primary.videoActions?.menuRenderer?.topLevelButtons || [];
       for (const button of buttons) {
-        const likeTitle = button.segmentedLikeDislikeButtonViewModel?.likeButtonViewModel
-          ?.likeButtonViewModel?.toggleButtonViewModel?.toggleButtonViewModel
-          ?.defaultButtonViewModel?.buttonViewModel?.title;
-        if (likeTitle != null) {
-          snapshot.likeCount = String(likeTitle);
+        const likeCount = likeCountFromButton(button);
+        if (likeCount !== null) {
+          snapshot.likeCount = likeCount;
           break;
         }
       }
-      const viewText = primary.viewCount?.videoViewCountRenderer?.viewCount?.simpleText || '';
-      if (viewText) snapshot.viewCount = viewText.replace(/[^\d]/g, '');
-      const dateText = primary.dateText?.simpleText || '';
+      const viewText = textFromRuns(primary.viewCount?.videoViewCountRenderer?.viewCount)
+        || textFromRuns(primary.viewCount?.videoViewCountRenderer?.shortViewCount);
+      if (viewText) snapshot.viewCount = compactCount(viewText);
+      const dateText = textFromRuns(primary.dateText);
       if (dateText) {
         const published = new Date(dateText);
         if (!Number.isNaN(published.getTime())) snapshot.publishedAt = published.toISOString();
@@ -138,6 +213,7 @@ function parseWatchNextSnapshot(data): WatchNextSnapshot {
     const secondary = item.videoSecondaryInfoRenderer;
     if (!secondary) continue;
     snapshot.detailsFound = true;
+    snapshot.secondaryFound = true;
     const description = secondary.attributedDescription;
     if (description) {
       const rawDescription = description.content || '';
@@ -161,8 +237,11 @@ function parseWatchNextSnapshot(data): WatchNextSnapshot {
       snapshot.channelId = owner.navigationEndpoint?.browseEndpoint?.browseId || '';
       snapshot.channelHandle = channelHandleFromEndpoint(owner.navigationEndpoint);
       snapshot.channelTitle = textFromRuns(owner.title);
-      const match = String(owner.subscriberCountText?.simpleText || '').match(/([\d.]+[KMB]?)/);
-      if (match) snapshot.subscriberCount = match[1];
+      snapshot.subscriberCount = compactCount(textFromRuns(owner.subscriberCountText));
+      // An owner block is authoritative even when the channel hides its
+      // subscriber total. This distinguishes a resolved hidden count from an
+      // older/partial cache entry that needs one fresh metadata attempt.
+      snapshot.subscriberCountResolved = true;
     }
   }
 
@@ -183,6 +262,46 @@ function parseWatchNextSnapshot(data): WatchNextSnapshot {
     if (snapshot.relatedVideos.length >= 20) break;
   }
   return snapshot;
+}
+
+function mergeWatchNextSnapshots(
+  previous: WatchNextSnapshot | null,
+  fresh: WatchNextSnapshot,
+): WatchNextSnapshot {
+  if (!previous) return fresh;
+  const merged: WatchNextSnapshot = {
+    ...previous,
+    detailsFound: previous.detailsFound || fresh.detailsFound,
+    primaryFound: previous.primaryFound || fresh.primaryFound,
+    secondaryFound: previous.secondaryFound || fresh.secondaryFound,
+    descriptionLinks: previous.descriptionLinks.map(link => ({ ...link })),
+    relatedVideos: previous.relatedVideos.map(video => ({ ...video })),
+  };
+  if (fresh.primaryFound) {
+    if (fresh.title) merged.title = fresh.title;
+    if (fresh.likeCount != null) merged.likeCount = fresh.likeCount;
+    if (fresh.viewCount != null) merged.viewCount = fresh.viewCount;
+    if (fresh.publishedAt) merged.publishedAt = fresh.publishedAt;
+  }
+  if (fresh.secondaryFound) {
+    if (fresh.description) merged.description = fresh.description;
+    if (fresh.descriptionLinks.length > 0) {
+      merged.descriptionLinks = fresh.descriptionLinks.map(link => ({ ...link }));
+    }
+    if (fresh.channelId) merged.channelId = fresh.channelId;
+    if (fresh.channelHandle) merged.channelHandle = fresh.channelHandle;
+    if (fresh.channelTitle) merged.channelTitle = fresh.channelTitle;
+    if (fresh.subscriberCountResolved) {
+      merged.subscriberCountResolved = true;
+      if (fresh.subscriberCount != null) merged.subscriberCount = fresh.subscriberCount;
+    }
+  }
+  if (fresh.relatedVideos.length > 0) merged.relatedVideos = fresh.relatedVideos.map(video => ({ ...video }));
+  if (fresh.commentsState !== 'unknown') {
+    merged.commentsState = fresh.commentsState;
+    merged.commentContinuation = fresh.commentContinuation;
+  }
+  return merged;
 }
 
 async function cachedWatchNextEntry(videoId: string) {
@@ -225,14 +344,14 @@ async function fetchWatchNextSnapshot(videoId: string) {
   }), { attempts: 2, baseDelayMs: 200 });
 }
 
-async function getWatchNextSnapshot(videoId: string) {
+async function getWatchNextSnapshot(videoId: string, options: WatchNextOptions = {}) {
   const initialEntry = await cachedWatchNextEntry(videoId);
-  const cached = freshWatchNext(initialEntry);
+  const cached = options.forceRefresh ? null : freshWatchNext(initialEntry);
   if (cached) return cached;
   let staleSnapshot = initialEntry?.data || null;
   return runBoundedSingleFlight(watchNextInflight, videoId, async () => {
     const doubleCheckedEntry = await cachedWatchNextEntry(videoId);
-    const doubleChecked = freshWatchNext(doubleCheckedEntry);
+    const doubleChecked = options.forceRefresh ? null : freshWatchNext(doubleCheckedEntry);
     if (doubleChecked) return doubleChecked;
     staleSnapshot = doubleCheckedEntry?.data || staleSnapshot;
 
@@ -277,7 +396,8 @@ async function getWatchNextSnapshot(videoId: string) {
         staleSnapshot = afterLockEntry?.data || staleSnapshot;
       }
       try {
-        const snapshot = await fetchWatchNextSnapshot(videoId);
+        const freshSnapshot = await fetchWatchNextSnapshot(videoId);
+        const snapshot = mergeWatchNextSnapshots(staleSnapshot, freshSnapshot);
         const now = Date.now();
         await cache.watchNext.setAsync(videoId, {
           data: snapshot,
@@ -301,6 +421,7 @@ async function getWatchNextSnapshot(videoId: string) {
 
 export {
   getWatchNextSnapshot,
+  mergeWatchNextSnapshots,
   parseWatchNextSnapshot,
 };
-export type { WatchNextSnapshot };
+export type { WatchNextOptions, WatchNextSnapshot };

@@ -191,6 +191,88 @@ function generateMPD(videoId, duration, formats, rangeMap) {
   return xml;
 }
 
+const LIVE_DASH_WINDOW_SECONDS = Math.max(60, Math.min(
+  3600,
+  Number(process.env.LIVE_DASH_WINDOW_SECONDS) || 360,
+));
+
+function isSequenceAddressedLiveFormat(format) {
+  if (!format?.url || !['http', 'https'].includes(format.protocol || 'https')) return false;
+  try {
+    const url = new URL(format.url);
+    return url.searchParams.get('live') === '1'
+      || url.searchParams.get('source') === 'yt_live_broadcast';
+  } catch {
+    return false;
+  }
+}
+
+async function probeLiveFormat(format) {
+  try {
+    const response = await fetchWithConnTimeout(format.url, {
+      method: 'HEAD',
+      headers: sanitizeHeaders(format.http_headers),
+      outboundPriority: 'interactive',
+    }, 8_000);
+    await response.body?.cancel().catch(() => {});
+    if (!response.ok) return null;
+    const headSequence = Number(response.headers.get('x-head-seqnum'));
+    const headTime = Number(response.headers.get('x-head-time-millis')) / 1000
+      || Number(response.headers.get('x-head-time-sec'));
+    if (!Number.isInteger(headSequence) || headSequence < 1 || !Number.isFinite(headTime) || headTime <= 0) {
+      return null;
+    }
+    return { headSequence, headTime };
+  } catch {
+    return null;
+  }
+}
+
+function isoSeconds(value) {
+  return `PT${Math.max(0, Number(value) || 0).toFixed(3)}S`;
+}
+
+function liveRepresentationXml(videoId, format, kind, segmentDuration) {
+  const id = escapeXML(format.format_id);
+  const codec = escapeXML(kind === 'audio' ? format.acodec : format.vcodec);
+  const attributes = kind === 'audio'
+    ? ` audioSamplingRate="${Number(format.asr) || 44100}"`
+    : ` width="${Number(format.width) || 0}" height="${Number(format.height) || 0}"`;
+  const timescale = 1_000_000;
+  const duration = Math.max(1, Math.round(segmentDuration * timescale));
+  const base = `/api/stream/${videoId}/fmt/${encodeURIComponent(format.format_id)}`;
+  return `<Representation id="${id}" bandwidth="${format.tbr ? Math.round(format.tbr * 1000) : 0}"${attributes} codecs="${codec}">\n`
+    + `<SegmentTemplate timescale="${timescale}" duration="${duration}" startNumber="0" initialization="${base}?livePart=init&amp;sq=0" media="${base}?livePart=media&amp;sq=$Number$"/>\n`
+    + `</Representation>\n`;
+}
+
+function generateSequenceLiveMPD(videoId, formats, probes, generatedAt = Date.now()) {
+  const available = formats.filter(format => probes.get(String(format.format_id)));
+  const videos = available.filter(format => format.vcodec && format.vcodec !== 'none' && (!format.acodec || format.acodec === 'none'));
+  const audios = available.filter(format => format.acodec && format.acodec !== 'none' && (!format.vcodec || format.vcodec === 'none'));
+  if (!videos.length || !audios.length) return null;
+
+  const ratios = available.map(format => {
+    const probe = probes.get(String(format.format_id));
+    return probe.headTime / probe.headSequence;
+  }).filter(value => Number.isFinite(value) && value > 0.1 && value <= 10).sort((a, b) => a - b);
+  if (!ratios.length) return null;
+  const segmentDuration = ratios[Math.floor(ratios.length / 2)];
+  const headTime = Math.min(...available.map(format => probes.get(String(format.format_id)).headTime));
+  const availabilityStartTime = new Date(generatedAt - headTime * 1000).toISOString();
+  const windowSeconds = Math.max(12, Math.min(LIVE_DASH_WINDOW_SECONDS, headTime));
+
+  let xml = `<?xml version="1.0" encoding="UTF-8"?>\n`
+    + `<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" profiles="urn:mpeg:dash:profile:isoff-live:2011" type="dynamic" availabilityStartTime="${availabilityStartTime}" minimumUpdatePeriod="PT30S" timeShiftBufferDepth="${isoSeconds(windowSeconds)}" minBufferTime="PT1S">\n`
+    + `<Period id="live" start="PT0S">\n`
+    + `<AdaptationSet mimeType="video/mp4" segmentAlignment="true" startWithSAP="1">\n`;
+  for (const format of videos) xml += liveRepresentationXml(videoId, format, 'video', segmentDuration);
+  xml += `</AdaptationSet>\n<AdaptationSet mimeType="audio/mp4" segmentAlignment="true" startWithSAP="1">\n`;
+  for (const format of audios) xml += liveRepresentationXml(videoId, format, 'audio', segmentDuration);
+  xml += `</AdaptationSet>\n</Period>\n</MPD>`;
+  return xml;
+}
+
 function representativeFormats(formats, maxCount) {
   const byHeight = new Map();
   for (const format of formats) {
@@ -491,10 +573,52 @@ async function buildMPD(videoId, options: {
       return hlsResult;
     };
 
-    // A live master manifest is authoritative about the moving window. Direct
-    // adaptive MP4 URLs can look like VOD SegmentBase resources, but probing
-    // them loses live-edge and refresh semantics and eventually stalls.
     const isLive = info.live_status === 'is_live' || info.is_live === true;
+
+    // YouTube's ordinary HLS media playlists expose only a few seconds around
+    // the edge. Independent live formats expose the authoritative fragment
+    // sequence and clock through response headers, which lets us build a real
+    // bounded DVR window while retaining separate audio and video tracks.
+    if (isLive) {
+      const liveVideos = videoFmts.filter(isSequenceAddressedLiveFormat);
+      const liveAudios = audioFmts.filter(isSequenceAddressedLiveFormat);
+      const selectedLive = selectStartupProbeFormats(liveVideos, liveAudios, info.language);
+      const liveFormats = [...selectedLive.videos, ...selectedLive.audios];
+      const liveProbes = new Map();
+      await mapWithConcurrency(liveFormats, 4, async format => {
+        const probe = await probeLiveFormat(format);
+        if (probe) liveProbes.set(String(format.format_id), probe);
+      });
+      const liveMpd = generateSequenceLiveMPD(videoId, liveFormats, liveProbes);
+      if (liveMpd) {
+        const via = info._extractedVia || 'yt-dlp';
+        const publishedFormats = liveFormats.filter(format => liveProbes.has(String(format.format_id)));
+        const expires = Date.now() + CACHE_TTL;
+        await Promise.all([
+          ...publishedFormats.map(format => urlLookup.setAsync(`${videoId}:${format.format_id}`, {
+            url: format.url,
+            headers: sanitizeHeaders(format.http_headers),
+            expires,
+          })),
+          mpdCache.setAsync(videoId, { data: liveMpd, meta: { playback: 'dash-live', via }, expires }),
+        ]);
+        logger.sampledInfo('manifest-perf', 'manifest-perf', {
+          videoId,
+          priority,
+          playback: 'dash-live',
+          via,
+          probedFormats: publishedFormats.length,
+          totalMs: Date.now() - buildStartedAt,
+        });
+        recordManifestBuild(priority, 'dash-live', buildStartedAt, {
+          probedFormats: publishedFormats.length,
+        });
+        return liveMpd;
+      }
+    }
+
+    // HLS remains the reliable fallback when an upstream client does not
+    // expose sequence-addressed independent tracks.
     const liveHls = isLive ? selectBestHlsFormat(info.formats || [], info.language) : null;
     if (liveHls) return publishHls(liveHls);
 
@@ -620,5 +744,7 @@ async function buildMPD(videoId, options: {
 
 export {
   buildMPD,
+  generateSequenceLiveMPD,
   hasCachedPlayback,
+  isSequenceAddressedLiveFormat,
 };

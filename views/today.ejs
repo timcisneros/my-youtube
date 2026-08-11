@@ -2,7 +2,7 @@
     <h1>Today's Videos</h1>
     <% var todayRefreshing = typeof refreshing !== 'undefined' && refreshing; %>
     <% if ((typeof error === 'undefined' || !error) && todayRefreshing) { %>
-      <span data-page-refresh-events="/api/events/subscription-feed" hidden></span>
+      <span data-page-refresh-events="/api/events/subscription-feed" data-page-refresh-on-change="if-empty" hidden></span>
     <% } %>
     <% if (typeof error !== 'undefined' && error) { %>
       <div class="today-error" role="alert">

@@ -43,6 +43,33 @@ router.get('/:channelId/avatar', async (req, res) => {
   }
 });
 
+// Proxy channel artwork so the browser never contacts YouTube's image CDN.
+router.get('/:channelId/banner', async (req, res) => {
+  try {
+    const channelId = req.params.channelId;
+    if (channelId.startsWith('@')) return res.status(404).end();
+    let info = await getChannelInfo(channelId);
+    if (!info?.banner) {
+      const page = await getChannelContent(channelId, null, 'videos').catch(() => null);
+      if (page?.channelInfo) info = { ...info, ...page.channelInfo };
+    }
+    if (!info?.banner) return res.status(404).end();
+    if (!isYouTubeCdnUrl(info.banner)) return res.status(403).end();
+    const upstream = await fetchWithBodyTimeout(
+      info.banner,
+      { headers: { 'User-Agent': 'Mozilla/5.0', 'Accept-Language': '*', Referer: '', Cookie: '' } },
+      { headerTimeoutMs: 8000, bodyIdleMs: 8000 },
+    );
+    if (!upstream.ok) return res.status(upstream.status).end();
+    const ct = upstream.headers.get('content-type');
+    if (ct) res.set('Content-Type', ct);
+    res.set('Cache-Control', 'public, max-age=86400');
+    await pipeline(Readable.fromWeb(upstream.body), res);
+  } catch {
+    if (!res.headersSent) res.status(502).end();
+  }
+});
+
 async function renderChannelPage(req, res, originalId: string) {
   const resolutionP = originalId.startsWith('@')
     ? resolveChannelHandle(originalId)
@@ -96,6 +123,7 @@ async function renderChannelPage(req, res, originalId: string) {
       channelInfo: { ...channelInfo, displayId }, tab: activeTab,
       items: result.items,
       cardMetadata,
+      availableTabs: result.availableTabs,
       nextPageToken: result.nextPageToken,
       hasPreviousPage: Boolean(pageToken),
       loadState: result.loadState,

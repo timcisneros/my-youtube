@@ -25,10 +25,6 @@ const FEED_REFRESH_CHANNELS_PER_SWEEP = Math.min(10_000, Math.max(
   || Number(process.env.TODAY_REFRESH_CHANNELS_PER_SWEEP)
   || 2_000,
 ));
-const FEED_REFRESH_COMPLETION_BUDGET_MS = Math.max(1_000,
-  Number(process.env.FEED_REFRESH_COMPLETION_BUDGET_MS)
-  || Number(process.env.TODAY_REFRESH_COMPLETION_BUDGET_MS)
-  || 20_000);
 const FEED_REFRESH_FRESH_TTL_MS = Math.min(TODAY_TTL, Math.max(60_000,
   Number(process.env.FEED_REFRESH_FRESH_TTL_MS)
   || Number(process.env.TODAY_INCREMENTAL_TTL_MS)
@@ -186,67 +182,47 @@ async function refreshSubscriptionFeedInner(userId: string) {
     return { refreshed: false, pending: false };
   }
 
-  const completion = (async () => {
-    let lastPublishedCount = 0;
-    for (let offset = 0; offset < refreshCandidates.length; offset += FEED_REFRESH_CHANNELS_PER_BATCH) {
-      const batch = refreshCandidates.slice(offset, offset + FEED_REFRESH_CHANNELS_PER_BATCH);
-      const queueResult = await enqueueRssRefreshBatch(batch.map(candidate => {
-        const fetchedAt = fetchedAtMs(candidate.fetchedAt);
-        return {
-          channelId: candidate.channelId,
-          freshnessAt: fetchedAt > 0 ? fetchedAt + RSS_TTL : Date.now(),
-        };
-      }), { priority: 'background', waitForRefresh: true });
-      if (queueResult === 'queued') {
-        throw new Error('RSS refresh queue did not complete within its bounded deadline');
-      }
-      if (queueResult !== 'completed') await refreshFeedLocally(batch);
-
-      const completedCount = Math.min(offset + batch.length, refreshCandidates.length);
-      const shouldPublishProgress = completedCount < refreshCandidates.length
-        && (lastPublishedCount === 0
-          || completedCount - lastPublishedCount >= FEED_REFRESH_NOTIFY_CHANNELS);
-      if (shouldPublishProgress) {
-        await bumpSubscriptionFeedVersion(userId);
-        await publishTaskEvent(subscriptionFeedRefreshTopic(userId), 'changed', {
-          completed: completedCount,
-          total: refreshCandidates.length,
-        });
-        lastPublishedCount = completedCount;
-      }
+  // This function is already detached from the HTTP request by the caller's
+  // cold-start budget. Keep it alive until every batch finishes so the owning
+  // promise, renewable lease, and shared pending marker all describe the same
+  // lifetime. Returning early here used to release the lease while `completion`
+  // continued, allowing every progress-driven page swap to start another sweep.
+  let lastPublishedCount = 0;
+  for (let offset = 0; offset < refreshCandidates.length; offset += FEED_REFRESH_CHANNELS_PER_BATCH) {
+    const batch = refreshCandidates.slice(offset, offset + FEED_REFRESH_CHANNELS_PER_BATCH);
+    const queueResult = await enqueueRssRefreshBatch(batch.map(candidate => {
+      const fetchedAt = fetchedAtMs(candidate.fetchedAt);
+      return {
+        channelId: candidate.channelId,
+        freshnessAt: fetchedAt > 0 ? fetchedAt + RSS_TTL : Date.now(),
+      };
+    }), { priority: 'background', waitForRefresh: true });
+    if (queueResult === 'queued') {
+      throw new Error('RSS refresh queue did not complete within its bounded deadline');
     }
-    const activityChanges = await reconcilePublicChannelActivities(activityCandidates);
-    // The terminal event causes one final page swap. Always bump here so it
-    // sees every batch, including the tail that was intentionally coalesced.
-    await bumpSubscriptionFeedVersion(userId);
-    return refreshCandidates.length > 0 || activityCandidates.length > 0 || activityChanges > 0;
-  })();
+    if (queueResult !== 'completed') await refreshFeedLocally(batch);
 
-  const completedWithinBudget = await Promise.race([
-    completion,
-    new Promise<false>(resolve => {
-      const timer = setTimeout(() => resolve(false), FEED_REFRESH_COMPLETION_BUDGET_MS);
-      timer.unref?.();
-    }),
-  ]);
-
-  if (!completedWithinBudget) {
-    await cache.feedRefreshState.setAsync(userId, {
-      refreshing: true,
-      expires: Date.now() + FEED_REFRESH_PENDING_TTL_MS,
-    });
-    void completion.then(async () => {
-      await cache.feedRefreshState.setAsync(userId, {
-        refreshing: false,
-        expires: Date.now() + FEED_REFRESH_FRESH_TTL_MS,
+    const completedCount = Math.min(offset + batch.length, refreshCandidates.length);
+    const shouldPublishProgress = completedCount < refreshCandidates.length
+      && (lastPublishedCount === 0
+        || completedCount - lastPublishedCount >= FEED_REFRESH_NOTIFY_CHANNELS);
+    if (shouldPublishProgress) {
+      await bumpSubscriptionFeedVersion(userId);
+      await publishTaskEvent(subscriptionFeedRefreshTopic(userId), 'changed', {
+        completed: completedCount,
+        total: refreshCandidates.length,
       });
-      await publishTaskEvent(subscriptionFeedRefreshTopic(userId), 'complete');
-    }).catch(async () => {
-      await cache.feedRefreshState.deleteAsync(userId);
-      await publishTaskEvent(subscriptionFeedRefreshTopic(userId), 'failed');
-    });
+      lastPublishedCount = completedCount;
+    }
   }
-  return { refreshed: true, pending: !completedWithinBudget };
+  const activityChanges = await reconcilePublicChannelActivities(activityCandidates);
+  // The terminal event causes one final page swap. Always bump here so it sees
+  // every batch, including the tail that was intentionally coalesced.
+  await bumpSubscriptionFeedVersion(userId);
+  return {
+    refreshed: refreshCandidates.length > 0 || activityCandidates.length > 0 || activityChanges > 0,
+    pending: false,
+  };
 }
 
 async function startSubscriptionFeedRefreshIfDue(userId: string): Promise<FeedRefreshStart> {

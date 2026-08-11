@@ -1757,28 +1757,37 @@
             el.appendChild(document.createTextNode(' ' + label));
           }
           function formatStatCount(value) {
-            var number = Number(value);
-            return isNaN(number) ? String(value) : number.toLocaleString();
+            if (value == null) return '';
+            if (typeof value === 'number' && (!Number.isFinite(value) || value < 0 || Math.floor(value) !== value)) return '';
+            var text = String(value).trim();
+            if (!text || /^(?:nan|[+-]?infinity|null|undefined)$/i.test(text)) return '';
+            var digits = text.replace(/,/g, '');
+            if (!/^\d+$/.test(digits)) return text;
+            digits = digits.replace(/^0+(?=\d)/, '');
+            return digits.replace(/\B(?=(\d{3})+(?!\d))/g, ',');
           }
           var viewIcon = '<svg class="stat-icon" viewBox="0 0 24 24" width="16" height="16"><path d="M8 5v14l11-7z" fill="currentColor"/></svg>';
           var liveViewIcon = '<svg class="stat-icon" viewBox="0 0 24 24" width="16" height="16"><path d="M12 4.5C7 4.5 2.73 7.61 1 12c1.73 4.39 6 7.5 11 7.5s9.27-3.11 11-7.5c-1.73-4.39-6-7.5-11-7.5zM12 17c-2.76 0-5-2.24-5-5s2.24-5 5-5 5 2.24 5 5-2.24 5-5 5zm0-8c-1.66 0-3 1.34-3 3s1.34 3 3 3 3-1.34 3-3-1.34-3-3-3z" fill="currentColor"/></svg>';
           var likeIcon = '<svg class="stat-icon" viewBox="0 0 24 24" width="16" height="16"><path d="M1 21h4V9H1v12zm22-11c0-1.1-.9-2-2-2h-6.31l.95-4.57.03-.32c0-.41-.17-.79-.44-1.06L14.17 1 7.59 7.59C7.22 7.95 7 8.45 7 9v10c0 1.1.9 2 2 2h9c.83 0 1.54-.5 1.84-1.22l3.02-7.05c.09-.23.14-.47.14-.73v-2z" fill="none" stroke="currentColor" stroke-width="1.5"/></svg>';
-          if (statsEl && d.viewCount != null) {
+          var incomingViewCount = d.viewCount != null ? formatStatCount(d.viewCount) : '';
+          if (statsEl && incomingViewCount) {
             viewEl = viewEl || ensureStatElement('player-views', 'player-views', likesEl || dateEl);
             viewEl.dataset.viewCount = String(d.viewCount);
           }
           var detailsLiveStatus = d.liveStatus || (viewEl && viewEl.dataset.liveStatus)
             || (window.__playerBootstrap && window.__playerBootstrap.liveStatus) || 'not_live';
-          if (viewEl && viewEl.dataset.viewCount !== '') {
+          var renderedViewCount = viewEl ? formatStatCount(viewEl.dataset.viewCount) : '';
+          if (viewEl && renderedViewCount) {
             var isLive = detailsLiveStatus === 'is_live';
             viewEl.dataset.liveStatus = detailsLiveStatus;
             setStatContents(viewEl, isLive ? liveViewIcon : viewIcon,
-              formatStatCount(viewEl.dataset.viewCount) + (isLive ? ' watching' : ''));
+              renderedViewCount + (isLive ? ' watching' : ''));
           }
-          if (statsEl && d.likeCount != null) {
+          var incomingLikeCount = d.likeCount != null ? formatStatCount(d.likeCount) : '';
+          if (statsEl && incomingLikeCount) {
             likesEl = likesEl || ensureStatElement('player-likes', 'player-likes', dateEl);
             likesEl.dataset.likeCount = String(d.likeCount);
-            setStatContents(likesEl, likeIcon, formatStatCount(d.likeCount));
+            setStatContents(likesEl, likeIcon, incomingLikeCount);
           }
           // Use details publishedAt if available, otherwise preserve the
           // server-rendered value and refresh its live/VOD prefix independently.
@@ -1793,9 +1802,13 @@
           }
 
           // Live metadata arrives on the shared event stream.
-          if (d.liveStatus === 'is_live' || d.liveStatus === 'is_upcoming') {
+          if (d.liveStatus === 'is_live' || d.liveStatus === 'is_upcoming' || d.detailsComplete === false) {
             var cs = document.querySelector('.comments-section');
-            if (cs) cs.hidden = d.liveStatus === 'is_live';
+            if (cs) {
+              var commentsWereHidden = cs.hidden;
+              cs.hidden = d.liveStatus === 'is_live';
+              if (commentsWereHidden && !cs.hidden && typeof initComments === 'function') initComments();
+            }
             detailsShouldRefresh = true;
             startDetailsRefresh();
           } else {
@@ -1804,7 +1817,8 @@
           }
 
           // Description
-          if (d.description && descEl && !descEl.textContent.trim()) {
+          if (d.description && descEl && descEl.textContent !== d.description) {
+            delete descEl.dataset.linkified;
             descEl.textContent = d.description;
             linkifyDescription();
             if (window._linkifyDescriptionTimestamps) window._linkifyDescriptionTimestamps();
@@ -1868,31 +1882,49 @@
             }
             if (d.subscriberCount != null) {
               var subsEl = document.getElementById('player-subs');
-              if (subsEl) {
-                var n = Number(d.subscriberCount);
-                var label = isNaN(n) ? d.subscriberCount : (
-                  n >= 1e9 ? (n / 1e9).toFixed(1).replace(/\.0$/, '') + 'B' :
-                  n >= 1e6 ? (n / 1e6).toFixed(1).replace(/\.0$/, '') + 'M' :
-                  n >= 1e3 ? (n / 1e3).toFixed(1).replace(/\.0$/, '') + 'K' :
-                  n.toLocaleString()
-                );
+              var label = formatStatCount(d.subscriberCount);
+              if (subsEl && label) {
+                subsEl.dataset.subscriberCount = String(d.subscriberCount);
                 subsEl.textContent = label + ' subscribers';
               }
             }
     }
     var detailsLoadPromise = null;
-    window._loadDetails = function() {
-      if (detailsLoadPromise) return detailsLoadPromise;
-      detailsLoadPromise = fetch('/watch/details?v=<%= video.videoId %>')
+    function fetchPlayerDetails(attempt) {
+      return fetch('/watch/details?v=<%= video.videoId %>')
         .then(function(r) {
-          if (!r.ok) throw new Error('Details unavailable');
+          if (!r.ok) {
+            var error = new Error('Details unavailable');
+            error.status = r.status;
+            throw error;
+          }
           return r.json();
         })
+        .catch(function(err) {
+          var status = Number(err && err.status) || 0;
+          var transient = status === 0 || status === 408 || status === 425 || status === 429 || status >= 500;
+          if (transient && attempt < 3) {
+            return new Promise(function(resolve) {
+              setTimeout(resolve, attempt * 500);
+            }).then(function() { return fetchPlayerDetails(attempt + 1); });
+          }
+          throw err;
+        });
+    }
+    window._loadDetails = function() {
+      if (detailsLoadPromise) return detailsLoadPromise;
+      // Subscribe before the request so extraction or enrichment completing
+      // during the REST response cannot be missed. This stream is demand-bound
+      // to the visible watch page and closes after complete VOD details.
+      detailsShouldRefresh = true;
+      startDetailsRefresh();
+      detailsLoadPromise = fetchPlayerDetails(1)
         .then(function(d) {
           applyDetails(d);
           return d;
         })
         .catch(function(err) {
+          detailsLoadPromise = null;
           console.warn('[details] fetch failed:', err.message || err);
           return null;
         });
@@ -1910,7 +1942,7 @@
     }
     function startDetailsRefresh() {
       if (window._detailsSource || !window.EventSource || document.hidden || !detailsShouldRefresh) return;
-      var source = new EventSource('/api/events/live-details/<%= video.videoId %>');
+      var source = new EventSource('/api/events/video-details/<%= video.videoId %>');
       window._detailsSource = source;
       source.addEventListener('details', function(event) {
         try { applyDetails(JSON.parse(event.data)); } catch (e) {}
@@ -1918,6 +1950,10 @@
       source.addEventListener('expired', function() {
         stopDetailsRefresh();
         startDetailsRefresh();
+      });
+      source.addEventListener('failed', function() {
+        detailsShouldRefresh = false;
+        stopDetailsRefresh();
       });
       source.onerror = function() {
         // EventSource owns bounded transport reconnection. Hidden pages release
@@ -1930,8 +1966,23 @@
     }
     window._detailsVisibilityHandler = function() {
       if (document.hidden) stopDetailsRefresh();
-      else startDetailsRefresh();
+      else {
+        startDetailsRefresh();
+        if (!detailsLoadPromise) window._loadDetails();
+      }
     };
     document.addEventListener('visibilitychange', window._detailsVisibilityHandler);
+    // Metadata must not depend on successful media startup. A slow manifest,
+    // buffering live stream, or terminal playback error should never leave the
+    // title metrics blank. Idle scheduling keeps this off the document's
+    // critical render path while the timeout guarantees bounded progress.
+    function loadInitialPlayerDetails() {
+      if (!document.hidden) window._loadDetails();
+    }
+    if (window.requestIdleCallback) {
+      window.requestIdleCallback(loadInitialPlayerDetails, { timeout: 1000 });
+    } else {
+      setTimeout(loadInitialPlayerDetails, 250);
+    }
     </script>
   </main>

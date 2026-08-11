@@ -7,38 +7,37 @@
     <% } %>
     <% if (!searchQuery) { %>
       <details class="import-section" <%= items.length === 0 ? 'open' : '' %>>
-        <summary class="import-toggle"><%= items.length === 0 ? 'Fetch from your browser or import a file' : 'Refresh / re-import subscriptions' %></summary>
+        <summary class="import-toggle"><%= items.length === 0 ? 'Import your YouTube account' : 'Refresh imported account data' %></summary>
         <div class="import-body">
+          <p>Import subscriptions, playlists, Watch Later, and Liked videos from a browser on this server.</p>
           <div class="fetch-form" id="fetch-form">
             <button id="fetch-btn" class="import-btn">Fetch from browser</button>
             <span class="import-status" id="fetch-status"></span>
           </div>
-          <p class="import-divider">Or upload a cookies.txt file (use a browser extension to export)</p>
-          <div class="fetch-form">
-            <label class="import-btn import-btn-secondary">
-              Upload cookies.txt
-              <input type="file" id="cookies-file" accept=".txt" hidden>
-            </label>
-            <span class="import-status" id="cookies-status"></span>
-          </div>
-          <p class="import-divider">Refresh yt-dlp cookies (fixes bot detection)</p>
+          <p class="import-divider">Refresh the saved browser cookies used when videos need authentication.</p>
           <div class="fetch-form" id="cookie-refresh-form">
             <button id="cookie-refresh-btn" class="import-btn">Refresh cookies</button>
             <span class="import-status" id="cookie-refresh-status"></span>
           </div>
-          <div class="fetch-form">
-            <label class="import-btn import-btn-secondary">
-              Upload cookies.txt for yt-dlp
-              <input type="file" id="cookie-upload-file" accept=".txt" hidden>
-            </label>
-            <span class="import-status" id="cookie-upload-status"></span>
-          </div>
-          <p class="import-divider">Or import subscriptions from CSV/OPML file</p>
-          <label class="import-btn import-btn-secondary">
-            Choose CSV/OPML...
-            <input type="file" id="import-file" accept=".csv,.opml,.xml" hidden>
-          </label>
-          <span class="import-status" id="import-status"></span>
+          <details class="advanced-import">
+            <summary>Other import methods</summary>
+            <div class="advanced-import-body">
+              <p>For a remote or headless server, upload cookies exported from your browser. This saves them for playback and imports the full account.</p>
+              <div class="fetch-form">
+                <label class="import-btn import-btn-secondary">
+                  Upload cookies.txt
+                  <input type="file" id="account-cookies-file" accept=".txt" hidden>
+                </label>
+                <span class="import-status" id="account-cookies-status"></span>
+              </div>
+              <p class="import-divider">Subscriptions only: import a CSV or OPML export. Playlists, Watch Later, and Liked videos are not included.</p>
+              <label class="import-btn import-btn-secondary">
+                Choose CSV/OPML...
+                <input type="file" id="import-file" accept=".csv,.opml,.xml" hidden>
+              </label>
+              <span class="import-status" id="import-status"></span>
+            </div>
+          </details>
         </div>
       </details>
       <script>
@@ -48,6 +47,14 @@
         var fetchStatus = document.getElementById('fetch-status');
         var cookieRefreshBtn = document.getElementById('cookie-refresh-btn');
         var cookieRefreshStatus = document.getElementById('cookie-refresh-status');
+
+        function accountImportMessage(data) {
+          return 'Imported ' + data.imported + ' subscriptions, '
+            + (data.importedPlaylists || 0) + ' updated playlists'
+            + (data.reusedPlaylists ? ' (' + data.reusedPlaylists + ' already current)' : '')
+            + ', and ' + (data.importedVideos || 0) + ' playlist videos!'
+            + (data.playlistFailures && data.playlistFailures.length ? ' (' + data.playlistFailures.length + ' playlists skipped)' : '');
+        }
 
         // Server-side browser detection — the server knows which cookie DBs exist
         var serverBrowsers = null;
@@ -66,7 +73,7 @@
             showLoading(fetchStatus, 'Detecting browser...');
             getServerBrowsers().then(function(available) {
               if (!available.length) { fetchStatus.textContent = 'No browser cookies found'; fetchBtn.disabled = false; return; }
-              showLoading(fetchStatus, 'Fetching subscriptions from this browser...');
+              showLoading(fetchStatus, 'Importing subscriptions and playlists...');
               return fetch('/api/subscriptions/fetch', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
@@ -75,30 +82,32 @@
                 .then(function(r) { return r.json(); })
                 .then(function(data) {
                   if (data.error) { fetchStatus.textContent = data.error; fetchBtn.disabled = false; return; }
-                  fetchStatus.textContent = 'Imported ' + data.imported + ' subscriptions!';
+                  fetchStatus.textContent = accountImportMessage(data);
                   location.reload();
                 });
             }).catch(function() { fetchStatus.textContent = 'Fetch failed'; fetchBtn.disabled = false; });
           });
         }
-        var cookiesInput = document.getElementById('cookies-file');
-        var cookiesStatus = document.getElementById('cookies-status');
+        var cookiesInput = document.getElementById('account-cookies-file');
+        var cookiesStatus = document.getElementById('account-cookies-status');
         if (cookiesInput) {
           cookiesInput.addEventListener('change', function() {
             var file = cookiesInput.files[0];
             if (!file) return;
-            showLoading(cookiesStatus, 'Fetching subscriptions via cookies...');
+            cookiesInput.disabled = true;
+            showLoading(cookiesStatus, 'Saving cookies and importing account...');
             var reader = new FileReader();
             reader.onload = function() {
               fetch('/api/subscriptions/fetch-cookies', { method: 'POST', body: reader.result })
                 .then(function(r) { return r.json(); })
                 .then(function(data) {
-                  if (data.error) { cookiesStatus.textContent = data.error; return; }
-                  cookiesStatus.textContent = 'Imported ' + data.imported + ' subscriptions!';
+                  if (data.error) { cookiesStatus.textContent = data.error; cookiesInput.disabled = false; return; }
+                  cookiesStatus.textContent = accountImportMessage(data);
                   location.reload();
                 })
-                .catch(function() { cookiesStatus.textContent = 'Fetch failed'; });
+                .catch(function() { cookiesStatus.textContent = 'Import failed'; cookiesInput.disabled = false; });
             };
+            reader.onerror = function() { cookiesStatus.textContent = 'Could not read cookies file'; cookiesInput.disabled = false; };
             reader.readAsText(file);
           });
         }
@@ -121,26 +130,6 @@
                   cookieRefreshBtn.disabled = false;
                 });
             }).catch(function() { cookieRefreshStatus.textContent = 'Refresh failed'; cookieRefreshBtn.disabled = false; });
-          });
-        }
-        var cookieUploadInput = document.getElementById('cookie-upload-file');
-        var cookieUploadStatus = document.getElementById('cookie-upload-status');
-        if (cookieUploadInput) {
-          cookieUploadInput.addEventListener('change', function() {
-            var file = cookieUploadInput.files[0];
-            if (!file) return;
-            showLoading(cookieUploadStatus, 'Uploading cookies...');
-            var reader = new FileReader();
-            reader.onload = function() {
-              fetch('/api/cookies/upload', { method: 'POST', body: reader.result })
-                .then(function(r) { return r.json(); })
-                .then(function(data) {
-                  if (data.error) { cookieUploadStatus.textContent = data.error; return; }
-                  cookieUploadStatus.textContent = 'Cookies saved!';
-                })
-                .catch(function() { cookieUploadStatus.textContent = 'Upload failed'; });
-            };
-            reader.readAsText(file);
           });
         }
         var input = document.getElementById('import-file');

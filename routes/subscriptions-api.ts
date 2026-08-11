@@ -9,13 +9,15 @@ import { randomUUID } from 'node:crypto';
 import { promises as fs } from 'fs';
 import path from 'path';
 import db from '../db.js';
-import { YTDLP_BIN, availableBrowsers, ytdlpBaseArgs } from '../ytdlp.js';
+import { availableBrowsers, resolveYtdlpBin, ytdlpBaseArgs } from '../ytdlp.js';
 import { invalidateSubCaches } from '../youtube/index.js';
 import type { Subscription } from '../types.js';
 import { withYtdlpSlot } from './stream/shared.js';
 import { acquireLock, releaseLock, renewLock } from '../lib/cache.js';
 import { parseSubscriptionHtmlOffThread, parseSubscriptionList } from '../lib/subscription-parser.js';
 import { projectPath } from '../lib/project-paths.js';
+import { importYouTubePlaylists } from '../lib/youtube-account-import.js';
+import { saveCookieFile } from '../lib/cookie-file.js';
 
 const router = Router();
 const dataDir = projectPath('data');
@@ -25,7 +27,7 @@ const browserFetchInflight = new Set<string>();
 function exportCookies(browser: string): Promise<string> {
   return new Promise((resolve, reject) => {
     const cookiePath = path.join(dataDir, `cookies-${randomUUID()}.txt`);
-    const child = spawn(YTDLP_BIN, [
+    const child = spawn(resolveYtdlpBin(), [
       ...ytdlpBaseArgs(),
       '--cookies-from-browser', browser,
       '--cookies', cookiePath,
@@ -116,17 +118,20 @@ function rankBrowserSpecsForRequest(req: express.Request, specs: string[] = []):
   });
 }
 
-async function fetchSubscriptionsFromBrowserSpecs(specs: string[]) {
+async function fetchAccountFromBrowserSpecs(specs: string[], userId: string) {
   let lastError: Error | null = null;
   for (const browser of specs) {
     let cookiePath: string | undefined;
     try {
       const result = await withYtdlpSlot(async () => {
         cookiePath = await exportCookies(browser);
-        return fetchChannelList(cookiePath);
+        const subs = await fetchChannelList(cookiePath);
+        const library = await importYouTubePlaylists(db, userId, cookiePath)
+          .catch(error => ({ importedPlaylists: 0, reusedPlaylists: 0, importedVideos: 0, playlistFailures: [(error as Error).message] }));
+        return { subs, library };
       }, { priority: 'background' });
-      const subs = result;
-      if (subs.length > 0) return { browser, subs };
+      if (result.subs.length > 0 || result.library.importedPlaylists > 0
+        || result.library.reusedPlaylists > 0) return { browser, ...result };
       lastError = new Error(`${browser} did not contain subscriptions`);
     } catch (e: unknown) {
       lastError = e instanceof Error ? e : new Error(String(e));
@@ -165,11 +170,10 @@ router.post('/fetch', async (req, res) => {
   const renewTimer = setInterval(() => { void renewLock(lockKey, lockToken, 45_000); }, 15_000);
   renewTimer.unref?.();
   try {
-    const { browser, subs } = await fetchSubscriptionsFromBrowserSpecs(candidates);
-    if (subs.length === 0) return res.json({ imported: 0 });
+    const { browser, subs, library } = await fetchAccountFromBrowserSpecs(candidates, req.session.userId);
     await db.upsertSubscriptions(req.session.userId, subs, { fullSync: true });
     await invalidateSubCaches(req.session.userId);
-    res.json({ imported: subs.length, browser });
+    res.json({ imported: subs.length, browser, ...library });
   } catch (e: unknown) {
     console.error('Subscription fetch error:', (e as Error).message);
     res.status(500).json({ error: (e as Error).message });
@@ -180,26 +184,41 @@ router.post('/fetch', async (req, res) => {
   }
 });
 
-// Fetch subscriptions using uploaded cookies.txt file
+// Save uploaded cookies for playback, then import the full account from the same snapshot.
 router.post('/fetch-cookies', express.text({ type: '*/*', limit: '1mb' }), async (req, res) => {
   if (!req.session.userId) return res.status(401).json({ error: 'Not logged in' });
   const text = req.body;
   if (!text || typeof text !== 'string' || !text.includes('youtube.com')) {
     return res.status(400).json({ error: 'Invalid cookies.txt file — must contain youtube.com cookies' });
   }
+  const fetchKey = String(req.session.userId);
+  if (browserFetchInflight.has(fetchKey)) return res.status(409).json({ error: 'Account import already in progress' });
+  const lockKey = `subscription-browser-fetch:${fetchKey}`;
+  const lockToken = await acquireLock(lockKey, 45_000);
+  if (!lockToken) return res.status(409).json({ error: 'Account import already in progress' });
+  browserFetchInflight.add(fetchKey);
+  const renewTimer = setInterval(() => { void renewLock(lockKey, lockToken, 45_000); }, 15_000);
+  renewTimer.unref?.();
   const cookiePath = path.join(dataDir, `cookies-upload-${randomUUID()}.txt`);
-  await fs.writeFile(cookiePath, text);
   try {
-    const subs = await withYtdlpSlot(() => fetchChannelList(cookiePath), { priority: 'background' });
-    if (subs.length === 0) return res.json({ imported: 0 });
+    await fs.writeFile(cookiePath, text, { mode: 0o600 });
+    await saveCookieFile(text);
+    const { subs, library } = await withYtdlpSlot(async () => ({
+      subs: await fetchChannelList(cookiePath),
+      library: await importYouTubePlaylists(db, req.session.userId!, cookiePath)
+        .catch(error => ({ importedPlaylists: 0, reusedPlaylists: 0, importedVideos: 0, playlistFailures: [(error as Error).message] })),
+    }), { priority: 'background' });
     await db.upsertSubscriptions(req.session.userId, subs, { fullSync: true });
     await invalidateSubCaches(req.session.userId);
-    res.json({ imported: subs.length });
+    res.json({ imported: subs.length, ...library });
   } catch (e: unknown) {
     console.error('Subscription fetch error:', (e as Error).message);
     res.status(500).json({ error: (e as Error).message });
   } finally {
+    clearInterval(renewTimer);
+    browserFetchInflight.delete(fetchKey);
     await fs.rm(cookiePath, { force: true }).catch(() => {});
+    await releaseLock(lockKey, lockToken);
   }
 });
 

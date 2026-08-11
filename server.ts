@@ -26,6 +26,7 @@ import {
   scheduleDownloadStorageReconciliation,
 } from './lib/download-storage.js';
 import { runtimeAssetUrl } from './lib/runtime-assets.js';
+import { formatStatCount } from './lib/stat-count.js';
 import { createStreamingHtmlMiddleware } from './lib/streaming-html.js';
 import {
   bindCloudflareAccessSession,
@@ -168,6 +169,7 @@ app.use((_req, res, next) => {
 app.set('view engine', 'ejs');
 app.set('views', projectPath('views'));
 app.locals.runtimeAssetUrl = runtimeAssetUrl;
+app.locals.formatStatCount = formatStatCount;
 
 // Avoid 404 noise from browser favicon requests
 app.get('/favicon.ico', (_req, res) => res.status(204).end());
@@ -1037,7 +1039,7 @@ const server = app.listen(PORT, BIND_ADDRESS, () => logger.info('my-youtube runn
 }));
 import { attach, closeAll as closeAllWebSockets } from './lib/ws-status.js';
 import { closeTaskEvents } from './lib/task-events.js';
-import { closeLiveDetailsUpdates } from './lib/live-details-events.js';
+import { closeVideoDetailsUpdates } from './lib/video-details-events.js';
 import { closeVideoStatusUpdates } from './lib/video-status-events.js';
 await attach(server);
 
@@ -1046,7 +1048,7 @@ function gracefulShutdown(signal) {
   logger.info('Shutting down gracefully', { signal });
   // Close WebSocket connections so they don't hold the server open
   closeAllWebSockets();
-  closeLiveDetailsUpdates();
+  closeVideoDetailsUpdates();
   closeVideoStatusUpdates();
   closeTaskEvents();
   server.close(() => {

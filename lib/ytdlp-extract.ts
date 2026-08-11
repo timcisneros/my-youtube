@@ -22,6 +22,7 @@ const execFileAsync = promisify(execFile);
 
 const BROWSER_AUTH_PREFERENCE_TTL_MS = 10 * 60 * 1000;
 let browserAuthPreferredUntil = 0;
+const YOUTUBE_INCOMPLETE_LIVE_FORMAT_ARGS = ['--extractor-args', 'youtube:formats=incomplete'];
 
 interface ExtractionAttemptOptions {
   signal?: AbortSignal;
@@ -98,7 +99,7 @@ async function extractViaYtdlp(
     const initialUsedCookieFile = initialArgs.includes('--cookies');
     try {
       const result = await execFileAsync(YTDLP_BIN, [
-        ...initialArgs, '--write-auto-subs', '-j', '--', videoId
+        ...initialArgs, ...YOUTUBE_INCOMPLETE_LIVE_FORMAT_ARGS, '--write-auto-subs', '-j', '--', videoId
       ], { timeout: remainingTimeout(options, 30000), signal: options.signal, maxBuffer: 50 * 1024 * 1024, encoding: 'buffer' });
       if (result.stderr.length) console.warn(`[${logTag} ${videoId}]`, result.stderr.toString().trim());
       stdout = result.stdout;
@@ -123,7 +124,7 @@ async function extractViaYtdlp(
           console.warn(`[${logTag} ${videoId}] bot detection, retrying with browser cookies`);
           try {
             const retry = await execFileAsync(YTDLP_BIN, [
-              ...browserArgs, '--write-auto-subs', '-j', '--', videoId
+              ...browserArgs, ...YOUTUBE_INCOMPLETE_LIVE_FORMAT_ARGS, '--write-auto-subs', '-j', '--', videoId
             ], { timeout: remainingTimeout(options, 15000), signal: options.signal, maxBuffer: 50 * 1024 * 1024, encoding: 'buffer' });
             if (retry.stderr.length) console.warn(`[${logTag} ${videoId}]`, retry.stderr.toString().trim());
             stdout = retry.stdout;
@@ -150,7 +151,7 @@ async function extractViaYtdlp(
           console.warn(`[${logTag} ${videoId}] cookie extraction failed, retrying without cookies`);
           try {
             const retry = await execFileAsync(YTDLP_BIN, [
-              ...ytdlpBaseArgs(), '--write-auto-subs', '-j', '--', videoId
+              ...ytdlpBaseArgs(), ...YOUTUBE_INCOMPLETE_LIVE_FORMAT_ARGS, '--write-auto-subs', '-j', '--', videoId
             ], { timeout: remainingTimeout(options, 15000), signal: options.signal, maxBuffer: 50 * 1024 * 1024, encoding: 'buffer' });
             if (retry.stderr.length) console.warn(`[${logTag} ${videoId}]`, retry.stderr.toString().trim());
             stdout = retry.stdout;
@@ -210,7 +211,7 @@ async function extractViaYtdlpAlt(
   try {
     const stdout = await withSlot(async () => {
       const result = await execFileAsync(YTDLP_BIN, [
-        ...ytdlpBaseArgs(), '-j', '--', videoId
+        ...ytdlpBaseArgs(), ...YOUTUBE_INCOMPLETE_LIVE_FORMAT_ARGS, '--write-auto-subs', '-j', '--', videoId
       ], { timeout: remainingTimeout(options, 18000), signal: options.signal, maxBuffer: 50 * 1024 * 1024, encoding: 'buffer' });
       if (result.stderr.length) console.warn(`[${logTag} ${videoId}]`, result.stderr.toString().trim());
       return result.stdout;

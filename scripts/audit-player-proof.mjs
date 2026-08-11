@@ -26,7 +26,7 @@ const ARTIFACT_PATHS = {
   benchmarkFixture: 'tests/fixtures/player-performance.html',
   benchmarkRunner: 'tests/performance/player-parity.spec.mjs',
   fixtureGenerator: 'routes/stream/player-fixture.ts',
-  packageLock: 'package-lock.json',
+  pnpmLock: 'pnpm-lock.yaml',
 };
 
 const EXPECTED_NETWORK_PROFILES = {

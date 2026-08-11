@@ -6,7 +6,7 @@ import { performance } from 'node:perf_hooks';
 const HELP = `Usage:
   PLAYER_CANARY_BASE_URL=https://staging.example.com \\
   PLAYER_CANARY_VIDEO_IDS=vod:BaW_jenozKc,live:VIDEO_ID,restricted:VIDEO_ID \\
-  npm run canary:player
+  pnpm run canary:player
 
 The canary creates a fresh browser context for every sample, signs in through
 /auth/free unless PLAYER_CANARY_COOKIE or PLAYER_CANARY_STORAGE_STATE is set,

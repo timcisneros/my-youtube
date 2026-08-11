@@ -75,9 +75,10 @@ sudo -u myyoutube bash
 cd /opt/myyoutube
 git clone https://your-repo-url.git app
 cd app
-YOUTUBE_DL_SKIP_DOWNLOAD=1 npm ci
-npm run build
-npm prune --omit=dev
+corepack enable
+YOUTUBE_DL_SKIP_DOWNLOAD=1 pnpm install --frozen-lockfile
+pnpm run build
+pnpm prune --prod
 ```
 
 ### 4. Configure Environment
@@ -683,7 +684,7 @@ mode and self-host your CDN with Varnish.
 Run the SQLite benchmark without external services:
 
 ```bash
-npm run benchmark:backend
+pnpm run benchmark:backend
 ```
 
 Run the PostgreSQL benchmark against a non-production database URL. It creates
@@ -692,7 +693,7 @@ enforces p95 budgets, and drops the schema when complete:
 
 ```bash
 PERFORMANCE_DATABASE_URL=postgres://myyoutube:password@localhost:5432/myyoutube \
-  npm run benchmark:backend:pg
+  pnpm run benchmark:backend:pg
 ```
 
 CI runs this benchmark against PostgreSQL 16 with an isolated temporary schema.
@@ -711,7 +712,7 @@ PLAYER_CANARY_VIDEO_IDS=vod:BaW_jenozKc,live:REPLACE_ID,restricted:REPLACE_ID \
 PLAYER_CANARY_METRICS_TOKEN=replace-with-the-staging-metrics-token \
 PLAYER_CANARY_REQUIRE_CATEGORIES=1 \
 PLAYER_CANARY_REQUIRE_METRICS=1 \
-  npm run canary:player
+  pnpm run canary:player
 ```
 
 Every sample uses a new browser context with service workers disabled. For a
@@ -720,7 +721,7 @@ canary deliberately does not expose a production cache-purge endpoint. It
 writes `tmp/player-canary/latest.json` and exits non-zero when the document,
 manifest, first-media-byte, first-frame, failure-rate, fallback-rate, or
 coverage budgets fail. All thresholds can be overridden with the environment
-variables printed by `npm run canary:player -- --help`.
+variables printed by `pnpm run canary:player -- --help`.
 
 The scheduled `.github/workflows/player-canary.yml` job activates when the
 `PLAYER_CANARY_BASE_URL` and `PLAYER_CANARY_VIDEO_IDS` repository variables are
@@ -978,7 +979,7 @@ docker compose up -d --no-deps edge
 
 ### Database Migrations
 
-`npm start` runs one migration child before it forks web workers. Docker Compose
+`pnpm start` runs one migration child before it forks web workers. Docker Compose
 uses the dedicated `migrate` service and starts web/background workers only
 after it succeeds. Standalone processes still auto-migrate unless
 `SKIP_DATABASE_MIGRATIONS=1` is set after an external migration job.

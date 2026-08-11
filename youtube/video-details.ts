@@ -8,6 +8,7 @@ import { runBoundedSingleFlight } from '../lib/bounded-singleflight.js';
 import { getWatchNextSnapshot } from './watch-next.js';
 import { refreshVideoMetadata } from '../lib/duration-metadata.js';
 import { publishVideoStatus } from '../lib/video-status-topic.js';
+import { publishVideoDetails } from '../lib/video-details-topic.js';
 import { channelHandleFromUrl } from '../lib/channel-handle.js';
 
 const inFlightVideoDetails = new Map<string, ReturnType<typeof fetchInitialVideoDetails>>();
@@ -19,25 +20,61 @@ const VIDEO_ENRICHMENT_RETRY_MS = Math.max(60_000,
 const LIVE_VIDEO_DETAILS_TTL_MS = Math.max(30_000,
   Number(process.env.LIVE_VIDEO_DETAILS_TTL_MS) || 2 * 60_000);
 
+function mergeVideoDetailSources(primary, extraction) {
+  if (!primary) return extraction ? { ...extraction } : null;
+  if (!extraction) return { ...primary };
+  const merged = { ...extraction, ...primary };
+  const textFields = [
+    'title', 'description', 'channelTitle', 'channelId', 'channelHandle', 'publishedAt',
+  ];
+  for (const field of textFields) {
+    if (!primary[field] && extraction[field]) merged[field] = extraction[field];
+  }
+  const nullableFields = ['viewCount', 'likeCount', 'subscriberCount', 'duration'];
+  for (const field of nullableFields) {
+    if (primary[field] == null && extraction[field] != null) merged[field] = extraction[field];
+  }
+  merged.subscriberCountResolved = primary.subscriberCountResolved === true
+    || extraction.subscriberCountResolved === true
+    || merged.subscriberCount != null;
+  if (!Array.isArray(primary.descriptionLinks) && Array.isArray(extraction.descriptionLinks)) {
+    merged.descriptionLinks = extraction.descriptionLinks;
+  }
+  // The extraction result owns playability/live state and is refreshed with
+  // the stream. A stale oEmbed/Watch Next status must not turn a live video
+  // back into a VOD in the aggregate envelope.
+  if (extraction.liveStatus) merged.liveStatus = extraction.liveStatus;
+  return merged;
+}
+
+async function cachedVideoDetailSources(videoId) {
+  const [primary, extraction] = await Promise.all([
+    cache.videoDetails.getAsync(videoId),
+    cache.videoDetailsExtraction.getAsync(videoId),
+  ]);
+  return { primary, extraction, data: mergeVideoDetailSources(primary?.data, extraction?.data) };
+}
+
 // Get video details via oEmbed (fast, ~100ms) — enough to render page instantly
 async function getVideoDetails(videoId) {
-  const cached = await cache.videoDetails.getAsync(videoId);
-  if (cached && Date.now() < cached.expires) return cached.data;
+  const cached = await cachedVideoDetailSources(videoId);
+  if (cached.primary && Date.now() < cached.primary.expires) return cached.data;
   // Return stale enriched data rather than re-fetching incomplete oEmbed
-  if (cached && cached.data.channelId) return cached.data;
-  return runBoundedSingleFlight(
+  if (cached.primary?.data?.channelId) return cached.data;
+  if (cached.extraction && Date.now() < cached.extraction.expires && cached.data?.title) return cached.data;
+  const initial = await runBoundedSingleFlight(
     inFlightVideoDetails,
     videoId,
     () => fetchInitialVideoDetails(videoId),
     videoDetailsSingleFlight,
   );
+  return mergeVideoDetailSources(initial, cached.extraction?.data);
 }
 
 // Cache-only lookup for the critical player document. A cold miss must not
 // start optional oEmbed traffic alongside the playback extraction.
 async function getCachedVideoDetails(videoId) {
-  const cached = await cache.videoDetails.getAsync(videoId);
-  return cached?.data || null;
+  return (await cachedVideoDetailSources(videoId)).data;
 }
 
 async function fetchInitialVideoDetails(videoId) {
@@ -81,9 +118,9 @@ async function fetchInitialVideoDetails(videoId) {
 
 // Populate video details cache from a yt-dlp info object (avoids a second yt-dlp call)
 async function cacheVideoDetailsFromInfo(videoId, info) {
-  const cached = cache.videoDetails.get(videoId);
-  const title = (cached?.data?.title) || info.title || '';
-  const channelTitle = (cached?.data?.channelTitle) || info.uploader || '';
+  const primary = await cache.videoDetails.getAsync(videoId);
+  const title = info.title || primary?.data?.title || '';
+  const channelTitle = info.uploader || primary?.data?.channelTitle || '';
   const channelId = info.channel_id || '';
   const channelHandle = channelHandleFromUrl(info.uploader_id)
     || channelHandleFromUrl(info.uploader_url)
@@ -150,21 +187,25 @@ async function cacheVideoDetailsFromInfo(videoId, info) {
   }
   const data = {
     videoId, title, description, channelTitle, channelId, channelHandle,
-    publishedAt, viewCount, likeCount, subscriberCount, duration, liveStatus,
+    publishedAt, viewCount, likeCount, subscriberCount,
+    subscriberCountResolved: subscriberCount != null,
+    duration, liveStatus,
   };
   // Live streams get a short TTL — viewer count changes constantly
   const ttl = isLive ? LIVE_VIDEO_DETAILS_TTL_MS : VIDEO_DETAILS_TTL;
-  await cache.videoDetails.setAsync(videoId, { data, expires: Date.now() + ttl });
-  return data;
+  await cache.videoDetailsExtraction.setAsync(videoId, { data, expires: Date.now() + ttl });
+  const merged = mergeVideoDetailSources(primary?.data, data);
+  void publishVideoDetails(merged).catch(() => {});
+  return merged;
 }
 
 function shouldEnrichVideoDetails(videoData, now = Date.now()) {
   const handleResolved = videoData.channelHandleResolved === true
     || Boolean(videoData.channelHandle)
     || !videoData.channelId;
-  if (videoData.detailsComplete === true && handleResolved) return false;
-  if (videoData.likeCount != null && videoData.viewCount != null
-      && videoData.publishedAt && videoData.descriptionLinks && handleResolved) return false;
+  const subscriberCountResolved = videoData.subscriberCountResolved === true
+    || videoData.subscriberCount != null;
+  if (videoData.detailsComplete === true && handleResolved && subscriberCountResolved) return false;
   const attemptedAt = Number(videoData.enrichmentAttemptedAt) || 0;
   return attemptedAt === 0 || now - attemptedAt >= VIDEO_ENRICHMENT_RETRY_MS;
 }
@@ -172,8 +213,8 @@ function shouldEnrichVideoDetails(videoData, now = Date.now()) {
 // Enrich video details from Innertube next endpoint:
 // - Like count (yt-dlp returns NA for some videos)
 // - Description @handle -> channel ID mappings
-async function enrichFromNext(videoData) {
-  if (!shouldEnrichVideoDetails(videoData)) return;
+async function enrichFromNext(videoData, options: { forceRefresh?: boolean } = {}) {
+  if (!options.forceRefresh && !shouldEnrichVideoDetails(videoData)) return;
   const active = inFlightEnrichment.get(videoData.videoId);
   if (active !== undefined) {
     const enriched = await active;
@@ -183,7 +224,7 @@ async function enrichFromNext(videoData) {
     return enriched;
   }
   return runBoundedSingleFlight(inFlightEnrichment, videoData.videoId, async () => {
-    const completed = await _enrichFromNextInner(videoData);
+    const completed = await _enrichFromNextInner(videoData, options.forceRefresh === true);
     const now = Date.now();
     videoData.enrichmentAttemptedAt = now;
     if (completed) videoData.detailsComplete = true;
@@ -193,37 +234,64 @@ async function enrichFromNext(videoData) {
       ? now + (isLive ? LIVE_VIDEO_DETAILS_TTL_MS : VIDEO_DETAILS_TTL)
       : Math.max(Number(existing?.expires) || 0, now + VIDEO_ENRICHMENT_RETRY_MS);
     await cache.videoDetails.setAsync(videoData.videoId, { data: videoData, expires });
+    void publishVideoDetails(videoData, completed && !isLive ? 'complete' : 'details').catch(() => {});
     return videoData;
   }, videoEnrichmentSingleFlight);
 }
 
-async function refreshLiveVideoDetails(videoId: string) {
-  const [cachedVideo, snapshot, metadata] = await Promise.all([
-    getVideoDetails(videoId),
-    getWatchNextSnapshot(videoId),
-    refreshVideoMetadata(videoId, { mode: 'lightweight' }),
+async function refreshVideoDetails(videoId: string) {
+  const cachedVideo = await getVideoDetails(videoId);
+  const wasLive = cachedVideo.liveStatus === 'is_live' || cachedVideo.liveStatus === 'is_upcoming';
+  const [snapshot, metadata] = await Promise.all([
+    getWatchNextSnapshot(videoId, { forceRefresh: true }),
+    wasLive ? refreshVideoMetadata(videoId, { mode: 'lightweight' }) : Promise.resolve(null),
   ]);
-  const video = { ...cachedVideo };
-  if (snapshot.title) video.title = snapshot.title;
-  if (snapshot.channelTitle) video.channelTitle = snapshot.channelTitle;
-  if (snapshot.channelId) video.channelId = snapshot.channelId;
-  if (snapshot.channelHandle) video.channelHandle = snapshot.channelHandle;
-  if (snapshot.description) video.description = snapshot.description;
-  if (snapshot.descriptionLinks.length > 0) video.descriptionLinks = snapshot.descriptionLinks.map(link => ({ ...link }));
-  if (snapshot.viewCount != null) video.viewCount = snapshot.viewCount;
-  if (snapshot.likeCount != null) video.likeCount = snapshot.likeCount;
-  if (snapshot.subscriberCount != null) video.subscriberCount = snapshot.subscriberCount;
-  if (snapshot.publishedAt) video.publishedAt = snapshot.publishedAt;
-  if (metadata) video.liveStatus = metadata.liveStatus;
+  const video = mergeRefreshedVideoDetails(cachedVideo, snapshot, metadata);
+  const isLive = video.liveStatus === 'is_live' || video.liveStatus === 'is_upcoming';
   await cache.videoDetails.setAsync(videoId, {
     data: video,
-    expires: Date.now() + LIVE_VIDEO_DETAILS_TTL_MS,
+    expires: Date.now() + (isLive ? LIVE_VIDEO_DETAILS_TTL_MS : VIDEO_DETAILS_TTL),
   });
   return video;
 }
-async function _enrichFromNextInner(videoData) {
+
+function mergeRefreshedVideoDetails(cachedVideo, snapshot, metadata) {
+  const video = { ...cachedVideo };
+  if (snapshot.primaryFound) {
+    if (snapshot.title) video.title = snapshot.title;
+    if (snapshot.viewCount != null) video.viewCount = snapshot.viewCount;
+    if (snapshot.likeCount != null) video.likeCount = snapshot.likeCount;
+    if (snapshot.publishedAt) video.publishedAt = snapshot.publishedAt;
+  }
+  if (snapshot.secondaryFound) {
+    if (snapshot.channelTitle) video.channelTitle = snapshot.channelTitle;
+    if (snapshot.channelId) video.channelId = snapshot.channelId;
+    if (snapshot.channelHandle) video.channelHandle = snapshot.channelHandle;
+    if (snapshot.description) video.description = snapshot.description;
+    if (snapshot.descriptionLinks.length > 0) {
+      video.descriptionLinks = snapshot.descriptionLinks.map(link => ({ ...link }));
+    }
+    if (snapshot.subscriberCount != null) video.subscriberCount = snapshot.subscriberCount;
+    if (snapshot.subscriberCountResolved) video.subscriberCountResolved = true;
+  }
+  video.detailsComplete = snapshot.primaryFound && snapshot.secondaryFound;
+  video.enrichmentAttemptedAt = Date.now();
+  if (metadata) {
+    if (metadata.liveStatus) video.liveStatus = metadata.liveStatus;
+    // The lightweight player metadata selects concurrent_view_count for an
+    // active broadcast. Watch Next commonly exposes the lifetime view total,
+    // which must never be labelled as the number currently watching.
+    if (metadata.viewCount != null) video.viewCount = String(metadata.viewCount);
+    if (!video.publishedAt && metadata.publishedAt) video.publishedAt = metadata.publishedAt;
+    if (!video.title && metadata.title) video.title = metadata.title;
+    if (!video.channelTitle && metadata.channelTitle) video.channelTitle = metadata.channelTitle;
+    if (!video.channelId && metadata.channelId) video.channelId = metadata.channelId;
+  }
+  return video;
+}
+async function _enrichFromNextInner(videoData, forceRefresh = false) {
   try {
-    const snapshot = await getWatchNextSnapshot(videoData.videoId);
+    const snapshot = await getWatchNextSnapshot(videoData.videoId, { forceRefresh });
     if (!videoData.title) videoData.title = snapshot.title;
     if (videoData.likeCount == null) videoData.likeCount = snapshot.likeCount;
     if (videoData.viewCount == null) videoData.viewCount = snapshot.viewCount;
@@ -235,6 +303,7 @@ async function _enrichFromNextInner(videoData) {
     videoData.channelHandleResolved = true;
     if (!videoData.channelTitle) videoData.channelTitle = snapshot.channelTitle;
     if (videoData.subscriberCount == null) videoData.subscriberCount = snapshot.subscriberCount;
+    if (snapshot.subscriberCountResolved) videoData.subscriberCountResolved = true;
     if (snapshot.relatedVideos.length > 0) {
       void Promise.resolve(db.upsertRelatedVideos(videoData.videoId, snapshot.relatedVideos)).catch(() => {});
     }
@@ -246,7 +315,7 @@ async function _enrichFromNextInner(videoData) {
         snapshot.channelHandle,
       )).catch(() => {});
     }
-    return snapshot.detailsFound;
+    return snapshot.primaryFound && snapshot.secondaryFound;
   } catch (err) {
     console.warn('[enrichFromNext] failed for', videoData.videoId, err.message);
     return false;
@@ -258,6 +327,8 @@ export {
   getCachedVideoDetails,
   cacheVideoDetailsFromInfo,
   enrichFromNext,
-  refreshLiveVideoDetails,
+  mergeVideoDetailSources,
+  mergeRefreshedVideoDetails,
+  refreshVideoDetails,
   shouldEnrichVideoDetails,
 };

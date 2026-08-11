@@ -117,11 +117,16 @@ function mountDashRoutes(router) {
     let segmentFlight: import('../../lib/segment-cache.js').SegmentFlight | null = null;
     try {
       const { videoId, formatId } = req.params;
+      const sequence = typeof req.query.sq === 'string' ? req.query.sq : '';
+      if (req.query.sq !== undefined && !/^\d{1,9}$/.test(sequence)) {
+        return res.status(400).json({ error: 'Invalid live segment sequence' });
+      }
+      const segmentCacheFormatId = sequence ? `${formatId}@sq=${sequence}` : formatId;
       const requestSignal = streamRequestSignal(req, res);
       if (serveFixtureFormat(videoId, formatId, req, res)) return;
 
       // Serve from local download if available (instant, no YouTube round-trip)
-      const downloaded = await getDownloadedFormat(videoId, formatId);
+      const downloaded = sequence ? null : await getDownloadedFormat(videoId, formatId);
       if (downloaded) {
         const audioItags = ['140', '141', '249', '250', '251'];
         const contentType = audioItags.includes(formatId) ? 'audio/mp4' : 'video/mp4';
@@ -153,8 +158,8 @@ function mountDashRoutes(router) {
       // Only consult shared Redis after local storage and after this worker has
       // observed the same range before. This removes a remote command from the
       // common one-viewer segment path.
-      if (segmentCache.shouldCheckSegment(videoId, formatId, req.headers.range)) {
-        const cached = await segmentCache.getSegment(videoId, formatId, req.headers.range);
+      if (segmentCache.shouldCheckSegment(videoId, segmentCacheFormatId, req.headers.range)) {
+        const cached = await segmentCache.getSegment(videoId, segmentCacheFormatId, req.headers.range);
         if (cached) {
           res.status(cached.status);
           if (cached.contentType) res.set('Content-Type', cached.contentType);
@@ -165,7 +170,7 @@ function mountDashRoutes(router) {
         }
       }
 
-      const joinedFlight = segmentCache.joinSegmentFlight(videoId, formatId, req.headers.range);
+      const joinedFlight = segmentCache.joinSegmentFlight(videoId, segmentCacheFormatId, req.headers.range);
       if (joinedFlight?.leader) {
         segmentFlight = joinedFlight;
       } else if (joinedFlight) {
@@ -199,8 +204,10 @@ function mountDashRoutes(router) {
 
       const headers = { ...(entry.headers || {}) };
       if (req.headers.range) headers.Range = req.headers.range;
+      const upstreamUrl = new URL(entry.url);
+      if (sequence) upstreamUrl.searchParams.set('sq', sequence);
 
-      let upstream = await fetchWithConnTimeout(entry.url, { headers, signal: requestSignal });
+      let upstream = await fetchWithConnTimeout(upstreamUrl.href, { headers, signal: requestSignal });
 
       // YouTube CDN URL/range expired — evict caches, re-extract, retry once
       if (upstream.status === 403 || upstream.status === 404 || upstream.status === 410 || upstream.status === 416) {
@@ -221,7 +228,9 @@ function mountDashRoutes(router) {
         await urlLookup.setAsync(`${videoId}:${formatId}`, { url: fmt.url, headers: sanitizeHeaders(fmt.http_headers), expires: Date.now() + CACHE_TTL });
         const retryHeaders: Record<string, string> = { ...sanitizeHeaders(fmt.http_headers) };
         if (req.headers.range) retryHeaders.Range = req.headers.range as string;
-        upstream = await fetchWithConnTimeout(fmt.url, { headers: retryHeaders, signal: requestSignal });
+        const retryUrl = new URL(fmt.url);
+        if (sequence) retryUrl.searchParams.set('sq', sequence);
+        upstream = await fetchWithConnTimeout(retryUrl.href, { headers: retryHeaders, signal: requestSignal });
       }
 
       if (!upstream.ok && upstream.status !== 206) {
@@ -246,8 +255,8 @@ function mountDashRoutes(router) {
       const cl = parseInt(upstream.headers.get('content-length') || '0', 10);
       const isSmallSegment = cl > 0 && cl <= 2 * 1024 * 1024;
       const shouldCache = isSmallSegment && (joinedFlight
-        ? segmentCache.isObservedSegmentHot(videoId, formatId, req.headers.range)
-        : segmentCache.shouldStoreSegment(videoId, formatId, req.headers.range));
+        ? segmentCache.isObservedSegmentHot(videoId, segmentCacheFormatId, req.headers.range)
+        : segmentCache.shouldStoreSegment(videoId, segmentCacheFormatId, req.headers.range));
       const shouldCollect = isSmallSegment && (Boolean(segmentFlight) || shouldCache);
       const releaseCollection = shouldCollect ? segmentCache.reserveSegmentCollection(cl) : null;
       if (segmentFlight && !releaseCollection) segmentFlight.complete?.(null);
@@ -280,7 +289,7 @@ function mountDashRoutes(router) {
               segmentFlight?.complete?.(payload);
               if (shouldCache) {
                 collectionHandedOff = true;
-                void segmentCache.storeSegment(videoId, formatId, req.headers.range, cacheBuffer, payload)
+                void segmentCache.storeSegment(videoId, segmentCacheFormatId, req.headers.range, cacheBuffer, payload)
                   .catch(() => {})
                   .finally(releaseCollection);
               } else {

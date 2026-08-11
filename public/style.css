@@ -292,6 +292,9 @@ a { color: #3ea6ff; text-decoration: none; }
 .playlist-library-card-system {
   border-color: #315b7d;
 }
+.playlist-library-card-system .channel-playlist-front {
+  border: 1px solid #315b7d;
+}
 .playlist-header {
   display: flex;
   align-items: flex-end;
@@ -439,6 +442,9 @@ a { color: #3ea6ff; text-decoration: none; }
   align-items: center;
   justify-content: center;
   z-index: 2;
+}
+.channel-playlist-card .playlist-remove {
+  top: 20px;
 }
 .playlist-remove:hover {
   background: rgba(200,0,0,0.8);
@@ -1584,6 +1590,7 @@ a { color: #3ea6ff; text-decoration: none; }
 .player-transcript summary { cursor: pointer; color: #aaa; }
 .player-transcript-controls {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 0.65rem;
   margin: 0.75rem 0;
@@ -1599,6 +1606,19 @@ a { color: #3ea6ff; text-decoration: none; }
   color: #f1f1f1;
   font: inherit;
 }
+.player-transcript-copy {
+  margin-left: auto;
+  padding: 0.4rem 0.7rem;
+  border: 1px solid #555;
+  border-radius: 4px;
+  background: #272727;
+  color: #f1f1f1;
+  font: inherit;
+  cursor: pointer;
+}
+.player-transcript-copy:hover:not(:disabled),
+.player-transcript-copy:focus-visible { background: #383838; border-color: #777; }
+.player-transcript-copy:disabled { cursor: default; opacity: 0.55; }
 .player-transcript-status {
   min-height: 1.25rem;
   margin: 0.5rem 0;
@@ -1750,6 +1770,20 @@ a { color: #3ea6ff; text-decoration: none; }
 .comments-status { color: #888; font-size: 0.9rem; }
 
 /* Channel page */
+.channel-banner {
+  width: 100%;
+  aspect-ratio: 6 / 1;
+  overflow: hidden;
+  border-radius: 12px;
+  background: #181818;
+  margin-bottom: 1rem;
+}
+.channel-banner img {
+  width: 100%;
+  height: 100%;
+  display: block;
+  object-fit: cover;
+}
 .channel-header {
   display: flex;
   align-items: flex-start;
@@ -1761,6 +1795,26 @@ a { color: #3ea6ff; text-decoration: none; }
 }
 .channel-heading h1 {
   margin-bottom: 0.35rem;
+}
+.channel-metadata {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.35rem 0.75rem;
+  color: #aaa;
+  font-size: 0.9rem;
+}
+.channel-verified {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 1rem;
+  height: 1rem;
+  margin-left: 0.35rem;
+  border-radius: 50%;
+  background: #aaa;
+  color: #0f0f0f;
+  font-size: 0.7rem;
+  vertical-align: 0.12rem;
 }
 .channel-description {
   max-width: 72ch;
@@ -1777,6 +1831,42 @@ a { color: #3ea6ff; text-decoration: none; }
   margin: 0.65rem 0 0;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
+}
+.channel-about-facts {
+  display: grid;
+  gap: 0.35rem;
+  margin: 0.75rem 0 0;
+}
+.channel-about-facts div {
+  display: grid;
+  grid-template-columns: 6.5rem minmax(0, 1fr);
+  gap: 0.75rem;
+}
+.channel-about-facts dt {
+  color: #ddd;
+  font-weight: 500;
+}
+.channel-about-facts dd {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+.channel-about-links {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  margin-top: 0.75rem;
+}
+.channel-about-links a {
+  padding: 0.35rem 0.65rem;
+  border: 1px solid #444;
+  border-radius: 999px;
+  color: #8ab4f8;
+  text-decoration: none;
+}
+.channel-about-links a:hover,
+.channel-about-links a:focus-visible {
+  border-color: #777;
+  background: #272727;
 }
 .channel-avatar {
   width: 72px;
@@ -1980,6 +2070,18 @@ details[open] > .import-toggle::before { content: '- '; }
   background: #333;
   color: #f1f1f1 !important;
 }
+.advanced-import {
+  max-width: 620px;
+  margin: 1.25rem auto 0;
+  padding-top: 1rem;
+  border-top: 1px solid #2b2b2b;
+}
+.advanced-import > summary {
+  color: #aaa;
+  cursor: pointer;
+  font-size: 0.85rem;
+}
+.advanced-import-body { padding-top: 1rem; }
 
 .empty { color: #888; margin-top: 2rem; text-align: center; }
 .error { color: #ff6b6b; }

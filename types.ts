@@ -17,7 +17,7 @@ export interface SubscriptionPageCursor {
 
 export interface SavedPlaylist {
   playlist_id: string;
-  playlist_type: 'youtube' | 'local';
+  playlist_type: 'youtube' | 'local' | 'imported';
   title: string;
   channel_title: string;
   channel_id: string;
@@ -141,6 +141,14 @@ export interface RSSData {
     thumbnail?: string;
   }>;
   channelTitle: string;
+}
+
+// A successful upstream feed can reconcile normalized rows without assuming a
+// capped feed contains the channel's entire upload history. A feed below the
+// upstream page capacity is complete; a full feed is authoritative only from
+// its oldest returned publication forward.
+export interface RSSFeedReconciliation {
+  complete: boolean;
 }
 
 export interface RSSVideoRow {
@@ -326,7 +334,12 @@ export interface DatabaseAPI {
     fetchedAt: string;
     validators: RSSCacheValidators;
   } | null>;
-  setRssCache(channelId: string, data: RSSData, validators?: RSSCacheValidators): MaybePromise<void>;
+  setRssCache(
+    channelId: string,
+    data: RSSData,
+    validators?: RSSCacheValidators,
+    reconciliation?: RSSFeedReconciliation,
+  ): MaybePromise<void>;
   touchRssCache(channelId: string, validators?: RSSCacheValidators): MaybePromise<void>;
   backfillLegacyRssBatch(limit: number): MaybePromise<number>;
   getAllRssCacheForUser(userId: string): MaybePromise<Array<{ channel_id: string; data: string; sub_title: string }>>;
@@ -438,7 +451,7 @@ export interface DatabaseAPI {
   boostChannel(userId: string, channelId: string): MaybePromise<void>;
   unboostChannel(userId: string, channelId: string): MaybePromise<void>;
   getBoostedChannelIds(userId: string): MaybePromise<string[]>;
-  savePlaylist(userId: string, playlistId: string, title: string, channelTitle: string, channelId: string, thumbnailVideoId: string, itemCountText: string, playlistType?: 'youtube' | 'local'): MaybePromise<void>;
+  savePlaylist(userId: string, playlistId: string, title: string, channelTitle: string, channelId: string, thumbnailVideoId: string, itemCountText: string, playlistType?: 'youtube' | 'local' | 'imported'): MaybePromise<void>;
   unsavePlaylist(userId: string, playlistId: string): MaybePromise<void>;
   getSavedPlaylists(userId: string): MaybePromise<SavedPlaylist[]>;
   getSavedYoutubePlaylistIds(userId: string, limit: number): MaybePromise<string[]>;
@@ -447,6 +460,7 @@ export interface DatabaseAPI {
   getSavedPlaylist(userId: string, playlistId: string): MaybePromise<SavedPlaylist | null>;
   isPlaylistSaved(userId: string, playlistId: string): MaybePromise<boolean>;
   addLocalPlaylistItem(userId: string, playlistId: string, videoId: string, title: string, channelTitle: string, channelId: string): MaybePromise<void>;
+  replaceLocalPlaylistItems(userId: string, playlistId: string, items: Array<{ videoId: string; title: string; channelTitle: string; channelId: string }>): MaybePromise<void>;
   removeLocalPlaylistItem(userId: string, playlistId: string, videoId: string): MaybePromise<void>;
   moveLocalPlaylistItem(userId: string, playlistId: string, videoId: string, direction: 'up' | 'down'): MaybePromise<void>;
   getLocalPlaylistItems(userId: string, playlistId: string): MaybePromise<LocalPlaylistItem[]>;

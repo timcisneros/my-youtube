@@ -1,12 +1,13 @@
 # Asset build stage — shared by the application and the lightweight edge image.
 FROM node:22-alpine AS builder
 WORKDIR /app
-COPY package.json package-lock.json ./
+RUN corepack enable
+COPY package.json pnpm-lock.yaml pnpm-workspace.yaml ./
 ENV YOUTUBE_DL_SKIP_DOWNLOAD=1 \
     YOUTUBE_DL_SKIP_PYTHON_CHECK=1
-RUN npm ci
+RUN pnpm install --frozen-lockfile
 COPY . .
-RUN npm run build
+RUN pnpm run build
 
 # Application build stage — extraction tools and production-only dependencies
 # are unnecessary when Compose builds only the edge target.
@@ -14,7 +15,7 @@ FROM builder AS app-builder
 RUN apk add --no-cache python3 ffmpeg curl && \
     curl -L https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp -o /usr/local/bin/yt-dlp && \
     chmod +x /usr/local/bin/yt-dlp
-RUN npm prune --omit=dev
+RUN pnpm prune --prod
 
 # Edge stage — serve the exact runtime assets produced by the application build.
 # Keeping this in the same multi-stage build prevents Nginx and Node from
@@ -28,7 +29,7 @@ FROM node:22-alpine AS app
 RUN apk add --no-cache python3 ffmpeg tini
 COPY --from=app-builder /usr/local/bin/yt-dlp /usr/local/bin/yt-dlp
 WORKDIR /app
-COPY --from=app-builder /app/package.json /app/package-lock.json ./
+COPY --from=app-builder /app/package.json /app/pnpm-lock.yaml /app/pnpm-workspace.yaml ./
 COPY --from=app-builder /app/node_modules ./node_modules
 COPY --from=app-builder /app/dist ./dist
 COPY --from=app-builder /app/public ./public

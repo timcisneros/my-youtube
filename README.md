@@ -46,12 +46,13 @@ The same codebase supports:
 
 ## Run locally
 
-Requirements: a current Node.js release, `yt-dlp`, and `ffmpeg`.
+Requirements: a current Node.js release with Corepack, `yt-dlp`, and `ffmpeg`.
 
 ```sh
 cp .env.example .env
-npm ci
-npm run dev
+corepack enable
+pnpm install --frozen-lockfile
+pnpm run dev
 ```
 
 The optional PostgreSQL, Redis, S3, and worker settings are documented in
@@ -69,12 +70,12 @@ streams, retain the poster/link fallback.
 ## Verification
 
 ```sh
-npm run typecheck
-npm run lint
-npm run test:all
-npm run test:player
-npm run test:e2e
-npm run test:pg
+pnpm run typecheck
+pnpm run lint
+pnpm run test:all
+pnpm run test:player
+pnpm run test:e2e
+pnpm run test:pg
 ```
 
 The suites are separated so local checks do not require every optional service.

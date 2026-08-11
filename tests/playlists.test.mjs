@@ -2,12 +2,32 @@ import { describe, it } from 'node:test';
 import assert from 'node:assert';
 import { readFileSync } from 'node:fs';
 import { parseChannelBrowseMetadata } from '../youtube/channel-metadata.js';
+import {
+  directExternalUrl,
+  extractChannelAboutTokens,
+  parseChannelAboutMetadata,
+} from '../youtube/channel-about.js';
 import { extractPlaylistId, parsePlaylistContinuationData, parsePlaylistInitialData, playlistContinuationCacheKey, sanitizePlaylistId } from '../youtube/playlists.js';
 
 const playlistRouteSource = readFileSync(new URL('../routes/playlists.ts', import.meta.url), 'utf8');
 const playlistViewSource = readFileSync(new URL('../views/playlist.ejs', import.meta.url), 'utf8');
+const playlistLibraryViewSource = readFileSync(new URL('../views/playlists.ejs', import.meta.url), 'utf8');
+const channelViewSource = readFileSync(new URL('../views/channel.ejs', import.meta.url), 'utf8');
+const channelRouteSource = readFileSync(new URL('../routes/channel.ts', import.meta.url), 'utf8');
 
 describe('playlist parsing', () => {
+  it('renders imported playlists as read-only rows without an empty controls column', () => {
+    assert.match(playlistRouteSource, /isEditable: localPlaylist\?\.playlistType === 'local'/);
+    assert.match(playlistViewSource, /isEditable \? ' playlist-row-local'/);
+    assert.doesNotMatch(playlistViewSource, /isLocal \? ' playlist-row-local'/);
+  });
+
+  it('uses stacked library cards and pins Watch later only on the first page', () => {
+    assert.match(playlistLibraryViewSource, /if \(watchLater && !prevCursor\)/);
+    assert.ok((playlistLibraryViewSource.match(/channel-playlist-stack/g) || []).length >= 2);
+    assert.match(playlistLibraryViewSource, /<%= pl\.playlist_type %>/);
+  });
+
   it('extracts header metadata and playlist videos from YouTube initial data', () => {
     const initialData = {
       metadata: {
@@ -269,12 +289,25 @@ describe('playlist parsing', () => {
 });
 
 describe('channel browse metadata', () => {
+  it('keeps channel banner artwork behind the server proxy', () => {
+    assert.match(channelViewSource, /src="\/channel\/<%= channelInfo\.channelId %>\/banner"/);
+    assert.doesNotMatch(channelViewSource, /googleusercontent|ggpht/);
+    assert.match(channelRouteSource, /router\.get\('\/:channelId\/banner'/);
+    assert.match(channelRouteSource, /isYouTubeCdnUrl\(info\.banner\)/);
+  });
+
   it('extracts complete channel info from the same browse payload as the video list', () => {
     const info = parseChannelBrowseMetadata({
       metadata: {
         channelMetadataRenderer: {
           title: 'Performance Channel',
           vanityChannelUrl: 'https://www.youtube.com/@PerformanceChannel',
+          channelUrl: 'https://www.youtube.com/channel/UCperformance',
+          rssUrl: 'https://www.youtube.com/feeds/videos.xml?channel_id=UCperformance',
+          keywords: 'performance testing',
+          isFamilySafe: true,
+          availableCountryCodes: ['US', 'GB'],
+          ownerUrls: ['https://www.youtube.com/@PerformanceChannel'],
           avatar: {
             thumbnails: [
               { url: 'https://yt3.googleusercontent.com/small' },
@@ -290,6 +323,7 @@ describe('channel browse metadata', () => {
       channelHandle: '@PerformanceChannel',
       title: 'Performance Channel',
       thumbnail: 'https://yt3.googleusercontent.com/large',
+      keywords: 'performance testing',
     });
   });
 
@@ -299,7 +333,10 @@ describe('channel browse metadata', () => {
         pageHeaderRenderer: {
           content: {
             pageHeaderViewModel: {
-              title: { dynamicTextViewModel: { text: { content: 'Modern Channel' } } },
+              title: { dynamicTextViewModel: {
+                text: { content: 'Modern Channel' },
+                rendererContext: { accessibilityContext: { label: 'Modern Channel, Verified' } },
+              } },
               image: {
                 decoratedAvatarViewModel: {
                   avatar: {
@@ -309,6 +346,17 @@ describe('channel browse metadata', () => {
                   },
                 },
               },
+              metadata: { contentMetadataViewModel: { metadataRows: [
+                { metadataParts: [{ text: { content: '@ModernChannel' } }] },
+                { metadataParts: [
+                  { text: { content: '1.2M subscribers' } },
+                  { text: { content: '456 videos' } },
+                ] },
+              ] } },
+              banner: { imageBannerViewModel: { image: { sources: [
+                { url: 'https://yt3.googleusercontent.com/banner-small' },
+                { url: 'https://yt3.googleusercontent.com/banner-large' },
+              ] } } },
             },
           },
         },
@@ -317,5 +365,66 @@ describe('channel browse metadata', () => {
 
     assert.strictEqual(info?.title, 'Modern Channel');
     assert.strictEqual(info?.thumbnail, 'https://yt3.googleusercontent.com/modern');
+    assert.strictEqual(info?.channelHandle, '@ModernChannel');
+    assert.strictEqual(info?.subscriberCountText, '1.2M subscribers');
+    assert.strictEqual(info?.videoCountText, '456 videos');
+    assert.strictEqual(info?.banner, 'https://yt3.googleusercontent.com/banner-large');
+    assert.strictEqual(info?.verified, true);
+  });
+
+  it('extracts About facts and resolves creator links without YouTube redirects', () => {
+    const destination = 'https://example.com/creator?from=channel';
+    const redirect = `https://www.youtube.com/redirect?event=channel_description&q=${encodeURIComponent(destination)}`;
+    const info = parseChannelAboutMetadata({
+      onResponseReceivedEndpoints: [{ appendContinuationItemsAction: { continuationItems: [{
+        aboutChannelRenderer: { metadata: { aboutChannelViewModel: {
+          country: 'United States',
+          description: 'Complete channel description',
+          subscriberCountText: '2.67M subscribers',
+          videoCountText: '6,081 videos',
+          joinedDateText: { content: 'Joined Aug 22, 2007' },
+          viewCountText: { content: '357,062,955 views' },
+          canonicalChannelUrl: 'http://www.youtube.com/@Creator',
+          displayCanonicalChannelUrl: 'www.youtube.com/@Creator',
+          signInForBusinessEmail: 'Sign in to see email address',
+          links: [{ channelExternalLinkViewModel: {
+            title: { content: 'Website' },
+            link: { commandRuns: [{ onTap: { innertubeCommand: {
+              commandMetadata: { webCommandMetadata: { url: redirect } },
+            } } }] },
+          } }],
+        } } },
+      }] } }],
+    });
+
+    assert.deepStrictEqual(info, {
+      description: 'Complete channel description',
+      country: 'United States',
+      joinedDateText: 'Joined Aug 22, 2007',
+      viewCountText: '357,062,955 views',
+      subscriberCountText: '2.67M subscribers',
+      videoCountText: '6,081 videos',
+      links: [{ title: 'Website', url: destination }],
+    });
+    assert.strictEqual(directExternalUrl('javascript:alert(1)'), '');
+    assert.strictEqual(directExternalUrl('https://www.youtube.com/redirect?event=x'), '');
+    assert.strictEqual(directExternalUrl('https://youtu.be/example'), '');
+    assert.strictEqual(directExternalUrl(
+      `https://www.youtube.com/redirect?q=${encodeURIComponent('https://youtube.com/@Creator')}`,
+    ), '');
+    assert.doesNotMatch(channelViewSource, /Business email|Availability|Family safe|Canonical URL|Channel URL|RSS feed/);
+  });
+
+  it('only considers bounded, deduplicated About continuations in the channel header', () => {
+    const tokens = extractChannelAboutTokens({
+      header: { commands: [
+        { continuationCommand: { token: 'ABOUT_ONE' } },
+        { continuationCommand: { token: 'ABOUT_ONE' } },
+        { continuationCommand: { token: 'ABOUT_TWO' } },
+        { continuationCommand: { token: 'IGNORED_THREE' } },
+      ] },
+      contents: { continuationCommand: { token: 'VIDEO_PAGE' } },
+    });
+    assert.deepStrictEqual(tokens, ['ABOUT_ONE', 'ABOUT_TWO']);
   });
 });

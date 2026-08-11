@@ -7,7 +7,10 @@ import type { VideoCardMetadata } from '../types.js';
 
 function getCachedDuration(videoId) {
   const cached = cache.videoDetails.get(videoId);
-  return (cached && cached.data && cached.data.duration) || null;
+  const extracted = cache.videoDetailsExtraction.get(videoId);
+  return (cached && cached.data && cached.data.duration)
+    || (extracted && extracted.data && extracted.data.duration)
+    || null;
 }
 
 function formatDuration(s) {

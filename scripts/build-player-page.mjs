@@ -189,7 +189,7 @@ if (process.argv.includes('--check')) {
   if (current !== output || currentMin !== minOutput || currentNativeMin !== nativeMinOutput
     || currentTelemetry !== telemetryOutput || currentTelemetryMin !== telemetryMinOutput
     || currentServiceWorker !== serviceWorkerOutput || !compressedAssetsCurrent) {
-    console.error('Generated player assets are stale; run npm run build:player-page');
+    console.error('Generated player assets are stale; run pnpm run build:player-page');
     process.exitCode = 1;
   }
 } else {

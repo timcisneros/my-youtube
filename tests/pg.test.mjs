@@ -186,6 +186,48 @@ if (!process.env.DATABASE_URL) {
       });
     });
 
+    describe('RSS feed reconciliation', () => {
+      it('removes missing rows only inside an authoritative truncated window', async () => {
+        const suffix = Date.now().toString(36).slice(-6);
+        const channelId = `UCpgRssReconcile${suffix}`;
+        const newest = `pgNew${suffix}`;
+        const removed = `pgGon${suffix}`;
+        const oldest = `pgOld${suffix}`;
+        const historical = `pgHis${suffix}`;
+        const now = Date.now();
+        const item = (videoId, offsetMs) => ({
+          videoId,
+          title: videoId,
+          publishedAt: new Date(now + offsetMs).toISOString(),
+          channelId,
+        });
+        try {
+          await db.upsertSubscriptions(TEST_USER, [{
+            channelId, title: 'PG RSS reconciliation', thumbnail: '', description: '',
+          }]);
+          await db.setRssCache(channelId, {
+            channelTitle: 'PG RSS reconciliation',
+            items: [
+              item(newest, -60_000), item(removed, -120_000),
+              item(oldest, -180_000), item(historical, -172_800_000),
+            ],
+          });
+          await db.setRssCache(channelId, {
+            channelTitle: 'PG RSS reconciliation',
+            items: [item(newest, -60_000), item(oldest, -180_000)],
+          }, {}, { complete: false });
+          const rows = await db.getRssVideosForUser(TEST_USER, null, 30, 20);
+          assert.ok(!rows.some(row => row.video_id === removed));
+          assert.ok(rows.some(row => row.video_id === historical));
+        } finally {
+          await db.setRssCache(channelId, {
+            channelTitle: 'PG RSS reconciliation', items: [],
+          }, {}, { complete: true });
+          await db.deleteSubscription(TEST_USER, channelId);
+        }
+      });
+    });
+
     describe('Async return verification', () => {
       it('all methods should return Promises', async () => {
         // Verify that PG methods return promises (not sync values)

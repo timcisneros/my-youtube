@@ -1,5 +1,43 @@
 type MediaUrlValidator = (url: string) => boolean;
 
+function captionLabel(value: unknown, fallback: string) {
+  if (typeof value === 'string' && value.trim()) return value.trim();
+  const runs = (value as { runs?: Array<{ text?: string }> } | undefined)?.runs;
+  if (Array.isArray(runs)) {
+    const label = runs.map(run => run?.text || '').join('').trim();
+    if (label) return label;
+  }
+  const simpleText = (value as { simpleText?: string } | undefined)?.simpleText;
+  return typeof simpleText === 'string' && simpleText.trim() ? simpleText.trim() : fallback;
+}
+
+function liveCaptionMaps(data, isAllowedMediaUrl: MediaUrlValidator) {
+  const tracks = data?.captions?.playerCaptionsTracklistRenderer?.captionTracks;
+  const subtitles: Record<string, Array<{ ext: string; url: string; name: string }>> = {};
+  const automaticCaptions: Record<string, Array<{ ext: string; url: string; name: string }>> = {};
+  if (!Array.isArray(tracks)) return { subtitles, automaticCaptions };
+
+  for (const track of tracks) {
+    const language = String(track?.languageCode || '').trim();
+    const sourceUrl = typeof track?.baseUrl === 'string' ? track.baseUrl : '';
+    if (!language || !sourceUrl || !isAllowedMediaUrl(sourceUrl)) continue;
+    let url = sourceUrl;
+    try {
+      const parsed = new URL(sourceUrl);
+      parsed.searchParams.set('fmt', 'vtt');
+      url = parsed.href;
+    } catch {}
+    const target = track?.kind === 'asr' ? automaticCaptions : subtitles;
+    const key = track?.kind === 'asr' ? `${language}-orig` : language;
+    (target[key] ||= []).push({
+      ext: 'vtt',
+      url,
+      name: captionLabel(track?.name, language),
+    });
+  }
+  return { subtitles, automaticCaptions };
+}
+
 function liveTimestamp(value: unknown) {
   const ms = Date.parse(String(value || ''));
   return Number.isFinite(ms) ? Math.floor(ms / 1000) : undefined;
@@ -41,6 +79,7 @@ function normalizeInnertubePlayerResponse(data, isAllowedMediaUrl: MediaUrlValid
       ext: container === 'mp4' ? (mediaType === 'audio' ? 'm4a' : 'mp4') : container,
       tbr: format.bitrate ? Math.round(format.bitrate / 1000) : 0,
       asr: format.audioSampleRate ? parseInt(format.audioSampleRate, 10) : 0,
+      target_duration: Number(format.targetDurationSec) || undefined,
       protocol: 'https',
       http_headers: {},
     };
@@ -94,6 +133,7 @@ function normalizeInnertubePlayerResponse(data, isAllowedMediaUrl: MediaUrlValid
     || Boolean(hlsManifestUrl || dashManifestUrl)
   );
   const liveStatus = isLive ? 'is_live' : (isLiveContent ? 'was_live' : 'not_live');
+  const captionMaps = liveCaptionMaps(data, isAllowedMediaUrl);
 
   return {
     formats,
@@ -108,6 +148,8 @@ function normalizeInnertubePlayerResponse(data, isAllowedMediaUrl: MediaUrlValid
     live_status: liveStatus,
     is_live: isLive,
     was_live: liveStatus === 'was_live',
+    subtitles: captionMaps.subtitles,
+    automatic_captions: captionMaps.automaticCaptions,
     _extractedVia: 'innertube',
   };
 }

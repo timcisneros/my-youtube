@@ -39,13 +39,14 @@ jobs:
       PLAYER_CANARY_OUTPUT: tmp/player-canary/latest.json
     steps:
       - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-          cache: npm
-      - run: npm ci
-      - run: npx playwright install --with-deps chromium
-      - run: npm run canary:player
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm exec playwright install --with-deps chromium
+      - run: pnpm run canary:player
       - if: always()
         uses: actions/upload-artifact@v4
         with:

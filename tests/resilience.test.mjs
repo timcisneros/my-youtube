@@ -20,6 +20,7 @@ import {
   runYtdlpTaskWithAdmission,
 } from '../routes/stream/shared.js';
 import { compactExtractionResult } from '../lib/extraction-result.js';
+import { listAvailableSubtitleTracks } from '../routes/stream/subtitles.js';
 import { channelHandleFromEndpoint, channelHandleFromUrl, normalizeChannelHandle } from '../lib/channel-handle.js';
 import { normalizeInnertubePlayerResponse } from '../lib/innertube-player.js';
 import { mapExploreCandidateSignalRows } from '../lib/explore-candidate-signals.js';
@@ -27,8 +28,13 @@ import { mapExploreUserSignalRows } from '../lib/explore-user-signals.js';
 import { acquireRedisSemaphore } from '../lib/distributed-semaphore.js';
 import { isMetricsRequestAuthorized } from '../lib/metrics-access.js';
 import { getTodayVideosPage, paginateTodayVideos } from '../youtube/today.js';
-import { shouldEnrichVideoDetails } from '../youtube/video-details.js';
-import { getWatchNextSnapshot, parseWatchNextSnapshot } from '../youtube/watch-next.js';
+import { rssResponseMatchesChannel } from '../youtube/rss.js';
+import {
+  mergeRefreshedVideoDetails,
+  mergeVideoDetailSources,
+  shouldEnrichVideoDetails,
+} from '../youtube/video-details.js';
+import { getWatchNextSnapshot, mergeWatchNextSnapshots, parseWatchNextSnapshot } from '../youtube/watch-next.js';
 import { cache as youtubeCache } from '../youtube/shared.js';
 import {
   isTransientUpstreamError,
@@ -48,6 +54,7 @@ import { acquireStatusConnection, getStatusConnectionState } from '../lib/status
 import { queueAdmissionKeys, releaseQueueJob, reserveQueueJob } from '../lib/queue-admission.js';
 import { loadOffsetPage } from '../lib/pagination.js';
 import { estimateDownloadBytes } from '../lib/download-storage.js';
+import { formatStatCount } from '../lib/stat-count.js';
 import { DOWNLOAD_CANCELLATION_CHANNEL, publishDownloadCancellation } from '../lib/download-queue.js';
 import { watchQueueMetricEvents } from '../lib/queue-metrics-events.js';
 import { stopChild } from './helpers/child-process.mjs';
@@ -55,6 +62,38 @@ import {
   publishTaskEvent,
   subscribeTaskEvents,
 } from '../lib/task-events.js';
+
+describe('YouTube RSS channel identity', () => {
+  it('accepts the prefixless yt:channelId returned for a UC channel URL', () => {
+    assert.strictEqual(
+      rssResponseMatchesChannel('UCbJM1gNba1wxN1GKDcBn0bw', 'bJM1gNba1wxN1GKDcBn0bw'),
+      true,
+    );
+  });
+
+  it('still rejects malformed and mismatched feed identities', () => {
+    assert.strictEqual(
+      rssResponseMatchesChannel('UCbJM1gNba1wxN1GKDcBn0bw', 'nty0z0pNRDgnuoirYXnC5A'),
+      false,
+    );
+    assert.strictEqual(rssResponseMatchesChannel('not-a-channel', 'not-a-channel'), false);
+  });
+});
+
+describe('stat count formatting', () => {
+  it('preserves compact counts without manufacturing precision', () => {
+    assert.strictEqual(formatStatCount('1.9K'), '1.9K');
+    assert.strictEqual(formatStatCount('4.2M'), '4.2M');
+  });
+
+  it('groups exact counts and never renders invalid numeric sentinels', () => {
+    assert.strictEqual(formatStatCount('1900'), '1,900');
+    assert.strictEqual(formatStatCount('001900'), '1,900');
+    assert.strictEqual(formatStatCount(1234567), '1,234,567');
+    assert.strictEqual(formatStatCount(Number.NaN), '');
+    assert.strictEqual(formatStatCount('NaN'), '');
+  });
+});
 
 describe('Innertube live playback normalization', () => {
   const allowed = (url) => new URL(url).hostname.endsWith('.googlevideo.com');
@@ -71,7 +110,18 @@ describe('Innertube live playback normalization', () => {
           height: 360,
           width: 640,
           bitrate: 500000,
+          targetDurationSec: 1,
         }],
+      },
+      captions: {
+        playerCaptionsTracklistRenderer: {
+          captionTracks: [{
+            baseUrl: 'https://rr1.googlevideo.com/timedtext?lang=en',
+            languageCode: 'en',
+            kind: 'asr',
+            name: { simpleText: 'English' },
+          }],
+        },
       },
       videoDetails: {
         title: 'Active broadcast',
@@ -84,6 +134,12 @@ describe('Innertube live playback normalization', () => {
     assert.strictEqual(info.is_live, true);
     assert.strictEqual(info.formats[0].protocol, 'm3u8_native');
     assert.strictEqual(info.formats[0].url, 'https://manifest.googlevideo.com/live/master.m3u8');
+    assert.strictEqual(info.formats[1].target_duration, 1);
+    assert.strictEqual(info.automatic_captions['en-orig'][0].ext, 'vtt');
+    assert.match(info.automatic_captions['en-orig'][0].url, /[?&]fmt=vtt/);
+    assert.deepStrictEqual(listAvailableSubtitleTracks(info), [
+      { lang: 'en-orig', name: 'English (auto)', auto: true },
+    ]);
   });
 
   it('turns an ended broadcast into was_live instead of retaining stale is_live state', () => {
@@ -261,7 +317,7 @@ describe('Compiled production runtime', () => {
     assert.strictEqual(packageJson.scripts.worker, 'node dist/extraction-worker.js');
     assert.strictEqual(packageJson.dependencies.tsx, undefined);
     assert.ok(packageJson.devDependencies.tsx);
-    assert.match(dockerfile, /RUN npm run build/);
+    assert.match(dockerfile, /RUN pnpm run build/);
     assert.match(dockerfile, /COPY --from=app-builder \/app\/dist \.\/dist/);
     assert.doesNotMatch(dockerfile, /COPY --from=app-builder \/app \/app/);
     assert.match(dockerfile, /CMD \["node", "dist\/cluster\.js"\]/);
@@ -688,6 +744,76 @@ describe('SharedLRUMap with failed Redis', () => {
 });
 
 describe('Video detail enrichment retry policy', () => {
+  it('merges independent extraction and Watch Next envelopes without last-writer field loss', () => {
+    const merged = mergeVideoDetailSources({
+      videoId: 'dQw4w9WgXcQ',
+      title: 'Watch Next title',
+      description: 'Complete description',
+      likeCount: '321',
+      subscriberCount: '4.5M',
+      detailsComplete: true,
+      liveStatus: 'not_live',
+    }, {
+      videoId: 'dQw4w9WgXcQ',
+      title: 'Extraction title',
+      description: '',
+      likeCount: null,
+      subscriberCount: null,
+      viewCount: '987',
+      duration: 120,
+      liveStatus: 'is_live',
+    });
+    assert.deepStrictEqual(merged, {
+      videoId: 'dQw4w9WgXcQ',
+      title: 'Watch Next title',
+      description: 'Complete description',
+      likeCount: '321',
+      subscriberCount: '4.5M',
+      subscriberCountResolved: true,
+      viewCount: '987',
+      duration: 120,
+      detailsComplete: true,
+      liveStatus: 'is_live',
+    });
+  });
+
+  it('keeps partial metrics and gives live concurrent viewers precedence over lifetime views', () => {
+    const merged = mergeRefreshedVideoDetails({
+      videoId: 'liveVideo01',
+      title: 'Cached live title',
+      viewCount: '800',
+      likeCount: '321',
+      subscriberCount: '4.5M',
+      liveStatus: 'is_live',
+    }, {
+      primaryFound: true,
+      secondaryFound: true,
+      title: 'Fresh live title',
+      viewCount: '9000000',
+      likeCount: null,
+      publishedAt: '',
+      channelTitle: '',
+      channelId: '',
+      channelHandle: '',
+      description: '',
+      descriptionLinks: [],
+      subscriberCount: null,
+    }, {
+      liveStatus: 'is_live',
+      viewCount: 4321,
+      publishedAt: '2026-08-10T12:00:00.000Z',
+      title: '',
+      channelTitle: '',
+      channelId: '',
+    });
+    assert.strictEqual(merged.title, 'Fresh live title');
+    assert.strictEqual(merged.viewCount, '4321');
+    assert.strictEqual(merged.likeCount, '321');
+    assert.strictEqual(merged.subscriberCount, '4.5M');
+    assert.strictEqual(merged.publishedAt, '2026-08-10T12:00:00.000Z');
+    assert.strictEqual(merged.detailsComplete, true);
+  });
+
   it('normalizes handles from YouTube URLs and browse endpoints', () => {
     assert.strictEqual(normalizeChannelHandle(' @Creator.Name '), '@Creator.Name');
     assert.strictEqual(channelHandleFromUrl('https://www.youtube.com/@Creator.Name/videos'), '@Creator.Name');
@@ -717,7 +843,15 @@ describe('Video detail enrichment retry policy', () => {
     assert.strictEqual(shouldEnrichVideoDetails({
       videoId: 'dQw4w9WgXcQ', likeCount: null, viewCount: '10',
       publishedAt: '2026-08-01', descriptionLinks: [], detailsComplete: true,
+      subscriberCountResolved: true,
     }), false);
+  });
+
+  it('refreshes a legacy completed cache entry that predates subscriber resolution', () => {
+    assert.strictEqual(shouldEnrichVideoDetails({
+      videoId: 'dQw4w9WgXcQ', detailsComplete: true, channelHandleResolved: true,
+      subscriberCount: null,
+    }), true);
   });
 
   it('upgrades a legacy completed cache entry that predates channel handles', () => {
@@ -795,6 +929,65 @@ describe('Video detail enrichment retry policy', () => {
     assert.strictEqual(snapshot.channelHandle, '@Creator.Name');
     assert.strictEqual(snapshot.descriptionLinks[0].channelHandle, '@OtherCreator');
     assert.strictEqual(snapshot.commentContinuation, 'COMMENTS_TOKEN');
+    assert.strictEqual(snapshot.commentsState, 'available');
+    assert.strictEqual(snapshot.primaryFound, true);
+    assert.strictEqual(snapshot.secondaryFound, true);
+  });
+
+  it('parses alternate live action/subscriber shapes and preserves complete cached sections', () => {
+    const complete = parseWatchNextSnapshot({
+      contents: { twoColumnWatchNextResults: { results: { results: { contents: [
+        { videoPrimaryInfoRenderer: {
+          title: { simpleText: 'Live title' },
+          videoActions: { menuRenderer: { topLevelButtons: [{
+            segmentedLikeDislikeButtonRenderer: {
+              likeButton: { toggleButtonRenderer: { defaultText: { simpleText: '1.2K' } } },
+            },
+          }] } },
+        } },
+        { videoSecondaryInfoRenderer: { owner: { videoOwnerRenderer: {
+          title: { simpleText: 'Live creator' },
+          subscriberCountText: { runs: [{ text: '4.5M subscribers' }] },
+          navigationEndpoint: { browseEndpoint: { browseId: 'UClive' } },
+        } } } },
+        { itemSectionRenderer: {
+          sectionIdentifier: 'comment-item-section',
+          contents: [{ continuationItemRenderer: {
+            continuationEndpoint: { continuationCommand: { token: 'LIVE_COMMENTS' } },
+          } }],
+        } },
+      ] } } } },
+    });
+    assert.strictEqual(complete.likeCount, '1.2K');
+    assert.strictEqual(complete.subscriberCount, '4.5M');
+    assert.strictEqual(complete.subscriberCountResolved, true);
+
+    const partialRefresh = parseWatchNextSnapshot({
+      contents: { twoColumnWatchNextResults: { results: { results: { contents: [
+        { videoPrimaryInfoRenderer: { title: { simpleText: 'Live title updated' } } },
+      ] } } } },
+    });
+    const merged = mergeWatchNextSnapshots(complete, partialRefresh);
+    assert.strictEqual(merged.title, 'Live title updated');
+    assert.strictEqual(merged.likeCount, '1.2K');
+    assert.strictEqual(merged.channelTitle, 'Live creator');
+    assert.strictEqual(merged.subscriberCount, '4.5M');
+    assert.strictEqual(merged.commentContinuation, 'LIVE_COMMENTS');
+    assert.strictEqual(merged.commentsState, 'available');
+    assert.strictEqual(merged.secondaryFound, true);
+  });
+
+  it('recognizes an explicit comments-disabled response without treating an upstream miss as empty', () => {
+    const snapshot = parseWatchNextSnapshot({
+      contents: { twoColumnWatchNextResults: { results: { results: { contents: [{
+        itemSectionRenderer: {
+          sectionIdentifier: 'comment-item-section',
+          contents: [{ messageRenderer: { text: { simpleText: 'Comments are turned off.' } } }],
+        },
+      }] } } } },
+    });
+    assert.strictEqual(snapshot.commentsState, 'disabled');
+    assert.strictEqual(snapshot.commentContinuation, null);
   });
 
   it('classifies Watch Next VOD, live, and upcoming candidates for safe autoplay', () => {
@@ -1172,7 +1365,7 @@ describe('Extraction performance coordination', () => {
     const dashSource = readFileSync(new URL('../routes/stream/dash-routes.ts', import.meta.url), 'utf8');
     const appSource = readFileSync(new URL('../public/app.js', import.meta.url), 'utf8');
     const playerSource = readFileSync(new URL('../views/player.ejs', import.meta.url), 'utf8');
-    const packageJson = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
+    const pnpmWorkspace = readFileSync(new URL('../pnpm-workspace.yaml', import.meta.url), 'utf8');
 
     assert.match(cacheSource, /randomUUID\(\)/);
     assert.match(cacheSource, /redis\.call\('get', KEYS\[1\]\) == ARGV\[1\]/);
@@ -1188,7 +1381,7 @@ describe('Extraction performance coordination', () => {
     assert.doesNotMatch(strategySource, /invidious/i);
     assert.doesNotMatch(extractorsSource, /invidious/i);
     assert.doesNotMatch(playerSource, /invidious/i);
-    assert.strictEqual(packageJson.allowScripts['youtube-dl-exec@3.1.12'], true);
+    assert.match(pnpmWorkspace, /allowBuilds:[\s\S]*youtube-dl-exec: true/);
     assert.match(ytdlpSource, /developmentYtdlpBin && fs\.existsSync\(developmentYtdlpBin\)/);
     assert.match(queueSource, /state === 'completed' \|\| state === 'failed'[\s\S]*job\.remove\(\)/);
     assert.match(dashSource, /mpdCache\.deleteAsync\(videoId\)/);
@@ -1240,6 +1433,16 @@ describe('Bounded extraction transport', () => {
     assert.strictEqual(compact.automatic_captions.en[0].url, 'signed-auto-url');
     assert.deepStrictEqual(Object.keys(compact.automatic_captions), ['en']);
     assert.strictEqual(compact.thumbnails, undefined);
+  });
+});
+
+describe('Live caption discovery', () => {
+  it('exposes live auto captions while excluding the live-chat pseudo track', () => {
+    assert.deepStrictEqual(listAvailableSubtitleTracks({
+      live_status: 'is_live',
+      subtitles: { live_chat: [{ ext: 'json' }] },
+      automatic_captions: { en: [{ ext: 'srv3' }, { ext: 'vtt', url: 'signed' }] },
+    }), [{ lang: 'en', name: 'English (auto)', auto: true }]);
   });
 });
 
@@ -1442,6 +1645,7 @@ describe('Remaining performance coordination', () => {
     assert.match(feedRefreshSource, /FEED_REFRESH_CHANNELS_PER_SWEEP/);
     assert.match(feedRefreshSource, /FEED_REFRESH_NOTIFY_CHANNELS/);
     assert.match(feedRefreshSource, /refreshCandidates\.slice\(offset, offset \+ FEED_REFRESH_CHANNELS_PER_BATCH\)/);
+    assert.doesNotMatch(feedRefreshSource, /void completion\.then/);
     assert.match(feedRefreshSource, /getStaleRssRefreshCandidatesForUser/);
     assert.match(feedRefreshSource, /getStaleSubscriptionActivityCandidatesForUser/);
     assert.match(feedRefreshSource, /reconcilePublicChannelActivities/);
@@ -1469,10 +1673,10 @@ describe('Remaining performance coordination', () => {
     assert.match(eventsRouteSource, /event\.status === 'changed'[\s\S]*stream\.send\('changed'/);
     assert.match(eventsRouteSource, /router\.get\('\/video-status'/);
     assert.match(eventsRouteSource, /startVideoStatusUpdates/);
-    assert.match(todayViewSource, /data-page-refresh-events="\/api\/events\/subscription-feed"/);
+    assert.match(todayViewSource, /data-page-refresh-on-change="if-empty"/);
     assert.match(todayViewSource, /feed=today&feedSession=/);
     assert.doesNotMatch(todayViewSource, /setInterval|pollToday|Check again|Updating|Still checking/i);
-    assert.match(appSource, /source\.addEventListener\('changed', refreshPage\)/);
+    assert.match(appSource, /marker\.dataset\.pageRefreshOnChange === 'if-empty'/);
     assert.match(appSource, /navigate\(window\.location\.href, \{ replaceHistory: true, preserveScroll: true \}\)/);
     assert.doesNotMatch(appSource, /source\.onerror = cleanup/);
     assert.match(taskEventsSource, /TASK_EVENTS_CHANNEL/);
@@ -1490,7 +1694,9 @@ describe('Remaining performance coordination', () => {
     assert.match(rssSource, /enqueueRssRefresh/);
     assert.match(rssSource, /If-None-Match/);
     assert.match(rssSource, /rssDataEqual/);
-    assert.match(rssSource, /touchRssCache/);
+    assert.match(rssSource, /YOUTUBE_RSS_FEED_CAPACITY = 15/);
+    assert.match(rssSource, /rssResponseMatchesChannel\(channelId, responseChannelId\)/);
+    assert.match(rssSource, /rssFeedReconciliation\(staleData\)/);
     assert.doesNotMatch(rssSource, /rssRefreshQueue\.sort/);
     assert.match(rssQueueSource, /freshnessJobId/);
     assert.match(rssQueueSource, /jobWaiters/);
@@ -1500,6 +1706,10 @@ describe('Remaining performance coordination', () => {
     assert.doesNotMatch(subscriptionRouteSource, /req\.query\.page/);
     assert.match(dbSource, /CREATE TABLE IF NOT EXISTS rss_videos/);
     assert.match(dbSource, /CREATE TABLE IF NOT EXISTS rss_channel_stats/);
+    assert.match(dbSource, /deleteMissingRssVideos/);
+    assert.match(dbSource, /deleteMissingRssActivities/);
+    assert.match(pgSource, /DELETE FROM rss_videos/);
+    assert.match(pgSource, /DELETE FROM subscription_activities/);
     assert.match(dbSource, /idx_watch_time_user_updated/);
     assert.match(exploreSource, /getExploreRssSnapshotForUser/);
     assert.match(exploreSource, /getExploreCandidateSignals/);
@@ -1565,6 +1775,10 @@ describe('Remaining performance coordination', () => {
     assert.match(videoDetailsSource, /enrichmentAttemptedAt/);
     assert.match(playerVideoContainerSource, /id="player-views"/);
     assert.match(playerVideoContainerSource, /id="player-likes"/);
+    assert.match(playerVideoContainerSource, /formatStatCount\(video\.likeCount\)/);
+    assert.match(playerVideoContainerSource, /formatStatCount\(video\.subscriberCount\)/);
+    assert.match(playerVideoContainerSource, /data-subscriber-count="<%= video\.subscriberCount %>"/);
+    assert.doesNotMatch(playerVideoContainerSource, /Number\(video\.(?:viewCount|likeCount)\)/);
     assert.match(playerVideoContainerSource, /<h1 class="player-title"><%= video\.title \|\| '' %><\/h1>/);
     assert.doesNotMatch(playerVideoContainerSource, /metadata-pending/);
     assert.doesNotMatch(styleSource, /player-title\.metadata-pending/);
@@ -1658,11 +1872,12 @@ describe('Remaining performance coordination', () => {
     assert.match(maintenanceSource, /pruneInBatches/);
     assert.match(maintenanceSource, /claimMaintenanceLease\('database-prune-v1'/);
     assert.match(playerRouteSource, /runtimeAssetUrl\('player-page\.min\.js'\)/);
-    assert.match(playerRouteSource, /const videoP = getCachedVideoDetails\(videoId\)/);
+    assert.match(playerRouteSource, /const videoP = getInitialPlayerDetails\(videoId\)/);
+    assert.match(playerRouteSource, /INITIAL_PLAYER_DETAILS_WAIT_MS/);
+    assert.match(playerRouteSource, /resolveWithin\(videoP, INITIAL_PLAYER_DETAILS_WAIT_MS\)/);
     assert.match(playerRouteSource, /router\.post\('\/today-next'/);
     assert.match(playerRouteSource, /resolveTodayNextFromFeedEvents/);
     assert.match(playerRouteSource, /subscribeTaskEvents/);
-    assert.doesNotMatch(playerRouteSource, /const videoP = getVideoDetails\(videoId\)/);
     assert.match(playerRouteSource, /streamContent\('player-shell'/);
     assert.match(serverSource, /createStreamingHtmlMiddleware\(\)/);
     assert.match(streamingHtmlSource, /DEFAULT_PAGE_STREAM_DEADLINE_MS/);

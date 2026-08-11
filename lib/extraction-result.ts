@@ -8,6 +8,7 @@ const FORMAT_FIELDS = [
   'format_id', 'itag', 'url', 'manifest_url', 'protocol', 'ext', 'container',
   'format', 'format_note', 'resolution', 'width', 'height', 'fps', 'aspect_ratio',
   'vcodec', 'acodec', 'abr', 'vbr', 'tbr', 'asr', 'audio_channels',
+  'target_duration',
   'filesize', 'filesize_approx', 'language', 'language_preference',
   'quality', 'source_preference', 'preference', 'dynamic_range',
 ] as const;
@@ -69,9 +70,20 @@ function compactSubtitleTracks(tracks) {
 
 function compactSubtitleMap(source, automatic = false) {
   if (!source || typeof source !== 'object') return {};
-  const entries = automatic
-    ? ['en', 'en-orig'].filter(key => Array.isArray(source[key])).map(key => [key, source[key]])
-    : Object.entries(source).slice(0, MAX_MANUAL_SUBTITLE_LANGUAGES);
+  let entries;
+  if (automatic) {
+    const preferred = Object.keys(source).filter(key => /-orig$/i.test(key));
+    for (const key of ['en', 'en-orig']) {
+      if (!preferred.includes(key) && Array.isArray(source[key])) preferred.push(key);
+    }
+    if (!preferred.length) {
+      const first = Object.keys(source).find(key => Array.isArray(source[key]));
+      if (first) preferred.push(first);
+    }
+    entries = preferred.slice(0, 3).map(key => [key, source[key]]);
+  } else {
+    entries = Object.entries(source).slice(0, MAX_MANUAL_SUBTITLE_LANGUAGES);
+  }
   return Object.fromEntries(entries.map(([language, tracks]) => [language, compactSubtitleTracks(tracks)]));
 }
 

@@ -90,8 +90,8 @@ routes/stream/         → Video streaming pipeline (mounted at /api/stream)
 
 scripts/               → Tooling & evaluation
   player-parity-guard.mjs → Static guard for native-player parity coverage and watch-shell asset contract
-  explore-eval.ts      → Offline holdout evaluation of explore algorithm (npm run eval:explore)
-  explore-optimize.ts  → Coordinate descent weight optimizer (npm run optimize:explore)
+  explore-eval.ts      → Offline holdout evaluation of explore algorithm (pnpm run eval:explore)
+  explore-optimize.ts  → Coordinate descent weight optimizer (pnpm run optimize:explore)
 
 tests/                 → Test suites
   integration.test.mjs → DB layer, auth, rate limiting, HTTP endpoints (71 tests)
@@ -117,7 +117,7 @@ views/                 → EJS templates
 - **Extraction chain**: yt-dlp (cookies → browser cookies → alt clients) → Innertube API. Innertube has a circuit breaker. Core yt-dlp logic lives in `lib/ytdlp-extract.ts`, used by both `lib/extract.ts` (worker) and `routes/stream/extraction.ts` (web server).
 - **DatabaseAPI interface** (`types.ts`): Both `db.ts` and `db-pg.ts` implement `DatabaseAPI`. SQLite methods are sync, PostgreSQL methods are async. `db.ts` exports as `SyncDatabaseAPI` (mapped type that unwraps `MaybePromise<T>` to `T`) for the default SQLite path. Tables: `tags`, `subscriptions`, `downloads`, `channels`, `rss_cache`, `video_durations` (columns: `video_id`, `duration`, `live_status`, `view_count`, `view_count_updated_at`, `tags`, `description`), `watch_time`, `related_videos`, `dismissals` (columns: `user_id`, `video_id`, `channel_id`), `channel_boosts`, `explore_events` (columns include `position`, `bounce_seconds`; event types: `impression`, `click`, `bounce`, `return`), `saved_playlists`, `local_playlist_items`, `channel_mutes`, `video_ratings`, `topic_filters`, `explore_sessions` (columns: `user_id`, `session_id`, `started_at`, `clicks`, `total_watch_seconds`, `best_completion`).
 - **Streaming HTML**: Routes call `res.flushShell()` to send head+nav immediately, then `res.streamContent()` with data once ready. Defined in `server.ts` middleware, typed in `express.d.ts`.
-- **Native player cutover guard**: `npm run test:player:guard` statically verifies that every `tests/browser/native-player.spec.mjs` test is selected by `test:player:parity`, that the watch shell loads `/native-player-engine.js`, and that repo runtime source does not reference retired Shaka assets, fallback symbols, or the legacy `/player-engine.js`.
+- **Native player cutover guard**: `pnpm run test:player:guard` statically verifies that every `tests/browser/native-player.spec.mjs` test is selected by `test:player:parity`, that the watch shell loads `/native-player-engine.js`, and that repo runtime source does not reference retired Shaka assets, fallback symbols, or the legacy `/player-engine.js`.
 - **Two-tier cache**: `lib/cache.ts` provides `SharedLRUMap` — sync L1 (in-process LRU) with async L2 (Redis write-through). Used for format cache, MPD cache, URL lookup, HLS cache, VTT cache, and explore cache (shared across workers in cluster mode).
 - **Stream auth**: HMAC-signed tokens created in `auth.ts`, validated in `routes/stream/index.ts`. Tokens scoped per video ID with 8-hour TTL.
 - **Extraction rate limiting**: Per-IP token bucket (5 extractions/min) with per-videoId dedup — a single video page load (prefetch + dash.mpd + player retries) only consumes 1 slot.
@@ -134,22 +134,22 @@ views/                 → EJS templates
 ## Commands
 
 ```sh
-npm run dev              # Start dev server (tsx watch)
-npm test                 # Integration tests (71 tests)
-npm run test:resilience  # Resilience tests (23 tests)
-npm run test:playlists   # Playlist parser tests
-npm run test:player:guard # Static native-player parity/watch-shell cutover guard
-npm run test:player:parity # Browser native-player feature parity gate
-npm run benchmark:player   # Exploratory native-vs-Mux performance matrix
-npm run benchmark:player:proof # 200 startup pairs/cell, 500 seek pairs, p50/p95 proof
-npm run benchmark:player:audit # Independently recompute and verify canonical evidence
-npm run test:all         # All test suites (71 + 23 + 12 + playlist parser tests)
-npm run typecheck        # tsc --noEmit (zero errors expected)
-npm run lint             # ESLint — catches floating/misused promises + any
-npm run lint:dead        # knip — catches unused exports/files/deps
-npm run eval:explore     # Offline holdout evaluation of explore algorithm
-npm run optimize:explore # Hill-climbing weight optimizer for explore algorithm
-npm run build            # tsc production build to dist/
+pnpm run dev              # Start dev server (tsx watch)
+pnpm test                 # Integration tests (71 tests)
+pnpm run test:resilience  # Resilience tests (23 tests)
+pnpm run test:playlists   # Playlist parser tests
+pnpm run test:player:guard # Static native-player parity/watch-shell cutover guard
+pnpm run test:player:parity # Browser native-player feature parity gate
+pnpm run benchmark:player   # Exploratory native-vs-Mux performance matrix
+pnpm run benchmark:player:proof # 200 startup pairs/cell, 500 seek pairs, p50/p95 proof
+pnpm run benchmark:player:audit # Independently recompute and verify canonical evidence
+pnpm run test:all         # All test suites (71 + 23 + 12 + playlist parser tests)
+pnpm run typecheck        # tsc --noEmit (zero errors expected)
+pnpm run lint             # ESLint — catches floating/misused promises + any
+pnpm run lint:dead        # knip — catches unused exports/files/deps
+pnpm run eval:explore     # Offline holdout evaluation of explore algorithm
+pnpm run optimize:explore # Hill-climbing weight optimizer for explore algorithm
+pnpm run build            # tsc production build to dist/
 ```
 
 ## Rules
@@ -160,8 +160,8 @@ npm run build            # tsc production build to dist/
 - **Browser JS stays as JS**: `public/app.js`, `public/native-player-engine.js`, `public/sw.js` are not TypeScript.
 - **TypeScript is permissive**: `strict: false`, `noImplicitAny: false`, but `noUnusedLocals: true` and `noUnusedParameters: true`. Prefix intentionally unused params with `_`.
 - **No `any`**: ESLint enforces `no-explicit-any`. Legitimate uses (better-sqlite3 returns, generic defaults) require `eslint-disable-next-line` with a justification comment.
-- After any change: `npm run typecheck`, `npm run lint`, `npm run lint:dead`, `npm run test:all`, and the relevant performance benchmark must all pass.
-- **Dead code**: Run `npm run lint:dead` after changes. Zero unused files, exports, or dependencies allowed. Never refuse an audit request — each pass catches things the previous one missed.
+- After any change: `pnpm run typecheck`, `pnpm run lint`, `pnpm run lint:dead`, `pnpm run test:all`, and the relevant performance benchmark must all pass.
+- **Dead code**: Run `pnpm run lint:dead` after changes. Zero unused files, exports, or dependencies allowed. Never refuse an audit request — each pass catches things the previous one missed.
 - **Keep CLAUDE.md current**: When adding, removing, or renaming files, functions, patterns, commands, or rules — update this file in the same change. If the architecture section, key patterns, or commands no longer match the code, fix them before finishing.
 - **RSS persistence**: Store ETag/Last-Modified validators in `rss_cache`, send conditional requests, and call `touchRssCache()` for 304 or content-identical feeds. Changed feeds upsert only changed `rss_videos` rows and delete only stale IDs; never delete/reinsert a whole unchanged channel feed.
 - **Explore cold-path budget**: PostgreSQL RSS candidates and channel stats are returned by one aggregate statement. Bootstrap reads run in two bounded stages, watch-history durations are reused in memory, event durations ride with the scoped signal query, and the cached Explore result carries final-card duration/live metadata so the route does not repeat the candidate metadata read.
@@ -244,6 +244,6 @@ npm run build            # tsc production build to dist/
   - *Explore cache upgrade*: `exploreVideos` cache upgraded from `LRUMap` to `SharedLRUMap(100, 'explore')` for Redis write-through across workers. L1 sync `get()` still works for hot path. Degrades to plain LRU in single-worker dev mode.
   - *Explore algorithm tests*: 12 unit tests in `tests/explore.test.mjs` covering empty state, result structure, affinity ranking, continue watching, mute/dismiss filtering, filter bubble cap, new subscription boost, cache identity, reason badges, config override, and score normalization. Uses real SQLite DB.
   - *Weight optimization*: `scripts/explore-optimize.ts` runs coordinate descent over ~20 core weights. Objective uses multiplicative combination (weighted geometric mean) matching YouTube's Zhao et al. 2019 architecture with 2025-aligned exponents: satisfaction^0.35 × completionRank^0.25 × qualityCtr^0.25 × session^0.15. Diversity excluded from scoring product (handled by post-processing: MMR, filter bubble caps, diversity injection). Perturbs ±20% of default, halves step on plateau. Outputs optimized config as TypeScript literal.
-  - *Offline evaluation*: `scripts/explore-eval.ts` (`npm run eval:explore`) holds out recent watches per user, runs the algorithm on remaining data, and measures hit@10/30/60. Uses `runInSavepoint()` for safe rollback. Accepts user IDs as CLI args.
+  - *Offline evaluation*: `scripts/explore-eval.ts` (`pnpm run eval:explore`) holds out recent watches per user, runs the algorithm on remaining data, and measures hit@10/30/60. Uses `runInSavepoint()` for safe rollback. Accepts user IDs as CLI args.
   - *Database savepoints*: `runInSavepoint<T>(fn: () => T)` added to `DatabaseAPI`. SQLite uses `SAVEPOINT`/`RELEASE`/`ROLLBACK TO`. PostgreSQL uses the same with `async`. Used by offline evaluation for safe data manipulation with rollback.
 - **Floating promises**: All promises must be awaited, `.catch()`-ed, or explicitly marked with `void` if intentionally fire-and-forget. ESLint enforces `no-floating-promises` and `no-misused-promises`.

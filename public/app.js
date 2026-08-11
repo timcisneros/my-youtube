@@ -1078,7 +1078,14 @@ function initPageRefresh() {
     else window.location.reload();
   }
   window._pageRefreshCleanup = cleanup;
-  source.addEventListener('changed', refreshPage);
+  source.addEventListener('changed', function () {
+    // Today uses the first partial batch to replace its cold empty state. Once
+    // cards are visible, keep the same stream open and wait for `ready` rather
+    // than blinking the grid for every later progress batch.
+    if (marker.dataset.pageRefreshOnChange === 'if-empty'
+        && document.querySelector('.video-grid')) return;
+    refreshPage();
+  });
   source.addEventListener('ready', refreshPage);
   source.addEventListener('failed', cleanup);
   source.addEventListener('expired', cleanup);
@@ -1622,6 +1629,8 @@ function initComments() {
 }
 
 function _initCommentsInner(section) {
+  if (section.dataset.commentsInitialized === '1') return;
+  section.dataset.commentsInitialized = '1';
   // Delegated click handler for timestamp links in comments
   section.addEventListener('click', function (e) {
     var ts = e.target.closest('.comment-timestamp');

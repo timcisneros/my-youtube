@@ -7,5 +7,6 @@ playwright-report/
 .env
 cookies.txt
 cookies.txt.tmp
+cookies.txt.tmp-*
 *.dump
 *.webm

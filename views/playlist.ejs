@@ -50,7 +50,7 @@
       <button class="import-btn" type="submit">Open</button>
     </form>
 
-    <% if (isLocal) { %>
+    <% if (isEditable) { %>
       <form class="playlist-url-form local-playlist-add-form" data-playlist-id="<%= playlist.playlistId %>">
         <input type="text" class="sub-search" name="video" placeholder="Add a video URL or ID" autocomplete="off">
         <input type="text" class="sub-search" name="title" placeholder="Optional title" autocomplete="off" maxlength="200">
@@ -280,7 +280,7 @@
     </script>
 
     <% if (playlist.items.length === 0) { %>
-      <p class="empty"><%= isSystem ? 'No videos in Watch later yet. Add videos from Explore.' : 'No videos found for this playlist.' %></p>
+      <p class="empty"><%= playlist.playlistId === 'local_watch_later' ? 'No videos in Watch later yet. Add videos from Explore.' : 'No videos found for this playlist.' %></p>
     <% } else { %>
       <div class="playlist-list">
         <% for (const v of playlist.items) { %>
@@ -289,10 +289,10 @@
             var cardTitle = sourceTitle || metadataTitles[v.videoId] || v.videoId || 'Untitled video';
             var cardChannel = v.channelTitle || metadataChannelTitles[v.videoId] || '';
           %>
-          <% if (v.available && v.videoId && !isLocal) { %>
+          <% if (v.available && v.videoId && !isEditable) { %>
             <a href="/watch?v=<%= v.videoId %>&list=<%= playlist.playlistId %>&index=<%= v.index %>" class="playlist-row">
           <% } else { %>
-            <div class="playlist-row<%= v.available ? '' : ' playlist-row-unavailable' %><%= isLocal ? ' playlist-row-local' : '' %>">
+            <div class="playlist-row<%= v.available ? '' : ' playlist-row-unavailable' %><%= isEditable ? ' playlist-row-local' : '' %>">
           <% } %>
               <span class="playlist-row-index"><%= v.index %></span>
               <div class="playlist-row-thumb">
@@ -304,7 +304,7 @@
               </div>
               <div class="playlist-row-info">
                 <div class="video-title">
-                  <% if (isLocal && v.available && v.videoId) { %>
+                  <% if (isEditable && v.available && v.videoId) { %>
                     <a href="/watch?v=<%= v.videoId %>&list=<%= playlist.playlistId %>&index=<%= v.index %>"><span class="video-title-name" data-video-id="<%= v.videoId %>" data-metadata-fill="<%= sourceTitle || metadataTitles[v.videoId] ? 'false' : 'true' %>"><%= cardTitle %></span></a>
                   <% } else { %>
                     <span class="video-title-name" data-video-id="<%= v.videoId %>" data-metadata-fill="<%= sourceTitle || metadataTitles[v.videoId] ? 'false' : 'true' %>"><%= cardTitle %></span>
@@ -314,14 +314,14 @@
                 <% if (v.videoId) { %><div class="video-time" data-video-id="<%= v.videoId %>"<% if (publishedAt[v.videoId]) { %> data-published="<%= publishedAt[v.videoId] %>"<% } %>></div><div class="video-views" data-video-id="<%= v.videoId %>" data-view-count-known="<%= Object.prototype.hasOwnProperty.call(viewCounts, v.videoId) ? 'true' : 'false' %>"<% if (Object.prototype.hasOwnProperty.call(viewCounts, v.videoId)) { %> data-view-count="<%= viewCounts[v.videoId] %>"<% } %>><% if (Object.prototype.hasOwnProperty.call(viewCounts, v.videoId)) { %><%= Number(viewCounts[v.videoId]).toLocaleString() %> <%= liveStatuses[v.videoId] === 'is_live' ? 'watching' : 'views' %><% } %></div><% } %>
                 <% if (!v.available) { %><div class="video-time"><%= v.unavailableReason || 'Unavailable' %></div><% } %>
               </div>
-              <% if (isLocal && v.videoId) { %>
+              <% if (isEditable && v.videoId) { %>
                 <div class="playlist-row-controls">
                   <button class="local-playlist-item-btn" data-action="up" data-playlist-id="<%= playlist.playlistId %>" data-video-id="<%= v.videoId %>" title="Move up">↑</button>
                   <button class="local-playlist-item-btn" data-action="down" data-playlist-id="<%= playlist.playlistId %>" data-video-id="<%= v.videoId %>" title="Move down">↓</button>
                   <button class="local-playlist-item-btn" data-action="remove" data-playlist-id="<%= playlist.playlistId %>" data-video-id="<%= v.videoId %>" title="Remove">&times;</button>
                 </div>
               <% } %>
-          <% if (v.available && v.videoId && !isLocal) { %>
+          <% if (v.available && v.videoId && !isEditable) { %>
             </a>
           <% } else { %>
             </div>

@@ -10,12 +10,16 @@ import { incrementMetric, observeMetric, setMetricGauge } from '../lib/performan
 import { enqueueRssRefresh, hasRssRefreshQueue } from '../lib/rss-refresh-queue.js';
 import { readTextBounded } from '../lib/bounded-fetch.js';
 import { runBoundedSingleFlight } from '../lib/bounded-singleflight.js';
-import type { RSSCacheValidators, RSSData } from '../types.js';
+import type { RSSCacheValidators, RSSData, RSSFeedReconciliation } from '../types.js';
 
 const xmlParser = new XMLParser({ ignoreAttributes: false, attributeNamePrefix: '@_' });
 const rssInflight = new Map<string, Promise<{ items: unknown[]; channelTitle: string }>>();
 const rssSingleFlight = { name: 'rss_fetch', maxEntries: 500 } as const;
 const RSS_REFRESH_LEASE_MS = 15_000;
+// YouTube's public Atom endpoint returns at most the latest 15 entries. A
+// shorter valid response is therefore a complete feed; a full response is a
+// truncated window and cannot say anything about older normalized history.
+const YOUTUBE_RSS_FEED_CAPACITY = 15;
 const RSS_REFRESH_CONCURRENCY = Math.max(1, Number(process.env.RSS_REFRESH_CONCURRENCY) || 6);
 const RSS_REFRESH_MAX_QUEUE = Math.max(100, Number(process.env.RSS_REFRESH_MAX_QUEUE) || 1000);
 const RSS_REFRESH_START_SPACING_MS = Math.max(0, Number(process.env.RSS_REFRESH_START_SPACING_MS) || 100);
@@ -169,6 +173,22 @@ function rssDataEqual(left: RSSData | undefined, right: RSSData) {
   return true;
 }
 
+function rssFeedReconciliation(data: RSSData): RSSFeedReconciliation {
+  return { complete: data.items.length < YOUTUBE_RSS_FEED_CAPACITY };
+}
+
+/**
+ * YouTube channel URLs use the 24-character `UC...` identifier, while the
+ * Atom feed's yt:channelId element uses the same 22-character payload without
+ * the `UC` namespace prefix. Keep the response-identity check, but compare the
+ * two documented wire representations of the same channel.
+ */
+function rssResponseMatchesChannel(requestedChannelId: string, responseChannelId: string) {
+  if (!/^UC[A-Za-z0-9_-]{22}$/.test(requestedChannelId)) return false;
+  return responseChannelId === requestedChannelId
+    || responseChannelId === requestedChannelId.slice(2);
+}
+
 function rssAlternateHref(entry: Record<string, unknown>): string {
   const links = Array.isArray(entry.link) ? entry.link : entry.link ? [entry.link] : [];
   for (const value of links) {
@@ -264,7 +284,15 @@ async function fetchChannelRSSFromYouTube(channelId, staleData?) {
         };
         if (res.status === 304 && staleData) {
           await res.body?.cancel().catch(() => {});
-          await db.touchRssCache(channelId, responseValidators);
+          // A 304 confirms the cached feed is still authoritative. Reconcile
+          // normalized rows as well so deployments predating deletion support
+          // self-heal without waiting for the feed contents to change again.
+          await db.setRssCache(
+            channelId,
+            staleData,
+            responseValidators,
+            rssFeedReconciliation(staleData),
+          );
           rssValidators.set(channelId, responseValidators);
           await cache.rss.setAsync(channelId, { data: staleData, expires: Date.now() + RSS_TTL });
           incrementMetric('rss_feed_updates_total', { result: 'not_modified' });
@@ -278,38 +306,55 @@ async function fetchChannelRSSFromYouTube(channelId, staleData?) {
         // consumed; fetch() resolving headers is not completion.
         const xml = await readTextBounded(res, 2 * 1024 * 1024, 'rss-response-too-large');
         const parsed = xmlParser.parse(xml);
-        const channelTitle = parsed?.feed?.author?.name || '';
-        const entries = parsed?.feed?.entry;
+        const feed = parsed?.feed;
+        const responseChannelId = String(feed?.['yt:channelId'] || '');
+        if (!feed || typeof feed !== 'object' || !rssResponseMatchesChannel(channelId, responseChannelId)) {
+          incrementMetric('rss_feed_updates_total', { result: 'invalid' });
+          return staleData || { items: [], channelTitle: '' };
+        }
+        const channelTitle = feed.author?.name || '';
+        const entries = feed.entry;
         const items = entries ? (Array.isArray(entries) ? entries : [entries]) : [];
+        const mappedItems = items.map((rawEntry) => {
+          const entry = rawEntry && typeof rawEntry === 'object'
+            ? rawEntry as Record<string, unknown>
+            : {};
+          const pub = entry.published || '';
+          const upd = entry.updated || '';
+          const videoId = (entry['yt:videoId'] || '').toString();
+          const alternateHref = rssAlternateHref(entry);
+          const kind = /\/shorts\//.test(alternateHref) ? 'short' as const : 'video' as const;
+          return {
+            videoId,
+            title: String(entry.title || ''),
+            publishedAt: String(pub || upd),
+            updatedAt: String(upd || ''),
+            channelId,
+            kind,
+            canonicalPath: `/watch?v=${encodeURIComponent(videoId)}`,
+            description: String(rssMediaValue(entry, 'media:description') || ''),
+            thumbnail: rssThumbnail(entry),
+          };
+        });
+        const uniqueVideoIds = new Set(mappedItems.map(item => item.videoId));
+        const responseEntriesValid = mappedItems.every(item => (
+          /^[A-Za-z0-9_-]{11}$/.test(item.videoId)
+          && Number.isFinite(Date.parse(item.publishedAt))
+        )) && uniqueVideoIds.size === mappedItems.length;
+        if (!responseEntriesValid) {
+          incrementMetric('rss_feed_updates_total', { result: 'invalid' });
+          return staleData || { items: [], channelTitle: '' };
+        }
         const data: RSSData = {
-          items: items.map((rawEntry) => {
-            const entry = rawEntry && typeof rawEntry === 'object'
-              ? rawEntry as Record<string, unknown>
-              : {};
-            const pub = entry.published || '';
-            const upd = entry.updated || '';
-            const videoId = (entry['yt:videoId'] || '').toString();
-            const alternateHref = rssAlternateHref(entry);
-            const kind = /\/shorts\//.test(alternateHref) ? 'short' as const : 'video' as const;
-            return {
-              videoId,
-              title: String(entry.title || ''),
-              publishedAt: String(pub || upd),
-              updatedAt: String(upd || ''),
-              channelId,
-              kind,
-              canonicalPath: `/watch?v=${encodeURIComponent(videoId)}`,
-              description: String(rssMediaValue(entry, 'media:description') || ''),
-              thumbnail: rssThumbnail(entry),
-            };
-          }),
+          items: mappedItems,
           channelTitle
         };
+        const reconciliation = rssFeedReconciliation(data);
         if (rssDataEqual(staleData, data)) {
-          await db.touchRssCache(channelId, responseValidators);
+          await db.setRssCache(channelId, data, responseValidators, reconciliation);
           incrementMetric('rss_feed_updates_total', { result: 'unchanged' });
         } else {
-          await db.setRssCache(channelId, data, responseValidators);
+          await db.setRssCache(channelId, data, responseValidators, reconciliation);
           incrementMetric('rss_feed_updates_total', { result: 'changed' });
         }
         rssValidators.set(channelId, responseValidators);
@@ -477,4 +522,4 @@ async function refreshChannelRSSNow(channelId: string) {
   };
 }
 
-export { fetchChannelRSS, refreshChannelRSSNow };
+export { fetchChannelRSS, refreshChannelRSSNow, rssResponseMatchesChannel };

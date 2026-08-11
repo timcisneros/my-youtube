@@ -361,13 +361,13 @@ altering the hashed schema-12 runner or hiding the raw event.
 Run:
 
 ```sh
-npm run benchmark:player:proof
+pnpm run benchmark:player:proof
 ```
 
 Audit an existing canonical result independently:
 
 ```sh
-npm run benchmark:player:audit
+pnpm run benchmark:player:audit
 ```
 
 The proof command requires the exact canonical matrix, at least 200 pairs per

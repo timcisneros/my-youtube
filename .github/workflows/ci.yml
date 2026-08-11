@@ -12,19 +12,20 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-          cache: npm
+          cache: pnpm
       - name: Install media fixture dependency
         run: |
           sudo apt-get update
           sudo apt-get install --yes ffmpeg
-      - run: npm ci
-      - run: npm run check:player-page
-      - run: npm run typecheck
-      - run: npm run build
-      - run: npm run test:all
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm run check:player-page
+      - run: pnpm run typecheck
+      - run: pnpm run build
+      - run: pnpm run test:all
 
   postgres-performance:
     runs-on: ubuntu-latest
@@ -45,11 +46,12 @@ jobs:
           --health-retries 10
     steps:
       - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-          cache: npm
-      - run: npm ci
-      - run: npm run benchmark:backend:pg
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm run benchmark:backend:pg
         env:
           PERFORMANCE_DATABASE_URL: postgres://myyoutube:performance-only@127.0.0.1:5432/myyoutube_performance

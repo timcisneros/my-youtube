@@ -9,7 +9,7 @@
  * Diversity is handled by post-processing (MMR, filter bubble caps) not the
  * scoring product, matching YouTube's approach.
  *
- * Usage: npm run optimize:explore [userId1] [userId2] ...
+ * Usage: pnpm run optimize:explore [userId1] [userId2] ...
  */
 import db from '../db.js';
 import { getExploreVideos, DEFAULT_EXPLORE_CONFIG } from '../youtube/explore.js';
@@ -80,7 +80,7 @@ if (userIds.length === 0) {
   console.log('Explore Weight Optimizer');
   console.log('=======================');
   console.log(`No users with ${MIN_WATCHES}+ meaningful watches found.`);
-  console.log('Usage: npm run optimize:explore [userId1] [userId2] ...');
+  console.log('Usage: pnpm run optimize:explore [userId1] [userId2] ...');
   console.log('Tip: Pass user IDs as arguments, or ensure common user IDs (admin, user, default) have watch history.');
   process.exit(0);
 }

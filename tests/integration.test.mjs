@@ -46,6 +46,7 @@ import {
   extractChannelContinuationItems,
   extractChannelContinuationToken,
   parseChannelContentItems,
+  selectedTabContents,
   tabFromTitle,
 } from '../youtube/channel-content.js';
 import { normalizeSubscriptionActivity } from '../lib/subscription-activity.js';
@@ -53,6 +54,7 @@ import eventsRouter from '../routes/events.js';
 import { publishTaskEvent } from '../lib/task-events.js';
 import { publishVideoStatus } from '../lib/video-status-topic.js';
 import { mountBatchRoutes } from '../routes/stream/assets.js';
+import { generateSequenceLiveMPD, isSequenceAddressedLiveFormat } from '../routes/stream/mpd.js';
 import shareMediaRouter from '../routes/share-media.js';
 import { selectProgressiveFormat } from '../routes/stream/proxy.js';
 import { createStreamingHtmlMiddleware } from '../lib/streaming-html.js';
@@ -253,6 +255,20 @@ describe('Typed channel content parsing', () => {
     assert.strictEqual(tabFromTitle('Streams'), 'live');
     assert.strictEqual(tabFromTitle('Home'), null);
   });
+
+  it('discovers only the supported media tabs advertised by a channel', () => {
+    const result = selectedTabContents({
+      contents: { twoColumnBrowseResultsRenderer: { tabs: [
+        { tabRenderer: { title: 'Home' } },
+        { tabRenderer: { title: 'Videos', selected: true, content: { richGridRenderer: { contents: [] } } } },
+        { tabRenderer: { title: 'Shorts' } },
+        { tabRenderer: { title: 'Community' } },
+        { tabRenderer: { title: 'Store' } },
+      ] } },
+    }, 'videos');
+    assert.deepStrictEqual(result.availableTabs, ['videos', 'shorts', 'posts']);
+    assert.strictEqual(result.selected, true);
+  });
 });
 
 function httpRequest(port, method, urlPath, body, headers = {}) {
@@ -372,6 +388,46 @@ function httpGetUntil(port, urlPath, predicate, headers = {}) {
     req.end();
   });
 }
+
+describe('Sequence-addressed live DASH manifests', () => {
+  it('publishes a bounded DVR window with independent audio and video templates', () => {
+    const formats = [{
+      format_id: '134',
+      url: 'https://rr1.googlevideo.com/videoplayback?source=yt_live_broadcast&live=1',
+      protocol: 'https',
+      vcodec: 'avc1.4d401e',
+      acodec: 'none',
+      width: 640,
+      height: 360,
+      tbr: 500,
+    }, {
+      format_id: '140',
+      url: 'https://rr1.googlevideo.com/videoplayback?source=yt_live_broadcast&live=1',
+      protocol: 'https',
+      vcodec: 'none',
+      acodec: 'mp4a.40.2',
+      asr: 44100,
+      tbr: 128,
+    }];
+    const probes = new Map([
+      ['134', { headSequence: 1000, headTime: 1000 }],
+      ['140', { headSequence: 1000, headTime: 1000 }],
+    ]);
+    const generatedAt = Date.parse('2026-08-09T12:00:00Z');
+    const mpd = generateSequenceLiveMPD('PLAYERTEST1', formats, probes, generatedAt);
+
+    assert.ok(mpd);
+    assert.match(mpd, /type="dynamic"/);
+    assert.match(mpd, /timeShiftBufferDepth="PT360\.000S"/);
+    assert.match(mpd, /availabilityStartTime="2026-08-09T11:43:20\.000Z"/);
+    assert.match(mpd, /startNumber="0"/);
+    assert.match(mpd, /fmt\/134\?livePart=init&amp;sq=0/);
+    assert.match(mpd, /fmt\/134\?livePart=media&amp;sq=\$Number\$/);
+    assert.match(mpd, /mimeType="audio\/mp4"/);
+    assert.strictEqual(isSequenceAddressedLiveFormat(formats[0]), true);
+    assert.strictEqual(isSequenceAddressedLiveFormat({ ...formats[0], url: 'https://rr1.googlevideo.com/videoplayback' }), false);
+  });
+});
 
 describe('HLS manifest rewriting', () => {
   it('marks playlist references separately from segments and does not reuse same-length content', () => {
@@ -913,6 +969,58 @@ describe('Database layer (SQLite)', () => {
       }
     });
 
+    it('retires uploads omitted from an authoritative RSS window without deleting older history', async () => {
+      const runSuffix = Date.now().toString(36).slice(-6);
+      const userId = `${TEST_USER}-rss-reconcile-${runSuffix}`;
+      const channelId = `UCrssReconcile${runSuffix}`;
+      const newest = `rcNew${runSuffix}`;
+      const removed = `rcGon${runSuffix}`;
+      const windowOldest = `rcOld${runSuffix}`;
+      const historical = `rcHis${runSuffix}`;
+      const now = Date.now();
+      const item = (videoId, offsetMs) => ({
+        videoId,
+        title: videoId,
+        publishedAt: new Date(now + offsetMs).toISOString(),
+        channelId,
+      });
+      try {
+        await db.upsertSubscriptions(userId, [{
+          channelId, title: 'RSS reconciliation', thumbnail: '', description: '',
+        }]);
+        await db.setRssCache(channelId, {
+          channelTitle: 'RSS reconciliation',
+          items: [
+            item(newest, -60_000),
+            item(removed, -120_000),
+            item(windowOldest, -180_000),
+            item(historical, -2 * 24 * 60 * 60_000),
+          ],
+        });
+
+        await db.setRssCache(channelId, {
+          channelTitle: 'RSS reconciliation',
+          items: [item(newest, -60_000), item(windowOldest, -180_000)],
+        }, {}, { complete: false });
+
+        const windowRows = await db.getRssVideosForUser(userId, null, 30, 20);
+        assert.ok(!windowRows.some(row => row.video_id === removed));
+        assert.ok(windowRows.some(row => row.video_id === historical));
+        const activities = await db.getSubscriptionActivitiesForUser(userId, '', 20);
+        assert.ok(!activities.some(activity => activity.videoId === removed));
+        assert.ok(activities.some(activity => activity.videoId === historical));
+
+        await db.setRssCache(channelId, {
+          channelTitle: 'RSS reconciliation',
+          items: [item(newest, -60_000)],
+        }, {}, { complete: true });
+        const completeRows = await db.getRssVideosForUser(userId, null, 30, 20);
+        assert.deepStrictEqual(completeRows.map(row => row.video_id), [newest]);
+      } finally {
+        await db.deleteSubscription(userId, channelId);
+      }
+    });
+
     it('should maintain queryable normalized RSS rows with SQL limits', async () => {
       const runSuffix = Date.now().toString(36).slice(-6);
       const normalizedUser = `${TEST_USER}-normalized-${runSuffix}`;
@@ -1382,6 +1490,36 @@ describe('Database layer (SQLite)', () => {
       } finally {
         await removeFromWatchLater(db, user, firstId);
         await removeFromWatchLater(db, user, secondId);
+      }
+    });
+
+    it('atomically replaces imported playlist snapshots in source order', async () => {
+      const user = `playlist-import-${Date.now()}`;
+      const playlistId = `local_import_${Date.now().toString(36)}`;
+      try {
+        await db.savePlaylist(user, playlistId, 'Imported', '', '', '', '0 videos', 'local');
+        await db.replaceLocalPlaylistItems(user, playlistId, [
+          { videoId: 'dQw4w9WgXcQ', title: 'First', channelTitle: 'One', channelId: 'UCone' },
+          { videoId: '9bZkp7q19f0', title: 'Second', channelTitle: 'Two', channelId: 'UCtwo' },
+        ]);
+        await db.replaceLocalPlaylistItems(user, playlistId, [
+          { videoId: '9bZkp7q19f0', title: 'Second updated', channelTitle: 'Two', channelId: 'UCtwo' },
+        ]);
+        await db.savePlaylist(user, playlistId, 'Imported updated', '', '', '9bZkp7q19f0', '1 video', 'imported');
+        await db.replaceLocalPlaylistItems(user, playlistId, [
+          { videoId: '9bZkp7q19f0', title: 'Second updated', channelTitle: 'Two', channelId: 'UCtwo' },
+        ]);
+        const items = await db.getLocalPlaylistItems(user, playlistId);
+        assert.deepStrictEqual(items.map(item => [item.video_id, item.title, item.position]), [
+          ['9bZkp7q19f0', 'Second updated', 1],
+        ]);
+        assert.strictEqual(
+          (await db.getSavedPlaylists(user)).filter(item => item.playlist_id === playlistId).length,
+          1,
+        );
+        assert.strictEqual((await db.getSavedPlaylist(user, playlistId)).playlist_type, 'imported');
+      } finally {
+        await db.unsavePlaylist(user, playlistId);
       }
     });
   });

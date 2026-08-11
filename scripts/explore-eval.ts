@@ -5,7 +5,7 @@
  * watches, runs the algorithm on the remaining data, and checks if held-out
  * videos would have been recommended.
  *
- * Usage: npm run eval:explore
+ * Usage: pnpm run eval:explore
  */
 import db from '../db.js';
 import { getExploreVideos, DEFAULT_EXPLORE_CONFIG } from '../youtube/explore.js';
@@ -52,7 +52,7 @@ if (userIds.length === 0) {
   console.log('Explore Offline Evaluation');
   console.log('==========================');
   console.log(`No users with ${MIN_WATCHES}+ meaningful watches found.`);
-  console.log('Usage: npm run eval:explore [userId1] [userId2] ...');
+  console.log('Usage: pnpm run eval:explore [userId1] [userId2] ...');
   console.log('Tip: Pass user IDs as arguments, or ensure common user IDs (admin, user, default) have watch history.');
   process.exit(0);
 }

@@ -105,9 +105,12 @@ async function fetchVttViaDlp(videoId, lang, isAuto) {
 }
 
 async function fetchVtt(videoId, lang, isAuto, info) {
-  const cacheKey = `${videoId}:${lang}`;
-  const cached = await vttCache.getAsync(cacheKey);
-  if (cached) return cached.vtt;
+  const isLive = info.live_status === 'is_live' || info.is_live === true;
+  const cacheKey = `v2:${videoId}:${isAuto ? 'auto' : 'manual'}:${lang}`;
+  if (!isLive) {
+    const cached = await vttCache.getAsync(cacheKey);
+    if (cached) return cached.vtt;
+  }
 
   return dedup(vttInflight, cacheKey, async () => {
     let vtt: string | null = null;
@@ -121,9 +124,35 @@ async function fetchVtt(videoId, lang, isAuto, info) {
       vtt = await fetchVttViaDlp(videoId, lang, isAuto);
       incrementMetric('subtitle_fetches_total', { backend: 'yt_dlp', result: vtt ? 'success' : 'error' });
     }
-    if (vtt) await vttCache.setAsync(cacheKey, { vtt, expires: Date.now() + VTT_CACHE_TTL });
+    // Live VTT is a rolling window. Caching it as a completed transcript makes
+    // captions stop at the point where the first request was made.
+    if (vtt && !isLive) await vttCache.setAsync(cacheKey, { vtt, expires: Date.now() + VTT_CACHE_TTL });
     return vtt;
   }, { name: 'stream_subtitles', maxEntries: 64 });
+}
+
+function listAvailableSubtitleTracks(info) {
+  const subs = info.subtitles || {};
+  const auto = info.automatic_captions || {};
+  const displayNames = new Intl.DisplayNames(['en'], { type: 'language' });
+  const langs = [];
+  const manualLangs = new Set();
+  for (const lang of Object.keys(subs)) {
+    if (lang === 'live_chat' || !subs[lang].some(t => t.ext === 'vtt')) continue;
+    let name;
+    try { name = displayNames.of(lang); } catch { name = lang; }
+    langs.push({ lang, name, auto: false });
+    manualLangs.add(lang);
+  }
+  for (const lang of Object.keys(auto)) {
+    const baseLanguage = lang.replace(/-orig$/i, '');
+    if (manualLangs.has(lang) || manualLangs.has(baseLanguage)) continue;
+    if (!Array.isArray(auto[lang]) || !auto[lang].some(t => t.ext === 'vtt')) continue;
+    let name;
+    try { name = displayNames.of(baseLanguage); } catch { name = baseLanguage; }
+    langs.push({ lang, name: `${name || baseLanguage} (auto)`, auto: true });
+  }
+  return langs;
 }
 
 function mountSubtitleRoutes(router) {
@@ -136,14 +165,6 @@ function mountSubtitleRoutes(router) {
       }
 
       // Check the completed-content cache first.
-      const cacheKey = `${videoId}:${lang}`;
-      const cached = await vttCache.getAsync(cacheKey);
-      if (cached) {
-        res.set('Content-Type', 'text/vtt; charset=utf-8');
-        res.set('Cache-Control', 'private, max-age=3600');
-        return res.send(cached.vtt);
-      }
-
       // Prefer the compact extraction result's direct VTT URL; use yt-dlp only
       // when that URL is missing, invalid, or expired.
       const info = getCached(videoId, { staleOk: true }) || await extractFormats(videoId);
@@ -153,7 +174,8 @@ function mountSubtitleRoutes(router) {
       if (!vtt) return res.status(404).json({ error: 'Caption not available' });
 
       res.set('Content-Type', 'text/vtt; charset=utf-8');
-      res.set('Cache-Control', 'private, max-age=3600');
+      const isLive = info.live_status === 'is_live' || info.is_live === true;
+      res.set('Cache-Control', isLive ? 'private, no-store' : 'private, max-age=3600');
       res.send(vtt);
     } catch (err) {
       if (isClientGone(err)) return;
@@ -162,39 +184,23 @@ function mountSubtitleRoutes(router) {
     }
   });
 
-  // Subtitle listing — returns available languages
-  // Mirrors DASH MPD logic: all manual subtitles + auto-generated English only
+  // Subtitle listing — returns bounded manual and original-language automatic
+  // tracks retained by the compact extraction result.
   router.get('/:videoId/subtitles', async (req, res) => {
     try {
       const { videoId } = req.params;
-      const info = getCached(videoId, { staleOk: true }) || await extractFormats(videoId);
-      const subs = info.subtitles || {};
-      const auto = info.automatic_captions || {};
-      const displayNames = new Intl.DisplayNames(['en'], { type: 'language' });
-      const langs = [];
-      const manualLangs = new Set();
-      // Manual subtitles first
-      for (const lang of Object.keys(subs)) {
-        if (subs[lang].some(t => t.ext === 'vtt')) {
-          let name;
-          try { name = displayNames.of(lang); } catch { name = lang; }
-          langs.push({ lang, name, auto: false });
-          manualLangs.add(lang);
-        }
+      if (!/^[a-zA-Z0-9_-]{11}$/.test(videoId)) {
+        return res.status(400).json({ error: 'Invalid video ID' });
       }
-      // Add auto-generated English if no manual English exists
-      if (!manualLangs.has('en')) {
-        var autoEn = auto['en'] || auto['en-orig'];
-        if (autoEn && autoEn.some(t => t.ext === 'vtt')) {
-          var autoKey = auto['en'] ? 'en' : 'en-orig';
-          langs.push({ lang: autoKey, name: 'English (auto)', auto: true });
-        }
-      }
-      res.json(langs);
+      const forceRefresh = req.query.refresh === '1';
+      const info = forceRefresh
+        ? await extractFormats(videoId, { priority: 'playback', forceRefresh: true })
+        : getCached(videoId, { staleOk: true }) || await extractFormats(videoId);
+      res.json(listAvailableSubtitleTracks(info));
     } catch (err) {
       if (!res.headersSent) res.status(502).json({ error: 'Failed to list subtitles' });
     }
   });
 }
 
-export { mountSubtitleRoutes };
+export { listAvailableSubtitleTracks, mountSubtitleRoutes };

@@ -4,7 +4,8 @@ import { openEventStream } from '../lib/sse.js';
 import { getLatestTaskEvent, subscribeTaskEvents } from '../lib/task-events.js';
 import { playlistRefreshTopic } from '../lib/playlist-refresh-scheduler.js';
 import { downloadProgressTopic } from '../lib/download-queue.js';
-import { liveDetailsTopic, startLiveDetailsUpdates } from '../lib/live-details-events.js';
+import { startVideoDetailsUpdates } from '../lib/video-details-events.js';
+import { videoDetailsTopic } from '../lib/video-details-topic.js';
 import { startVideoStatusUpdates } from '../lib/video-status-events.js';
 import { isTimeSensitiveVideoStatus, videoStatusTopic } from '../lib/video-status-topic.js';
 import db from '../db.js';
@@ -20,8 +21,10 @@ const FEED_EVENT_MAX_AGE_MS = Math.max(30_000,
   || 10 * 60_000);
 const DOWNLOAD_EVENT_MAX_AGE_MS = Math.max(60_000,
   Number(process.env.DOWNLOAD_EVENT_MAX_AGE_MS) || 2 * 60 * 60_000);
-const LIVE_DETAILS_EVENT_MAX_AGE_MS = Math.max(60_000,
-  Number(process.env.LIVE_DETAILS_EVENT_MAX_AGE_MS) || 12 * 60 * 60_000);
+const VIDEO_DETAILS_EVENT_MAX_AGE_MS = Math.max(60_000,
+  Number(process.env.VIDEO_DETAILS_EVENT_MAX_AGE_MS)
+  || Number(process.env.LIVE_DETAILS_EVENT_MAX_AGE_MS)
+  || 12 * 60 * 60_000);
 const VIDEO_STATUS_EVENT_MAX_AGE_MS = Math.max(60_000,
   Number(process.env.VIDEO_STATUS_EVENT_MAX_AGE_MS) || 12 * 60 * 60_000);
 
@@ -122,12 +125,12 @@ router.get('/download/:videoId', ensureAuth, async (req, res) => {
   }
 });
 
-router.get('/live-details/:videoId', ensureAuth, async (req, res) => {
+router.get('/video-details/:videoId', ensureAuth, async (req, res) => {
   const videoId = String(req.params.videoId || '');
   if (!/^[A-Za-z0-9_-]{11}$/.test(videoId)) return res.status(400).end();
-  const stream = openEventStream(req, res, LIVE_DETAILS_EVENT_MAX_AGE_MS);
+  const stream = openEventStream(req, res, VIDEO_DETAILS_EVENT_MAX_AGE_MS);
   if (!stream) return;
-  const topic = liveDetailsTopic(videoId);
+  const topic = videoDetailsTopic(videoId);
   const sendDetails = (event: { status: string; data?: Record<string, unknown> }) => {
     const details = event.data?.details;
     if (event.status === 'details') stream.send('details', details);
@@ -141,7 +144,7 @@ router.get('/live-details/:videoId', ensureAuth, async (req, res) => {
   };
   const unsubscribe = await subscribeTaskEvents(topic, sendDetails);
   stream.addCleanup(unsubscribe);
-  stream.addCleanup(startLiveDetailsUpdates(videoId));
+  stream.addCleanup(startVideoDetailsUpdates(videoId));
   if (stream.closed) return;
   const latest = await getLatestTaskEvent(topic);
   if (latest && Date.now() - latest.occurredAt < 2 * 60_000) sendDetails(latest);

@@ -1,14 +1,40 @@
     <% var channelPath = channelInfo.displayId && channelInfo.displayId.startsWith('@') ? '/' + channelInfo.displayId : '/channel/' + channelInfo.displayId; %>
+    <% if (channelInfo.banner) { %>
+      <div class="channel-banner">
+        <img src="/channel/<%= channelInfo.channelId %>/banner" alt="" width="1200" height="199">
+      </div>
+    <% } %>
     <div class="channel-header">
       <% if (channelInfo.thumbnail) { %>
         <img src="/channel/<%= channelInfo.channelId %>/avatar" alt="" class="channel-avatar" loading="lazy" width="72" height="72">
       <% } %>
       <div class="channel-heading">
-        <h1><%= channelInfo.title %></h1>
-        <% if (channelInfo.description) { %>
+        <h1><%= channelInfo.title %><% if (channelInfo.verified) { %><span class="channel-verified" title="Verified" aria-label="Verified">&#10003;</span><% } %></h1>
+        <div class="channel-metadata">
+          <% if (channelInfo.displayId && channelInfo.displayId.startsWith('@')) { %><span><%= channelInfo.displayId %></span><% } %>
+          <% if (channelInfo.subscriberCountText) { %><span><%= channelInfo.subscriberCountText %></span><% } %>
+          <% if (channelInfo.videoCountText) { %><span><%= channelInfo.videoCountText %></span><% } %>
+        </div>
+        <% if (channelInfo.channelId || channelInfo.description || channelInfo.country || channelInfo.joinedDateText || channelInfo.viewCountText || channelInfo.keywords || (channelInfo.links && channelInfo.links.length)) { %>
           <details class="channel-description">
             <summary>About this channel</summary>
-            <p><%= channelInfo.description %></p>
+            <% if (channelInfo.description) { %><p><%= channelInfo.description %></p><% } %>
+            <% if (channelInfo.links && channelInfo.links.length) { %>
+              <div class="channel-about-links" aria-label="Channel links">
+                <% for (const link of channelInfo.links) { %><a href="<%= link.url %>" target="_blank" rel="noopener noreferrer nofollow"><%= link.title %></a><% } %>
+              </div>
+            <% } %>
+            <% if (channelInfo.country || channelInfo.joinedDateText || channelInfo.viewCountText || channelInfo.subscriberCountText || channelInfo.videoCountText || channelInfo.channelId || channelInfo.keywords) { %>
+              <dl class="channel-about-facts">
+                <% if (channelInfo.channelId) { %><div><dt>Channel ID</dt><dd><%= channelInfo.channelId %></dd></div><% } %>
+                <% if (channelInfo.subscriberCountText) { %><div><dt>Subscribers</dt><dd><%= channelInfo.subscriberCountText %></dd></div><% } %>
+                <% if (channelInfo.videoCountText) { %><div><dt>Videos</dt><dd><%= channelInfo.videoCountText %></dd></div><% } %>
+                <% if (channelInfo.country) { %><div><dt>Location</dt><dd><%= channelInfo.country %></dd></div><% } %>
+                <% if (channelInfo.joinedDateText) { %><div><dt>Joined</dt><dd><%= channelInfo.joinedDateText.replace(/^Joined\s+/i, '') %></dd></div><% } %>
+                <% if (channelInfo.viewCountText) { %><div><dt>Total views</dt><dd><%= channelInfo.viewCountText %></dd></div><% } %>
+                <% if (channelInfo.keywords) { %><div><dt>Keywords</dt><dd><%= channelInfo.keywords %></dd></div><% } %>
+              </dl>
+            <% } %>
           </details>
         <% } %>
       </div>
@@ -23,12 +49,16 @@
         })();
       </script>
     <% } %>
+    <%
+      var tabLabels = { videos: 'Videos', shorts: 'Shorts', live: 'Live', posts: 'Posts', playlists: 'Playlists' };
+      var channelTabs = Array.isArray(availableTabs)
+        ? availableTabs
+        : Object.keys(tabLabels);
+    %>
     <div class="channel-tabs">
-      <a href="<%= channelPath %>" class="channel-tab<%= tab === 'videos' ? ' active' : '' %>">Videos</a>
-      <a href="<%= channelPath %>?tab=shorts" class="channel-tab<%= tab === 'shorts' ? ' active' : '' %>">Shorts</a>
-      <a href="<%= channelPath %>?tab=live" class="channel-tab<%= tab === 'live' ? ' active' : '' %>">Live</a>
-      <a href="<%= channelPath %>?tab=posts" class="channel-tab<%= tab === 'posts' ? ' active' : '' %>">Posts</a>
-      <a href="<%= channelPath %>?tab=playlists" class="channel-tab<%= tab === 'playlists' ? ' active' : '' %>">Playlists</a>
+      <% for (const channelTab of channelTabs) { %>
+        <a href="<%= channelPath %><%= channelTab === 'videos' ? '' : '?tab=' + channelTab %>" class="channel-tab<%= tab === channelTab ? ' active' : '' %>"><%= tabLabels[channelTab] %></a>
+      <% } %>
     </div>
     <% if (typeof error !== 'undefined' && error) { %>
       <p class="error"><%= error %></p>

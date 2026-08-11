@@ -202,7 +202,9 @@
         } else {
           var loadTracks = player.getTextTracks().length > 0 || !window._loadSubtitles
             ? Promise.resolve()
-            : window._loadSubtitles();
+            // An empty startup result can mean live captions had not appeared
+            // yet. A user CC action is explicit demand for one fresh listing.
+            : window._loadSubtitles({ forceRefresh: true });
           loadTracks.then(function () {
             if (!player.getTextTracks().length) return;
             var track = player.getActiveTextTrack() || player.getTextTracks()[0];

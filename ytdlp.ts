@@ -23,8 +23,11 @@ const BROWSER = process.env.YT_COOKIES_FROM_BROWSER || '';
 // application, so use it by default while allowing operators to select another
 // yt-dlp-supported runtime (for example `deno`) when needed.
 const JS_RUNTIME = process.env.YTDLP_JS_RUNTIME?.trim() || 'node';
-const YTDLP_BIN = process.env.YTDLP_BIN
-  || (developmentYtdlpBin && fs.existsSync(developmentYtdlpBin) ? developmentYtdlpBin : 'yt-dlp');
+function resolveYtdlpBin() {
+  return process.env.YTDLP_BIN
+    || (developmentYtdlpBin && fs.existsSync(developmentYtdlpBin) ? developmentYtdlpBin : 'yt-dlp');
+}
+const YTDLP_BIN = resolveYtdlpBin();
 const home = os.homedir();
 
 // Known browser cookie DB locations. Chromium-compatible apps can use an
@@ -212,6 +215,7 @@ execFile(YTDLP_BIN, ['--version'], { timeout: 5000 }, (err, stdout) => {
 
 export {
   YTDLP_BIN,
+  resolveYtdlpBin,
   ytdlpBaseArgs,
   ytdlpArgs,
   ytdlpBrowserArgs,

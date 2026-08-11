@@ -2,7 +2,6 @@ import { Router, Request, Response } from 'express';
 import { ensureAuth, createStreamToken } from '../auth.js';
 import {
   enrichFromNext,
-  getCachedVideoDetails,
   getPlaylistDetails,
   getSubscriptionFeedRefreshStatus,
   getTodayAutoplayNextVideo,
@@ -22,6 +21,8 @@ import { subscribeTaskEvents } from '../lib/task-events.js';
 const router = Router();
 const TODAY_AUTOPLAY_EVENT_WAIT_MS = Math.max(1_000,
   Number(process.env.TODAY_AUTOPLAY_EVENT_WAIT_MS) || 5_000);
+const INITIAL_PLAYER_DETAILS_WAIT_MS = Math.max(500,
+  Number(process.env.INITIAL_PLAYER_DETAILS_WAIT_MS) || 3_000);
 
 type AutoplayNextCandidate = {
   videoId: string;
@@ -147,13 +148,9 @@ async function resolveTodayNextFromFeedEvents(
   });
 }
 
-function isLocalPlaylistId(playlistId: string) {
-  return /^local_[A-Za-z0-9_-]{8,64}$/.test(playlistId);
-}
-
 async function getLocalPlaylistDetails(userId: string, playlistId: string, requestedIndex = 1) {
   const saved = await Promise.resolve(db.getSavedPlaylist(userId, playlistId));
-  if (!saved || saved.playlist_type !== 'local') return null;
+  if (!saved || (saved.playlist_type !== 'local' && saved.playlist_type !== 'imported')) return null;
   const limit = 50;
   const startPosition = Math.max(0, requestedIndex - Math.floor(limit / 2) - 1);
   const page = await Promise.resolve(db.getLocalPlaylistItemsCursorPage(
@@ -220,6 +217,44 @@ function resolveThisTurn<T>(promise: Promise<T>): Promise<T | null> {
   ]);
 }
 
+// The shell and its media preloads are flushed first. While the browser starts
+// those downloads, give Watch Next a bounded opportunity to provide the title,
+// description, and public channel stats for the initial server-rendered body.
+function resolveWithin<T>(promise: Promise<T>, timeoutMs: number): Promise<T | null> {
+  return new Promise(resolve => {
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      resolve(null);
+    }, timeoutMs);
+    timer.unref?.();
+    promise.then(value => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(value);
+    }, () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(null);
+    });
+  });
+}
+
+async function getInitialPlayerDetails(videoId: string) {
+  const video = await getVideoDetails(videoId);
+  const subscriberCountUnresolved = video.subscriberCount == null
+    && video.subscriberCountResolved !== true;
+  await enrichFromNext(video, {
+    // Upgrade an old "complete" cache record immediately. New records can use
+    // a fresh shared Watch Next snapshot without bypassing its cache.
+    forceRefresh: subscriberCountUnresolved && Boolean(video.enrichmentAttemptedAt),
+  });
+  return video;
+}
+
 router.get('/', ensureAuth, async (req, res) => {
   const videoId = req.query.v as string;
   if (!videoId) return res.redirect('/');
@@ -245,7 +280,7 @@ router.get('/', ensureAuth, async (req, res) => {
   // for the browser to receive HTML and fire a prefetch request
   buildMPD(videoId).catch(() => {});
 
-  const videoP = getCachedVideoDetails(videoId).catch(() => null);
+  const videoP = getInitialPlayerDetails(videoId).catch(() => null);
   const bootstrapP = Promise.resolve(
     db.getPlayerBootstrapData(req.session.userId, videoId, startTime === 0),
   );
@@ -253,7 +288,7 @@ router.get('/', ensureAuth, async (req, res) => {
   // Local playlists are an inexpensive DB lookup. Remote YouTube playlist
   // context starts in the browser only after the playback provider is ready,
   // so it cannot consume an extraction slot or bandwidth during startup.
-  const playlistP = playlistId && isLocalPlaylistId(playlistId)
+  const playlistP = playlistId
     ? getLocalPlaylistDetails(req.session.userId, playlistId, requestedPlaylistIndex).catch(() => null)
     : Promise.resolve(null);
 
@@ -273,13 +308,13 @@ router.get('/', ensureAuth, async (req, res) => {
   });
 
   try {
-    const [cachedVideo, fetchedPlaylist, bootstrap, downloadedFormats] = await Promise.all([
-      resolveThisTurn(videoP),
+    const [initialVideo, fetchedPlaylist, bootstrap, downloadedFormats] = await Promise.all([
+      resolveWithin(videoP, INITIAL_PLAYER_DETAILS_WAIT_MS),
       resolveThisTurn(playlistP),
       bootstrapP,
       downloadedFormatsP,
     ]);
-    let video = cachedVideo;
+    let video = initialVideo;
     if (!video || !video.title) {
       if (bootstrap.display) {
         video = {
@@ -372,9 +407,9 @@ router.get('/playlist-context', ensureAuth, async (req, res) => {
     if (!/^[A-Za-z0-9_-]{11}$/.test(videoId) || !playlistId) {
       return res.status(400).json({ error: 'Invalid video or playlist ID' });
     }
-    const fetchedPlaylist = isLocalPlaylistId(playlistId)
-      ? await getLocalPlaylistDetails(req.session.userId, playlistId, requestedPlaylistIndex)
-      : await getPlaylistDetails(playlistId);
+    const fetchedPlaylist = await getLocalPlaylistDetails(
+      req.session.userId, playlistId, requestedPlaylistIndex,
+    ) || await getPlaylistDetails(playlistId);
     const playlist = buildPlaylistContext(fetchedPlaylist, videoId, requestedPlaylistIndex);
     if (!playlist) return res.status(404).json({ error: 'Playlist not found' });
     return res.json(playlist);
@@ -407,7 +442,8 @@ router.get('/identity', ensureAuth, async (req, res) => {
   }
 });
 
-// Lazy-load full video details (views, likes, description) after page render
+// Refresh/fallback endpoint for details that missed the bounded initial-render
+// window, and for live metadata that changes while the page remains open.
 router.get('/details', ensureAuth, async (req, res) => {
   try {
     const videoId = req.query.v;
@@ -422,7 +458,15 @@ router.get('/details', ensureAuth, async (req, res) => {
     const video = await getVideoDetails(videoId);
 
     // Enrich with Innertube next data (description, channel, likes, @handles)
-    await enrichFromNext(video);
+    // An earlier identity/background attempt may have cached an incomplete
+    // envelope with a retry backoff. The user-visible details request gets one
+    // fresh attempt instead of serving that known miss for the next minute.
+    const subscriberCountUnresolved = video.subscriberCount == null
+      && video.subscriberCountResolved !== true;
+    await enrichFromNext(video, {
+      forceRefresh: subscriberCountUnresolved
+        || (video.detailsComplete !== true && Boolean(video.enrichmentAttemptedAt)),
+    });
 
     res.json({ ...video, autoplayNext: await autoplayNextP });
   } catch (err) {
