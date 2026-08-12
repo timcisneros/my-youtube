@@ -247,10 +247,12 @@ async function getInitialPlayerDetails(videoId: string) {
   const video = await getVideoDetails(videoId);
   const subscriberCountUnresolved = video.subscriberCount == null
     && video.subscriberCountResolved !== true;
+  const publishedAtUnresolved = !Number.isFinite(Date.parse(String(video.publishedAt || '')));
   await enrichFromNext(video, {
     // Upgrade an old "complete" cache record immediately. New records can use
     // a fresh shared Watch Next snapshot without bypassing its cache.
-    forceRefresh: subscriberCountUnresolved && Boolean(video.enrichmentAttemptedAt),
+    forceRefresh: (subscriberCountUnresolved || publishedAtUnresolved)
+      && Boolean(video.enrichmentAttemptedAt),
   });
   return video;
 }
@@ -323,14 +325,14 @@ router.get('/', ensureAuth, async (req, res) => {
           channelTitle: bootstrap.display.channelTitle,
           channelId: bootstrap.display.channelId,
           channelHandle: bootstrap.display.channelHandle || '',
-          description: '', publishedAt: '', viewCount: null, likeCount: null,
+          description: '', publishedAt: bootstrap.publishedAt, viewCount: null, likeCount: null,
         };
       } else if (bootstrap.download) {
         video = {
           videoId,
           title: bootstrap.download.title,
           channelTitle: bootstrap.download.channel_title,
-          description: '', channelId: '', publishedAt: '', viewCount: null, likeCount: null,
+          description: '', channelId: '', publishedAt: bootstrap.publishedAt, viewCount: null, likeCount: null,
         };
       }
     }
@@ -341,14 +343,18 @@ router.get('/', ensureAuth, async (req, res) => {
         channelTitle: '',
         description: '',
         channelId: '',
-        publishedAt: '',
+        publishedAt: bootstrap.publishedAt,
         viewCount: null,
         likeCount: null,
         liveStatus: bootstrap.liveStatus || undefined,
       };
     } else if (!video.title) {
       video = { ...video, title: '' };
-    } else if (!video.liveStatus && bootstrap.liveStatus) {
+    }
+    if (!video.publishedAt && bootstrap.publishedAt) {
+      video = { ...video, publishedAt: bootstrap.publishedAt };
+    }
+    if (!video.liveStatus && bootstrap.liveStatus) {
       video = { ...video, liveStatus: bootstrap.liveStatus };
     }
     // The ID is an internal routing key, not user-facing metadata. Older
@@ -463,8 +469,9 @@ router.get('/details', ensureAuth, async (req, res) => {
     // fresh attempt instead of serving that known miss for the next minute.
     const subscriberCountUnresolved = video.subscriberCount == null
       && video.subscriberCountResolved !== true;
+    const publishedAtUnresolved = !Number.isFinite(Date.parse(String(video.publishedAt || '')));
     await enrichFromNext(video, {
-      forceRefresh: subscriberCountUnresolved
+      forceRefresh: subscriberCountUnresolved || publishedAtUnresolved
         || (video.detailsComplete !== true && Boolean(video.enrichmentAttemptedAt)),
     });
 

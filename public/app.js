@@ -679,7 +679,19 @@ function timeAgo(date) {
   if (d < 7) return d + (d === 1 ? ' day ago' : ' days ago');
   var w = Math.floor(d / 7);
   if (d < 30) return w + (w === 1 ? ' week ago' : ' weeks ago');
-  var mo = Math.floor(d / 30);
+  var current = new Date();
+  var published = new Date(timestamp);
+  var mo = (current.getUTCFullYear() - published.getUTCFullYear()) * 12
+    + current.getUTCMonth() - published.getUTCMonth();
+  var currentProgress = [current.getUTCDate(), current.getUTCHours(), current.getUTCMinutes(), current.getUTCSeconds(), current.getUTCMilliseconds()];
+  var publishedProgress = [published.getUTCDate(), published.getUTCHours(), published.getUTCMinutes(), published.getUTCSeconds(), published.getUTCMilliseconds()];
+  for (var i = 0; i < currentProgress.length; i++) {
+    if (currentProgress[i] === publishedProgress[i]) continue;
+    if (currentProgress[i] < publishedProgress[i]) mo--;
+    break;
+  }
+  mo = Math.max(0, mo);
+  if (mo === 0) return w + (w === 1 ? ' week ago' : ' weeks ago');
   if (mo < 12) return mo + (mo === 1 ? ' month ago' : ' months ago');
   var y = Math.floor(mo / 12);
   return y + (y === 1 ? ' year ago' : ' years ago');
@@ -691,7 +703,14 @@ function startTimestampRefresh() {
   if (_timestampTimer) clearInterval(_timestampTimer);
   function refreshTimestamps() {
     document.querySelectorAll('[data-published]').forEach(function (el) {
-      if (el.dataset.published) el.textContent = timeAgo(el.dataset.published);
+      if (!el.dataset.published) return;
+      var prefix = el.dataset.datePrefix || '';
+      if (!prefix) {
+        var prefixMatch = String(el.textContent || '').match(/^(Started|Streamed|Premiered)\s+/);
+        prefix = prefixMatch ? prefixMatch[0] : '';
+      }
+      el.dataset.datePrefix = prefix;
+      el.textContent = prefix + timeAgo(el.dataset.published);
     });
   }
   refreshTimestamps();
@@ -1198,6 +1217,7 @@ function initPageRefresh() {
     window._player = null;
     window._playerSeekTo = null;
     window.__inlineMPD = null;
+    window.__inlineMPDConsumedAt = 0;
     window.__engine = null;
     window.__player = null;
     if (window._playerKeydown) {
@@ -1215,6 +1235,10 @@ function initPageRefresh() {
     if (window._detailsVisibilityHandler) {
       document.removeEventListener('visibilitychange', window._detailsVisibilityHandler);
       window._detailsVisibilityHandler = null;
+    }
+    if (window._cleanupLiveChat) {
+      try { window._cleanupLiveChat(); } catch (e) {}
+      window._cleanupLiveChat = null;
     }
     _closeVideoStatusSources();
     if (window._watchTimeSaveTimer) {
@@ -1358,6 +1382,7 @@ function initPageRefresh() {
       currentMain.innerHTML = newMain.innerHTML;
       updateActiveNav();
       initComments();
+      initLiveChat();
       initTags();
       initDismiss();
       initBoost();
@@ -1568,6 +1593,965 @@ function initPageRefresh() {
     resetNavigationLoadState();
   });
 })();
+
+// Live chat and live chat replay
+function initLiveChat() {
+  var section = document.getElementById('player-live-chat');
+  if (!section || section.hidden || section.dataset.chatInitialized === '1') return;
+  if (window._cleanupLiveChat) {
+    try { window._cleanupLiveChat(); } catch (e) {}
+  }
+  section.dataset.chatInitialized = '1';
+
+  var videoId = section.dataset.videoId || '';
+  var mode = section.dataset.mode === 'replay' ? 'replay' : 'live';
+  var list = section.querySelector('.player-live-chat-list');
+  var status = section.querySelector('.player-live-chat-status');
+  var heading = section.querySelector('h2');
+  var video = document.getElementById('player');
+  if (!list || !status || !/^[A-Za-z0-9_-]{11}$/.test(videoId)) return;
+  if (heading) heading.textContent = mode === 'replay' ? 'Live chat replay' : 'Live chat';
+  list.setAttribute('aria-label', mode === 'replay' ? 'Live chat replay messages' : 'Live chat messages');
+
+  var continuation = '';
+  var disposed = false;
+  var timer = null;
+  var controller = null;
+  var liveSource = null;
+  var liveStreamFailures = 0;
+  var lastStreamSequence = 0;
+  var failureCount = 0;
+  var unchangedReplayPolls = 0;
+  var generation = 0;
+  var seen = new Set();
+  var seenOrder = [];
+  var seenStart = 0;
+  var nodesById = new Map();
+  var replayQueue = [];
+  var queuedReplayIds = new Set();
+  var replayQueueDirty = false;
+  var autoFollow = true;
+  var followFrame = 0;
+  var applyingFollow = false;
+  var appliedFollowTop = 0;
+  var initialIdleHandle = 0;
+  var parserWorker = null;
+  var parserWorkerUnavailable = typeof Worker !== 'function';
+  var parserRequestId = 0;
+  var pendingParserRequests = new Map();
+  var pendingRenderMessages = [];
+  var pendingRenderStart = 0;
+  var removedBeforeRender = new Set();
+  var renderScheduled = false;
+  var renderFrame = 0;
+  var messageHistory = [];
+  var historyById = new Map();
+  var measuredMessageHeights = new Map();
+  // DOM construction and image decode share the main thread with MSE. Keep
+  // each virtual-list commit small, particularly on narrow/mobile players.
+  var virtualNodeCreateBudget = window.matchMedia
+    && window.matchMedia('(max-width: 600px)').matches ? 2 : 4;
+  var virtualRenderFrame = 0;
+  var virtualMeasureFrame = 0;
+  var deferredChatImages = new Set();
+  var deferredChatImageTimer = 0;
+  var virtualTopSpacer = document.createElement('div');
+  var virtualBottomSpacer = document.createElement('div');
+  virtualTopSpacer.className = 'live-chat-virtual-spacer';
+  virtualBottomSpacer.className = 'live-chat-virtual-spacer';
+  virtualTopSpacer.setAttribute('aria-hidden', 'true');
+  virtualBottomSpacer.setAttribute('aria-hidden', 'true');
+  list.replaceChildren(virtualTopSpacer, virtualBottomSpacer);
+  list.dataset.messageCount = '0';
+
+  function setStatus(text) {
+    status.textContent = text;
+  }
+
+  function clearTimer() {
+    if (timer) clearTimeout(timer);
+    timer = null;
+  }
+
+  function parseChatPayloadOnMain(source) {
+    return JSON.parse(typeof source === 'string' ? source : new TextDecoder().decode(source));
+  }
+
+  function rejectPendingParserRequests(error) {
+    pendingParserRequests.forEach(function (pending) { pending.reject(error); });
+    pendingParserRequests.clear();
+  }
+
+  function getParserWorker() {
+    if (parserWorker || parserWorkerUnavailable) return parserWorker;
+    try {
+      var bootstrap = window.__playerBootstrap || {};
+      parserWorker = new Worker(bootstrap.liveChatWorkerUrl || '/live-chat-worker.js');
+      parserWorker.addEventListener('message', function (event) {
+        var result = event.data || {};
+        var pending = pendingParserRequests.get(result.id);
+        if (!pending) return;
+        pendingParserRequests.delete(result.id);
+        if (result.error) pending.reject(new Error(result.error));
+        else pending.resolve(result.data);
+      });
+      parserWorker.addEventListener('error', function () {
+        parserWorkerUnavailable = true;
+        rejectPendingParserRequests(new Error('Live chat parser unavailable'));
+        if (parserWorker) parserWorker.terminate();
+        parserWorker = null;
+      });
+    } catch (error) {
+      parserWorkerUnavailable = true;
+      parserWorker = null;
+    }
+    return parserWorker;
+  }
+
+  function parseChatPayload(source) {
+      var byteLength = typeof source === 'string' ? source.length * 2 : source.byteLength;
+      if (byteLength > 4 * 1024 * 1024) throw new Error('Live chat response is too large');
+      var worker = getParserWorker();
+      if (!worker) return Promise.resolve(parseChatPayloadOnMain(source));
+      return new Promise(function (resolve, reject) {
+        var requestId = ++parserRequestId;
+        pendingParserRequests.set(requestId, { resolve: resolve, reject: reject });
+        try {
+          if (typeof source === 'string') worker.postMessage({ id: requestId, source: source });
+          else worker.postMessage({ id: requestId, buffer: source }, [source]);
+        } catch (error) {
+          pendingParserRequests.delete(requestId);
+          reject(error);
+        }
+      });
+  }
+
+  function parseChatResponse(response) {
+    return response.arrayBuffer().then(function (buffer) {
+      return parseChatPayload(buffer);
+    });
+  }
+
+  function formatOffset(offsetMs) {
+    var seconds = Math.max(0, Math.floor(offsetMs / 1000));
+    var hours = Math.floor(seconds / 3600);
+    var minutes = Math.floor((seconds % 3600) / 60);
+    var remainder = seconds % 60;
+    return (hours ? hours + ':' + String(minutes).padStart(2, '0') : minutes)
+      + ':' + String(remainder).padStart(2, '0');
+  }
+
+  function rememberMessage(id) {
+    if (!id || seen.has(id)) return false;
+    seen.add(id);
+    seenOrder.push(id);
+    while (seenOrder.length - seenStart > 1_200) {
+      seen.delete(seenOrder[seenStart++]);
+    }
+    if (seenStart > 600) {
+      seenOrder = seenOrder.slice(seenStart);
+      seenStart = 0;
+    }
+    return true;
+  }
+
+  function isNearLatestMessage() {
+    return list.scrollHeight - list.scrollTop - list.clientHeight <= 120;
+  }
+
+  function onListScroll() {
+    // Setting scrollTop for autoscroll emits a scroll event synchronously with
+    // layout. The virtual window has already been committed in that path, so
+    // reading scrollHeight again only forces redundant style/layout work.
+    if (applyingFollow && Math.abs(list.scrollTop - appliedFollowTop) <= 1) return;
+    // Capture genuine/manual movement immediately so an arriving chat batch
+    // cannot overtake the user's decision to leave the live edge. DOM work is
+    // still coalesced by scheduleVirtualRender's animation-frame guard.
+    autoFollow = isNearLatestMessage();
+    scheduleVirtualRender();
+    if (!autoFollow && followFrame) {
+      cancelAnimationFrame(followFrame);
+      followFrame = 0;
+    }
+  }
+
+  function onListScrollIntent() {
+    autoFollow = false;
+    if (followFrame) {
+      cancelAnimationFrame(followFrame);
+      followFrame = 0;
+    }
+  }
+
+  function scheduleFollow(skipVirtualRender) {
+    if (!autoFollow || followFrame) return;
+    if (!skipVirtualRender) scheduleVirtualRender();
+    followFrame = requestAnimationFrame(function () {
+      followFrame = 0;
+      if (!disposed && autoFollow) {
+        applyingFollow = true;
+        appliedFollowTop = list.scrollHeight;
+        list.scrollTop = appliedFollowTop;
+        requestAnimationFrame(function () { applyingFollow = false; });
+      }
+    });
+  }
+
+  function proxiedChatImage(url) {
+    return url ? '/api/comments/avatar/' + encodeURIComponent(url) : '';
+  }
+
+  function playbackBufferAhead() {
+    if (!video || !video.buffered) return Infinity;
+    var currentTime = Number(video.currentTime) || 0;
+    for (var rangeIndex = 0; rangeIndex < video.buffered.length; rangeIndex++) {
+      if (video.buffered.start(rangeIndex) <= currentTime + 0.05
+        && video.buffered.end(rangeIndex) >= currentTime) {
+        return Math.max(0, video.buffered.end(rangeIndex) - currentTime);
+      }
+    }
+    return 0;
+  }
+
+  function chatImagesCanLoad() {
+    if (!video || video.paused || video.ended) return true;
+    return video.readyState >= 3 && playbackBufferAhead() >= 4;
+  }
+
+  function scheduleDeferredChatImages(delay) {
+    if (disposed || deferredChatImageTimer || !deferredChatImages.size) return;
+    deferredChatImageTimer = setTimeout(hydrateDeferredChatImages, delay == null ? 250 : delay);
+  }
+
+  function hydrateDeferredChatImages() {
+    deferredChatImageTimer = 0;
+    if (disposed || !deferredChatImages.size) return;
+    if (!chatImagesCanLoad()) {
+      scheduleDeferredChatImages(1_000);
+      return;
+    }
+    var hydrated = 0;
+    deferredChatImages.forEach(function (image) {
+      if (hydrated >= 4) return;
+      deferredChatImages.delete(image);
+      if (!image.isConnected) return;
+      var source = image.dataset.chatImageSrc || '';
+      delete image.dataset.chatImageSrc;
+      if (source) image.src = source;
+      hydrated++;
+    });
+    if (deferredChatImages.size) scheduleDeferredChatImages(250);
+  }
+
+  function setChatImageSource(image, source) {
+    if (!source) return;
+    image.fetchPriority = 'low';
+    // Rows may leave the virtual window before the next frame. Deferring even
+    // on a healthy buffer avoids fetching and decoding images that never
+    // become visible, and keeps chat bursts out of player input callbacks.
+    image.dataset.chatImageSrc = source;
+    deferredChatImages.add(image);
+    scheduleDeferredChatImages(chatImagesCanLoad() ? 250 : 1_000);
+  }
+
+  function inferredBadgeType(label) {
+    var value = String(label || '').toLowerCase();
+    if (value.indexOf('owner') !== -1) return 'owner';
+    if (value.indexOf('moderator') !== -1) return 'moderator';
+    if (value.indexOf('member') !== -1 || value.indexOf('sponsor') !== -1) return 'member';
+    if (value.indexOf('verified') !== -1) return 'verified';
+    if (/top.?fan|leaderboard|rank/.test(value)) return 'top-fan';
+    return 'other';
+  }
+
+  function appendBadgeSymbol(badge, type) {
+    var paths = {
+      owner: 'M12 2 9.1 8.1 2.5 9l4.8 4.6-1.2 6.4L12 17l5.9 3-1.2-6.4L21.5 9l-6.6-.9z',
+      moderator: 'M14.7 6.3a5 5 0 0 0-6.6 6.6L3 18l3 3 5.1-5.1a5 5 0 0 0 6.6-6.6l-3 3-3-3z',
+      verified: 'M12 2.5 14.2 5l3.3-.2.7 3.2 2.8 1.8-1.5 3 1.5 3-2.8 1.8-.7 3.2-3.3-.2L12 21.5l-2.2-2.5-3.3.2-.7-3.2L3 14.2l1.5-3L3 8.2l2.8-1.8.7-3.2 3.3.2zM10.7 16l5.5-5.5-1.4-1.4-4.1 4.1-1.8-1.8-1.4 1.4z',
+      member: 'M12 2a10 10 0 1 0 0 20 10 10 0 0 0 0-20zm0 5 1.5 3 3.5.5-2.5 2.4.6 3.5-3.1-1.7-3.1 1.7.6-3.5L7 10.5l3.5-.5z',
+      'top-fan': 'M3 18h18l-1.5-10-4.5 4-3-7-3 7-4.5-4z'
+    };
+    var pathData = paths[type];
+    if (!pathData) return false;
+    var svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+    svg.setAttribute('viewBox', '0 0 24 24');
+    svg.setAttribute('aria-hidden', 'true');
+    var path = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+    path.setAttribute('d', pathData);
+    svg.appendChild(path);
+    badge.appendChild(svg);
+    return true;
+  }
+
+  function appendMessageContents(container, message) {
+    var runs = Array.isArray(message.messageRuns) ? message.messageRuns : [];
+    if (!runs.length) {
+      container.textContent = message.message || '';
+      return;
+    }
+    for (var runIndex = 0; runIndex < runs.length; runIndex++) {
+      var run = runs[runIndex] || {};
+      var label = String(run.text || '');
+      if (run.type !== 'emoji' || !run.isCustomEmoji || !run.imageUrl) {
+        container.appendChild(document.createTextNode(label));
+        continue;
+      }
+      var emoji = document.createElement('img');
+      emoji.className = 'live-chat-emoji' + (run.isCustomEmoji ? ' is-custom' : '');
+      emoji.alt = label;
+      emoji.title = label;
+      emoji.loading = 'lazy';
+      emoji.decoding = 'async';
+      setChatImageSource(emoji, proxiedChatImage(run.imageUrl));
+      emoji.addEventListener('error', function (event) {
+        var failed = event.currentTarget;
+        deferredChatImages.delete(failed);
+        failed.replaceWith(document.createTextNode(failed.alt || ''));
+      }, { once: true });
+      container.appendChild(emoji);
+    }
+  }
+
+  function applyMessageColors(row, message) {
+    var colors = message.colors || {};
+    var properties = {
+      headerBackground: '--chat-header-background',
+      headerText: '--chat-header-text',
+      bodyBackground: '--chat-body-background',
+      bodyText: '--chat-body-text',
+      authorText: '--chat-author-text',
+      amountText: '--chat-amount-text',
+      timestampText: '--chat-timestamp-text'
+    };
+    Object.keys(properties).forEach(function (key) {
+      var value = String(colors[key] || '');
+      if (/^#[0-9a-f]{6}$/i.test(value) || /^rgba\(\d{1,3}, \d{1,3}, \d{1,3}, (?:0|1|0?\.\d{1,3})\)$/.test(value)) {
+        row.style.setProperty(properties[key], value);
+      }
+    });
+  }
+
+  function createMessageNode(message) {
+    if (!message) return null;
+    var row = document.createElement('div');
+    row.className = 'live-chat-message is-' + (message.type || 'message');
+    row.dataset.chatId = message.id;
+    applyMessageColors(row, message);
+
+    if (message.type !== 'system') {
+      var avatar = document.createElement('img');
+      avatar.className = 'live-chat-avatar';
+      avatar.alt = '';
+      avatar.loading = 'lazy';
+      avatar.decoding = 'async';
+      avatar.fetchPriority = 'low';
+      if (message.authorImage) {
+        setChatImageSource(avatar, message.avatarSrc || proxiedChatImage(message.authorImage));
+        avatar.addEventListener('error', function () {
+          deferredChatImages.delete(avatar);
+          avatar.classList.add('avatar-broken');
+        }, { once: true });
+      } else {
+        avatar.classList.add('avatar-broken');
+      }
+      row.appendChild(avatar);
+    }
+
+    var body = document.createElement('div');
+    body.className = 'live-chat-body';
+    var meta = document.createElement('span');
+    meta.className = 'live-chat-meta';
+    if (mode === 'replay' && Number.isFinite(message.offsetMs)) {
+      var offset = document.createElement('button');
+      offset.type = 'button';
+      offset.className = 'live-chat-offset';
+      offset.textContent = formatOffset(message.offsetMs);
+      offset.title = 'Jump to ' + offset.textContent;
+      offset.setAttribute('aria-label', offset.title);
+      offset.addEventListener('click', function () {
+        var seconds = Math.max(0, Number(message.offsetMs) / 1000);
+        if (window._playerSeekTo) window._playerSeekTo(seconds, { begin: false });
+        else if (video) video.currentTime = seconds;
+      });
+      meta.appendChild(offset);
+    }
+    if (message.author) {
+      var author = document.createElement('span');
+      author.className = 'live-chat-author';
+      if (message.authorChannelId) {
+        var authorLink = document.createElement('a');
+        authorLink.href = message.authorHref || '/channel/' + encodeURIComponent(message.authorChannelId);
+        authorLink.textContent = message.author;
+        author.appendChild(authorLink);
+      } else {
+        author.textContent = message.author;
+      }
+      meta.appendChild(author);
+    }
+    for (var badgeIndex = 0; badgeIndex < (message.authorBadges || []).length; badgeIndex++) {
+      var badgeData = message.authorBadges[badgeIndex];
+      var badgeLabel = typeof badgeData === 'string' ? badgeData : String(badgeData.label || 'Badge');
+      var badgeType = typeof badgeData === 'string'
+        ? inferredBadgeType(badgeData) : String(badgeData.type || inferredBadgeType(badgeLabel));
+      var badge = document.createElement('span');
+      badge.className = 'live-chat-badge is-' + badgeType;
+      badge.title = badgeLabel;
+      badge.setAttribute('aria-label', badgeLabel);
+      var badgeImage = typeof badgeData === 'string' ? '' : String(badgeData.imageUrl || '');
+      if (badgeImage) {
+        var badgeIcon = document.createElement('img');
+        badgeIcon.alt = '';
+        badgeIcon.loading = 'lazy';
+        badgeIcon.decoding = 'async';
+        setChatImageSource(badgeIcon, proxiedChatImage(badgeImage));
+        badge.appendChild(badgeIcon);
+      } else if (!appendBadgeSymbol(badge, badgeType)) {
+        badge.textContent = badgeLabel;
+      }
+      meta.appendChild(badge);
+    }
+    if (message.amount) {
+      var amount = document.createElement('span');
+      amount.className = 'live-chat-amount';
+      amount.textContent = message.amount;
+      meta.appendChild(amount);
+    }
+    body.appendChild(meta);
+    var text = document.createElement('span');
+    text.className = 'live-chat-text';
+    text.setAttribute('aria-label', message.message || '');
+    appendMessageContents(text, message);
+    body.appendChild(text);
+    if (message.stickerImage) {
+      var sticker = document.createElement('img');
+      sticker.className = 'live-chat-sticker';
+      sticker.alt = message.stickerLabel || message.message || 'Super Sticker';
+      sticker.loading = 'lazy';
+      sticker.decoding = 'async';
+      setChatImageSource(sticker, proxiedChatImage(message.stickerImage));
+      body.appendChild(sticker);
+    }
+    row.appendChild(body);
+    return row;
+  }
+
+  function estimatedMessageHeight(message) {
+    var measured = measuredMessageHeights.get(message.id);
+    if (measured) return measured;
+    return message.type === 'paid' || message.type === 'membership' || message.type === 'sticker' ? 62 : 44;
+  }
+
+  function measureVirtualWindow() {
+    virtualMeasureFrame = 0;
+    if (disposed) return;
+    var changed = false;
+    nodesById.forEach(function (node, id) {
+      var height = node.getBoundingClientRect().height;
+      var previous = measuredMessageHeights.get(id) || 0;
+      if (height > 0 && Math.abs(height - previous) > 0.5) {
+        measuredMessageHeights.set(id, height);
+        changed = true;
+      }
+    });
+    if (changed) scheduleVirtualRender();
+  }
+
+  function renderVirtualWindow() {
+    virtualRenderFrame = 0;
+    if (disposed) return;
+    var count = messageHistory.length;
+    if (!count) {
+      nodesById.clear();
+      virtualTopSpacer.style.height = '0px';
+      virtualBottomSpacer.style.height = '0px';
+      reconcileVirtualChildren([]);
+      list.dataset.renderedCount = '0';
+      return;
+    }
+
+    var heights = new Array(count);
+    var offsets = new Array(count + 1);
+    offsets[0] = 0;
+    var totalHeight = 0;
+    for (var heightIndex = 0; heightIndex < count; heightIndex++) {
+      heights[heightIndex] = estimatedMessageHeight(messageHistory[heightIndex]);
+      totalHeight += heights[heightIndex];
+      offsets[heightIndex + 1] = totalHeight;
+    }
+    var viewportTop = autoFollow
+      ? Math.max(0, totalHeight - list.clientHeight)
+      : Math.max(0, list.scrollTop);
+    var minimumOffset = Math.max(0, viewportTop - 600);
+    var maximumOffset = viewportTop + list.clientHeight + 600;
+    var start = 0;
+    var cursor = 0;
+    while (start < count && cursor + heights[start] < minimumOffset) {
+      cursor += heights[start++];
+    }
+    var end = start;
+    while (end < count && cursor < maximumOffset && end - start < 120) {
+      cursor += heights[end++];
+    }
+    if (end === start && end < count) cursor += heights[end++];
+
+    var previousNodes = nodesById;
+    var nextNodes = new Map();
+    var visibleEntries = [];
+    var newNodesCreated = 0;
+    var needsMoreNodes = false;
+    var firstMessageIndex = autoFollow ? end - 1 : start;
+    var finalMessageIndex = autoFollow ? start - 1 : end;
+    var messageStep = autoFollow ? -1 : 1;
+    for (var messageIndex = firstMessageIndex; messageIndex !== finalMessageIndex; messageIndex += messageStep) {
+      var message = messageHistory[messageIndex];
+      var row = previousNodes.get(message.id);
+      if (!row) {
+        if (newNodesCreated >= virtualNodeCreateBudget) {
+          needsMoreNodes = true;
+          continue;
+        }
+        row = createMessageNode(message);
+        newNodesCreated++;
+      }
+      row.setAttribute('role', 'listitem');
+      row.setAttribute('aria-posinset', String(messageIndex + 1));
+      row.setAttribute('aria-setsize', String(count));
+      nextNodes.set(message.id, row);
+      visibleEntries.push({ index: messageIndex, row: row });
+    }
+    visibleEntries.sort(function (left, right) { return left.index - right.index; });
+    var visibleRows = visibleEntries.map(function (entry) { return entry.row; });
+    nodesById = nextNodes;
+    var renderedStart = visibleEntries.length ? visibleEntries[0].index : start;
+    var renderedEnd = visibleEntries.length ? visibleEntries[visibleEntries.length - 1].index + 1 : start;
+    virtualTopSpacer.style.height = offsets[renderedStart] + 'px';
+    virtualBottomSpacer.style.height = Math.max(0, totalHeight - offsets[renderedEnd]) + 'px';
+    reconcileVirtualChildren(visibleRows);
+    list.dataset.renderedCount = String(nextNodes.size);
+    if (virtualMeasureFrame) cancelAnimationFrame(virtualMeasureFrame);
+    virtualMeasureFrame = requestAnimationFrame(measureVirtualWindow);
+    if (autoFollow) scheduleFollow(true);
+    if (needsMoreNodes) scheduleVirtualRender();
+  }
+
+  function reconcileVirtualChildren(rows) {
+    var desired = [virtualTopSpacer].concat(rows, [virtualBottomSpacer]);
+    var cursor = list.firstChild;
+    for (var desiredIndex = 0; desiredIndex < desired.length; desiredIndex++) {
+      var desiredNode = desired[desiredIndex];
+      if (cursor === desiredNode) {
+        cursor = cursor.nextSibling;
+      } else {
+        list.insertBefore(desiredNode, cursor);
+      }
+    }
+    while (cursor) {
+      var next = cursor.nextSibling;
+      list.removeChild(cursor);
+      cursor = next;
+    }
+  }
+
+  function scheduleVirtualRender() {
+    if (disposed || virtualRenderFrame) return;
+    virtualRenderFrame = requestAnimationFrame(renderVirtualWindow);
+  }
+
+  function processRenderQueue() {
+    renderScheduled = false;
+    if (disposed || pendingRenderStart >= pendingRenderMessages.length) return;
+    var started = performance.now();
+    var admitted = 0;
+    var removedHeight = 0;
+    while (pendingRenderStart < pendingRenderMessages.length && admitted < 48 && performance.now() - started < 6) {
+      var message = pendingRenderMessages[pendingRenderStart++];
+      if (removedBeforeRender.delete(message.id)) continue;
+      messageHistory.push(message);
+      historyById.set(message.id, message);
+      admitted++;
+    }
+    if (messageHistory.length > 400) {
+      var overflow = messageHistory.length - 400;
+      var expired = messageHistory.splice(0, overflow);
+      for (var expiredIndex = 0; expiredIndex < expired.length; expiredIndex++) {
+        var expiredMessage = expired[expiredIndex];
+        removedHeight += estimatedMessageHeight(expiredMessage);
+        historyById.delete(expiredMessage.id);
+        measuredMessageHeights.delete(expiredMessage.id);
+      }
+    }
+    var queueDrained = pendingRenderStart >= pendingRenderMessages.length;
+    if (admitted) {
+      list.dataset.messageCount = String(messageHistory.length);
+      if (!autoFollow && removedHeight) list.scrollTop = Math.max(0, list.scrollTop - removedHeight);
+      // Admit large responses in bounded background chunks, then make one DOM
+      // commit for the completed poll instead of relaying out on every chunk.
+      if (queueDrained) {
+        scheduleVirtualRender();
+        scheduleFollow();
+      }
+    }
+    if (queueDrained) {
+      pendingRenderMessages = [];
+      pendingRenderStart = 0;
+    } else if (pendingRenderStart > 128) {
+      pendingRenderMessages = pendingRenderMessages.slice(pendingRenderStart);
+      pendingRenderStart = 0;
+    }
+    scheduleRender();
+  }
+
+  function scheduleRender() {
+    if (renderScheduled || disposed || pendingRenderStart >= pendingRenderMessages.length) return;
+    renderScheduled = true;
+    // Admit one bounded history chunk per frame. The virtual window then
+    // mounts only viewport rows, so a burst never becomes one large hit-test.
+    renderFrame = requestAnimationFrame(function () {
+      renderFrame = 0;
+      if (disposed) { renderScheduled = false; return; }
+      if (window.scheduler && typeof window.scheduler.postTask === 'function') {
+        window.scheduler.postTask(processRenderQueue, { priority: 'background' }).catch(function () {
+          renderScheduled = false;
+          if (!disposed) setTimeout(processRenderQueue, 0);
+        });
+      } else {
+        processRenderQueue();
+      }
+    });
+  }
+
+  function appendMessages(messages) {
+    if (!Array.isArray(messages) || !messages.length) return 0;
+    var appended = 0;
+    for (var messageIndex = 0; messageIndex < messages.length; messageIndex++) {
+      var message = messages[messageIndex];
+      if (!message || !rememberMessage(message.id)) continue;
+      pendingRenderMessages.push(message);
+      appended++;
+    }
+    if (!appended) return 0;
+    // History admission is split into short background tasks; DOM creation is
+    // separately limited to the measured viewport window.
+    scheduleRender();
+    return appended;
+  }
+
+  function removeMessage(id) {
+    var node = nodesById.get(id);
+    var message = historyById.get(id);
+    if (message) {
+      var historyIndex = messageHistory.indexOf(message);
+      if (historyIndex !== -1) messageHistory.splice(historyIndex, 1);
+      historyById.delete(id);
+      measuredMessageHeights.delete(id);
+      list.dataset.messageCount = String(messageHistory.length);
+      scheduleVirtualRender();
+    } else if (seen.has(id)) {
+      removedBeforeRender.add(id);
+    }
+    if (node) node.remove();
+    nodesById.delete(id);
+  }
+
+  function flushReplayQueue() {
+    if (mode !== 'replay' || !video) return;
+    var currentOffset = Math.max(0, video.currentTime * 1000);
+    if (replayQueueDirty) {
+      replayQueue.sort(function (a, b) { return (a.offsetMs || 0) - (b.offsetMs || 0); });
+      replayQueueDirty = false;
+    }
+    var ready = [];
+    var consumed = 0;
+    while (consumed < replayQueue.length) {
+      var message = replayQueue[consumed];
+      if (Number.isFinite(message.offsetMs) && message.offsetMs > currentOffset + 500) break;
+      consumed++;
+      queuedReplayIds.delete(message.id);
+      // After a far seek, discard messages from the old playback neighborhood.
+      if (Number.isFinite(message.offsetMs) && message.offsetMs < currentOffset - 60_000) {
+        rememberMessage(message.id);
+        continue;
+      }
+      ready.push(message);
+    }
+    if (consumed) replayQueue = replayQueue.slice(consumed);
+    return appendMessages(ready);
+  }
+
+  function appendPage(data) {
+    var removedIds = data.removedIds || [];
+    for (var i = 0; i < removedIds.length; i++) {
+      removeMessage(removedIds[i]);
+      queuedReplayIds.delete(removedIds[i]);
+    }
+    if (mode === 'replay' && removedIds.length && replayQueue.length) {
+      var removedSet = new Set(removedIds);
+      replayQueue = replayQueue.filter(function (message) { return !removedSet.has(message.id); });
+    }
+    if (mode === 'replay') {
+      var queued = 0;
+      var messages = data.messages || [];
+      for (var messageIndex = 0; messageIndex < messages.length; messageIndex++) {
+        var message = messages[messageIndex];
+        if (!message || !message.id || seen.has(message.id) || queuedReplayIds.has(message.id)) continue;
+        queuedReplayIds.add(message.id);
+        replayQueue.push(message);
+        queued++;
+      }
+      replayQueueDirty = replayQueueDirty || queued > 0;
+      flushReplayQueue();
+      return queued;
+    } else {
+      return appendMessages(data.messages || []);
+    }
+  }
+
+  function applyPage(data, streamed) {
+    if (disposed) return;
+    failureCount = 0;
+    var newMessageCount = appendPage(data);
+    if (mode === 'replay') {
+      unchangedReplayPolls = newMessageCount > 0 ? 0 : Math.min(4, unchangedReplayPolls + 1);
+    }
+    continuation = data.continuation || '';
+    if (data.status === 'unavailable') {
+      setStatus(mode === 'replay' ? 'Replay unavailable' : 'Chat unavailable');
+      return;
+    }
+    if (data.status === 'ended' || (!streamed && !continuation)) {
+      setStatus(mode === 'replay' ? 'Replay ended' : 'Chat ended');
+      if (streamed) closeLiveSource();
+      return;
+    }
+    setStatus('');
+    if (streamed || (mode === 'replay' && video && video.paused)) return;
+    var nextDelay = Math.max(1_000, Math.min(10_000, Number(data.timeoutMs) || 2_000));
+    if (mode === 'live') {
+      if (!chatImagesCanLoad()) nextDelay = Math.max(nextDelay, 2_500);
+      else if (newMessageCount >= 200) nextDelay = Math.max(nextDelay, 2_000);
+      else if (newMessageCount >= 100) nextDelay = Math.max(nextDelay, 1_500);
+    }
+    if (mode === 'replay' && unchangedReplayPolls) {
+      nextDelay = Math.max(nextDelay, Math.min(10_000, 1_000 * Math.pow(2, unchangedReplayPolls)));
+    }
+    schedule(nextDelay);
+  }
+
+  function closeLiveSource() {
+    if (liveSource) liveSource.close();
+    liveSource = null;
+  }
+
+  function startLiveStream() {
+    if (disposed || document.hidden || liveSource || typeof EventSource !== 'function') return false;
+    liveSource = new EventSource('/api/live-chat/' + videoId + '/stream');
+    liveSource.addEventListener('open', function () {
+      liveStreamFailures = 0;
+      if (!disposed) setStatus('');
+    });
+    liveSource.addEventListener('page', function (event) {
+      var requestGeneration = generation;
+      parseChatPayload(event.data).then(function (data) {
+        if (disposed || requestGeneration !== generation) return;
+        var sequence = Number(data.sequence) || 0;
+        if (sequence && sequence <= lastStreamSequence) return;
+        if (sequence) lastStreamSequence = sequence;
+        liveStreamFailures = 0;
+        applyPage(data, true);
+      }).catch(function () {
+        if (!disposed) setStatus('Reconnecting…');
+      });
+    });
+    liveSource.addEventListener('failed', function () {
+      closeLiveSource();
+      setStatus('Reconnecting…');
+      schedule(1_000);
+    });
+    liveSource.addEventListener('error', function () {
+      if (disposed || document.hidden) return;
+      liveStreamFailures++;
+      setStatus('Reconnecting…');
+      // EventSource reconnects automatically. Fall back to the bounded polling
+      // endpoint only when the streaming transport repeatedly cannot open.
+      if (liveStreamFailures >= 3) {
+        closeLiveSource();
+        schedule(1_000);
+      }
+    });
+    return true;
+  }
+
+  function schedule(delay) {
+    clearTimer();
+    if (disposed || document.hidden) return;
+    timer = setTimeout(loadPage, Math.max(0, delay || 0));
+  }
+
+  function loadPage() {
+    if (disposed || document.hidden || controller) return;
+    var requestGeneration = generation;
+    var params = new URLSearchParams({ mode: mode });
+    if (continuation) params.set('continuation', continuation);
+    if (mode === 'replay' && video) params.set('offsetMs', String(Math.max(0, Math.floor(video.currentTime * 1000))));
+    var requestController = new AbortController();
+    controller = requestController;
+    fetch('/api/live-chat/' + videoId + '?' + params.toString(), { signal: requestController.signal })
+      .then(function (response) {
+        if (!response.ok) {
+          var error = new Error('Live chat request failed');
+          error.status = response.status;
+          throw error;
+        }
+        return parseChatResponse(response);
+      })
+      .then(function (data) {
+        if (disposed || requestGeneration !== generation) return;
+        applyPage(data, false);
+      })
+      .catch(function (error) {
+        if (disposed || error.name === 'AbortError' || requestGeneration !== generation) return;
+        failureCount++;
+        setStatus('Reconnecting…');
+        schedule(Math.min(10_000, 1_000 * Math.pow(2, Math.min(3, failureCount))));
+      })
+      .finally(function () {
+        if (controller === requestController) controller = null;
+      });
+  }
+
+  function resetReplayPosition() {
+    if (mode !== 'replay' || disposed) return;
+    generation++;
+    continuation = '';
+    replayQueue = [];
+    queuedReplayIds.clear();
+    replayQueueDirty = false;
+    unchangedReplayPolls = 0;
+    seen.clear();
+    seenOrder = [];
+    seenStart = 0;
+    nodesById.clear();
+    pendingRenderMessages = [];
+    pendingRenderStart = 0;
+    removedBeforeRender.clear();
+    messageHistory = [];
+    historyById.clear();
+    measuredMessageHeights.clear();
+    virtualTopSpacer.style.height = '0px';
+    virtualBottomSpacer.style.height = '0px';
+    list.replaceChildren(virtualTopSpacer, virtualBottomSpacer);
+    list.dataset.messageCount = '0';
+    list.dataset.renderedCount = '0';
+    autoFollow = true;
+    if (followFrame) cancelAnimationFrame(followFrame);
+    followFrame = 0;
+    if (renderFrame) cancelAnimationFrame(renderFrame);
+    renderFrame = 0;
+    renderScheduled = false;
+    if (virtualRenderFrame) cancelAnimationFrame(virtualRenderFrame);
+    virtualRenderFrame = 0;
+    if (virtualMeasureFrame) cancelAnimationFrame(virtualMeasureFrame);
+    virtualMeasureFrame = 0;
+    clearTimer();
+    if (controller) controller.abort();
+    controller = null;
+    setStatus('Syncing…');
+    schedule(0);
+  }
+
+  function onVisibilityChange() {
+    if (document.hidden) {
+      clearTimer();
+      closeLiveSource();
+      if (controller) controller.abort();
+      controller = null;
+    } else {
+      if (!(mode === 'live' && section.dataset.transport === 'stream' && startLiveStream())) schedule(0);
+    }
+  }
+
+  function onReplayPlay() {
+    schedule(0);
+  }
+
+  function onReplayPause() {
+    clearTimer();
+  }
+
+  if (video && mode === 'replay') {
+    video.addEventListener('timeupdate', flushReplayQueue);
+    video.addEventListener('seeked', resetReplayPosition);
+    video.addEventListener('play', onReplayPlay);
+    video.addEventListener('pause', onReplayPause);
+  }
+  function onPlaybackCanHydrateImages() {
+    scheduleDeferredChatImages(chatImagesCanLoad() ? 0 : 1_000);
+  }
+  if (video) {
+    video.addEventListener('playing', onPlaybackCanHydrateImages);
+    video.addEventListener('canplay', onPlaybackCanHydrateImages);
+    video.addEventListener('progress', onPlaybackCanHydrateImages);
+  }
+  list.addEventListener('scroll', onListScroll, { passive: true });
+  list.addEventListener('wheel', onListScrollIntent, { passive: true });
+  list.addEventListener('touchstart', onListScrollIntent, { passive: true });
+  document.addEventListener('visibilitychange', onVisibilityChange);
+  window._cleanupLiveChat = function () {
+    disposed = true;
+    clearTimer();
+    if (initialIdleHandle && typeof cancelIdleCallback === 'function') cancelIdleCallback(initialIdleHandle);
+    initialIdleHandle = 0;
+    if (followFrame) cancelAnimationFrame(followFrame);
+    followFrame = 0;
+    if (renderFrame) cancelAnimationFrame(renderFrame);
+    renderFrame = 0;
+    renderScheduled = false;
+    if (virtualRenderFrame) cancelAnimationFrame(virtualRenderFrame);
+    virtualRenderFrame = 0;
+    if (virtualMeasureFrame) cancelAnimationFrame(virtualMeasureFrame);
+    virtualMeasureFrame = 0;
+    if (deferredChatImageTimer) clearTimeout(deferredChatImageTimer);
+    deferredChatImageTimer = 0;
+    deferredChatImages.clear();
+    if (controller) controller.abort();
+    controller = null;
+    closeLiveSource();
+    rejectPendingParserRequests(new DOMException('Live chat closed', 'AbortError'));
+    if (parserWorker) parserWorker.terminate();
+    parserWorker = null;
+    pendingRenderMessages = [];
+    pendingRenderStart = 0;
+    removedBeforeRender.clear();
+    list.removeEventListener('scroll', onListScroll);
+    list.removeEventListener('wheel', onListScrollIntent);
+    list.removeEventListener('touchstart', onListScrollIntent);
+    document.removeEventListener('visibilitychange', onVisibilityChange);
+    if (video) {
+      video.removeEventListener('playing', onPlaybackCanHydrateImages);
+      video.removeEventListener('canplay', onPlaybackCanHydrateImages);
+      video.removeEventListener('progress', onPlaybackCanHydrateImages);
+      video.removeEventListener('timeupdate', flushReplayQueue);
+      video.removeEventListener('seeked', resetReplayPosition);
+      video.removeEventListener('play', onReplayPlay);
+      video.removeEventListener('pause', onReplayPause);
+    }
+    section.dataset.chatInitialized = '0';
+  };
+  // Let player startup and its controls become interactive before chat parsing
+  // begins. The timeout still guarantees a prompt first chat page on a busy
+  // main thread or browsers that rarely expose an idle period.
+  if (typeof requestIdleCallback === 'function') {
+    initialIdleHandle = requestIdleCallback(function () {
+      initialIdleHandle = 0;
+      if (!(mode === 'live' && section.dataset.transport === 'stream' && startLiveStream())) schedule(0);
+    }, { timeout: 750 });
+  } else {
+    setTimeout(function () {
+      if (!(mode === 'live' && section.dataset.transport === 'stream' && startLiveStream())) schedule(0);
+    }, 150);
+  }
+}
 
 // Comments
 function ytUrlToLocal(url) {
@@ -2260,6 +3244,7 @@ if (document.readyState === 'loading') {
     if (_isOffline) showOfflineBadge();
     tryOfflineWatchRecovery();
     initComments();
+    initLiveChat();
     initTags();
     initDismiss();
     initBoost();
@@ -2280,6 +3265,7 @@ if (document.readyState === 'loading') {
   if (_isOffline) showOfflineBadge();
   tryOfflineWatchRecovery();
   initComments();
+  initLiveChat();
   initTags();
   initBoost();
   initWatchLater();

@@ -418,6 +418,8 @@ describe('Sequence-addressed live DASH manifests', () => {
 
     assert.ok(mpd);
     assert.match(mpd, /type="dynamic"/);
+    assert.match(mpd, /minimumUpdatePeriod="PT1\.000S"/);
+    assert.match(mpd, /suggestedPresentationDelay="PT6\.000S"/);
     assert.match(mpd, /timeShiftBufferDepth="PT360\.000S"/);
     assert.match(mpd, /availabilityStartTime="2026-08-09T11:43:20\.000Z"/);
     assert.match(mpd, /startNumber="0"/);
@@ -426,6 +428,38 @@ describe('Sequence-addressed live DASH manifests', () => {
     assert.match(mpd, /mimeType="audio\/mp4"/);
     assert.strictEqual(isSequenceAddressedLiveFormat(formats[0]), true);
     assert.strictEqual(isSequenceAddressedLiveFormat({ ...formats[0], url: 'https://rr1.googlevideo.com/videoplayback' }), false);
+  });
+
+  it('refreshes the manifest before playback can consume the advertised live cushion', () => {
+    const formats = [{
+      format_id: '134',
+      url: 'https://rr1.googlevideo.com/videoplayback?source=yt_live_broadcast&live=1',
+      protocol: 'https',
+      vcodec: 'avc1.4d401e',
+      acodec: 'none',
+      width: 640,
+      height: 360,
+      tbr: 500,
+    }, {
+      format_id: '140',
+      url: 'https://rr1.googlevideo.com/videoplayback?source=yt_live_broadcast&live=1',
+      protocol: 'https',
+      vcodec: 'none',
+      acodec: 'mp4a.40.2',
+      asr: 44100,
+      tbr: 128,
+    }];
+    const probes = new Map([
+      ['134', { headSequence: 200, headTime: 1000 }],
+      ['140', { headSequence: 200, headTime: 1000 }],
+    ]);
+    const mpd = generateSequenceLiveMPD('PLAYERTEST2', formats, probes, Date.parse('2026-08-09T12:00:00Z'));
+    const refreshSeconds = Number(mpd?.match(/minimumUpdatePeriod="PT([\d.]+)S"/)?.[1]);
+    const cushionSeconds = Number(mpd?.match(/suggestedPresentationDelay="PT([\d.]+)S"/)?.[1]);
+
+    assert.strictEqual(refreshSeconds, 2.5);
+    assert.strictEqual(cushionSeconds, 15);
+    assert.ok(refreshSeconds < cushionSeconds);
   });
 });
 
@@ -1228,6 +1262,7 @@ describe('Database layer (SQLite)', () => {
       assert.strictEqual(bootstrap.rating, 1);
       assert.deepStrictEqual(bootstrap.watchTime, { last_position: 42, duration: 300 });
       assert.strictEqual(bootstrap.liveStatus, 'not_live');
+      assert.strictEqual(bootstrap.publishedAt, '2026-08-02T12:00:00.000Z');
 
       const withoutWatchTime = await db.getPlayerBootstrapData(TEST_USER, videoId, false);
       assert.strictEqual(withoutWatchTime.watchTime, null);
@@ -2291,6 +2326,15 @@ describe('HTTP endpoint smoke tests', () => {
     assert.match(res.body, /PlayerTelemetry/);
   });
 
+  it('GET /live-chat-worker.js should serve the parser worker as a versioned compressed asset', async () => {
+    const res = await httpGet(TEST_PORT, '/live-chat-worker.js?v=contenthash', {
+      'Accept-Encoding': 'br, gzip',
+    });
+    assert.strictEqual(res.status, 200);
+    assert.strictEqual(res.headers['content-encoding'], 'br');
+    assert.match(res.headers['cache-control'] || '', /immutable/);
+  });
+
   it('GET /auth/login should return 200', async () => {
     const res = await httpGet(TEST_PORT, '/auth/login');
     assert.strictEqual(res.status, 200);
@@ -2419,7 +2463,8 @@ describe('HTTP endpoint smoke tests', () => {
     const res = await httpGetUntil(
       TEST_PORT,
       `/watch?v=${TEST_VIDEO}`,
-      (body) => /\/player-page\.min\.js\?v=[a-f0-9]{16}/.test(body),
+      (body) => /\/player-page\.min\.js\?v=[a-f0-9]{16}/.test(body)
+        && body.includes('id="player-live-chat"'),
       { Cookie: cookie }
     );
 
@@ -2428,9 +2473,32 @@ describe('HTTP endpoint smoke tests', () => {
     assert.match(res.body, /\/native-player-engine\.min\.js\?v=[a-f0-9]{16}/, 'Should load the content-versioned native player engine in the shell');
     assert.match(res.body, /\/player-telemetry\.min\.js\?v=[a-f0-9]{16}/, 'Should load the content-versioned telemetry chunk');
     assert.match(res.body, /\/player-page\.min\.js\?v=[a-f0-9]{16}/, 'Should load the content-versioned page runtime in the shell');
+    assert.match(res.body, /"liveChatWorkerUrl":"\/live-chat-worker\.js\?v=[a-f0-9]{16}"/, 'Should bootstrap the content-versioned chat parser worker');
+    assert.match(res.body, /id="player-live-chat"[^>]*data-mode="replay"[^>]*hidden/);
     assert.ok(!res.body.includes('/vendor/shaka/shaka-player.compiled.js'), 'Should not eager-load Shaka in the watch shell');
     assert.ok(!res.body.includes('/player-engine.js'), 'Should not load the legacy Shaka-primary engine in the watch shell');
     assert.strictEqual(res.headers['x-accel-buffering'], 'no');
+  });
+
+  it('server-renders a stored publication date on the first watch response', async () => {
+    const videoId = 'COLDLOAD001';
+    const publishedAt = '2026-08-02T09:30:00.000Z';
+    await Promise.resolve(db.setVideoMetadata(videoId, 120, 'not_live', 10, publishedAt, {
+      title: 'Cold-load date fixture',
+      channelTitle: 'Cold-load channel',
+      channelId: TEST_CHANNEL,
+    }));
+    const login = await httpRequest(TEST_PORT, 'POST', '/auth/free');
+    const cookie = Array.isArray(login.headers['set-cookie'])
+      ? login.headers['set-cookie'].map((value) => value.split(';')[0]).join('; ')
+      : '';
+
+    const res = await httpGet(TEST_PORT, `/watch?v=${videoId}`, { Cookie: cookie });
+
+    assert.strictEqual(res.status, 200);
+    assert.match(res.body, new RegExp(
+      `id="player-date" data-published="${publishedAt}"[^>]*>[^<]+<\\/span>`,
+    ));
   });
 
   it('GET /live/:videoId should redirect to /watch?v= (YouTube live share links)', async () => {
@@ -2458,6 +2526,12 @@ describe('HTTP endpoint smoke tests', () => {
       duration: 300,
     });
     assert.strictEqual(res.status, 401);
+  });
+
+  it('keeps the live chat polling endpoint behind the watch-page session', async () => {
+    const res = await httpGet(TEST_PORT, `/api/live-chat/${TEST_VIDEO}?mode=live`);
+    assert.ok([301, 302, 303].includes(res.status));
+    assert.match(res.headers.location || '', /\/auth\/login/);
   });
 
   it('coalesces watch-time updates while preserving immediate reads and completion', async () => {
@@ -2505,6 +2579,15 @@ describe('HTTP endpoint smoke tests', () => {
     });
     assert.strictEqual(res.status, 200);
     assert.deepStrictEqual(JSON.parse(res.body), { ok: true });
+  });
+
+  it('isolates bursty chat-image traffic from the watch control-plane rate limit', async () => {
+    const invalidImage = `/api/comments/avatar/${encodeURIComponent('https://example.com/not-youtube.png')}`;
+    const burst = await Promise.all(Array.from({ length: 70 }, () => httpGet(TEST_PORT, invalidImage)));
+    assert.ok(burst.every(response => response.status === 400));
+
+    const controlRequest = await httpGet(TEST_PORT, '/auth/login');
+    assert.notStrictEqual(controlRequest.status, 429);
   });
 
   it('should include security headers', async () => {

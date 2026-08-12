@@ -219,6 +219,7 @@ async function runSample(browser, spec, sampleNumber) {
     documentResponseMs: null,
     domContentLoadedMs: null,
     manifestReadyMs: null,
+    inlineManifestReadyMs: null,
     mediaFirstByteMs: null,
     firstFrameMs: null,
     inlineManifest: false,
@@ -284,11 +285,13 @@ async function runSample(browser, spec, sampleNumber) {
       } catch {}
       const telemetryFrame = Number(engine?._telemetry?.firstFrameAt) || 0;
       const active = stats.activeVariant || {};
+      const inlineManifestReadyMs = Number(window.__inlineMPDConsumedAt) || null;
       return {
         documentResponseMs: Number(navigation?.responseStart) || 0,
         domContentLoadedMs: Number(navigation?.domContentLoadedEventEnd) || 0,
         firstFrameMs: telemetryFrame || performance.now(),
-        inlineManifest: Boolean(window.__inlineMPD),
+        inlineManifest: Boolean(window.__inlineMPD || inlineManifestReadyMs !== null),
+        inlineManifestReadyMs,
         provider: String(stats.provider || engine?._providerName || window._playerProvider || ''),
         mode: String(stats.mode || ''),
         fallbackReason: String(stats.fallbackReason || engine?._fallbackReason || ''),
@@ -300,7 +303,9 @@ async function runSample(browser, spec, sampleNumber) {
       };
     });
     Object.assign(result, browserState);
-    if (result.inlineManifest && result.manifestReadyMs === null) result.manifestReadyMs = 0;
+    if (result.inlineManifest && result.manifestReadyMs === null) {
+      result.manifestReadyMs = result.inlineManifestReadyMs || 0;
+    }
     result.fallback = Boolean(
       result.fallbackReason
       || result.provider === 'native-terminal'

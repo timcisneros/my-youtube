@@ -1,0 +1,102 @@
+name: Live performance matrix
+
+on:
+  workflow_dispatch:
+    inputs:
+      base_url:
+        description: Deployment base URL (falls back to LIVE_CANARY_BASE_URL)
+        required: false
+        type: string
+      live_video_id:
+        description: Active livestream video ID (falls back to LIVE_CANARY_VIDEO_ID)
+        required: false
+        type: string
+      quality_video_id:
+        description: Optional active livestream for an additional external target-quality check
+        required: false
+        type: string
+      browsers:
+        description: Comma-separated Playwright browsers
+        required: false
+        default: chromium,firefox,webkit
+        type: string
+      require_quality:
+        description: Require the optional external livestream to provide the target quality
+        required: true
+        default: "false"
+        type: choice
+        options:
+          - "true"
+          - "false"
+  schedule:
+    - cron: "43 3 * * *"
+
+permissions:
+  contents: read
+
+jobs:
+  live-matrix:
+    if: >-
+      ${{ (inputs.base_url != '' || vars.LIVE_CANARY_BASE_URL != '') &&
+          (inputs.live_video_id != '' || vars.LIVE_CANARY_VIDEO_ID != '') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    services:
+      redis:
+        image: redis:7.4-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+    env:
+      LIVE_CANARY_BASE_URL: ${{ inputs.base_url || vars.LIVE_CANARY_BASE_URL }}
+      LIVE_CANARY_VIDEO_ID: ${{ inputs.live_video_id || vars.LIVE_CANARY_VIDEO_ID }}
+      LIVE_CANARY_COOKIE: ${{ secrets.LIVE_CANARY_COOKIE }}
+      LIVE_MATRIX_QUALITY_VIDEO_ID: ${{ inputs.quality_video_id || vars.LIVE_MATRIX_QUALITY_VIDEO_ID }}
+      LIVE_MATRIX_BROWSERS: ${{ inputs.browsers || vars.LIVE_MATRIX_BROWSERS || 'chromium,firefox,webkit' }}
+      LIVE_MATRIX_SOAK_SECONDS: ${{ vars.LIVE_MATRIX_SOAK_SECONDS || '1800' }}
+      LIVE_MATRIX_STRESS_SECONDS: ${{ vars.LIVE_MATRIX_STRESS_SECONDS || '300' }}
+      LIVE_MATRIX_FANOUT_VIEWERS: ${{ vars.LIVE_MATRIX_FANOUT_VIEWERS || '8' }}
+      LIVE_MATRIX_TARGET_HEIGHT: ${{ vars.LIVE_MATRIX_TARGET_HEIGHT || '1080' }}
+      LIVE_MATRIX_REQUIRE_QUALITY: ${{ inputs.require_quality || vars.LIVE_MATRIX_REQUIRE_QUALITY || 'false' }}
+      LIVE_MATRIX_REQUIRE_CROSS_BROWSER: "true"
+      LIVE_MATRIX_REQUIRE_NETWORK_MATRIX: "true"
+      LIVE_MATRIX_REQUIRE_CHAT: ${{ vars.LIVE_MATRIX_REQUIRE_CHAT || 'true' }}
+      LIVE_MATRIX_REQUIRE_CHAT_ADVANCE: ${{ vars.LIVE_MATRIX_REQUIRE_CHAT_ADVANCE || 'true' }}
+      LIVE_MATRIX_REQUIRE_LIVE: "true"
+      LIVE_MATRIX_REQUIRE_MANIFEST_ADVANCE: "true"
+      LIVE_MATRIX_MIN_CHAT_MESSAGES: ${{ vars.LIVE_MATRIX_MIN_CHAT_MESSAGES || '1' }}
+      LIVE_MATRIX_QUALIFICATION_SECONDS: ${{ vars.LIVE_MATRIX_QUALIFICATION_SECONDS || '30' }}
+      LIVE_MATRIX_OUTAGE_AFTER_SECONDS: ${{ vars.LIVE_MATRIX_OUTAGE_AFTER_SECONDS || '60' }}
+      LIVE_MATRIX_OUTAGE_DURATION_SECONDS: ${{ vars.LIVE_MATRIX_OUTAGE_DURATION_SECONDS || '20' }}
+      LIVE_MATRIX_OUTPUT_DIR: tmp/live-canary/matrix
+      LIVE_QUALITY_FIXTURE_OUTPUT: tmp/live-canary/matrix/fixture-1080p.json
+      REDIS_URL: redis://127.0.0.1:6379/0
+      CACHE_REDIS_URL: redis://127.0.0.1:6379/1
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+      - name: Validate production matrix inputs
+        run: node scripts/live-performance-matrix.mjs --preflight
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm run build
+      - name: Verify Redis multi-process chat coordination
+        run: pnpm run test:redis-cache
+      - run: pnpm exec playwright install --with-deps chromium firefox webkit
+      - name: Sustain deterministic moving live playback at 1080p
+        run: node scripts/live-quality-fixture-canary.mjs
+      - run: pnpm run canary:live:matrix
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: live-performance-matrix-${{ github.run_id }}
+          path: tmp/live-canary/matrix
+          if-no-files-found: warn
+          retention-days: 30

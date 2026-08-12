@@ -297,6 +297,7 @@ export interface PlayerBootstrapData {
   rating: number;
   watchTime: { last_position: number; duration: number } | null;
   liveStatus: string | null;
+  publishedAt: string;
 }
 
 export interface DatabaseAPI {

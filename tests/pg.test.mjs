@@ -293,7 +293,8 @@ if (!process.env.DATABASE_URL) {
         await db.touchRssCache(TEST_CHANNEL, { etag: '"pg-feed-v1"' });
         const rssRows = await db.getRssVideosForUser(TEST_USER, null, 6, 20);
         assert.ok(rssRows.some(row => row.video_id === TEST_VIDEO));
-        await db.setVideoMetadata(TEST_VIDEO, 654, 'not_live', 1234, new Date().toISOString(), {
+        const metadataPublishedAt = new Date().toISOString();
+        await db.setVideoMetadata(TEST_VIDEO, 654, 'not_live', 1234, metadataPublishedAt, {
           title: 'PG extracted card title',
           channelTitle: 'PG extracted channel',
           channelId: TEST_CHANNEL,
@@ -319,6 +320,7 @@ if (!process.env.DATABASE_URL) {
         assert.deepStrictEqual(bootstrap.tags, []);
         assert.strictEqual(bootstrap.rating, 0);
         assert.strictEqual(bootstrap.liveStatus, 'not_live');
+        assert.strictEqual(bootstrap.publishedAt, metadataPublishedAt);
         const metadataOnlyVideoId = 'PGMetaOnly1';
         await db.setVideoMetadata(metadataOnlyVideoId, 120, 'not_live', null, '', {
           title: 'PG metadata-only video',

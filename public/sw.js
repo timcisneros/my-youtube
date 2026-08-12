@@ -1,5 +1,5 @@
 // RUNTIME_ASSET_URLS_START
-var RUNTIME_ASSET_URLS = {"idbHelpers":"/idb-helpers.js?v=4524b91f47e936e5","app":"/app.js?v=55ba4a7e9c623597","style":"/style.css?v=18d364abbc3b7181","nativePlayer":"/native-player-engine.min.js?v=eb152502f0e6d51f","playerTelemetry":"/player-telemetry.min.js?v=38f6d2ea55cc9638","playerPage":"/player-page.min.js?v=1b60a25351d8d9f7","revision":"c69f0b4c793685fc"};
+var RUNTIME_ASSET_URLS = {"idbHelpers":"/idb-helpers.js?v=4524b91f47e936e5","app":"/app.js?v=74bc138d7b00d876","liveChatWorker":"/live-chat-worker.js?v=1a53dc18a29b2fb2","style":"/style.css?v=0884edc13b5c8caf","nativePlayer":"/native-player-engine.min.js?v=e38fd3f76a27e3c5","playerTelemetry":"/player-telemetry.min.js?v=38f6d2ea55cc9638","playerPage":"/player-page.min.js?v=f4436d25cea91244","revision":"db6dd74ae58cbc0a"};
 // RUNTIME_ASSET_URLS_END
 importScripts(RUNTIME_ASSET_URLS.idbHelpers);
 // Service Worker — cache-first for static assets, segment caching for video proxy

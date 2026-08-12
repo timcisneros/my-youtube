@@ -34,6 +34,8 @@ interface WatchNextSnapshot {
   relatedVideos: RelatedVideo[];
   commentContinuation: string | null;
   commentsState: 'available' | 'disabled' | 'unknown';
+  liveChatContinuation: string | null;
+  liveChatState: 'available' | 'unavailable' | 'unknown';
 }
 
 type WatchNextOptions = { forceRefresh?: boolean };
@@ -164,8 +166,64 @@ function commentsState(data, continuation: string | null): WatchNextSnapshot['co
     : 'unknown';
 }
 
+function continuationFromLiveChatRenderer(renderer): string | null {
+  for (const item of renderer?.continuations || []) {
+    const data = item?.invalidationContinuationData
+      || item?.timedContinuationData
+      || item?.reloadContinuationData
+      || item?.liveChatReplayContinuationData;
+    if (typeof data?.continuation === 'string' && data.continuation) return data.continuation;
+  }
+  return null;
+}
+
+function initialLiveChatState(data): {
+  continuation: string | null;
+  state: WatchNextSnapshot['liveChatState'];
+} {
+  const conversationBar = data?.contents?.twoColumnWatchNextResults?.conversationBar;
+  const directRenderer = conversationBar?.liveChatRenderer;
+  if (directRenderer) {
+    return {
+      continuation: continuationFromLiveChatRenderer(directRenderer),
+      state: 'available',
+    };
+  }
+
+  // Some Watch Next layouts move the renderer into an engagement panel. Keep
+  // this traversal bounded so upstream layout churn cannot turn parsing into
+  // unbounded work on a large response.
+  const stack: unknown[] = [...(Array.isArray(data?.engagementPanels) ? data.engagementPanels : [])];
+  let visited = 0;
+  while (stack.length && visited++ < 1_000) {
+    const value = stack.pop();
+    if (!value || typeof value !== 'object') continue;
+    const object = value as Record<string, unknown>;
+    const renderer = object.liveChatRenderer;
+    if (renderer && typeof renderer === 'object') {
+      return {
+        continuation: continuationFromLiveChatRenderer(renderer),
+        state: 'available',
+      };
+    }
+    for (const child of Object.values(object)) {
+      if (child && typeof child === 'object') stack.push(child);
+    }
+  }
+
+  const unavailableText = textFromRuns(conversationBar?.liveChatMessageRenderer?.message)
+    || textFromRuns(conversationBar?.messageRenderer?.text);
+  return {
+    continuation: null,
+    state: /chat (?:is |has been )?(?:disabled|unavailable|turned off)/i.test(unavailableText)
+      ? 'unavailable'
+      : 'unknown',
+  };
+}
+
 function parseWatchNextSnapshot(data): WatchNextSnapshot {
   const commentContinuation = initialCommentContinuation(data);
+  const liveChat = initialLiveChatState(data);
   const snapshot: WatchNextSnapshot = {
     detailsFound: false,
     primaryFound: false,
@@ -184,6 +242,8 @@ function parseWatchNextSnapshot(data): WatchNextSnapshot {
     relatedVideos: [],
     commentContinuation,
     commentsState: commentsState(data, commentContinuation),
+    liveChatContinuation: liveChat.continuation,
+    liveChatState: liveChat.state,
   };
   const contents = data?.contents?.twoColumnWatchNextResults?.results?.results?.contents || [];
   for (const item of contents) {
@@ -300,6 +360,10 @@ function mergeWatchNextSnapshots(
   if (fresh.commentsState !== 'unknown') {
     merged.commentsState = fresh.commentsState;
     merged.commentContinuation = fresh.commentContinuation;
+  }
+  if (fresh.liveChatState !== 'unknown') {
+    merged.liveChatState = fresh.liveChatState;
+    merged.liveChatContinuation = fresh.liveChatContinuation;
   }
   return merged;
 }

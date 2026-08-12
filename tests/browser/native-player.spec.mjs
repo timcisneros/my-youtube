@@ -46,6 +46,464 @@ async function expectFirstPartyNativePlayback(page, expected = {}) {
   return state;
 }
 
+test('live chat renders proxied, text-safe messages and stops at the broadcast end', async ({ page }) => {
+  let requests = 0;
+  await page.route('**/api/comments/avatar/**', route => route.fulfill({
+    contentType: 'image/svg+xml',
+    body: '<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24"><circle cx="12" cy="12" r="10"/></svg>',
+  }));
+  await page.route('**/api/live-chat/PLAYERTEST1?*', async route => {
+    requests++;
+    await route.fulfill({
+      contentType: 'application/json',
+      body: JSON.stringify({
+        mode: 'live',
+        status: 'ended',
+        continuation: null,
+        timeoutMs: 1000,
+        removedIds: [],
+        messages: [{
+          id: 'message-1',
+          type: 'paid',
+          author: 'Viewer',
+          authorChannelId: 'UCviewer',
+          authorImage: 'https://yt3.ggpht.com/avatar',
+          authorBadges: [{ label: 'Member (2 months)', type: 'member', imageUrl: 'https://yt3.ggpht.com/member-badge' },
+            { label: 'Moderator', type: 'moderator', imageUrl: '' }],
+          message: '<script>unsafe()</script> 🙂 :party:',
+          messageRuns: [{ type: 'text', text: '<script>unsafe()</script> ' },
+            { type: 'emoji', text: '🙂', imageUrl: 'https://fonts.gstatic.com/standard-emoji', isCustomEmoji: false },
+            { type: 'text', text: ' ' },
+            { type: 'emoji', text: ':party:', imageUrl: 'https://yt3.ggpht.com/party-emoji', isCustomEmoji: true }],
+          amount: '$5.00',
+          timestamp: '2026-08-11T04:00:00.000Z',
+          timestampText: '9:00 PM',
+          offsetMs: null,
+          colors: { headerBackground: '#123456', bodyBackground: '#234567' },
+        }, {
+          id: 'sticker-1',
+          type: 'sticker',
+          author: 'Sticker fan',
+          authorChannelId: '',
+          authorImage: '',
+          authorBadges: [],
+          message: 'Party popper',
+          messageRuns: [],
+          amount: '$2.00',
+          timestamp: '2026-08-11T04:00:01.000Z',
+          timestampText: '9:00 PM',
+          offsetMs: null,
+          stickerImage: 'https://yt3.ggpht.com/super-sticker',
+          stickerLabel: 'Party popper',
+        }],
+      }),
+    });
+  });
+  await page.goto('/auth/login');
+  await page.setContent(`
+    <div id="player-media-row" class="player-media-row chat-visible">
+      <video id="player"></video>
+      <section id="player-live-chat" data-video-id="PLAYERTEST1" data-mode="live">
+        <div class="player-live-chat-header"><h2></h2><span class="player-live-chat-status"></span></div>
+        <div class="player-live-chat-list"></div>
+      </section>
+    </div>`);
+  await page.addStyleTag({ path: 'public/style.css' });
+  await page.addScriptTag({ path: 'public/app.js' });
+  await page.evaluate(() => window.initLiveChat());
+  await expect(page.locator('.live-chat-message')).toHaveCount(2);
+  await expect(page.locator('.live-chat-text').first()).toContainText('<script>unsafe()</script>');
+  await expect(page.locator('.live-chat-emoji')).toHaveAttribute('alt', ':party:');
+  await expect(page.locator('.live-chat-emoji')).toHaveCount(1);
+  await expect(page.locator('.live-chat-text').first()).toContainText('🙂');
+  await expect(page.locator('.live-chat-emoji')).toHaveAttribute('src', '/api/comments/avatar/https%3A%2F%2Fyt3.ggpht.com%2Fparty-emoji');
+  await expect(page.locator('.live-chat-badge').first()).toHaveAttribute('title', 'Member (2 months)');
+  await expect(page.locator('.live-chat-badge').nth(1).locator('svg')).toHaveCount(1);
+  await expect(page.locator('.live-chat-timestamp')).toHaveCount(0);
+  await expect(page.locator('.live-chat-amount').first()).toHaveText('$5.00');
+  await expect(page.locator('.live-chat-author a').first()).toHaveAttribute('href', '/channel/UCviewer');
+  await expect(page.locator('.live-chat-sticker')).toHaveAttribute('alt', 'Party popper');
+  expect(await page.locator('.live-chat-message').first().evaluate(element => ({
+    body: getComputedStyle(element).backgroundColor,
+    header: getComputedStyle(element.querySelector('.live-chat-meta')).backgroundColor,
+  }))).toEqual({ body: 'rgb(35, 69, 103)', header: 'rgb(18, 52, 86)' });
+  await expect(page.locator('.player-live-chat-status')).toHaveText('Chat ended');
+  expect(await page.locator('.live-chat-message script').count()).toBe(0);
+  expect(requests).toBe(1);
+});
+
+test('live chat renders server fan-out without starting a viewer poll chain', async ({ page }) => {
+  const requests = [];
+  page.on('request', request => {
+    if (request.url().includes('/api/live-chat/')) requests.push(request.url());
+  });
+  await page.goto('/auth/login');
+  await page.setContent(`
+    <video id="player"></video>
+    <section id="player-live-chat" data-video-id="PLAYERTEST1" data-mode="live" data-transport="stream">
+      <div class="player-live-chat-header"><h2></h2><span class="player-live-chat-status"></span></div>
+      <div class="player-live-chat-list"></div>
+    </section>`);
+  await page.evaluate(() => {
+    class FakeEventSource {
+      constructor(url) {
+        this.url = url;
+        this.listeners = new Map();
+        this.closed = false;
+        window.__chatSource = this;
+        queueMicrotask(() => this.dispatch('open', {}));
+      }
+      addEventListener(type, listener) {
+        if (!this.listeners.has(type)) this.listeners.set(type, []);
+        this.listeners.get(type).push(listener);
+      }
+      dispatch(type, event) {
+        for (const listener of this.listeners.get(type) || []) listener(event);
+      }
+      close() { this.closed = true; }
+    }
+    window.EventSource = FakeEventSource;
+  });
+  await page.addScriptTag({ path: 'public/app.js' });
+  await page.evaluate(() => window.initLiveChat());
+  await page.waitForFunction(() => Boolean(window.__chatSource));
+  await page.evaluate(() => window.__chatSource.dispatch('page', {
+    data: JSON.stringify({
+      sequence: 1,
+      mode: 'live',
+      status: 'active',
+      continuation: null,
+      timeoutMs: 5000,
+      removedIds: [],
+      messages: [{
+        id: 'streamed-message', type: 'message', author: 'Viewer', authorChannelId: '',
+        authorImage: '', authorBadges: [], message: 'Shared fan-out',
+        messageRuns: [{ type: 'text', text: 'Shared fan-out' }], amount: '', timestamp: '', offsetMs: null,
+      }],
+    }),
+  }));
+  await expect(page.locator('.live-chat-text')).toHaveText('Shared fan-out');
+  expect(await page.evaluate(() => window.__chatSource.url)).toBe('/api/live-chat/PLAYERTEST1/stream');
+  expect(requests).toEqual([]);
+});
+
+test('live chat messages do not grow the player grid row', async ({ page }) => {
+  await page.setViewportSize({ width: 1200, height: 800 });
+  await page.setContent(`
+    <main class="container">
+      <div id="player-media-row" class="player-media-row chat-visible">
+        <div id="player-container" class="player-embed"><video id="player" class="player-video"></video></div>
+        <section id="player-live-chat" class="player-live-chat">
+          <div class="player-live-chat-header"><h2>Live chat</h2><span class="player-live-chat-status"></span></div>
+          <div class="player-live-chat-list"></div>
+        </section>
+      </div>
+    </main>`);
+  await page.addStyleTag({ path: 'public/style.css' });
+
+  const initialHeight = await page.locator('#player-container').evaluate(element => element.getBoundingClientRect().height);
+  await page.locator('.player-live-chat-list').evaluate(list => {
+    for (let index = 0; index < 500; index++) {
+      const message = document.createElement('div');
+      message.className = 'live-chat-message';
+      message.textContent = `Message ${index}`;
+      list.appendChild(message);
+    }
+  });
+
+  const sizes = await page.evaluate(() => {
+    const player = document.getElementById('player-container');
+    const chat = document.getElementById('player-live-chat');
+    const list = document.querySelector('.player-live-chat-list');
+    return {
+      playerHeight: player.getBoundingClientRect().height,
+      chatHeight: chat.getBoundingClientRect().height,
+      listClientHeight: list.clientHeight,
+      listScrollHeight: list.scrollHeight,
+    };
+  });
+  expect(sizes.playerHeight).toBeCloseTo(initialHeight, 5);
+  expect(sizes.chatHeight).toBeCloseTo(initialHeight, 5);
+  expect(sizes.listScrollHeight).toBeGreaterThan(sizes.listClientHeight);
+});
+
+test('live chat follows batched messages until the viewer scrolls away', async ({ page }) => {
+  let requests = 0;
+  await page.route('**/api/live-chat/PLAYERTEST1?*', async route => {
+    requests++;
+    const count = requests === 1 ? 120 : requests === 2 ? 20 : 10;
+    const start = requests === 1 ? 0 : requests === 2 ? 120 : 140;
+    await route.fulfill({
+      contentType: 'application/json',
+      body: JSON.stringify({
+        mode: 'live',
+        status: requests >= 3 ? 'ended' : 'active',
+        continuation: requests >= 3 ? null : `page-${requests + 1}`,
+        timeoutMs: 1000,
+        removedIds: [],
+        messages: Array.from({ length: count }, (_, index) => ({
+          id: `message-${start + index}`,
+          type: 'message',
+          author: 'Viewer',
+          authorChannelId: '',
+          authorImage: '',
+          authorBadges: [],
+          message: `Message ${start + index}`,
+          amount: '',
+          timestamp: '',
+          offsetMs: null,
+        })),
+      }),
+    });
+  });
+  await page.goto('/auth/login');
+  await page.setContent(`
+    <section id="player-live-chat" data-video-id="PLAYERTEST1" data-mode="live">
+      <div class="player-live-chat-header"><h2></h2><span class="player-live-chat-status"></span></div>
+      <div class="player-live-chat-list" style="height:180px;overflow:auto"></div>
+    </section>`);
+  await page.addScriptTag({ path: 'public/app.js' });
+
+  const list = page.locator('.player-live-chat-list');
+  await expect(list).toHaveAttribute('data-message-count', '120');
+  expect(await page.locator('.live-chat-message').count()).toBeLessThan(80);
+  await expect(page.locator('.live-chat-text').last()).toHaveText('Message 119');
+  await expect.poll(() => list.evaluate(element => element.scrollHeight - element.scrollTop - element.clientHeight)).toBe(0);
+
+  await list.evaluate(element => {
+    element.scrollTop = 0;
+    element.dispatchEvent(new Event('scroll'));
+  });
+  await expect(list).toHaveAttribute('data-message-count', '140', { timeout: 3000 });
+  expect(await list.evaluate(element => element.scrollTop)).toBe(0);
+  await expect(page.locator('.live-chat-text').first()).toHaveText('Message 0');
+
+  await list.evaluate(element => {
+    element.scrollTop = element.scrollHeight;
+    element.dispatchEvent(new Event('scroll'));
+  });
+  await expect(list).toHaveAttribute('data-message-count', '150', { timeout: 3000 });
+  await expect(page.locator('.live-chat-text').last()).toHaveText('Message 149');
+  await expect.poll(() => list.evaluate(element => element.scrollHeight - element.scrollTop - element.clientHeight)).toBe(0);
+});
+
+test('live chat replay deduplicates overlapping pages and backs off unchanged polls', async ({ page }) => {
+  let requests = 0;
+  const messages = [0, 10_000, 20_000].map((offsetMs, index) => ({
+    id: `replay-${index}`,
+    type: 'message',
+    author: 'Viewer',
+    authorChannelId: '',
+    authorImage: '',
+    authorBadges: [],
+    message: `Replay ${index}`,
+    amount: '',
+    timestamp: '',
+    offsetMs,
+  }));
+  await page.route('**/api/live-chat/PLAYERTEST1?*', async route => {
+    requests++;
+    await route.fulfill({
+      contentType: 'application/json',
+      body: JSON.stringify({
+        mode: 'replay',
+        status: 'active',
+        continuation: 'same-overlap',
+        timeoutMs: 1000,
+        removedIds: [],
+        messages,
+      }),
+    });
+  });
+  await page.goto('/auth/login');
+  await page.setContent(`
+    <video id="player"></video>
+    <section id="player-live-chat" data-video-id="PLAYERTEST1" data-mode="replay">
+      <div class="player-live-chat-header"><h2></h2><span class="player-live-chat-status"></span></div>
+      <div class="player-live-chat-list" style="height:180px;overflow:auto"></div>
+    </section>`);
+  await page.evaluate(() => {
+    const video = document.getElementById('player');
+    Object.defineProperties(video, {
+      currentTime: { configurable: true, writable: true, value: 0 },
+      paused: { configurable: true, get: () => false },
+    });
+  });
+  await page.addScriptTag({ path: 'public/app.js' });
+
+  await expect.poll(() => requests, { timeout: 3000 }).toBeGreaterThanOrEqual(2);
+  await expect(page.locator('.player-live-chat-status')).toHaveText('');
+  await page.waitForTimeout(2200);
+  expect(requests).toBeLessThanOrEqual(3);
+  await page.evaluate(() => {
+    const video = document.getElementById('player');
+    video.currentTime = 25;
+    video.dispatchEvent(new Event('timeupdate'));
+  });
+  await expect(page.locator('.live-chat-message')).toHaveCount(3);
+  await page.locator('.live-chat-offset').last().click();
+  await expect.poll(() => page.evaluate(() => document.getElementById('player').currentTime)).toBe(20);
+});
+
+test('live chat defers its first request until the startup idle window', async ({ page }) => {
+  let requests = 0;
+  await page.route('**/api/live-chat/PLAYERTEST1?*', async route => {
+    requests++;
+    await route.fulfill({
+      contentType: 'application/json',
+      body: JSON.stringify({ mode: 'live', status: 'ended', continuation: null, timeoutMs: 1000, removedIds: [], messages: [] }),
+    });
+  });
+  await page.goto('/auth/login');
+  await page.setContent(`
+    <section id="player-live-chat" data-video-id="PLAYERTEST1" data-mode="live">
+      <div class="player-live-chat-header"><h2></h2><span class="player-live-chat-status"></span></div>
+      <div class="player-live-chat-list"></div>
+    </section>`);
+  await page.evaluate(() => {
+    window.__chatIdleCallbacks = [];
+    window.requestIdleCallback = callback => {
+      window.__chatIdleCallbacks.push(callback);
+      return window.__chatIdleCallbacks.length;
+    };
+    window.cancelIdleCallback = () => {};
+  });
+  await page.addScriptTag({ path: 'public/app.js' });
+  await page.waitForTimeout(100);
+  expect(requests).toBe(0);
+  await page.evaluate(() => window.__chatIdleCallbacks.shift()({ didTimeout: false, timeRemaining: () => 20 }));
+  await expect.poll(() => requests).toBe(1);
+});
+
+test('high-volume live chat parses off-thread and keeps interactions responsive on a throttled CPU', async ({ page }) => {
+  const session = await page.context().newCDPSession(page);
+  await session.send('Emulation.setCPUThrottlingRate', { rate: 4 });
+  let releaseResponse;
+  let requestStarted;
+  const responseGate = new Promise(resolve => { releaseResponse = resolve; });
+  const requestGate = new Promise(resolve => { requestStarted = resolve; });
+  let chatPageRequests = 0;
+  await page.route('**/api/live-chat/PLAYERTEST1?*', async route => {
+    chatPageRequests++;
+    requestStarted();
+    if (chatPageRequests === 1) await responseGate;
+    const start = (chatPageRequests - 1) * 250;
+    const messages = Array.from({ length: 250 }, (_, index) => ({
+      id: `busy-${start + index}`,
+      type: 'message',
+      author: 'Viewer',
+      authorChannelId: 'UCviewer',
+      authorImage: 'https://yt3.ggpht.com/avatar',
+      authorBadges: index % 10 === 0 ? ['Member'] : [],
+      message: `Busy chat message ${start + index}`,
+      amount: '',
+      timestamp: '',
+      offsetMs: null,
+    }));
+    await route.fulfill({
+      contentType: 'application/json',
+      body: JSON.stringify({
+        mode: 'live',
+        status: chatPageRequests >= 2 ? 'ended' : 'active',
+        continuation: chatPageRequests >= 2 ? null : 'second-page',
+        timeoutMs: 1000,
+        removedIds: [],
+        messages,
+      }),
+    });
+  });
+  await page.goto('/auth/login');
+  await page.setContent(`
+    <button id="player-interaction" type="button">Player control</button>
+    <section id="player-live-chat" data-video-id="PLAYERTEST1" data-mode="live">
+      <div class="player-live-chat-header"><h2></h2><span class="player-live-chat-status"></span></div>
+      <div class="player-live-chat-list" style="height:240px;overflow:auto"></div>
+    </section>`);
+  await page.addStyleTag({ path: 'public/style.css' });
+  await page.addScriptTag({ path: 'public/app.js' });
+  await requestGate;
+
+  await page.evaluate(() => {
+    window.__playerInputDelays = [];
+    document.getElementById('player-interaction').addEventListener('click', event => {
+      window.__playerInputDelays.push(performance.now() - event.timeStamp);
+    });
+  });
+  const interactionBox = await page.locator('#player-interaction').boundingBox();
+  await page.mouse.click(interactionBox.x + interactionBox.width / 2, interactionBox.y + interactionBox.height / 2);
+
+  // If response.json() regresses onto the main thread, this makes the test
+  // fail while leaving the dedicated worker's JSON global untouched.
+  await page.evaluate(() => { window.__originalJsonParse = JSON.parse; JSON.parse = () => { throw new Error('main-thread-json-parse'); }; });
+  releaseResponse();
+  for (let index = 0; index < 8; index++) {
+    await page.mouse.click(interactionBox.x + interactionBox.width / 2, interactionBox.y + interactionBox.height / 2);
+    await page.waitForTimeout(20);
+  }
+  const chatList = page.locator('.player-live-chat-list');
+  await expect(chatList).toHaveAttribute('data-message-count', '400', { timeout: 5000 });
+  expect(await page.locator('.live-chat-message').count()).toBeLessThan(80);
+  await expect(page.locator('.live-chat-text').last()).toHaveText('Busy chat message 499');
+  await page.evaluate(() => { JSON.parse = window.__originalJsonParse; });
+
+  const inputDelays = await page.evaluate(() => window.__playerInputDelays.slice(1));
+  expect(inputDelays).toHaveLength(8);
+  expect(Math.max(...inputDelays)).toBeLessThan(200);
+  expect(await page.locator('.live-chat-message').first().evaluate(element => getComputedStyle(element).contentVisibility)).toBe('auto');
+  await expect.poll(() => page.locator('.player-live-chat-list').evaluate(element => (
+    element.scrollHeight - element.scrollTop - element.clientHeight
+  ))).toBe(0);
+  await chatList.evaluate(element => {
+    element.scrollTop = 0;
+    element.dispatchEvent(new Event('scroll'));
+  });
+  await expect(page.locator('.live-chat-text').first()).toHaveText('Busy chat message 100');
+  await session.send('Emulation.setCPUThrottlingRate', { rate: 1 });
+});
+
+test('live chat replay follows player time and requests the current playback offset', async ({ page }) => {
+  const requestedOffsets = [];
+  await page.route('**/api/live-chat/PLAYERTEST1?*', async route => {
+    requestedOffsets.push(new URL(route.request().url()).searchParams.get('offsetMs'));
+    await route.fulfill({
+      contentType: 'application/json',
+      body: JSON.stringify({
+        mode: 'replay',
+        status: 'ended',
+        continuation: null,
+        timeoutMs: 1000,
+        removedIds: [],
+        messages: [{ id: 'early', type: 'message', author: 'A', authorChannelId: '', authorImage: '', authorBadges: [], message: 'At ten seconds', amount: '', timestamp: '', offsetMs: 10000 },
+          { id: 'future', type: 'message', author: 'B', authorChannelId: '', authorImage: '', authorBadges: [], message: 'At twenty seconds', amount: '', timestamp: '', offsetMs: 20000 }],
+      }),
+    });
+  });
+  await page.goto('/auth/login');
+  await page.setContent(`
+    <div id="player-media-row" class="player-media-row chat-visible">
+      <video id="player"></video>
+      <section id="player-live-chat" data-video-id="PLAYERTEST1" data-mode="replay">
+        <div class="player-live-chat-header"><h2></h2><span class="player-live-chat-status"></span></div>
+        <div class="player-live-chat-list"></div>
+      </section>
+    </div>`);
+  await page.evaluate(() => {
+    const video = document.getElementById('player');
+    Object.defineProperty(video, 'currentTime', { configurable: true, writable: true, value: 12.5 });
+  });
+  await page.addScriptTag({ path: 'public/app.js' });
+  await page.evaluate(() => window.initLiveChat());
+  await expect(page.locator('.live-chat-text')).toHaveCount(1);
+  await expect(page.locator('.live-chat-text')).toHaveText('At ten seconds');
+  await page.evaluate(() => {
+    const video = document.getElementById('player');
+    video.currentTime = 21;
+    video.dispatchEvent(new Event('timeupdate'));
+  });
+  await expect(page.locator('.live-chat-text')).toHaveCount(2);
+  expect(requestedOffsets).toEqual(['12500']);
+});
+
 test('HLS MPEG-TS transmuxing keeps Shaka references behind adapter boundary', () => {
   const source = readFileSync('public/native-player-engine.js', 'utf8');
   const start = source.indexOf('NativeHlsProvider.prototype._transmuxTsSegment');
@@ -2004,12 +2462,23 @@ test('native adapter exposes seek lifecycle methods for unloaded and provider st
       commitSeek(target) { calls.push(['commit', target]); return target + 2; },
       cancelSeek() { calls.push(['cancel']); },
       endSeek() { calls.push(['end']); },
+      seekToLiveEdge() { calls.push(['live']); },
     };
     const delegatedBegin = player.beginSeek(10);
     const delegatedCommit = player.commitSeek(11);
     player.cancelSeek();
     player.endSeek();
-    return { unloadedBegin, unloadedCommit, currentTime, delegatedBegin, delegatedCommit, calls };
+    engine._pendingLoadStartTime = 7;
+    player.seekToLiveEdge();
+    return {
+      unloadedBegin,
+      unloadedCommit,
+      currentTime,
+      delegatedBegin,
+      delegatedCommit,
+      pendingLoadStartTime: engine._pendingLoadStartTime,
+      calls,
+    };
   });
 
   expect(state.unloadedBegin).toBe(5);
@@ -2017,7 +2486,8 @@ test('native adapter exposes seek lifecycle methods for unloaded and provider st
   expect(state.currentTime).toBe(5);
   expect(state.delegatedBegin).toBe(11);
   expect(state.delegatedCommit).toBe(13);
-  expect(state.calls).toEqual([['begin', 10], ['commit', 11], ['cancel'], ['end']]);
+  expect(state.pendingLoadStartTime).toBeNull();
+  expect(state.calls).toEqual([['begin', 10], ['commit', 11], ['cancel'], ['end'], ['live']]);
   expect(shakaRequests).toHaveLength(0);
 });
 
@@ -2498,6 +2968,16 @@ test('watch settings menus pin controls and dismiss without pausing playback', a
   // the old 300ms almost-immediate hide behavior.
   await page.waitForTimeout(500);
   await expect(page.locator('.player-controls-container')).toHaveAttribute('shown', '');
+
+  // A stationary pointer keeps :hover active after the inactivity timer. The
+  // caption offset must follow actual control visibility, not hover state.
+  await page.locator('#player-container').hover();
+  await expect(page.locator('#player-container')).toHaveClass(/controls-visible/);
+  await expect.poll(() => page.locator('.custom-caption-container').evaluate(element => getComputedStyle(element).bottom)).toBe('75px');
+  await page.waitForTimeout(3_200);
+  await expect(page.locator('.player-controls-container')).not.toHaveAttribute('shown', '');
+  await expect(page.locator('#player-container')).not.toHaveClass(/controls-visible/);
+  await expect.poll(() => page.locator('.custom-caption-container').evaluate(element => getComputedStyle(element).bottom)).toBe('0px');
 });
 
 test('watch seek preview falls back from storyboards to native I-frame metadata', async ({ request }) => {
@@ -2602,10 +3082,10 @@ test('watch page renders centralized non-blocking metadata and playlist startup'
   const route = readFileSync('routes/player.ts', 'utf8');
   const player = readFileSync('views/player.ejs', 'utf8');
 
-  expect(route).toContain('const [cachedVideo, fetchedPlaylist, bootstrap, downloadedFormats] = await Promise.all([');
-  expect(route).toContain('resolveThisTurn(videoP),');
+  expect(route).toContain('const [initialVideo, fetchedPlaylist, bootstrap, downloadedFormats] = await Promise.all([');
+  expect(route).toContain('resolveWithin(videoP, INITIAL_PLAYER_DETAILS_WAIT_MS),');
   expect(route).toContain('resolveThisTurn(playlistP),');
-  expect(route).toContain('let video = cachedVideo;');
+  expect(route).toContain('let video = initialVideo;');
   expect(route).toContain("router.get('/playlist-context'");
   expect(route).not.toContain('video = await videoP;');
   expect(route).not.toContain('const fetchedPlaylist = await playlistP;');
@@ -2664,6 +3144,8 @@ test('watch details apply video metrics after transient failures', async ({ page
       status: 200,
       contentType: 'application/json',
       body: JSON.stringify({
+        title: 'Resolved cold-load title',
+        description: 'Resolved cold-load description',
         viewCount: '123456',
         likeCount: '7890',
         subscriberCount: '45600',
@@ -2700,6 +3182,8 @@ test('watch details apply video metrics after transient failures', async ({ page
   // Details are independent of player readiness; this fixture never starts
   // media playback and still refreshes after a transient upstream failure.
   await expect.poll(() => attempts).toBe(2);
+  await expect(page.locator('.player-title')).toHaveText('Resolved cold-load title');
+  await expect(page.locator('#player-desc-text')).toHaveText('Resolved cold-load description');
   await expect(page.locator('#player-views')).toContainText('123,456 watching');
   await expect(page.locator('#player-likes')).toContainText('7,890');
   await expect(page.locator('#player-subs')).toHaveAttribute('data-subscriber-count', '45600');
@@ -3822,6 +4306,11 @@ test('native ABR uses viewport cap and measured bandwidth', async ({ page }) => 
 
   const state = await page.evaluate(() => {
     const video = document.getElementById('player');
+    let viewportReads = 0;
+    video.getBoundingClientRect = () => {
+      viewportReads++;
+      return { height: 180 };
+    };
     const engine = new window.PlayerEngine(video, { videoId: 'TESTVIDEO01', streamToken: 'test-token' });
     engine.getPlayer().configure('abr.useNetworkInformation', false);
     const provider = {
@@ -3847,6 +4336,7 @@ test('native ABR uses viewport cap and measured bandwidth', async ({ page }) => 
       viewportHeight: viewportChoice.height,
       estimatedBandwidth: Math.round(provider.bandwidth),
       lowBandwidthHeight: lowBandwidthChoice.height,
+      viewportReads,
     };
   });
 
@@ -3855,6 +4345,7 @@ test('native ABR uses viewport cap and measured bandwidth', async ({ page }) => 
   // A first slow sample is treated as real congestion instead of being diluted
   // by the optimistic startup estimate.
   expect(state.lowBandwidthHeight).toBe(240);
+  expect(state.viewportReads).toBe(1);
   expect(shakaRequests).toHaveLength(0);
 });
 
@@ -3904,6 +4395,7 @@ test('native ABR upgrades and downgrades with buffer-aware cooldown', async ({ p
     provider._candidateVideos = window.NativeDashProviderForTest._candidateVideos;
     provider._chooseForBudget = window.NativeDashProviderForTest._chooseForBudget;
     provider._viewportMaxHeight = window.NativeDashProviderForTest._viewportMaxHeight;
+    provider._lowerVideoRep = window.NativeDashProviderForTest._lowerVideoRep;
     provider._maybeSwitchAuto = window.NativeDashProviderForTest._maybeSwitchAuto;
 
     provider._maybeSwitchAuto();
@@ -3912,14 +4404,53 @@ test('native ABR upgrades and downgrades with buffer-aware cooldown', async ({ p
     provider.bandwidth = 600000;
     provider.lastSwitchAt = performance.now();
     provider._maybeSwitchAuto();
+    const highResolutionProvider = {
+      engine,
+      video,
+      live: true,
+      blacklisted: {},
+      manualTrackId: null,
+      bandwidth: 20_000_000,
+      bandwidthSamples: 4,
+      bandwidthTtfbEstimate: 100,
+      activeVideo: { id: '720', height: 720, bandwidth: 2_500_000 },
+      videoReps: [
+        { id: '720', height: 720, bandwidth: 2_500_000 },
+        { id: '1080', height: 1080, bandwidth: 5_000_000 },
+      ],
+      lastSwitchAt: performance.now() - 10_000,
+      _candidateVideos: window.NativeDashProviderForTest._candidateVideos,
+      _chooseForBudget: window.NativeDashProviderForTest._chooseForBudget,
+      _lowerVideoRep: window.NativeDashProviderForTest._lowerVideoRep,
+      _switchVideo(rep, clearBuffer, reason) {
+        this.activeVideo = rep;
+        this.lastSwitchReason = reason;
+        this.lastSwitchAt = performance.now();
+      },
+    };
+    bufferAhead = 2;
+    window.NativeDashProviderForTest._maybeSwitchAuto.call(highResolutionProvider);
+    const stableLowBufferHeight = highResolutionProvider.activeVideo.height;
+    bufferAhead = 6;
+    window.NativeDashProviderForTest._maybeSwitchAuto.call(highResolutionProvider);
+    const guardedHighResolution = highResolutionProvider.activeVideo.height;
+    bufferAhead = 8;
+    highResolutionProvider.lastSwitchAt = performance.now() - 10_000;
+    window.NativeDashProviderForTest._maybeSwitchAuto.call(highResolutionProvider);
     return {
       upgraded,
       downgraded: { id: provider.activeVideo.id, reason: provider.lastSwitchReason },
+      stableLowBufferHeight,
+      guardedHighResolution,
+      promotedHighResolution: highResolutionProvider.activeVideo.height,
     };
   });
 
   expect(state.upgraded).toEqual({ id: '720', reason: 'bandwidth' });
-  expect(state.downgraded).toEqual({ id: '240', reason: 'low-buffer' });
+  expect(state.downgraded).toEqual({ id: '360', reason: 'low-buffer' });
+  expect(state.stableLowBufferHeight).toBe(720);
+  expect(state.guardedHighResolution).toBe(720);
+  expect(state.promotedHighResolution).toBe(1080);
   expect(shakaRequests).toHaveLength(0);
 });
 
@@ -5816,8 +6347,8 @@ test('watch page renders centralized startup playback and event-driven autoplay-
   expect(player).toContain("var blocked = err && err.name === 'NotAllowedError';");
   expect(controls).toContain("ccSvg.style.opacity = (ccActive || textTracks.length > 0) ? '1' : '0.3';");
   expect(captions).toContain('// Resolve availability once during startup');
-  expect(captions).toMatch(/window\._loadSubtitles = function \(\)[\s\S]*window\._loadSubtitles\(\);/);
-  expect(captions).toContain('function loadCaptionTrackCues(track)');
+  expect(captions).toMatch(/window\._loadSubtitles = function \(options\)[\s\S]*window\._loadSubtitles\(\)\.then/);
+  expect(captions).toContain('function loadCaptionTrackCues(track, options)');
   expect(captions).toContain('function transcriptOverlapLength(history, current)');
   expect(captions).toContain('window._loadTranscript = loadTranscript;');
   expect(captions).toContain("video.addEventListener('timeupdate', updateActiveTranscriptCue);");
@@ -5915,14 +6446,14 @@ test('watch transcript lazily reuses caption tracks, copies agent Markdown, and 
             'WEBVTT',
             '',
             '00:00:00.320 --> 00:00:03.790',
-            "We're<00:00:00.500><c> no</c><00:00:01.000><c> strangers</c><00:00:02.000><c> to</c>",
+            "We&amp;#39;re<00:00:00.500><c> no</c><00:00:01.000><c> strangers</c><00:00:02.000><c> to</c>",
             '',
             '00:00:03.800 --> 00:00:07.950',
             "We're no strangers to",
-            'love.<00:00:04.800><c> You</c><00:00:05.000><c> know</c><00:00:05.200><c> the</c><00:00:05.400><c> rules</c>',
+            'love &amp; joy.<00:00:04.800><c> You</c><00:00:05.000><c> know</c><00:00:05.200><c> the</c><00:00:05.400><c> rules\u202e</c>',
             '',
             '00:00:07.960 --> 00:00:10.000',
-            'love. You know the rules',
+            'love &amp; joy. You know the rules',
             'I.<00:00:08.500><c> Never</c><00:00:09.000><c> going</c>',
             '',
           ].join('\n'),
@@ -5973,7 +6504,7 @@ test('watch transcript lazily reuses caption tracks, copies agent Markdown, and 
   await page.locator('#player-transcript summary').click();
   await expect(page.locator('.player-transcript-cue')).toHaveCount(3);
   await expect(page.locator('.player-transcript-text').nth(0)).toHaveText("We're no strangers to");
-  await expect(page.locator('.player-transcript-text').nth(1)).toHaveText('love. You know the rules');
+  await expect(page.locator('.player-transcript-text').nth(1)).toHaveText('love & joy. You know the rules');
   await expect(page.locator('.player-transcript-text').nth(2)).toHaveText('I. Never going');
   expect(await page.locator('.player-transcript-cue').evaluateAll(cues => cues.map(cue => Number(cue.dataset.start))))
     .toEqual([0.32, 3.8, 7.96]);
@@ -6002,11 +6533,82 @@ test('watch transcript lazily reuses caption tracks, copies agent Markdown, and 
     '',
     '## Transcript',
     '',
-    "[0:00] We're no strangers to love. You know the rules I. Never going",
+    "[0:00] We're no strangers to love & joy. You know the rules I. Never going",
     '',
   ].join('\n'));
   await page.locator('.player-transcript-cue').nth(1).click();
   await expect.poll(() => page.evaluate(() => document.getElementById('player').currentTime)).toBeGreaterThanOrEqual(3.79);
+});
+
+test('watch captions restore their enabled language after a page refresh', async ({ page }) => {
+  const captionRequests = [];
+  await page.route('**/api/stream/PLAYERTEST1/subtitles**', route => {
+    const url = new URL(route.request().url());
+    captionRequests.push(url.pathname);
+    if (url.pathname.endsWith('/subtitles')) {
+      return route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify([
+          { lang: 'en', name: 'English', auto: false },
+          { lang: 'es', name: 'Spanish', auto: false },
+        ]),
+      });
+    }
+    return route.fulfill({
+      status: 200,
+      contentType: 'text/vtt',
+      body: url.pathname.endsWith('/es.vtt')
+        ? 'WEBVTT\n\n00:00:00.000 --> 00:00:10.000\nSpanish captions\n'
+        : 'WEBVTT\n\n00:00:00.000 --> 00:00:10.000\nEnglish captions\n',
+    });
+  });
+  await page.route('**/watch/details?v=PLAYERTEST1', route => route.fulfill({
+    status: 200,
+    contentType: 'application/json',
+    body: '{}',
+  }));
+  await page.goto('/auth/login');
+
+  async function mountPlayer() {
+    await page.setContent([
+      '<nav><span id="stream-via"></span><span id="load-timer"></span></nav>',
+      '<main><div class="player-embed" id="player-container">',
+      '<div class="player-loading"><div class="player-spinner"></div></div>',
+      '<video id="player" class="player-video" muted playsinline></video></div>',
+      '<h1 class="player-title">Caption preference fixture</h1>',
+      '<span class="player-channel">Fixture channel</span>',
+      '<div id="player-stats"></div><pre id="player-desc-text"></pre></main>',
+    ].join(''));
+    await page.addScriptTag({ content: `
+      localStorage.setItem('autoplay-next', '0');
+      window.__playerBootstrap = {
+        videoId: 'PLAYERTEST1', streamToken: '', playerDrmServers: {},
+        liveStatus: '', title: 'Caption preference fixture', channelTitle: 'Fixture channel',
+        duration: 10, startTime: 0, savedPosition: 0,
+        nativePlayerUrl: '/native-player-engine.js'
+      };
+    ` });
+    await page.addScriptTag({ path: 'public/native-player-engine.js' });
+    await page.addScriptTag({ path: 'public/player-page.js' });
+  }
+
+  await mountPlayer();
+  await page.evaluate(() => window._playerEngine.getPlayer().emit('loaded'));
+  await page.locator('.yt-cc-toggle').click();
+  await expect(page.locator('.yt-cc-toggle')).toHaveClass(/yt-cc-active/);
+  await expect(page.locator('.custom-caption-container')).toContainText('English captions');
+  expect(await page.evaluate(() => JSON.parse(localStorage.getItem('player-captions-v1')))).toMatchObject({
+    enabled: true,
+    language: 'en',
+  });
+
+  await page.reload();
+  await mountPlayer();
+  await page.evaluate(() => window._playerEngine.getPlayer().emit('loaded'));
+  await expect(page.locator('.yt-cc-toggle')).toHaveClass(/yt-cc-active/);
+  await expect(page.locator('.custom-caption-container')).toContainText('English captions');
+  expect(captionRequests.filter(path => path.endsWith('/en.vtt'))).toHaveLength(2);
 });
 
 test('watch page renders centralized scheduled live reconnect without detaching player DOM', async ({ page }) => {
@@ -7138,6 +7740,58 @@ test('native startup readiness follows a pending resume target before the media 
   });
 });
 
+test('native startup readiness follows the sliding live playable window', async ({ page }) => {
+  await page.goto('/auth/login');
+  await setPlayerContent(page, '<video id="player"></video>');
+
+  const state = await page.evaluate(() => {
+    const video = document.getElementById('player');
+    Object.defineProperty(video, 'currentTime', { configurable: true, get() { return 112; } });
+    Object.defineProperty(video, 'buffered', {
+      configurable: true,
+      get() {
+        return {
+          length: 1,
+          start() { return 110; },
+          end() { return 116; },
+        };
+      },
+    });
+    let readyCount = 0;
+    const provider = {
+      video,
+      live: true,
+      liveWindow: { start: 110, end: 120 },
+      startupLiveTarget: 90,
+      startupBufferComplete: false,
+      startupBufferStartedAt: performance.now() - 10,
+      startupBufferMs: 0,
+      seekBufferPending: false,
+      firstPlayableRange: null,
+      engine: {
+        _telemetry: { record() {} },
+        _markStartupReady() { readyCount += 1; return true; },
+      },
+      _effectiveLiveWindow() { return this.liveWindow; },
+      _bufferAheadGoal() { return 30; },
+      _startupBufferGoal() { return 2; },
+    };
+
+    window.NativeDashProviderForTest._checkBufferMilestones.call(provider);
+    return {
+      startupBufferComplete: provider.startupBufferComplete,
+      readyCount,
+      firstPlayableRange: provider.firstPlayableRange,
+    };
+  });
+
+  expect(state).toEqual({
+    startupBufferComplete: true,
+    readyCount: 1,
+    firstPlayableRange: { start: 110, end: 116 },
+  });
+});
+
 test('native startup chooses concurrent initialization for independent audio and video buffers', async ({ page }) => {
   await page.goto('/auth/login');
   await setPlayerContent(page, '<video id="player"></video>');
@@ -7570,12 +8224,21 @@ test('native streaming bufferBehind controls trimming and can disable it', async
       const trimmed = { video: videoSb.removes.slice(), audio: audioSb.removes.slice(), behind: provider._bufferBehindGoal() };
       engine.getPlayer().configure('streaming.bufferBehind', 0);
       provider._trim();
-      return new Promise(resolve => setTimeout(resolve, 0)).then(() => ({
-        trimmed,
-        finalVideoRemoveCount: videoSb.removes.length,
-        finalAudioRemoveCount: audioSb.removes.length,
-        disabledBehind: provider._bufferBehindGoal(),
-      }));
+      return new Promise(resolve => setTimeout(resolve, 0)).then(() => {
+        const disabledBehind = provider._bufferBehindGoal();
+        engine.getPlayer().configure('streaming.bufferBehind', 60);
+        provider.live = true;
+        const liveDefaultBehind = provider._bufferBehindGoal();
+        provider.live = false;
+        return {
+          trimmed,
+          finalVideoRemoveCount: videoSb.removes.length,
+          finalAudioRemoveCount: audioSb.removes.length,
+          disabledBehind,
+          liveDefaultBehind,
+          vodDefaultBehind: provider._bufferBehindGoal(),
+        };
+      });
     });
   });
 
@@ -7583,6 +8246,8 @@ test('native streaming bufferBehind controls trimming and can disable it', async
   expect(state.trimmed.video).toEqual([{ start: 0, end: 15 }]);
   expect(state.trimmed.audio).toEqual([{ start: 0, end: 15 }]);
   expect(state.disabledBehind).toBe(0);
+  expect(state.liveDefaultBehind).toBe(8);
+  expect(state.vodDefaultBehind).toBe(60);
   expect(state.finalVideoRemoveCount).toBe(1);
   expect(state.finalAudioRemoveCount).toBe(1);
   expect(shakaRequests).toHaveLength(0);
@@ -7619,6 +8284,7 @@ test('native manifest availabilityWindowOverride narrows exposed live range only
       _availabilityWindowOverride: window.NativeDashProviderForTest._availabilityWindowOverride,
       _effectiveLiveWindow: window.NativeDashProviderForTest._effectiveLiveWindow,
       _updateLivePositionStats: window.NativeDashProviderForTest._updateLivePositionStats,
+      _targetLiveLatency: window.NativeDashProviderForTest._targetLiveLatency,
       getLiveRange: window.NativeDashProviderForTest.getLiveRange,
       getStats: window.NativeDashProviderForTest.getStats,
       getActiveVariantTrack() { return null; },
@@ -8195,6 +8861,56 @@ test('native networking does not hold a service-worker 503 while the browser is 
   expect(state.status).toBe(503);
   expect(state.stats.networkHoldCount).toBe(0);
   expect(state.stats.networkResumeCount).toBe(0);
+});
+
+test('native networking holds transient raw fetch failures while the browser is offline', async ({ page }) => {
+  await page.goto('/auth/login');
+  await setPlayerContent(page, '<video id="player"></video>');
+
+  const state = await page.evaluate(async () => {
+    let online = true;
+    Object.defineProperty(navigator, 'onLine', { configurable: true, get: () => online });
+    const video = document.getElementById('player');
+    const engine = new window.PlayerEngine(video, { videoId: 'OFFLINEHLD1', streamToken: 'test-token' });
+    await engine.init();
+    engine._setState('ready');
+    const networking = engine.getPlayer().getNetworkingEngine();
+    const originalFetch = window.fetch;
+    let segmentAttempts = 0;
+    window.fetch = function (url, options) {
+      if (String(url).includes('/offline-fetch-segment.m4s')) {
+        segmentAttempts++;
+        if (!online) return Promise.reject(new TypeError('Failed to fetch'));
+        return Promise.resolve(new Response('ok', { status: 200 }));
+      }
+      return originalFetch(url, options);
+    };
+    online = false;
+    const pending = networking.request(
+      networking.RequestType.SEGMENT,
+      { uris: ['/offline-fetch-segment.m4s'] },
+    );
+    while (!engine._serverDown) await new Promise(resolve => setTimeout(resolve, 0));
+    online = true;
+    engine._exitServerDown();
+    const response = await pending;
+    window.fetch = originalFetch;
+    return {
+      status: response.status,
+      body: new TextDecoder().decode(response.data),
+      segmentAttempts,
+      recovering: engine.isRecovering(),
+      stats: engine.getPlayer().getStats(),
+    };
+  });
+
+  expect(state.status).toBe(200);
+  expect(state.body).toBe('ok');
+  expect(state.segmentAttempts).toBe(2);
+  expect(state.recovering).toBe(false);
+  expect(state.stats.networkHoldCount).toBe(1);
+  expect(state.stats.networkResumeCount).toBe(1);
+  expect(state.stats.networkHeldRequestCount).toBe(0);
 });
 
 test('native networking holds transient hung server probes with bounded timeouts', async ({ page }) => {
@@ -8861,9 +9577,23 @@ test('native DASH stall recovery force-fills before downgrading', async ({ page 
       audioState: provider.audio.segments[0].state,
     };
     window.NativeDashProviderForTest.reportStall.call(provider);
+    const afterSecond = {
+      stage: provider.stallRecoveryStage,
+      switchedTo: provider.switchedTo || '',
+      switchReason: provider.switchReason || '',
+      clearBuffer: provider.clearBuffer,
+      blacklisted720: provider.blacklisted['720'] === true,
+    };
+    provider.stallReports = 2;
+    provider.stallRecoveryStage = 2;
+    provider.nativeRecoveryInProgress = false;
+    provider.blacklisted = {};
+    provider.switchedTo = '';
+    window.NativeDashProviderForTest.reportStall.call(provider);
     return {
       afterFirst,
-      afterSecond: {
+      afterSecond,
+      afterUnplayableRebuild: {
         stage: provider.stallRecoveryStage,
         switchedTo: provider.switchedTo || '',
         switchReason: provider.switchReason || '',
@@ -8881,6 +9611,13 @@ test('native DASH stall recovery force-fills before downgrading', async ({ page 
   });
   expect(state.afterFirst.tickCount).toBeGreaterThanOrEqual(2);
   expect(state.afterSecond).toMatchObject({
+    stage: 3,
+    switchedTo: '360',
+    switchReason: 'stall-recovery',
+    clearBuffer: true,
+    blacklisted720: true,
+  });
+  expect(state.afterUnplayableRebuild).toMatchObject({
     stage: 3,
     switchedTo: '360',
     switchReason: 'stall-recovery',
@@ -9417,8 +10154,10 @@ test('native request cancellation fences stale DASH append ownership from a repl
         _telemetry: { record() {} },
       },
       appendFailures: 0,
-      stallReports: 0,
-      stallRecoveryStage: 0,
+      stallReports: 2,
+      stallRecoveryStage: 2,
+      lastError: 'native-stall',
+      nativeRecoveryReasons: { 'native-stall': true },
       schedulerDrainCount: 0,
       _appendSegmentData(_rep, _sourceBuffer, _segment, _data, transaction) {
         return new Promise((resolve, reject) => pending.push({ resolve, reject, transaction }));
@@ -9452,6 +10191,11 @@ test('native request cancellation fences stale DASH append ownership from a repl
       && segment.state === 'appending';
     pending[1].resolve();
     await new Promise(resolve => setTimeout(resolve, 0));
+    const recoveryAfterAppend = {
+      stallReports: provider.stallReports,
+      stallRecoveryStage: provider.stallRecoveryStage,
+    };
+    dash._onPlaying.call(provider);
     return {
       ownersDiffer: staleOwner !== replacementOwner,
       cancelled,
@@ -9463,6 +10207,13 @@ test('native request cancellation fences stale DASH append ownership from a repl
       finalRepOwner: rep._appendOwner,
       finalSegmentOwner: segment._appendOwner || null,
       schedulerDrainCount: provider.schedulerDrainCount,
+      recoveryAfterAppend,
+      recoveryAfterPlaying: {
+        stallReports: provider.stallReports,
+        stallRecoveryStage: provider.stallRecoveryStage,
+        lastError: provider.lastError,
+        retryFenceCleared: !provider.nativeRecoveryReasons['native-stall'],
+      },
     };
   });
 
@@ -9477,6 +10228,13 @@ test('native request cancellation fences stale DASH append ownership from a repl
     finalRepOwner: null,
     finalSegmentOwner: null,
     schedulerDrainCount: 1,
+    recoveryAfterAppend: { stallReports: 2, stallRecoveryStage: 2 },
+    recoveryAfterPlaying: {
+      stallReports: 0,
+      stallRecoveryStage: 0,
+      lastError: '',
+      retryFenceCleared: true,
+    },
   });
 });
 
@@ -10228,9 +10986,23 @@ test('native HLS stall recovery force-fills before downgrading', async ({ page }
       audioState: provider.activeAudio.segments[0].state,
     };
     window.NativeHlsProviderForTest.reportStall.call(provider);
+    const afterSecond = {
+      stage: provider.stallRecoveryStage,
+      switchedTo: provider.switchedTo || '',
+      switchReason: provider.switchReason || '',
+      clearBuffer: provider.clearBuffer,
+      blacklisted720: provider.blacklisted['720'] === true,
+    };
+    provider.stallReports = 2;
+    provider.stallRecoveryStage = 2;
+    provider.nativeRecoveryInProgress = false;
+    provider.blacklisted = {};
+    provider.switchedTo = '';
+    window.NativeHlsProviderForTest.reportStall.call(provider);
     return {
       afterFirst,
-      afterSecond: {
+      afterSecond,
+      afterUnplayableRebuild: {
         stage: provider.stallRecoveryStage,
         switchedTo: provider.switchedTo || '',
         switchReason: provider.switchReason || '',
@@ -10248,6 +11020,13 @@ test('native HLS stall recovery force-fills before downgrading', async ({ page }
   });
   expect(state.afterFirst.tickCount).toBeGreaterThanOrEqual(2);
   expect(state.afterSecond).toMatchObject({
+    stage: 3,
+    switchedTo: '360',
+    switchReason: 'stall-recovery',
+    clearBuffer: true,
+    blacklisted720: true,
+  });
+  expect(state.afterUnplayableRebuild).toMatchObject({
     stage: 3,
     switchedTo: '360',
     switchReason: 'stall-recovery',
@@ -11990,7 +12769,7 @@ test('native DASH parser supports dynamic live SegmentTemplate metadata', async 
   await setPlayerContent(page, '<video id="player"></video>');
 
   const parsed = await page.evaluate(() => {
-    const mpd = `<?xml version="1.0"?><MPD type="dynamic" availabilityStartTime="2026-05-04T00:00:00Z" minimumUpdatePeriod="PT2S" timeShiftBufferDepth="PT4S"><Period start="PT10S">
+    const mpd = `<?xml version="1.0"?><MPD type="dynamic" availabilityStartTime="2026-05-04T00:00:00Z" minimumUpdatePeriod="PT2S" suggestedPresentationDelay="PT8S" timeShiftBufferDepth="PT4S"><Period start="PT10S">
 <AdaptationSet mimeType="video/mp4"><SegmentTemplate timescale="1000" presentationTimeOffset="10000" initialization="/i/$RepresentationID$" media="/m/$Time$"><SegmentTimeline><S t="10000" d="2000" r="2"/></SegmentTimeline></SegmentTemplate>
 <Representation id="v1" bandwidth="800000" width="640" height="360" codecs="avc1.42c01f"/></AdaptationSet>
 <AdaptationSet mimeType="audio/mp4"><SegmentTemplate timescale="1000" presentationTimeOffset="10000" initialization="/i/$RepresentationID$" media="/a/$Time$"><SegmentTimeline><S t="10000" d="2000" r="2"/></SegmentTimeline></SegmentTemplate>
@@ -12000,6 +12779,10 @@ test('native DASH parser supports dynamic live SegmentTemplate metadata', async 
     return {
       type: out.type,
       minimumUpdatePeriod: out.minimumUpdatePeriod,
+      suggestedPresentationDelay: out.suggestedPresentationDelay,
+      targetLiveLatency: window.NativeDashProviderForTest._targetLiveLatency.call({
+        suggestedPresentationDelay: out.suggestedPresentationDelay,
+      }),
       liveWindow: out.liveWindow,
       segments: out.video[0].templateSegments.map(seg => ({ start: seg.start, end: seg.end, url: seg.url })),
     };
@@ -12007,6 +12790,8 @@ test('native DASH parser supports dynamic live SegmentTemplate metadata', async 
 
   expect(parsed.type).toBe('dynamic');
   expect(parsed.minimumUpdatePeriod).toBe(2);
+  expect(parsed.suggestedPresentationDelay).toBe(8);
+  expect(parsed.targetLiveLatency).toBe(12);
   expect(parsed.liveWindow).toEqual({ start: 12, end: 16 });
   expect(parsed.segments).toEqual([
     { start: 10, end: 12, url: 'https://example.test/m/10000' },
@@ -13245,7 +14030,7 @@ test('native DASH sidecar VTT renders cues without Shaka text pipeline', async (
     route.fulfill({
       status: 200,
       contentType: 'text/vtt',
-      body: 'WEBVTT\n\n00:00:00.000 --> 00:00:04.000\nProvider DASH captions\n',
+      body: 'WEBVTT\n\n00:00:00.000 --> 00:00:04.000\n<v Speaker><c.yellow>Provider &amp;#39;DASH&amp;#39; &amp; captions</c></v>\u202e\n',
     });
   });
   await page.goto('/auth/login');
@@ -13306,7 +14091,8 @@ test('native DASH sidecar VTT renders cues without Shaka text pipeline', async (
 
   expect(shakaRequests).toHaveLength(0);
   expect(state.selected.active).toMatchObject({ id: 'dash-en', active: true, loadState: 'loaded', renderSupported: true });
-  expect(state.selected.overlayText).toBe('Provider DASH captions');
+  expect(state.selected.overlayText).toBe("Provider 'DASH' & captions");
+  expect(state.selected.cues).toEqual([{ start: 0, end: 4, text: "Provider 'DASH' & captions" }]);
   expect(state.selected.cues).toHaveLength(1);
   expect(state.selected.visible).toBe(true);
   expect(state.selected.stats.provider).toBe('native-dash');
@@ -13960,6 +14746,178 @@ test('native DASH live refresh merges a sliding window without fallback', async 
   expect(shakaRequests).toHaveLength(0);
 });
 
+test('native DASH live refresh uses the common audio-video window', async ({ page }) => {
+  await page.goto('/auth/login');
+  await setPlayerContent(page, '<video id="player"></video>');
+
+  const liveWindow = await page.evaluate(() => {
+    const provider = {
+      activeVideo: { segments: [{ start: 100, end: 104 }, { start: 104, end: 108 }] },
+      audio: { segments: [{ start: 98, end: 104 }, { start: 104, end: 112 }] },
+      liveWindow: { start: 98, end: 112 },
+    };
+    window.NativeDashProviderForTest._updateLiveWindowFromReps.call(provider);
+    return provider.liveWindow;
+  });
+
+  expect(liveWindow).toEqual({ start: 100, end: 108 });
+});
+
+test('native DASH live refresh preserves in-flight segment ownership', async ({ page }) => {
+  await page.goto('/auth/login');
+  await setPlayerContent(page, '<video id="player"></video>');
+
+  const state = await page.evaluate(() => {
+    const owned = {
+      start: 100,
+      end: 104,
+      duration: 4,
+      url: '/old-token/100.m4s',
+      generationKey: 'period-1',
+      state: 'fetching',
+      appended: false,
+      _fetchStartedAt: 123,
+      _appendOwner: { generation: 1 },
+    };
+    const existing = [{
+      id: 'video-1',
+      generationKey: 'period-1',
+      segments: [owned],
+      templateSegments: [owned],
+    }];
+    const fresh = [{
+      id: 'video-1',
+      generationKey: 'period-1',
+      templateSegments: [{
+        start: 100,
+        end: 104,
+        duration: 4,
+        url: '/new-token/100.m4s',
+        generationKey: 'period-1',
+        state: 'pending',
+        appended: false,
+      }],
+    }];
+
+    window.NativeDashProviderForTest.mergeLiveReps(existing, fresh);
+    const merged = existing[0].segments[0];
+    return {
+      sameObject: merged === owned,
+      state: merged.state,
+      url: merged.url,
+      fetchStartedAt: merged._fetchStartedAt,
+      ownerPreserved: merged._appendOwner === owned._appendOwner,
+    };
+  });
+
+  expect(state).toEqual({
+    sameObject: true,
+    state: 'fetching',
+    url: '/new-token/100.m4s',
+    fetchStartedAt: 123,
+    ownerPreserved: true,
+  });
+});
+
+test('native DASH live refresh advances stable number templates locally', async ({ page }) => {
+  await page.goto('/auth/login');
+  await setPlayerContent(page, '<video id="player"></video>');
+
+  const state = await page.evaluate(() => {
+    const availabilityStartTime = new Date(Date.now() - 100_000).toISOString();
+    const parsed = window.NativeDashProviderForTest.parseMPD(`<?xml version="1.0"?>
+      <MPD type="dynamic" availabilityStartTime="${availabilityStartTime}" minimumUpdatePeriod="PT1S" timeShiftBufferDepth="PT30S">
+        <Period start="PT0S">
+          <AdaptationSet mimeType="video/mp4"><SegmentTemplate timescale="1" duration="4" initialization="/v/init" media="/v/$Number$"/><Representation id="v1" bandwidth="500000" width="640" height="360" codecs="avc1.42c01f"/></AdaptationSet>
+          <AdaptationSet mimeType="audio/mp4"><SegmentTemplate timescale="1" duration="4" initialization="/a/init" media="/a/$Number$"/><Representation id="a1" bandwidth="64000" codecs="mp4a.40.2"/></AdaptationSet>
+        </Period>
+      </MPD>`, location.origin + '/stable-live.mpd');
+    const videoRep = parsed.video[0];
+    const audioRep = parsed.audio[0];
+    videoRep.segments = videoRep.templateSegments;
+    audioRep.segments = audioRep.templateSegments;
+    const oldEdge = videoRep.segments.at(-1).end;
+    videoRep._dynamicTemplateInfo.liveContext.availabilityStartTime -= 4_000;
+    audioRep._dynamicTemplateInfo.liveContext.availabilityStartTime -= 4_000;
+    const provider = {
+      live: true,
+      destroyed: false,
+      videoReps: [videoRep],
+      audioReps: [audioRep],
+      activeVideo: videoRep,
+      audio: audioRep,
+      liveWindow: parsed.liveWindow,
+      manifestRefreshCount: 0,
+      manifestNetworkRefreshCount: 0,
+      localManifestAdvanceCount: 0,
+      manifestRefreshFailed: true,
+      engine: { _telemetry: { record() {} } },
+      _updateLiveWindowFromReps: window.NativeDashProviderForTest._updateLiveWindowFromReps,
+      _evictExpiredLiveSegmentState: window.NativeDashProviderForTest._evictExpiredLiveSegmentState,
+      _tick() { this.ticked = true; },
+    };
+
+    const advanced = window.NativeDashProviderForTest._advanceDynamicManifest.call(provider);
+    return {
+      advanced,
+      oldEdge,
+      newEdge: provider.videoReps[0].segments.at(-1).end,
+      refreshCount: provider.manifestRefreshCount,
+      networkRefreshCount: provider.manifestNetworkRefreshCount,
+      localAdvanceCount: provider.localManifestAdvanceCount,
+      refreshReason: provider.manifestRefreshReason,
+      refreshFailed: provider.manifestRefreshFailed,
+      ticked: provider.ticked,
+    };
+  });
+
+  expect(state.advanced).toBe(true);
+  expect(state.newEdge).toBeGreaterThan(state.oldEdge);
+  expect(state).toMatchObject({
+    refreshCount: 1,
+    networkRefreshCount: 0,
+    localAdvanceCount: 1,
+    refreshReason: 'local-template',
+    refreshFailed: false,
+    ticked: true,
+  });
+});
+
+test('native DASH live fixture never rewinds advancing startup playback', async ({ page }) => {
+  await page.goto('/auth/login');
+  await setPlayerContent(page, '<video id="player"></video>');
+
+  const state = await page.evaluate(() => {
+    const video = document.getElementById('player');
+    let currentTime = 94;
+    Object.defineProperty(video, 'currentTime', {
+      configurable: true,
+      get() { return currentTime; },
+      set(value) { currentTime = value; },
+    });
+    const provider = {
+      video,
+      live: true,
+      liveWindow: { start: 20, end: 100 },
+      startupLiveTarget: 90,
+      startupBufferComplete: false,
+      followLiveEdge: true,
+      explicitDvrRewind: false,
+      engine: { _telemetry: { record() {} } },
+      _updateLiveWindowFromReps() {},
+      _effectiveLiveWindow() { return this.liveWindow; },
+      _targetLiveLatency() { return 12; },
+    };
+    window.NativeDashProviderForTest._updateLivePositionStats.call(provider);
+    const advancing = video.currentTime;
+    currentTime = 80;
+    window.NativeDashProviderForTest._updateLivePositionStats.call(provider);
+    return { advancing, behindStartupTarget: video.currentTime };
+  });
+
+  expect(state).toEqual({ advancing: 94, behindStartupTarget: 90 });
+});
+
 test('native DASH live refresh publishes newly appearing caption tracks', async ({ page }) => {
   const shakaRequests = await blockShakaScript(page);
   const refreshedManifest = `<?xml version="1.0"?><MPD type="dynamic" availabilityStartTime="2026-05-04T00:00:00Z" minimumUpdatePeriod="PT1S" timeShiftBufferDepth="PT4S"><Period start="PT0S">
@@ -14423,8 +15381,8 @@ test('native live adapters expose live range and seek to live edge through lifec
       liveWindow: { start: 20, end: 40 },
       video: makeVideo(),
       destroyed: false,
-      activeVideo: { id: 'v', segments: [{ start: 34, end: 36, state: 'idle' }] },
-      audio: { id: 'a', segments: [{ start: 34, end: 36, state: 'idle' }] },
+      activeVideo: { id: 'v', segments: [{ start: 28, end: 30, state: 'idle' }] },
+      audio: { id: 'a', segments: [{ start: 28, end: 30, state: 'idle' }] },
       controllers: [],
       activeRanges: {},
       requestGeneration: 0,
@@ -14449,6 +15407,7 @@ test('native live adapters expose live range and seek to live edge through lifec
       _effectiveLiveWindow: window.NativeDashProviderForTest._effectiveLiveWindow,
       _seekBufferGoal: window.NativeDashProviderForTest._seekBufferGoal,
       _bufferAheadGoal: window.NativeDashProviderForTest._bufferAheadGoal,
+      _targetLiveLatency: window.NativeDashProviderForTest._targetLiveLatency,
       _abortRequests: window.NativeDashProviderForTest._abortRequests,
       _updateLiveWindowFromReps() {},
       _updateLivePositionStats: window.NativeDashProviderForTest._updateLivePositionStats,
@@ -14512,11 +15471,11 @@ test('native live adapters expose live range and seek to live edge through lifec
   });
 
   expect(state.dash.range).toEqual({ start: 20, end: 40 });
-  expect(state.dash.currentTime).toBe(34);
+  expect(state.dash.currentTime).toBe(28);
   expect(state.dash.seekCount).toBe(1);
   expect(state.dash.seekBufferPending).toBe(true);
-  expect(state.dash.lastSeekTarget).toBe(34);
-  expect(state.dash.liveLatency).toBe(6);
+  expect(state.dash.lastSeekTarget).toBe(28);
+  expect(state.dash.liveLatency).toBe(12);
   expect(state.dash.atLiveEdge).toBe(true);
   expect(state.dash.states).toContain('seeking');
   expect(state.dash.ticked).toBe(true);
@@ -14578,6 +15537,7 @@ test('native DASH preserves an intentional DVR rewind until live edge is request
       _availabilityWindowOverride: window.NativeDashProviderForTest._availabilityWindowOverride,
       _updateLiveWindowFromReps() {},
       _updateLivePositionStats: window.NativeDashProviderForTest._updateLivePositionStats,
+      _targetLiveLatency: window.NativeDashProviderForTest._targetLiveLatency,
       _clampSeekTarget: window.NativeDashProviderForTest._clampSeekTarget,
       beginSeek: window.NativeDashProviderForTest.beginSeek,
       commitSeek: window.NativeDashProviderForTest.commitSeek,
@@ -14591,6 +15551,7 @@ test('native DASH preserves an intentional DVR rewind until live edge is request
       currentTime: video.currentTime,
       latency: provider.liveLatency,
       following: provider.followLiveEdge,
+      explicitDvrRewind: provider.explicitDvrRewind,
     };
     provider.seekToLiveEdge();
     return {
@@ -14599,13 +15560,14 @@ test('native DASH preserves an intentional DVR rewind until live edge is request
         currentTime: video.currentTime,
         latency: provider.liveLatency,
         following: provider.followLiveEdge,
+        explicitDvrRewind: provider.explicitDvrRewind,
       },
       states,
     };
   });
 
-  expect(state.rewind).toEqual({ currentTime: 60, latency: 40, following: false });
-  expect(state.live).toEqual({ currentTime: 94, latency: 6, following: true });
+  expect(state.rewind).toEqual({ currentTime: 60, latency: 40, following: false, explicitDvrRewind: true });
+  expect(state.live).toEqual({ currentTime: 88, latency: 12, following: true, explicitDvrRewind: false });
   expect(state.states).toContain('seeking');
   expect(shakaRequests).toHaveLength(0);
 });

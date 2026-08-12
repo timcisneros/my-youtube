@@ -105,6 +105,9 @@ STREAM_SECRET=CHANGE_ME_GENERATE_WITH_openssl_rand_hex_32
 MAX_CONCURRENT_YTDLP=4
 YTDLP_MAX_QUEUE=128
 YTDLP_QUEUE_TIMEOUT_MS=75000
+EXTRACTION_DEADLINE_MS=75000
+# Start the lightweight Innertube path shortly after yt-dlp; first usable wins.
+INNERTUBE_HEDGE_DELAY_MS=750
 MAX_EXTRACTION_WORKERS=2
 EXTRACTION_QUEUE_MAX_JOBS=200
 # Preserve 50 of those admission slots for clicked playback instead of prefetch.
@@ -262,6 +265,8 @@ STREAM_SECRET=generate-with-openssl-rand-hex-32
 MAX_CONCURRENT_YTDLP=4
 YTDLP_MAX_QUEUE=128
 YTDLP_QUEUE_TIMEOUT_MS=75000
+EXTRACTION_DEADLINE_MS=75000
+INNERTUBE_HEDGE_DELAY_MS=750
 MAX_EXTRACTION_WORKERS=2
 EXTRACTION_REPLICAS=2
 OUTBOUND_MEDIA_GLOBAL_CONCURRENCY=128
@@ -741,6 +746,45 @@ gh workflow run player-canary.yml
 
 For a one-off run, the workflow dispatch form also accepts `base_url`,
 `video_ids`, and `samples` inputs without requiring repository variables.
+
+### Livestream soak and device/network matrix
+
+Use the live matrix for the longer stability gate. Its production preset runs
+a 30-minute native desktop soak plus five-minute constrained-laptop,
+slow-network, lossy-mobile, Firefox, and WebKit samples. Chat fan-out is checked
+once through authenticated SSE connections, while the broker regression
+separately verifies 100 subscribers share one upstream continuation poll.
+
+```bash
+LIVE_CANARY_BASE_URL=https://staging.example.com \
+LIVE_CANARY_VIDEO_ID=REPLACE_ACTIVE_LIVE_ID \
+LIVE_MATRIX_QUALITY_VIDEO_ID=REPLACE_1080P_LIVE_ID \
+LIVE_CANARY_COOKIE='connect.sid=replace-if-required' \
+  pnpm run canary:live:matrix
+```
+
+The production matrix requires `LIVE_MATRIX_QUALITY_VIDEO_ID` and adds a hard
+target-quality scenario that fails if `LIVE_MATRIX_TARGET_HEIGHT` is not
+available or cannot remain active. It also requires Chromium, Firefox, WebKit,
+a minimum 30-minute primary soak, and five-minute stress samples. Run
+`pnpm run canary:live:matrix:smoke` for short configuration checks; smoke mode
+may omit the quality source and keeps the same emulation paths without applying
+production playback budgets to ten-second samples.
+
+By default, each live canary calls the player's real live-edge action after
+manifest discovery and fails when final live latency exceeds 45 seconds. This
+keeps a saved DVR position from contaminating a live-startup result. Set
+`LIVE_CANARY_START_AT_LIVE_EDGE=false` only for a dedicated DVR/replay test;
+`LIVE_CANARY_MAX_LIVE_LATENCY_SECONDS` can tighten the live-edge budget.
+
+The scheduled `.github/workflows/live-performance-canary.yml` workflow is
+enabled by `LIVE_CANARY_BASE_URL` and `LIVE_CANARY_VIDEO_ID` repository
+variables. Configure `LIVE_MATRIX_QUALITY_VIDEO_ID` with a stable 1080p live
+source, and store `LIVE_CANARY_COOKIE` as a repository secret when free staging
+authentication is disabled. Before the browser matrix, the job starts a real
+Redis service and verifies that two application processes elect one live-chat
+producer and both receive the same page. Reports are retained as workflow
+artifacts for 30 days.
 
 ## Monitoring & Alerting
 

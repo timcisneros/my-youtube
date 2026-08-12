@@ -17,6 +17,7 @@ import {
 } from '../ytdlp.js';
 import { fetchScheduledStart } from '../extractors.js';
 import { parseExtractionJsonBuffer } from './upstream-parser.js';
+import { classifyPermanentYouTubeUnavailable } from './extraction-errors.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -111,6 +112,20 @@ async function extractViaYtdlp(
       if (/live event will begin|Premieres in|is not currently live/i.test(msg)) {
         // Resolve Innertube metadata after releasing the subprocess slot below.
         return { formats: [], duration: 0, _unavailable: msg, _permanent: true, _needsScheduledStart: true };
+      }
+      const permanentUnavailable = classifyPermanentYouTubeUnavailable(msg);
+      if (permanentUnavailable) {
+        return {
+          formats: [],
+          duration: 0,
+          id: videoId,
+          live_status: permanentUnavailable === 'ended_live' ? 'was_live' : 'not_live',
+          is_live: false,
+          was_live: permanentUnavailable === 'ended_live',
+          _unavailable: msg,
+          _permanent: true,
+          _extractedVia: 'yt-dlp',
+        };
       }
       // Bot detection -> try fresh browser cookies (Level 2)
       if (isYtdlpAuthenticationChallenge(msg)) {

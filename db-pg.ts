@@ -1706,10 +1706,11 @@ const api: DatabaseAPI = {
          COALESCE(rating.rating, 0) AS rating,
          CASE WHEN $3::boolean THEN watch.last_position ELSE NULL END AS last_position,
          CASE WHEN $3::boolean THEN watch.duration ELSE NULL END AS watch_duration,
-         duration.live_status AS live_status
+         duration.live_status AS live_status,
+         COALESCE(NULLIF(duration.published_at, ''), NULLIF(display.published_at, ''), '') AS published_at
        FROM (VALUES (1)) AS seed(value)
        LEFT JOIN LATERAL (
-         SELECT rv.title, rv.channel_id, channel.handle AS channel_handle,
+         SELECT rv.title, rv.channel_id, rv.published_at, channel.handle AS channel_handle,
            COALESCE(
              (SELECT NULLIF(title, '') FROM subscriptions
               WHERE channel_id = rv.channel_id ORDER BY updated_at DESC LIMIT 1),
@@ -1764,6 +1765,9 @@ const api: DatabaseAPI = {
         ? { last_position: Number(row.last_position) || 0, duration: Number(row.watch_duration) || 0 }
         : null,
       liveStatus: row.live_status || null,
+      publishedAt: row.published_at instanceof Date
+        ? row.published_at.toISOString()
+        : String(row.published_at || ''),
     } satisfies PlayerBootstrapData;
   },
 

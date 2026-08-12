@@ -27,6 +27,7 @@ import {
 } from './lib/download-storage.js';
 import { runtimeAssetUrl } from './lib/runtime-assets.js';
 import { formatStatCount } from './lib/stat-count.js';
+import { formatRelativeTime } from './lib/relative-time.js';
 import { createStreamingHtmlMiddleware } from './lib/streaming-html.js';
 import {
   bindCloudflareAccessSession,
@@ -48,6 +49,7 @@ app.use(createCloudflareAccessBoundary());
 
 // --- Rate limiting (token bucket per IP) ---
 const rateBuckets = new LRUMap(20_000);
+const specializedRateBuckets = new LRUMap<string, { tokens: number; last: number }>(40_000);
 const RATE_BURST = 60;
 const RATE_PER_SEC = 8;
 const EXTRACT_BURST = 5;
@@ -72,6 +74,36 @@ function getRateBucket(ip) {
   return b;
 }
 
+function specializedRatePolicy(requestPath: string) {
+  // These high-frequency surfaces are independently bounded so a busy chat
+  // cannot consume the control-plane budget used by details, manifests, and
+  // player actions. Image traffic gets a larger burst for the initial visible
+  // chat window; its upstream fan-out is separately cached and single-flighted.
+  if (requestPath.startsWith('/api/comments/avatar/')) {
+    return { name: 'chat_image', burst: 160, perSecond: 30 };
+  }
+  if (requestPath.startsWith('/api/live-chat/')) {
+    return { name: 'live_chat', burst: 12, perSecond: 2 };
+  }
+  if (requestPath === '/api/player-events') {
+    return { name: 'player_telemetry', burst: 30, perSecond: 5 };
+  }
+  return null;
+}
+
+function consumeSpecializedRateToken(ip: string, policy: NonNullable<ReturnType<typeof specializedRatePolicy>>) {
+  const key = `${policy.name}:${ip}`;
+  const now = Date.now();
+  let bucket = specializedRateBuckets.get(key);
+  if (!bucket) bucket = { tokens: policy.burst, last: now };
+  bucket.tokens = Math.min(policy.burst, bucket.tokens + ((now - bucket.last) / 1000) * policy.perSecond);
+  bucket.last = now;
+  specializedRateBuckets.set(key, bucket);
+  if (bucket.tokens < 1) return false;
+  bucket.tokens--;
+  return true;
+}
+
 function getExtractBucket(ip) {
   let b = extractBuckets.get(ip);
   const now = Date.now();
@@ -84,6 +116,9 @@ setInterval(() => {
   const cutoff = Date.now() - 5 * 60 * 1000;
   for (const [ip, b] of rateBuckets) { if (b.last < cutoff) rateBuckets.delete(ip); }
   for (const [ip, b] of extractBuckets) { if (b.start < cutoff) extractBuckets.delete(ip); }
+  for (const [key, b] of specializedRateBuckets) {
+    if (b.last < cutoff) specializedRateBuckets.delete(key);
+  }
 }, 5 * 60 * 1000);
 
 app.use((req, res, next) => {
@@ -97,9 +132,17 @@ app.use((req, res, next) => {
     || req.path === '/native-player-engine.js'
     || req.path === '/native-player-engine.min.js'
   )) return next();
-  const ip = req.ip;
+  const ip = req.ip || 'unknown';
+  const specializedPolicy = specializedRatePolicy(req.path);
+  if (specializedPolicy) {
+    if (consumeSpecializedRateToken(ip, specializedPolicy)) return next();
+    incrementMetric('http_rate_limit_rejections_total', { policy: specializedPolicy.name });
+    res.set('Retry-After', '1');
+    return res.status(429).end('Too Many Requests');
+  }
   const bucket = getRateBucket(ip);
   if (bucket.tokens < 1) {
+    incrementMetric('http_rate_limit_rejections_total', { policy: 'control' });
     res.set('Retry-After', '1');
     return res.status(429).end('Too Many Requests');
   }
@@ -170,6 +213,7 @@ app.set('view engine', 'ejs');
 app.set('views', projectPath('views'));
 app.locals.runtimeAssetUrl = runtimeAssetUrl;
 app.locals.formatStatCount = formatStatCount;
+app.locals.formatRelativeTime = formatRelativeTime;
 
 // Avoid 404 noise from browser favicon requests
 app.get('/favicon.ico', (_req, res) => res.status(204).end());
@@ -193,6 +237,7 @@ app.use('/share', shareMediaRouter);
 const publicDirectory = projectPath('public');
 const precompressedPublicAssets = new Set([
   'app.js',
+  'live-chat-worker.js',
   'idb-helpers.js',
   'native-player-engine.js',
   'native-player-engine.min.js',
@@ -304,6 +349,7 @@ app.use(express.static(publicDirectory, {
     const runtimeAsset = path.basename(filePath);
     if (runtimeAsset === 'sw.js'
       || runtimeAsset === 'app.js'
+      || runtimeAsset === 'live-chat-worker.js'
       || runtimeAsset === 'native-player-engine.js'
       || runtimeAsset === 'native-player-engine.min.js'
       || runtimeAsset === 'player-telemetry.js'
@@ -624,14 +670,80 @@ if (fixtureMode) {
     res.redirect('/');
   });
   app.get('/', (_req, res) => res.status(200).send('<!doctype html><title>Fixture Home</title>'));
-  app.get('/watch', (_req, res) => {
+  app.get('/api/live-chat/PLAYERTEST1/stream', (req, res) => {
+    res.status(200).set({
+      'Cache-Control': 'no-cache, no-transform',
+      'Content-Type': 'text/event-stream; charset=utf-8',
+      Connection: 'keep-alive',
+      'X-Accel-Buffering': 'no',
+    });
+    res.flushHeaders();
+    const connectionId = `${process.pid}-${Date.now()}`;
+    let sequence = 0;
+    const publish = () => {
+      sequence++;
+      const base = (sequence - 1) * 20;
+      const messages = Array.from({ length: 20 }, (_, index) => {
+        const number = base + index;
+        const paid = number % 25 === 0;
+        const membership = !paid && number % 40 === 0;
+        const message = `Fixture chat message ${number} 👍`;
+        return {
+          id: `fixture-${connectionId}-${number}`,
+          type: paid ? 'paid' : (membership ? 'membership' : 'message'),
+          author: `Viewer ${number % 80}`,
+          authorChannelId: `UCfixture${number % 80}`,
+          authorImage: '',
+          authorBadges: number % 10 === 0
+            ? [{ label: number % 30 === 0 ? 'Moderator' : 'Member', type: number % 30 === 0 ? 'moderator' : 'member', imageUrl: '' }]
+            : [],
+          message,
+          messageRuns: [{ type: 'text', text: message }],
+          amount: paid ? '$5.00' : '',
+          timestamp: new Date().toISOString(),
+          timestampText: '',
+          offsetMs: null,
+          colors: paid ? { headerBackground: '#1565c0', bodyBackground: '#e3f2fd' } : {},
+        };
+      });
+      res.write(`event: page\ndata: ${JSON.stringify({
+        mode: 'live',
+        status: 'active',
+        continuation: 'fixture-live',
+        sequence,
+        timeoutMs: 1000,
+        removedIds: [],
+        messages,
+      })}\n\n`);
+      res.flush?.();
+    };
+    publish();
+    const timer = setInterval(publish, 500);
+    timer.unref?.();
+    req.once('close', () => clearInterval(timer));
+  });
+  app.get('/watch', (req, res) => {
+    const fixtureQuality = String(req.query.fixtureQuality || '');
+    const fixtureLiveKey = String(req.query.fixtureLiveKey || 'default').slice(0, 120);
+    const fixtureSource = fixtureQuality === '1080'
+      ? `/api/stream/PLAYERTEST1/dash.mpd?fixtureLive=quality1080&fixtureLiveKey=${encodeURIComponent(fixtureLiveKey)}`
+      : '/api/stream/PLAYERTEST1/dash.mpd';
     res.status(200).send(`<!doctype html>
 <html>
-<head><title>Fixture Watch</title></head>
+<head><title>Fixture Watch</title><link rel="stylesheet" href="/style.css"><style>.container{max-width:2400px}</style></head>
 <body>
-<video id="player"></video>
+<main class="container">
+<div id="player-media-row" class="player-media-row chat-visible">
+<div id="player-container" class="player-embed"><video id="player" class="player-video"></video></div>
+<section id="player-live-chat" class="player-live-chat" data-video-id="PLAYERTEST1" data-mode="live" data-transport="stream">
+<div class="player-live-chat-header"><h2>Live chat</h2><span class="player-live-chat-status"></span></div>
+<div class="player-live-chat-list"></div>
+</section>
+</div>
+</main>
 <script src="/native-player-engine.min.js?v=21"></script>
 <script src="/player-telemetry.min.js?v=21"></script>
+<script src="/app.js?v=21"></script>
 <script>
 // Static watch-shell contract exercised by the browser guard. Keep it parsed
 // but do not execute it; the functional fixture player is initialized below.
@@ -683,7 +795,7 @@ var player = engine.getPlayer();
 window._player = player;
 window._playerEngine = engine;
 engine.init()
-  .then(function () { return engine.load('/api/stream/PLAYERTEST1/dash.mpd'); })
+  .then(function () { return engine.load(${JSON.stringify(fixtureSource)}); })
   .then(function () { return video.play(); })
   .catch(function (error) { console.error('[fixture-watch]', error); });
 </script>
@@ -702,6 +814,7 @@ engine.init()
     { default: playlistRouter },
     { default: tagsRouter },
     { default: commentsRouter },
+    { default: liveChatRouter },
     { default: subscriptionsApiRouter },
     { default: cookiesRouter },
     { default: downloadsRouter },
@@ -725,6 +838,7 @@ engine.init()
     import('./routes/playlists.js'),
     import('./routes/tags.js'),
     import('./routes/comments.js'),
+    import('./routes/live-chat.js'),
     import('./routes/subscriptions-api.js'),
     import('./routes/cookies.js'),
     import('./routes/downloads.js'),
@@ -758,6 +872,7 @@ engine.init()
   app.use('/playlists', playlistRouter);
   app.use('/api/tags', tagsRouter);
   app.use('/api/comments', commentsRouter);
+  app.use('/api/live-chat', liveChatRouter);
   app.use('/api/subscriptions', subscriptionsApiRouter);
   app.use('/api/cookies', cookiesRouter);
   app.use('/api/dismissals', dismissalsRouter);
@@ -1039,6 +1154,7 @@ const server = app.listen(PORT, BIND_ADDRESS, () => logger.info('my-youtube runn
 }));
 import { attach, closeAll as closeAllWebSockets } from './lib/ws-status.js';
 import { closeTaskEvents } from './lib/task-events.js';
+import { closeLiveChatBrokers } from './lib/live-chat-broker.js';
 import { closeVideoDetailsUpdates } from './lib/video-details-events.js';
 import { closeVideoStatusUpdates } from './lib/video-status-events.js';
 await attach(server);
@@ -1050,6 +1166,7 @@ function gracefulShutdown(signal) {
   closeAllWebSockets();
   closeVideoDetailsUpdates();
   closeVideoStatusUpdates();
+  void closeLiveChatBrokers();
   closeTaskEvents();
   server.close(() => {
     void flushAllPendingWatchTimes().finally(() => {

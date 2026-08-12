@@ -122,7 +122,10 @@
                 localStorage.setItem('player-quality', String(track.height));
                 safePlayerCall(function () {
                   player.configure({ abr: { enabled: false } });
-                  player.selectVariantTrack(track, true);
+                  // Preserve already-playable media and switch at the next
+                  // segment boundary. Clearing a live SourceBuffer here turns
+                  // an ordinary quality choice into an avoidable rebuffer.
+                  player.selectVariantTrack(track, false);
                 });
                 rebuildQualityMenu();
                 updateQualityState();
@@ -199,7 +202,7 @@
             abrEnabled = false;
             safePlayerCall(function () {
               player.configure({ abr: { enabled: false } });
-              player.selectVariantTrack(match, true);
+              player.selectVariantTrack(match, false);
             });
             _qualityRestored = true;
           }

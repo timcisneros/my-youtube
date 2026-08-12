@@ -27,6 +27,32 @@ jobs:
       - run: pnpm run build
       - run: pnpm run test:all
 
+  live-1080p-quality:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+      - name: Install media fixture dependency
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes ffmpeg
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm exec playwright install --with-deps chromium
+      - name: Sustain moving live playback at 1080p
+        run: pnpm run canary:live:fixture:quality
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: live-1080p-quality-${{ github.run_id }}
+          path: tmp/live-canary/fixture-1080p.json
+          if-no-files-found: warn
+          retention-days: 30
+
   postgres-performance:
     runs-on: ubuntu-latest
     timeout-minutes: 15

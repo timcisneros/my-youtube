@@ -7,6 +7,15 @@ import crypto from 'crypto';
 const FIXTURE_VIDEO_ID = 'PLAYERTEST1';
 const FIXTURE_DIR = path.join(os.tmpdir(), 'my-youtube-player-fixtures');
 const FIXTURE_DURATION = 6;
+const QUALITY_FIXTURE_DURATION = boundedEnvironmentInt(
+  process.env.PLAYER_QUALITY_FIXTURE_DURATION_SECONDS,
+  90,
+  45,
+  900,
+);
+const QUALITY_FIXTURE_INITIAL_EDGE_SECONDS = 20;
+const QUALITY_FIXTURE_VIDEO_ID = 'quality-v1080';
+const QUALITY_FIXTURE_AUDIO_ID = 'quality-a128';
 const FIXTURE_VIDEO_REPS = [
   { formatId: 'v240', width: 426, height: 240, bandwidth: 350_000, bitrate: '350k' },
   { formatId: 'v360', width: 640, height: 360, bandwidth: 800_000, bitrate: '800k' },
@@ -14,11 +23,14 @@ const FIXTURE_VIDEO_REPS = [
 ];
 const fixtureFaultCounts = new Map<string, number>();
 const fixtureLiveSeq = new Map<string, number>();
+const fixtureQualityLiveStartedAt = new Map<string, number>();
+const fixtureSegmentsCache = new Map<string, Array<{ start: number; end: number; range: BoxRange }>>();
 const FIXTURE_HLS_KEYS = [
   Buffer.from('00112233445566778899aabbccddeeff', 'hex'),
   Buffer.from('ffeeddccbbaa99887766554433221100', 'hex'),
 ];
 let fixtureH264Encoder: string | null = null;
+let fixtureQualityFormatsCache: Record<string, FixtureFormat> | null = null;
 
 type BoxRange = { start: number; end: number };
 type FixtureFormat = {
@@ -40,6 +52,12 @@ function isPlayerFixtureEnabled() {
 
 function isPlayerFixtureVideo(videoId: string) {
   return isPlayerFixtureEnabled() && videoId === FIXTURE_VIDEO_ID;
+}
+
+function boundedEnvironmentInt(value: string | undefined, fallback: number, min: number, max: number) {
+  const parsed = Number(value);
+  if (!Number.isInteger(parsed)) return fallback;
+  return Math.max(min, Math.min(max, parsed));
 }
 
 function ensureFixtureFiles() {
@@ -271,11 +289,115 @@ function getFixtureFormats(): Record<string, FixtureFormat> {
   };
 }
 
+function qualityFixtureFileIsComplete(filePath: string) {
+  if (!fs.existsSync(filePath)) return false;
+  try {
+    const duration = Number(execFileSync('ffprobe', [
+      '-v', 'error',
+      '-show_entries', 'format=duration',
+      '-of', 'default=noprint_wrappers=1:nokey=1',
+      filePath,
+    ], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim());
+    return Number.isFinite(duration) && duration >= QUALITY_FIXTURE_DURATION - 1;
+  } catch {
+    return false;
+  }
+}
+
+function generateQualityFixtureAtomically(filePath: string, args: string[]) {
+  const temporaryPath = `${filePath}.${process.pid}.${crypto.randomUUID()}.tmp.mp4`;
+  try {
+    execFileSync('ffmpeg', [...args, temporaryPath], { stdio: 'ignore' });
+    if (!qualityFixtureFileIsComplete(temporaryPath)) {
+      throw new Error(`ffmpeg produced an incomplete quality fixture: ${path.basename(filePath)}`);
+    }
+    fs.renameSync(temporaryPath, filePath);
+  } finally {
+    if (fs.existsSync(temporaryPath)) fs.unlinkSync(temporaryPath);
+  }
+}
+
+function ensureQualityFixtureFiles() {
+  fs.mkdirSync(FIXTURE_DIR, { recursive: true });
+  const suffix = `${QUALITY_FIXTURE_DURATION}s-v3`;
+  const videoPath = path.join(FIXTURE_DIR, `${QUALITY_FIXTURE_VIDEO_ID}-${suffix}.mp4`);
+  const audioPath = path.join(FIXTURE_DIR, `${QUALITY_FIXTURE_AUDIO_ID}-${suffix}.mp4`);
+  if (!qualityFixtureFileIsComplete(videoPath)) {
+    generateQualityFixtureAtomically(videoPath, [
+      '-y',
+      '-f', 'lavfi',
+      '-i', `testsrc2=size=1920x1080:rate=30:duration=${QUALITY_FIXTURE_DURATION}`,
+      '-an',
+      ...h264FixtureEncoderArgs('baseline'),
+      '-level:v', '4.0',
+      '-pix_fmt', 'yuv420p',
+      '-b:v', '2500k',
+      '-maxrate', '2500k',
+      '-bufsize', '5000k',
+      '-g', '30',
+      '-keyint_min', '30',
+      '-sc_threshold', '0',
+      '-frag_duration', '1000000',
+      '-movflags', '+faststart+dash+frag_keyframe+global_sidx',
+    ]);
+  }
+  if (!qualityFixtureFileIsComplete(audioPath)) {
+    generateQualityFixtureAtomically(audioPath, [
+      '-y',
+      '-f', 'lavfi',
+      '-i', `sine=frequency=440:sample_rate=48000:duration=${QUALITY_FIXTURE_DURATION}`,
+      '-vn',
+      '-c:a', 'aac',
+      '-b:a', '128k',
+      '-frag_duration', '1000000',
+      '-movflags', '+faststart+dash+frag_keyframe+global_sidx',
+    ]);
+  }
+  return { videoPath, audioPath };
+}
+
+function qualityFixtureFormats(): Record<string, FixtureFormat> {
+  if (fixtureQualityFormatsCache) return fixtureQualityFormatsCache;
+  const { videoPath, audioPath } = ensureQualityFixtureFiles();
+  fixtureQualityFormatsCache = {
+    [QUALITY_FIXTURE_VIDEO_ID]: {
+      formatId: QUALITY_FIXTURE_VIDEO_ID,
+      filePath: videoPath,
+      contentType: 'video/mp4',
+      ...rangesFor(videoPath),
+      bandwidth: 2_500_000,
+      codecs: 'avc1.42c028',
+      width: 1920,
+      height: 1080,
+    },
+    [QUALITY_FIXTURE_AUDIO_ID]: {
+      formatId: QUALITY_FIXTURE_AUDIO_ID,
+      filePath: audioPath,
+      contentType: 'audio/mp4',
+      ...rangesFor(audioPath),
+      bandwidth: 128_000,
+      codecs: 'mp4a.40.2',
+      audioSamplingRate: 48000,
+    },
+  };
+  return fixtureQualityFormatsCache;
+}
+
+function fixtureFormat(formatId: string) {
+  if (formatId === QUALITY_FIXTURE_VIDEO_ID || formatId === QUALITY_FIXTURE_AUDIO_ID) {
+    return qualityFixtureFormats()[formatId];
+  }
+  return getFixtureFormats()[formatId];
+}
+
 function rangeAttr(range: BoxRange) {
   return `${range.start}-${range.end}`;
 }
 
 function buildFixtureMPD(videoId: string, query: Record<string, unknown> = {}) {
+  if (firstQueryValue(query.fixtureLive) === 'quality1080') {
+    return buildFixtureQualityLiveMPD(videoId, query);
+  }
   const formats = getFixtureFormats();
   const videos = FIXTURE_VIDEO_REPS.map(rep => formats[rep.formatId]);
   const audio = formats.a64;
@@ -299,6 +421,44 @@ ${videos.map(video => `<Representation id="${video.formatId}" bandwidth="${video
 <Representation id="${audio.formatId}" bandwidth="${audio.bandwidth}" codecs="${audio.codecs}" audioSamplingRate="${audio.audioSamplingRate}">
 <BaseURL>/api/stream/${videoId}/fmt/${audio.formatId}${faultQuery}</BaseURL>
 <SegmentBase indexRange="${rangeAttr(audio.indexRange)}"><Initialization range="${rangeAttr(audio.initRange)}"/></SegmentBase>
+</Representation>
+</AdaptationSet>
+</Period>
+</MPD>`;
+}
+
+function buildFixtureQualityLiveMPD(videoId: string, query: Record<string, unknown> = {}) {
+  const formats = qualityFixtureFormats();
+  const video = formats[QUALITY_FIXTURE_VIDEO_ID];
+  const audio = formats[QUALITY_FIXTURE_AUDIO_ID];
+  const key = `${videoId}:${firstQueryValue(query.fixtureLiveKey) || 'default'}`;
+  const now = Date.now();
+  const startedAt = fixtureQualityLiveStartedAt.get(key) || now;
+  fixtureQualityLiveStartedAt.set(key, startedAt);
+  const elapsedSeconds = Math.max(0, (now - startedAt) / 1000);
+  const availableEnd = Math.min(
+    QUALITY_FIXTURE_DURATION,
+    QUALITY_FIXTURE_INITIAL_EDGE_SECONDS + elapsedSeconds,
+  );
+  const windowStart = Math.max(0, availableEnd - 30);
+  const timeline = (fmt: FixtureFormat) => segmentsFor(fmt.filePath, fmt.indexRange.end)
+    .filter(segment => segment.end > windowStart + 0.01 && segment.end <= availableEnd + 0.01)
+    .map(segment => `<S t="${Math.round(segment.start * 1000)}" d="${Math.round((segment.end - segment.start) * 1000)}"/>`)
+    .join('');
+  const template = (fmt: FixtureFormat) => `<SegmentTemplate timescale="1000" presentationTimeOffset="0" initialization="/api/stream/${videoId}/tmpl/${fmt.formatId}/init" media="/api/stream/${videoId}/tmpl/${fmt.formatId}/seg/$Time$"><SegmentTimeline>${timeline(fmt)}</SegmentTimeline></SegmentTemplate>`;
+  const availabilityStartTime = new Date(startedAt - QUALITY_FIXTURE_INITIAL_EDGE_SECONDS * 1000).toISOString();
+  const publishTime = new Date(now).toISOString();
+  return `<?xml version="1.0" encoding="UTF-8"?>
+<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" profiles="urn:mpeg:dash:profile:isoff-live:2011" type="dynamic" availabilityStartTime="${availabilityStartTime}" publishTime="${publishTime}" minimumUpdatePeriod="PT1S" timeShiftBufferDepth="PT30S" suggestedPresentationDelay="PT6S" minBufferTime="PT2S">
+<Period id="quality-live" start="PT0S">
+<AdaptationSet mimeType="video/mp4" segmentAlignment="true" startWithSAP="1">
+<Representation id="${video.formatId}" bandwidth="${video.bandwidth}" width="${video.width}" height="${video.height}" frameRate="30" codecs="${video.codecs}">
+${template(video)}
+</Representation>
+</AdaptationSet>
+<AdaptationSet mimeType="audio/mp4" segmentAlignment="true" startWithSAP="1" lang="en" label="English">
+<Representation id="${audio.formatId}" bandwidth="${audio.bandwidth}" codecs="${audio.codecs}" audioSamplingRate="${audio.audioSamplingRate}">
+${template(audio)}
 </Representation>
 </AdaptationSet>
 </Period>
@@ -812,7 +972,7 @@ function serveFixtureEncryptedHlsSegment(videoId: string, formatId: string, segm
 
 function serveFixtureTemplatePart(videoId: string, formatId: string, part: string, _req, res) {
   if (!isPlayerFixtureVideo(videoId)) return false;
-  const fmt = getFixtureFormats()[formatId];
+  const fmt = fixtureFormat(formatId);
   if (!fmt) {
     res.status(404).json({ error: 'Fixture format not found' });
     return true;
@@ -974,6 +1134,8 @@ function rangesFor(filePath: string) {
 }
 
 function segmentsFor(filePath: string, indexEnd: number) {
+  const cached = fixtureSegmentsCache.get(filePath);
+  if (cached) return cached;
   const range = rangesFor(filePath).indexRange;
   const fd = fs.openSync(filePath, 'r');
   const buf = Buffer.alloc(range.end - range.start + 1);
@@ -1015,6 +1177,7 @@ function segmentsFor(filePath: string, indexEnd: number) {
       byteStart += refSize;
     }
   }
+  fixtureSegmentsCache.set(filePath, segments);
   return segments;
 }
 

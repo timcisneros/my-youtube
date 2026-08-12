@@ -1,12 +1,21 @@
 <%- include('player/video-container') %>
 
 <% if (typeof inlineMPD !== 'undefined' && inlineMPD) { %>
-    <script>window.__inlineMPD = <%- JSON.stringify(inlineMPD) %>;</script>
+    <script>window.__inlineMPD = <%- JSON.stringify(inlineMPD) %>; window.__inlineMPDConsumedAt = 0;</script>
 <% } %>
     <script>
 <%- include('player/linkify') %>
 
-    function initPlayer() {
+    function setResolvedPlayerTitle(value) {
+      var resolvedTitle = String(value || '').trim();
+      if (!resolvedTitle || resolvedTitle === '<%= video.videoId %>') return;
+      var titleEl = document.querySelector('.player-title');
+      if (!titleEl) return;
+      titleEl.textContent = resolvedTitle;
+      if (window.__playerBootstrap) window.__playerBootstrap.title = resolvedTitle;
+    }
+
+    async function initPlayer() {
       var container = document.getElementById('player-container');
       var video = document.getElementById('player');
       if (!container || !video || !window.PlayerEngine) return;
@@ -168,6 +177,12 @@
         window.location.href = url.toString();
       });
 
+      // Keep low-end devices responsive while the custom controls are built.
+      // `var` state remains function-scoped across these awaits, unlike a
+      // callback-based split which would break player event closures.
+      await new Promise(function (resolve) { setTimeout(resolve, 0); });
+      if (engine.destroyed || window._playerEngine !== engine || !video.isConnected) return;
+
 <%- include('player/controls-setup') %>
 
 <%- include('player/seek-bar') %>
@@ -252,6 +267,9 @@
         }
         rebuildRateMenu();
       })();
+
+      await new Promise(function (resolve) { setTimeout(resolve, 0); });
+      if (engine.destroyed || window._playerEngine !== engine || !video.isConnected) return;
 
       // Configuration is handled by PlayerEngine.init() -- only add UI-specific overrides here
 
@@ -475,15 +493,6 @@
         if (todayNextController) todayNextController.abort();
       });
       updateNextMediaActions();
-
-      function setResolvedPlayerTitle(value) {
-        var resolvedTitle = String(value || '').trim();
-        if (!resolvedTitle || resolvedTitle === '<%= video.videoId %>') return;
-        var titleEl = document.querySelector('.player-title');
-        if (!titleEl) return;
-        titleEl.textContent = resolvedTitle;
-        if (window.__playerBootstrap) window.__playerBootstrap.title = resolvedTitle;
-      }
 
       function renderPlaylistContext(data) {
         var slot = document.getElementById('player-playlist-slot');
@@ -1015,6 +1024,9 @@
         };
       })();
 
+      await new Promise(function (resolve) { setTimeout(resolve, 0); });
+      if (engine.destroyed || window._playerEngine !== engine || !video.isConnected) return;
+
 <%- include('player/captions') %>
 
       // --- Load video ---
@@ -1228,6 +1240,7 @@
         // skip the manifest fetch (BaseURLs are already fully qualified server-side)
         if (retries === 0 && window.__inlineMPD) {
           var inlineMpd = window.__inlineMPD;
+          window.__inlineMPDConsumedAt = performance.now();
           window.__inlineMPD = null;
           loadUrl = 'data:application/dash+xml;base64,' + btoa(inlineMpd);
           // Inline MPD means extraction already completed — set via directly
@@ -1689,7 +1702,10 @@
       if (playerInitStarted) return;
       if (window.PlayerEngine) {
         playerInitStarted = true;
-        initPlayer();
+        initPlayer().catch(function (error) {
+          console.error('[player] initialization failed:', error);
+          showPlayerBootstrapError();
+        });
         return;
       }
       // A transient runtime request failure used to leave the spinner visible
@@ -1712,6 +1728,11 @@
       tryInitPlayer();
     }
 
+    // Split optional details/enrichment initialization into its own task. On
+    // low-end devices this prevents the deferred player bundle and metadata
+    // helpers from becoming one large startup task, while the bounded idle
+    // request below still guarantees cold-load metadata.
+    setTimeout(function initializePlayerDetailsFeature() {
     // Lazy-load full video details
     function applyDetails(d) {
           if (Object.prototype.hasOwnProperty.call(d, 'autoplayNext') && window._setRecommendedNextVideo) {
@@ -1795,10 +1816,11 @@
           if (statsEl && pubDate) {
             dateEl = dateEl || ensureStatElement('player-date', 'player-date', null);
             dateEl.dataset.published = pubDate;
-            dateEl.textContent = detailsLiveStatus === 'is_live' ? 'Started ' + timeAgo(pubDate)
-              : detailsLiveStatus === 'was_live' ? 'Streamed ' + timeAgo(pubDate)
-              : detailsLiveStatus === 'post_live' ? 'Premiered ' + timeAgo(pubDate)
-              : timeAgo(pubDate);
+            var datePrefix = detailsLiveStatus === 'is_live' ? 'Started '
+              : detailsLiveStatus === 'was_live' ? 'Streamed '
+              : detailsLiveStatus === 'post_live' ? 'Premiered ' : '';
+            dateEl.dataset.datePrefix = datePrefix;
+            dateEl.textContent = datePrefix + timeAgo(pubDate);
           }
 
           // Live metadata arrives on the shared event stream.
@@ -1814,6 +1836,26 @@
           } else {
             detailsShouldRefresh = false;
             stopDetailsRefresh();
+          }
+
+          // Live broadcasts show current chat; completed broadcasts and
+          // premieres use timestamp-synchronized chat replay.
+          var chatSection = document.getElementById('player-live-chat');
+          var mediaRow = document.getElementById('player-media-row');
+          if (chatSection) {
+            var showChat = detailsLiveStatus === 'is_live'
+              || detailsLiveStatus === 'was_live'
+              || detailsLiveStatus === 'post_live';
+            var nextChatMode = detailsLiveStatus === 'is_live' ? 'live' : 'replay';
+            var chatModeChanged = chatSection.dataset.mode !== nextChatMode;
+            if ((!showChat || chatModeChanged) && window._cleanupLiveChat) {
+              window._cleanupLiveChat();
+              window._cleanupLiveChat = null;
+            }
+            chatSection.dataset.mode = nextChatMode;
+            chatSection.hidden = !showChat;
+            if (mediaRow) mediaRow.classList.toggle('chat-visible', showChat);
+            if (showChat && typeof initLiveChat === 'function') initLiveChat();
           }
 
           // Description
@@ -1984,5 +2026,6 @@
     } else {
       setTimeout(loadInitialPlayerDetails, 250);
     }
+    }, 0);
     </script>
   </main>

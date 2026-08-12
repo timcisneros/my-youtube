@@ -8,6 +8,7 @@ export * from './feed-refresh.js';
 export * from './activity.js';
 export * from './video-details.js';
 export * from './watch-next.js';
+export * from './live-chat.js';
 export * from './channel.js';
 export * from './channel-content.js';
 export * from './playlists.js';

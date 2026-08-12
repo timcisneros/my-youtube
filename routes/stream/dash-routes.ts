@@ -209,8 +209,14 @@ function mountDashRoutes(router) {
 
       let upstream = await fetchWithConnTimeout(upstreamUrl.href, { headers, signal: requestSignal });
 
-      // YouTube CDN URL/range expired — evict caches, re-extract, retry once
-      if (upstream.status === 403 || upstream.status === 404 || upstream.status === 410 || upstream.status === 416) {
+      // A sequence-addressed live 404/416 normally means that this fragment is
+      // not published (or has just rolled out of the DVR window), not that the
+      // signed base URL expired. Re-extracting the entire stream in that case
+      // turns a transient segment miss into a multi-second playback outage.
+      const urlExpired = upstream.status === 403
+        || upstream.status === 410
+        || (!sequence && (upstream.status === 404 || upstream.status === 416));
+      if (urlExpired) {
         await upstream.body?.cancel().catch(() => {});
         formatCache.delete(videoId);
         mpdCache.delete(videoId);
@@ -235,7 +241,8 @@ function mountDashRoutes(router) {
 
       if (!upstream.ok && upstream.status !== 206) {
         await upstream.body?.cancel().catch(() => {});
-        if (upstream.status >= 500) res.set('Retry-After', '2');
+        if (sequence && (upstream.status === 404 || upstream.status === 416)) res.set('Retry-After', '1');
+        else if (upstream.status >= 500) res.set('Retry-After', '2');
         return res.status(upstream.status).end();
       }
 

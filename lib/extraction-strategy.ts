@@ -1,10 +1,10 @@
 /**
  * Bounded extraction strategy shared by web and worker processes.
  *
- * The primary yt-dlp path gets an exclusive head start. If it fails, the
- * independent fallbacks are hedged with a small stagger and the first usable
- * result wins; losing work is aborted. This caps the previous multi-minute
- * serial failure path without launching every backend for healthy videos.
+ * The full yt-dlp path starts first, then the lightweight Innertube request is
+ * hedged after a short delay. The first usable result wins and losing work is
+ * aborted. This keeps yt-dlp's broad compatibility while preventing a healthy
+ * one-second live-manifest request from waiting behind a 30-second subprocess.
  */
 import { extractViaInnertube } from '../extractors.js';
 import { extractViaYtdlp, extractViaYtdlpAlt } from './ytdlp-extract.js';
@@ -14,7 +14,10 @@ const configuredDeadline = parseInt(process.env.EXTRACTION_DEADLINE_MS || '', 10
 const EXTRACTION_DEADLINE_MS = Number.isFinite(configuredDeadline)
   ? Math.max(30_000, Math.min(180_000, configuredDeadline))
   : 75_000;
-const FALLBACK_STAGGER_MS = 300;
+const configuredInnertubeHedgeDelay = parseInt(process.env.INNERTUBE_HEDGE_DELAY_MS || '', 10);
+const INNERTUBE_HEDGE_DELAY_MS = Number.isFinite(configuredInnertubeHedgeDelay)
+  ? Math.max(0, Math.min(5_000, configuredInnertubeHedgeDelay))
+  : 750;
 
 interface ExtractionStrategyOptions {
   deadlineMs?: number;
@@ -143,9 +146,28 @@ async function extractWithStrategy(
       if (controller.signal.aborted) return null;
     }
 
-    options.onStep?.('yt-dlp');
     const primaryStartedAt = Date.now();
-    const primary = await extractViaYtdlp(videoId, withSlot, logTag, attemptOptions);
+    const primaryStrategies = [
+      {
+        delayMs: 0,
+        run: (signal: AbortSignal) => {
+          options.onStep?.('yt-dlp');
+          return extractViaYtdlp(videoId, withSlot, logTag, { ...attemptOptions, signal });
+        },
+      },
+    ];
+    // A force refresh already gave Innertube an exclusive first attempt above;
+    // do not immediately repeat the same request when it was unusable.
+    if (!options.forceRefresh) {
+      primaryStrategies.push({
+        delayMs: INNERTUBE_HEDGE_DELAY_MS,
+        run: (signal: AbortSignal) => {
+          options.onStep?.('innertube');
+          return extractViaInnertube(videoId, { ...attemptOptions, signal });
+        },
+      });
+    }
+    const primary = await firstUsable(primaryStrategies, controller.signal);
     const primaryMs = Date.now() - primaryStartedAt;
     if (usable(primary)) {
       primary._extractionTimings = { totalMs: Date.now() - startedAt, primaryMs, fallbackMs: 0, deadlineMs };
@@ -154,22 +176,13 @@ async function extractWithStrategy(
     if (controller.signal.aborted) return null;
 
     const fallbackStartedAt = Date.now();
-    const fallback = await firstUsable([
-      {
-        delayMs: 0,
-        run: (signal) => {
-          options.onStep?.('yt-dlp-alt');
-          return extractViaYtdlpAlt(videoId, withSlot, `${logTag}-alt`, { ...attemptOptions, signal });
-        },
+    const fallback = await firstUsable([{
+      delayMs: 0,
+      run: (signal) => {
+        options.onStep?.('yt-dlp-alt');
+        return extractViaYtdlpAlt(videoId, withSlot, `${logTag}-alt`, { ...attemptOptions, signal });
       },
-      {
-        delayMs: FALLBACK_STAGGER_MS,
-        run: (signal) => {
-          options.onStep?.('innertube');
-          return extractViaInnertube(videoId, { ...attemptOptions, signal });
-        },
-      },
-    ], controller.signal);
+    }], controller.signal);
     if (fallback) {
       fallback._extractionTimings = {
         totalMs: Date.now() - startedAt,
@@ -185,5 +198,5 @@ async function extractWithStrategy(
   }
 }
 
-export { EXTRACTION_DEADLINE_MS, extractWithStrategy };
+export { EXTRACTION_DEADLINE_MS, INNERTUBE_HEDGE_DELAY_MS, extractWithStrategy };
 export type { ExtractionStrategyOptions };

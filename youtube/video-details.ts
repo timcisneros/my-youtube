@@ -205,7 +205,9 @@ function shouldEnrichVideoDetails(videoData, now = Date.now()) {
     || !videoData.channelId;
   const subscriberCountResolved = videoData.subscriberCountResolved === true
     || videoData.subscriberCount != null;
-  if (videoData.detailsComplete === true && handleResolved && subscriberCountResolved) return false;
+  const publishedAtResolved = Number.isFinite(Date.parse(String(videoData.publishedAt || '')));
+  if (videoData.detailsComplete === true && handleResolved
+    && subscriberCountResolved && publishedAtResolved) return false;
   const attemptedAt = Number(videoData.enrichmentAttemptedAt) || 0;
   return attemptedAt === 0 || now - attemptedAt >= VIDEO_ENRICHMENT_RETRY_MS;
 }

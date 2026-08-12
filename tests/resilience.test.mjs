@@ -35,6 +35,7 @@ import {
   shouldEnrichVideoDetails,
 } from '../youtube/video-details.js';
 import { getWatchNextSnapshot, mergeWatchNextSnapshots, parseWatchNextSnapshot } from '../youtube/watch-next.js';
+import { parseLiveChatResponse } from '../youtube/live-chat.js';
 import { cache as youtubeCache } from '../youtube/shared.js';
 import {
   isTransientUpstreamError,
@@ -44,6 +45,8 @@ import {
 } from '../lib/bounded-fetch.js';
 import { parseInnertubeUnavailable } from '../extractors.js';
 import { isYtdlpAuthenticationChallenge } from '../lib/ytdlp-extract.js';
+import { classifyPermanentYouTubeUnavailable } from '../lib/extraction-errors.js';
+import { INNERTUBE_HEDGE_DELAY_MS } from '../lib/extraction-strategy.js';
 import { parseEmbeddedJsonBuffer, parseExtractionJsonBuffer, parseJsonBuffer } from '../lib/upstream-parser.js';
 import { parseVideoMetadataResponse } from '../yt-meta.js';
 import { ytdlpBaseArgs } from '../ytdlp.js';
@@ -51,10 +54,12 @@ import { insertPriorityItem } from '../lib/ordered-priority-queue.js';
 import { runBoundedSingleFlight, SingleFlightCapacityError } from '../lib/bounded-singleflight.js';
 import { createSqliteReadWorker } from '../lib/sqlite-explore-reader.js';
 import { acquireStatusConnection, getStatusConnectionState } from '../lib/status-connection-limiter.js';
+import { openEventStream } from '../lib/sse.js';
 import { queueAdmissionKeys, releaseQueueJob, reserveQueueJob } from '../lib/queue-admission.js';
 import { loadOffsetPage } from '../lib/pagination.js';
 import { estimateDownloadBytes } from '../lib/download-storage.js';
 import { formatStatCount } from '../lib/stat-count.js';
+import { formatRelativeTime } from '../lib/relative-time.js';
 import { DOWNLOAD_CANCELLATION_CHANNEL, publishDownloadCancellation } from '../lib/download-queue.js';
 import { watchQueueMetricEvents } from '../lib/queue-metrics-events.js';
 import { stopChild } from './helpers/child-process.mjs';
@@ -62,6 +67,11 @@ import {
   publishTaskEvent,
   subscribeTaskEvents,
 } from '../lib/task-events.js';
+import {
+  closeLiveChatBrokers,
+  setLiveChatPageLoaderForTest,
+  subscribeLiveChat,
+} from '../lib/live-chat-broker.js';
 
 describe('YouTube RSS channel identity', () => {
   it('accepts the prefixless yt:channelId returned for a UC channel URL', () => {
@@ -92,6 +102,18 @@ describe('stat count formatting', () => {
     assert.strictEqual(formatStatCount(1234567), '1,234,567');
     assert.strictEqual(formatStatCount(Number.NaN), '');
     assert.strictEqual(formatStatCount('NaN'), '');
+  });
+});
+
+describe('server-rendered relative time', () => {
+  const now = Date.parse('2026-08-10T12:00:00.000Z');
+
+  it('renders the same compact labels used by the browser on a cold document', () => {
+    assert.strictEqual(formatRelativeTime('2026-08-10T11:59:31.000Z', now), 'just now');
+    assert.strictEqual(formatRelativeTime('2026-08-08T12:00:00.000Z', now), '2 days ago');
+    assert.strictEqual(formatRelativeTime('2025-08-10T12:00:00.000Z', now), '1 year ago');
+    assert.strictEqual(formatRelativeTime('2009-10-24T07:00:00.000Z', now), '16 years ago');
+    assert.strictEqual(formatRelativeTime('not-a-date', now), '');
   });
 });
 
@@ -204,6 +226,20 @@ describe('Innertube scheduled playback state', () => {
       playabilityStatus: { status: 'LOGIN_REQUIRED', reason: 'Sign in to confirm your age' },
     }), null);
   });
+
+  it('preserves an ended livestream as a permanent source state', () => {
+    const result = parseInnertubeUnavailable('ENDEDLIVE01', {
+      playabilityStatus: {
+        status: 'UNPLAYABLE',
+        reason: 'This live stream recording is not available.',
+      },
+      videoDetails: { isLiveContent: true },
+    });
+    assert.strictEqual(result._permanent, true);
+    assert.strictEqual(result.live_status, 'was_live');
+    assert.strictEqual(result.was_live, true);
+    assert.strictEqual(result.is_live, false);
+  });
 });
 
 describe('yt-dlp YouTube challenge support', () => {
@@ -215,6 +251,23 @@ describe('yt-dlp YouTube challenge support', () => {
       "Sign in to confirm you're not a bot. Use --cookies for authentication.",
     ), true);
     assert.strictEqual(isYtdlpAuthenticationChallenge('Requested format is not available.'), false);
+  });
+
+  it('distinguishes ended livestream recordings from retryable extraction failures', () => {
+    assert.strictEqual(classifyPermanentYouTubeUnavailable(
+      'ERROR: [youtube] abc: This live stream recording is not available.',
+    ), 'ended_live');
+    assert.strictEqual(classifyPermanentYouTubeUnavailable(
+      'Sign in to confirm you are not a bot.',
+    ), null);
+    assert.strictEqual(classifyPermanentYouTubeUnavailable(
+      "This video isn't available, try again later.",
+    ), null);
+  });
+
+  it('hedges the lightweight Innertube extractor before the yt-dlp subprocess deadline', () => {
+    assert.ok(INNERTUBE_HEDGE_DELAY_MS >= 0);
+    assert.ok(INNERTUBE_HEDGE_DELAY_MS < 5_000);
   });
 
   it('enables the application JavaScript runtime for every yt-dlp request', () => {
@@ -505,6 +558,40 @@ describe('Bounded stream admission', () => {
       release();
       release();
     }
+    assert.strictEqual(getStatusConnectionState().active, 0);
+  });
+
+  it('queues incremental SSE pages in order while a slow socket drains', () => {
+    const req = new EventEmitter();
+    req.ip = '203.0.113.11';
+    const res = new EventEmitter();
+    res.writableEnded = false;
+    res.frames = [];
+    res.set = () => {};
+    res.flushHeaders = () => {};
+    res.flush = () => {};
+    let firstWrite = true;
+    res.write = frame => {
+      res.frames.push(frame);
+      if (firstWrite) {
+        firstWrite = false;
+        return false;
+      }
+      return true;
+    };
+    res.end = () => { res.writableEnded = true; };
+
+    const stream = openEventStream(req, res, 60_000);
+    assert.ok(stream);
+    assert.strictEqual(stream.send('page', { sequence: 1 }), false);
+    assert.strictEqual(stream.send('page', { sequence: 2 }), false);
+    assert.strictEqual(stream.send('page', { sequence: 3 }), false);
+    assert.strictEqual(res.frames.length, 1, 'new pages stay queued while the socket is blocked');
+    res.emit('drain');
+    assert.deepStrictEqual(res.frames.map(frame => JSON.parse(frame.match(/data: (.*)\n/)[1]).sequence), [1, 2, 3]);
+    assert.strictEqual(stream.closed, false);
+    stream.close();
+    assert.strictEqual(res.writableEnded, true);
     assert.strictEqual(getStatusConnectionState().active, 0);
   });
 });
@@ -854,6 +941,14 @@ describe('Video detail enrichment retry policy', () => {
     }), true);
   });
 
+  it('refreshes a completed cache entry that is missing the publication date', () => {
+    assert.strictEqual(shouldEnrichVideoDetails({
+      videoId: 'dQw4w9WgXcQ', detailsComplete: true,
+      channelHandleResolved: true, subscriberCountResolved: true,
+      publishedAt: '',
+    }), true);
+  });
+
   it('upgrades a legacy completed cache entry that predates channel handles', () => {
     assert.strictEqual(shouldEnrichVideoDetails({
       videoId: 'dQw4w9WgXcQ', channelId: 'UClegacy', detailsComplete: true,
@@ -871,6 +966,9 @@ describe('Video detail enrichment retry policy', () => {
     const snapshot = parseWatchNextSnapshot({
       contents: {
         twoColumnWatchNextResults: {
+          conversationBar: { liveChatRenderer: { continuations: [{
+            reloadContinuationData: { continuation: 'LIVE_CHAT_TOKEN' },
+          }] } },
           results: { results: { contents: [
             {
               videoPrimaryInfoRenderer: {
@@ -930,8 +1028,234 @@ describe('Video detail enrichment retry policy', () => {
     assert.strictEqual(snapshot.descriptionLinks[0].channelHandle, '@OtherCreator');
     assert.strictEqual(snapshot.commentContinuation, 'COMMENTS_TOKEN');
     assert.strictEqual(snapshot.commentsState, 'available');
+    assert.strictEqual(snapshot.liveChatContinuation, 'LIVE_CHAT_TOKEN');
+    assert.strictEqual(snapshot.liveChatState, 'available');
     assert.strictEqual(snapshot.primaryFound, true);
     assert.strictEqual(snapshot.secondaryFound, true);
+  });
+
+  it('normalizes live chat replay messages, timing, moderation, and continuation cadence', () => {
+    const page = parseLiveChatResponse({
+      continuationContents: { liveChatContinuation: {
+        actions: [{
+          replayChatItemAction: {
+            videoOffsetTimeMsec: '12500',
+            actions: [{ addChatItemAction: { item: {
+              liveChatTextMessageRenderer: {
+                id: 'chat-1',
+                timestampUsec: '1786420800000000',
+                authorName: { simpleText: 'Viewer' },
+                authorExternalChannelId: 'UCviewer',
+                authorPhoto: { thumbnails: [{ url: 'https://yt3.ggpht.com/avatar' }] },
+                authorBadges: [{ liveChatAuthorBadgeRenderer: {
+                  tooltip: 'Member (2 months)',
+                  customThumbnail: { thumbnails: [{ url: 'https://yt3.ggpht.com/member-badge' }] },
+                } }, { liveChatAuthorBadgeRenderer: {
+                  tooltip: 'Moderator',
+                  icon: { iconType: 'MODERATOR' },
+                } }],
+                timestampText: { simpleText: '9:00 PM' },
+                authorNameTextColor: 4294967295,
+                message: { runs: [
+                  { text: 'Hello ' },
+                  { emoji: {
+                    shortcuts: [':wave:'],
+                    isCustomEmoji: true,
+                    image: { thumbnails: [{ url: 'https://yt3.ggpht.com/wave-emoji' }] },
+                  } },
+                ] },
+              },
+            } } }],
+          },
+        }, {
+          markChatItemAsDeletedAction: { targetItemId: 'deleted-chat' },
+        }],
+        continuations: [{ liveChatReplayContinuationData: {
+          continuation: 'REPLAY_NEXT',
+          timeUntilLastMessageMsec: 2500,
+        } }],
+      } },
+    }, 'replay');
+
+    assert.strictEqual(page.mode, 'replay');
+    assert.strictEqual(page.status, 'active');
+    assert.strictEqual(page.continuation, 'REPLAY_NEXT');
+    assert.strictEqual(page.timeoutMs, 2500);
+    assert.deepStrictEqual(page.removedIds, ['deleted-chat']);
+    assert.deepStrictEqual(page.messages[0], {
+      id: 'chat-1',
+      type: 'message',
+      author: 'Viewer',
+      authorChannelId: 'UCviewer',
+      authorImage: 'https://yt3.ggpht.com/avatar',
+      authorBadges: [{
+        label: 'Member (2 months)',
+        type: 'member',
+        imageUrl: 'https://yt3.ggpht.com/member-badge',
+      }, {
+        label: 'Moderator',
+        type: 'moderator',
+        imageUrl: '',
+      }],
+      message: 'Hello :wave:',
+      messageRuns: [{ type: 'text', text: 'Hello ' }, {
+        type: 'emoji',
+        text: ':wave:',
+        imageUrl: 'https://yt3.ggpht.com/wave-emoji',
+        isCustomEmoji: true,
+      }],
+      amount: '',
+      timestamp: '2026-08-11T04:00:00.000Z',
+      timestampText: '9:00 PM',
+      offsetMs: 12500,
+      stickerImage: '',
+      stickerLabel: '',
+      colors: { authorText: '#ffffff' },
+    });
+  });
+
+  it('preserves Super Sticker artwork, accessible text, and YouTube colors', () => {
+    const page = parseLiveChatResponse({
+      continuationContents: { liveChatContinuation: {
+        actions: [{ addChatItemAction: { item: { liveChatPaidStickerRenderer: {
+          id: 'sticker-1',
+          authorName: { simpleText: 'Supporter' },
+          purchaseAmountText: { simpleText: '$5.00' },
+          sticker: {
+            accessibility: { accessibilityData: { label: 'Party popper' } },
+            thumbnails: [{ url: 'https://yt3.ggpht.com/super-sticker' }],
+          },
+          backgroundColor: 4278255360,
+          moneyChipBackgroundColor: 4278190335,
+          moneyChipTextColor: 4294967295,
+        } } } }],
+        continuations: [],
+      } },
+    }, 'live');
+
+    assert.strictEqual(page.messages[0].type, 'sticker');
+    assert.strictEqual(page.messages[0].message, 'Party popper');
+    assert.strictEqual(page.messages[0].stickerImage, 'https://yt3.ggpht.com/super-sticker');
+    assert.strictEqual(page.messages[0].stickerLabel, 'Party popper');
+    assert.deepStrictEqual(page.messages[0].colors, {
+      headerBackground: '#0000ff',
+      bodyBackground: '#00ff00',
+      amountText: '#ffffff',
+    });
+  });
+
+  it('normalizes nested membership gift announcements as real chat events', () => {
+    const page = parseLiveChatResponse({
+      continuationContents: { liveChatContinuation: {
+        actions: [{ addChatItemAction: { item: {
+          liveChatSponsorshipsGiftPurchaseAnnouncementRenderer: {
+            id: 'gift-1',
+            header: { liveChatSponsorshipsHeaderRenderer: {
+              authorName: { simpleText: 'Generous member' },
+              authorPhoto: { thumbnails: [{ url: 'https://yt3.ggpht.com/gifter' }] },
+              primaryText: { runs: [{ text: 'Gifted 5 memberships' }] },
+              timestampText: { simpleText: '9:01 PM' },
+            } },
+          },
+        } } }],
+        continuations: [],
+      } },
+    }, 'live');
+
+    assert.deepStrictEqual({
+      type: page.messages[0].type,
+      author: page.messages[0].author,
+      authorImage: page.messages[0].authorImage,
+      message: page.messages[0].message,
+      timestampText: page.messages[0].timestampText,
+    }, {
+      type: 'membership',
+      author: 'Generous member',
+      authorImage: 'https://yt3.ggpht.com/gifter',
+      message: 'Gifted 5 memberships',
+      timestampText: '9:01 PM',
+    });
+  });
+
+  it('excludes repeated YouTube replay boilerplate from the chat timeline', () => {
+    const replayNotice = {
+      addChatItemAction: { item: { liveChatViewerEngagementMessageRenderer: {
+        message: { runs: [{ text: 'Live chat replay is on. Messages that appeared when the stream was live will show up here.' }] },
+      } } },
+    };
+    const page = parseLiveChatResponse({
+      continuationContents: { liveChatContinuation: {
+        actions: [replayNotice, replayNotice, {
+          addChatItemAction: { item: { liveChatTextMessageRenderer: {
+            id: 'real-message',
+            authorName: { simpleText: 'Viewer' },
+            message: { runs: [{ text: 'Actual chat message' }] },
+          } } },
+        }],
+        continuations: [],
+      } },
+    }, 'replay');
+
+    assert.deepStrictEqual(page.messages.map(message => message.id), ['real-message']);
+    assert.strictEqual(page.messages[0].message, 'Actual chat message');
+  });
+
+  it('switches the initial live chat response from Top chat to the unfiltered chat continuation', () => {
+    const page = parseLiveChatResponse({
+      continuationContents: { liveChatContinuation: {
+        header: { liveChatHeaderRenderer: { viewSelector: { sortFilterSubMenuRenderer: {
+          subMenuItems: [{
+            title: 'Top chat',
+            continuation: { reloadContinuationData: { continuation: 'TOP_CHAT' } },
+          }, {
+            title: 'Live chat',
+            continuation: { reloadContinuationData: { continuation: 'ALL_CHAT' } },
+          }],
+        } } } },
+        actions: [],
+        continuations: [{ timedContinuationData: {
+          continuation: 'DEFAULT_NEXT',
+          timeoutMs: 5000,
+        } }],
+      } },
+    }, 'live');
+
+    assert.strictEqual(page.continuation, 'ALL_CHAT');
+    assert.strictEqual(page.timeoutMs, 5000);
+    assert.strictEqual(page.status, 'active');
+  });
+
+  it('keeps ordinary emoji as text while preserving custom emoji artwork', () => {
+    const page = parseLiveChatResponse({
+      continuationContents: { liveChatContinuation: {
+        actions: [{ addChatItemAction: { item: { liveChatTextMessageRenderer: {
+          id: 'emoji-message',
+          authorName: { simpleText: 'Viewer' },
+          message: { runs: [{ emoji: {
+            shortcuts: ['🙂'],
+            image: { thumbnails: [{ url: 'https://fonts.gstatic.com/standard-emoji.png' }] },
+          } }, { text: ' ' }, { emoji: {
+            shortcuts: [':party:'],
+            isCustomEmoji: true,
+            image: { thumbnails: [{ url: 'https://yt3.ggpht.com/custom-emoji' }] },
+          } }] },
+        } } } }],
+        continuations: [],
+      } },
+    }, 'live');
+
+    assert.deepStrictEqual(page.messages[0].messageRuns, [{
+      type: 'emoji',
+      text: '🙂',
+    }, {
+      type: 'text',
+      text: ' ',
+    }, {
+      type: 'emoji',
+      text: ':party:',
+      imageUrl: 'https://yt3.ggpht.com/custom-emoji',
+      isCustomEmoji: true,
+    }]);
   });
 
   it('parses alternate live action/subscriber shapes and preserves complete cached sections', () => {
@@ -1133,6 +1457,51 @@ describe('Shared task events', () => {
     unsubscribe();
     await publishTaskEvent(topic, 'failed');
     assert.deepStrictEqual(received, ['complete']);
+  });
+
+  it('allows bounded live-chat fan-out pages without widening ordinary task events', async () => {
+    await assert.doesNotReject(() => publishTaskEvent(`live-chat:EVENTTEST1`, 'page', {
+      payload: 'x'.repeat(40 * 1024),
+    }));
+    await assert.rejects(() => publishTaskEvent(`ordinary-event:${Date.now()}`, 'progress', {
+      payload: 'x'.repeat(40 * 1024),
+    }), /Task event is too large/);
+  });
+});
+
+describe('Shared live-chat producer', () => {
+  after(async () => {
+    setLiveChatPageLoaderForTest(null);
+    await closeLiveChatBrokers();
+  });
+
+  it('fans one upstream continuation page out to concurrent viewers', async () => {
+    await closeLiveChatBrokers();
+    let loads = 0;
+    setLiveChatPageLoaderForTest(async () => {
+      loads++;
+      return {
+        mode: 'live',
+        status: 'active',
+        continuation: 'NEXT_PAGE',
+        timeoutMs: 10_000,
+        removedIds: [],
+        messages: [{ id: 'shared-message', message: 'One upstream page' }],
+      };
+    });
+    const viewerPages = Array.from({ length: 100 }, () => []);
+    const unsubscribers = await Promise.all(viewerPages.map(pages => (
+      subscribeLiveChat('BROKERTEST1', page => pages.push(page))
+    )));
+    const deadline = Date.now() + 2_000;
+    while (viewerPages.some(pages => !pages.length) && Date.now() < deadline) {
+      await new Promise(resolve => setTimeout(resolve, 10));
+    }
+    assert.strictEqual(loads, 1);
+    assert.strictEqual(viewerPages.length, 100);
+    assert.ok(viewerPages.every(pages => pages[0]?.messages[0]?.id === 'shared-message'));
+    assert.ok(viewerPages.every(pages => pages[0]?.continuation === null), 'continuations stay producer-owned');
+    for (const unsubscribe of unsubscribers) unsubscribe();
   });
 });
 
@@ -1387,6 +1756,8 @@ describe('Extraction performance coordination', () => {
     assert.match(dashSource, /mpdCache\.deleteAsync\(videoId\)/);
     assert.match(dashSource, /formatCache\.deleteAsync\(videoId\)/);
     assert.match(dashSource, /buildMPD\(videoId, \{ forceRefresh \}\)/);
+    assert.match(dashSource, /!sequence && \(upstream\.status === 404 \|\| upstream\.status === 416\)/);
+    assert.match(dashSource, /Retry-After', '1'/);
     assert.match(mpdSource, /selectStartupProbeFormats/);
     assert.match(mpdSource, /mapWithConcurrency\(formats, 4/);
     assert.match(mpdSource, /acquireLock\(manifestLockKey/);
@@ -1777,6 +2148,8 @@ describe('Remaining performance coordination', () => {
     assert.match(playerVideoContainerSource, /id="player-likes"/);
     assert.match(playerVideoContainerSource, /formatStatCount\(video\.likeCount\)/);
     assert.match(playerVideoContainerSource, /formatStatCount\(video\.subscriberCount\)/);
+    assert.match(playerVideoContainerSource, /formatRelativeTime\(video\.publishedAt\)/);
+    assert.match(playerVideoContainerSource, /data-date-prefix=/);
     assert.match(playerVideoContainerSource, /data-subscriber-count="<%= video\.subscriberCount %>"/);
     assert.doesNotMatch(playerVideoContainerSource, /Number\(video\.(?:viewCount|likeCount)\)/);
     assert.match(playerVideoContainerSource, /<h1 class="player-title"><%= video\.title \|\| '' %><\/h1>/);

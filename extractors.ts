@@ -10,12 +10,14 @@ import { withYtSlot } from './youtube/shared.js';
 import { readJsonBounded, readTextBounded } from './lib/bounded-fetch.js';
 import { parseEmbeddedJsonBuffer } from './lib/upstream-parser.js';
 import { normalizeInnertubePlayerResponse } from './lib/innertube-player.js';
+import { classifyPermanentYouTubeUnavailable } from './lib/extraction-errors.js';
 
 const execFileAsync = promisify(execFile);
 
 const USER_AGENT = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 const ANDROID_VR_UA = 'com.google.android.apps.youtube.vr.oculus/1.57.29 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip';
 const INNERTUBE_KEY = 'AIzaSyA8eiZmM1FaDVjRy-df2KTyQ_vz_yYM39w';
+let webInnertubeKey = INNERTUBE_KEY;
 
 // ---------------------------------------------------------------------------
 // Circuit breaker — shared across strategies
@@ -106,6 +108,8 @@ async function performClientVersionRefresh() {
     } else {
       clientVersionExpires = Date.now() + 60 * 60 * 1000;
     }
+    const apiKey = html.match(/"INNERTUBE_API_KEY"\s*:\s*"([A-Za-z0-9_-]+)"/);
+    if (apiKey) webInnertubeKey = apiKey[1];
     // Extract visitor data for Innertube API
     const vd = html.match(/"VISITOR_DATA"\s*:\s*"([^"]+)"/);
     if (vd) {
@@ -160,6 +164,15 @@ function getClientVersion() {
   return clientVersion;
 }
 
+async function getInnertubeWebConfig() {
+  await refreshClientVersion();
+  return {
+    apiKey: webInnertubeKey,
+    clientVersion,
+    visitorData,
+  };
+}
+
 // Fire-and-forget on startup
 void refreshClientVersion();
 
@@ -189,8 +202,12 @@ function parseInnertubeUnavailable(videoId: string, data) {
   const scheduledStart = scheduledStartFromPlayerResponse(data);
   const isScheduled = /live event will begin|Premieres in|is not currently live/i.test(reason)
     || (status === 'LIVE_STREAM_OFFLINE' && Boolean(scheduledStart));
-  if (!isScheduled) return null;
+  const permanentUnavailable = classifyPermanentYouTubeUnavailable(reason);
+  if (!isScheduled && !permanentUnavailable) return null;
   const details = data?.videoDetails || {};
+  const liveStatus = isScheduled
+    ? 'is_upcoming'
+    : permanentUnavailable === 'ended_live' ? 'was_live' : 'not_live';
   return {
     formats: [],
     duration: Number(details.lengthSeconds) || 0,
@@ -198,7 +215,9 @@ function parseInnertubeUnavailable(videoId: string, data) {
     description: details.shortDescription || '',
     uploader: details.author || '',
     channel_id: details.channelId || '',
-    live_status: 'is_upcoming',
+    live_status: liveStatus,
+    is_live: false,
+    was_live: liveStatus === 'was_live',
     _unavailable: reason,
     _scheduledStart: scheduledStart,
     _permanent: true,
@@ -388,6 +407,7 @@ async function fetchScheduledStart(videoId: string, parentSignal?: AbortSignal):
 export {
   createCircuitBreaker,
   getClientVersion,
+  getInnertubeWebConfig,
   isYouTubeCdnUrl,
   parseInnertubeUnavailable,
   extractViaInnertube,

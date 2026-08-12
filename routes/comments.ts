@@ -1,15 +1,15 @@
 import { Router } from 'express';
-import { Readable } from 'stream';
-import { pipeline } from 'stream/promises';
 import { createHash } from 'crypto';
 import { getClientVersion, isYouTubeCdnUrl } from '../extractors.js';
 import {
   fetchWithBodyTimeout,
   isTransientUpstreamError,
+  readBodyBounded,
   readJsonBounded,
   retryTransientUpstream,
 } from '../lib/bounded-fetch.js';
 import { runBoundedSingleFlight } from '../lib/bounded-singleflight.js';
+import { acquireLock, getCacheRedisClient, releaseLock } from '../lib/cache.js';
 import { incrementMetric } from '../lib/performance-metrics.js';
 import { cache, withYtSlot } from '../youtube/shared.js';
 import { getWatchNextSnapshot } from '../youtube/watch-next.js';
@@ -67,9 +67,175 @@ const COMMENT_UPSTREAM_TIMEOUT_MS = Math.max(6_000,
   Number(process.env.COMMENT_UPSTREAM_TIMEOUT_MS) || 10_000);
 const commentInflight = new Map<string, Promise<unknown>>();
 const commentSingleFlight = { name: 'comments', maxEntries: 300 } as const;
+const CHAT_IMAGE_CACHE_TTL_MS = 24 * 60 * 60_000;
+const CHAT_IMAGE_CACHE_MAX_BYTES = Math.max(8 * 1024 * 1024,
+  Number(process.env.CHAT_IMAGE_CACHE_MAX_BYTES) || 48 * 1024 * 1024);
+const CHAT_IMAGE_MAX_BYTES = Math.max(128 * 1024,
+  Number(process.env.CHAT_IMAGE_MAX_BYTES) || 1536 * 1024);
+const chatImageCache = new Map<string, {
+  body: Buffer;
+  contentType: string;
+  etag: string;
+  expires: number;
+}>();
+const chatImageInflight = new Map<string, Promise<{
+  status: number;
+  body?: Buffer;
+  contentType?: string;
+  etag?: string;
+  expires?: number;
+}>>();
+const chatImageSingleFlight = { name: 'chat_images', maxEntries: 200 } as const;
+let chatImageCacheBytes = 0;
+const CHAT_IMAGE_REDIS_PREFIX = 'chat-image:v1:';
 
 function compactCommentCacheKey(key: string) {
   return createHash('sha256').update(key).digest('base64url');
+}
+
+function getCachedChatImage(key: string) {
+  const cached = chatImageCache.get(key);
+  if (!cached) return null;
+  if (cached.expires <= Date.now()) {
+    chatImageCache.delete(key);
+    chatImageCacheBytes = Math.max(0, chatImageCacheBytes - cached.body.byteLength);
+    return null;
+  }
+  // Refresh insertion order so eviction follows actual use rather than the
+  // order a high-volume chat happened to introduce authors.
+  chatImageCache.delete(key);
+  chatImageCache.set(key, cached);
+  return cached;
+}
+
+function cacheChatImage(key: string, value: NonNullable<ReturnType<typeof getCachedChatImage>>) {
+  if (value.body.byteLength > CHAT_IMAGE_CACHE_MAX_BYTES) return;
+  const previous = chatImageCache.get(key);
+  if (previous) chatImageCacheBytes = Math.max(0, chatImageCacheBytes - previous.body.byteLength);
+  chatImageCache.delete(key);
+  chatImageCache.set(key, value);
+  chatImageCacheBytes += value.body.byteLength;
+  while (chatImageCacheBytes > CHAT_IMAGE_CACHE_MAX_BYTES && chatImageCache.size) {
+    const oldestKey = chatImageCache.keys().next().value;
+    if (oldestKey === undefined) break;
+    const oldest = chatImageCache.get(oldestKey);
+    chatImageCache.delete(oldestKey);
+    if (oldest) chatImageCacheBytes = Math.max(0, chatImageCacheBytes - oldest.body.byteLength);
+    incrementMetric('chat_image_cache_evictions_total', { reason: 'byte_limit' });
+  }
+}
+
+async function fetchChatImage(url: string) {
+  const upstream = await fetchWithBodyTimeout(url, {
+    headers: { 'User-Agent': 'Mozilla/5.0', 'Accept-Language': '*', Referer: '', Cookie: '' },
+  }, { headerTimeoutMs: 8000, bodyIdleMs: 8000 });
+  if (!upstream.ok) {
+    await upstream.body?.cancel().catch(() => {});
+    return { status: upstream.status };
+  }
+  const contentType = String(upstream.headers.get('content-type') || '').split(';', 1)[0].trim().toLowerCase();
+  if (!contentType.startsWith('image/')) {
+    await upstream.body?.cancel().catch(() => {});
+    return { status: 502 };
+  }
+  const body = await readBodyBounded(upstream, CHAT_IMAGE_MAX_BYTES, 'chat-image-too-large');
+  return {
+    status: 200,
+    body,
+    contentType,
+    etag: `"${createHash('sha256').update(body).digest('base64url').slice(0, 24)}"`,
+  };
+}
+
+function packSharedChatImage(image: NonNullable<ReturnType<typeof getCachedChatImage>>) {
+  const header = Buffer.from(JSON.stringify({
+    contentType: image.contentType,
+    etag: image.etag,
+    expires: image.expires,
+  }) + '\n');
+  return Buffer.concat([header, image.body], header.byteLength + image.body.byteLength);
+}
+
+function unpackSharedChatImage(value: Buffer) {
+  if (!value.length || value.byteLength > CHAT_IMAGE_MAX_BYTES + 1024) return null;
+  const separator = value.indexOf(10);
+  if (separator < 2 || separator > 1024) return null;
+  try {
+    const header = JSON.parse(value.subarray(0, separator).toString('utf8')) as {
+      contentType?: unknown;
+      etag?: unknown;
+      expires?: unknown;
+    };
+    const contentType = typeof header.contentType === 'string' ? header.contentType : '';
+    const etag = typeof header.etag === 'string' ? header.etag : '';
+    const expires = Number(header.expires);
+    const body = value.subarray(separator + 1);
+    if (!contentType.startsWith('image/') || !/^"[A-Za-z0-9_-]{20,40}"$/.test(etag)
+      || !Number.isFinite(expires) || expires <= Date.now() || !body.length
+      || body.byteLength > CHAT_IMAGE_MAX_BYTES) return null;
+    return { body, contentType, etag, expires };
+  } catch {
+    return null;
+  }
+}
+
+async function getSharedChatImage(key: string) {
+  const redis = getCacheRedisClient();
+  if (!redis) return null;
+  try {
+    const packed = await redis.getBuffer(CHAT_IMAGE_REDIS_PREFIX + key);
+    const image = packed ? unpackSharedChatImage(packed) : null;
+    incrementMetric('chat_image_cache_requests_total', { result: image ? 'l2_hit' : 'l2_miss' });
+    return image;
+  } catch {
+    incrementMetric('chat_image_cache_requests_total', { result: 'l2_error' });
+    return null;
+  }
+}
+
+async function setSharedChatImage(key: string, image: NonNullable<ReturnType<typeof getCachedChatImage>>) {
+  const redis = getCacheRedisClient();
+  if (!redis) return;
+  const remaining = image.expires - Date.now();
+  if (remaining <= 0) return;
+  await redis.set(CHAT_IMAGE_REDIS_PREFIX + key, packSharedChatImage(image), 'PX', remaining).catch(() => {
+    incrementMetric('chat_image_cache_requests_total', { result: 'l2_error' });
+  });
+}
+
+function chatImageDelay(ms: number) {
+  return new Promise(resolve => setTimeout(resolve, ms));
+}
+
+async function loadChatImage(key: string, url: string) {
+  let shared = await getSharedChatImage(key);
+  if (shared) return { status: 200, ...shared };
+
+  const token = await acquireLock(`chat-image:${key}`, 12_000);
+  if (!token) {
+    // Another worker owns the cold fetch. Give its L2 publication a bounded
+    // head start before falling back locally so an unhealthy owner cannot
+    // hold the image request indefinitely.
+    for (let attempt = 0; attempt < 8; attempt++) {
+      await chatImageDelay(125);
+      shared = await getSharedChatImage(key);
+      if (shared) return { status: 200, ...shared };
+    }
+  }
+  try {
+    const fetched = await fetchChatImage(url);
+    if (fetched.status !== 200 || !fetched.body || !fetched.contentType || !fetched.etag) return fetched;
+    const image = {
+      body: fetched.body,
+      contentType: fetched.contentType,
+      etag: fetched.etag,
+      expires: Date.now() + CHAT_IMAGE_CACHE_TTL_MS,
+    };
+    await setSharedChatImage(key, image);
+    return { status: 200, ...image };
+  } finally {
+    if (token) await releaseLock(`chat-image:${key}`, token);
+  }
 }
 
 async function cachedCommentRequest<T>(key: string, fn: () => Promise<T>): Promise<T> {
@@ -394,17 +560,40 @@ router.get('/avatar/:encoded', async (req, res) => {
     if (!isYouTubeCdnUrl(url)) {
       return res.status(400).end();
     }
-    const upstream = await fetchWithBodyTimeout(url, { headers: { 'User-Agent': 'Mozilla/5.0', 'Accept-Language': '*', Referer: '', Cookie: '' } }, { headerTimeoutMs: 8000, bodyIdleMs: 8000 });
-    if (!upstream.ok) return res.status(upstream.status).end();
-    const ct = upstream.headers.get('content-type');
-    if (ct) res.set('Content-Type', ct);
-    res.set('Cache-Control', 'public, max-age=86400');
-    const nodeStream = Readable.fromWeb(upstream.body);
-    await pipeline(nodeStream, res);
+    const key = compactCommentCacheKey(url);
+    let image = getCachedChatImage(key);
+    if (image) {
+      incrementMetric('chat_image_cache_requests_total', { result: 'hit' });
+    } else {
+      incrementMetric('chat_image_cache_requests_total', { result: 'miss' });
+      const fetched = await runBoundedSingleFlight(
+        chatImageInflight,
+        key,
+        () => loadChatImage(key, url),
+        chatImageSingleFlight,
+      );
+      if (fetched.status !== 200 || !fetched.body || !fetched.contentType || !fetched.etag) {
+        return res.status(fetched.status).end();
+      }
+      image = { body: fetched.body, contentType: fetched.contentType, etag: fetched.etag,
+        expires: fetched.expires || Date.now() + CHAT_IMAGE_CACHE_TTL_MS };
+      cacheChatImage(key, image);
+    }
+    res.set({
+      'Content-Type': image.contentType,
+      'Cache-Control': 'public, max-age=86400, stale-while-revalidate=604800',
+      ETag: image.etag,
+    });
+    if (req.headers['if-none-match'] === image.etag) return res.status(304).end();
+    return res.send(image.body);
   } catch (err) {
-    if (err.code === 'ERR_STREAM_PREMATURE_CLOSE') return;
+    if (err instanceof Error && 'code' in err && err.code === 'ERR_STREAM_PREMATURE_CLOSE') return;
     if (!res.headersSent) res.status(502).end();
   }
 });
 
 export default router;
+export {
+  getSharedChatImage as getSharedChatImageForTest,
+  setSharedChatImage as setSharedChatImageForTest,
+};

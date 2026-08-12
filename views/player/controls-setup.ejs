@@ -197,6 +197,7 @@
       window._ccUpdateVisual = function (on) { ccActive = on; updateCcVisual(); };
       ccBtn.addEventListener('click', function () {
         if (ccActive) {
+          if (window._setCaptionPreference) window._setCaptionPreference(false);
           player.setTextTrackVisibility(false);
           ccActive = false;
         } else {
@@ -209,6 +210,7 @@
             if (!player.getTextTracks().length) return;
             var track = player.getActiveTextTrack() || player.getTextTracks()[0];
             return player.selectTextTrack(track).then(function () {
+              if (window._setCaptionPreference) window._setCaptionPreference(true, track);
               player.setTextTrackVisibility(true);
               ccActive = true;
               updateCcVisual();

@@ -23,6 +23,9 @@ type PublishedTaskEvent = TaskEvent & {
 type TaskEventListener = (event: TaskEvent) => void;
 
 const TASK_EVENTS_CHANNEL = 'my-youtube:task-events:v1';
+const DEFAULT_TASK_EVENT_MAX_BYTES = 32 * 1024;
+const LIVE_CHAT_TASK_EVENT_MAX_BYTES = Math.max(256 * 1024,
+  Number(process.env.LIVE_CHAT_EVENT_MAX_BYTES) || 2 * 1024 * 1024);
 const TASK_EVENT_STATE_TTL_MS = Math.max(60_000, Number(process.env.TASK_EVENT_STATE_TTL_MS) || 2 * 60 * 60_000);
 const sourceId = `${process.pid}:${randomUUID()}`;
 const listeners = new Map<string, Set<TaskEventListener>>();
@@ -38,6 +41,12 @@ function taskStateKey(topic: string) {
   return `task-event-state:${createHash('sha256').update(topic).digest('base64url')}`;
 }
 
+function taskEventMaxBytes(topic: string) {
+  return topic.startsWith('live-chat:')
+    ? LIVE_CHAT_TASK_EVENT_MAX_BYTES
+    : DEFAULT_TASK_EVENT_MAX_BYTES;
+}
+
 function dispatchTaskEvent(topic: string, event: TaskEvent) {
   latestEvents.set(topic, { event, expiresAt: Date.now() + TASK_EVENT_STATE_TTL_MS });
   const current = listeners.get(topic);
@@ -48,13 +57,14 @@ function dispatchTaskEvent(topic: string, event: TaskEvent) {
 }
 
 function parsePublishedEvent(raw: string): PublishedTaskEvent | null {
-  if (!raw || raw.length > 32 * 1024) return null;
+  if (!raw || Buffer.byteLength(raw) > LIVE_CHAT_TASK_EVENT_MAX_BYTES) return null;
   try {
     const parsed = JSON.parse(raw) as Partial<PublishedTaskEvent>;
     if (typeof parsed.sourceId !== 'string' || !validTopic(String(parsed.topic || ''))) return null;
     if (typeof parsed.status !== 'string' || !/^[a-z][a-z0-9_-]{0,31}$/.test(parsed.status)) return null;
     if (!Number.isFinite(parsed.occurredAt)) return null;
     if (parsed.data !== undefined && (parsed.data === null || typeof parsed.data !== 'object' || Array.isArray(parsed.data))) return null;
+    if (Buffer.byteLength(raw) > taskEventMaxBytes(String(parsed.topic))) return null;
     return parsed as PublishedTaskEvent;
   } catch {
     return null;
@@ -129,7 +139,7 @@ async function publishTaskEvent(
   const event: TaskEvent = { status, occurredAt: Date.now(), ...(data ? { data } : {}) };
   const published: PublishedTaskEvent = { ...event, sourceId, topic };
   const serialized = JSON.stringify(published);
-  if (Buffer.byteLength(serialized) > 32 * 1024) throw new Error('Task event is too large');
+  if (Buffer.byteLength(serialized) > taskEventMaxBytes(topic)) throw new Error('Task event is too large');
 
   dispatchTaskEvent(topic, event);
   if (!publisher) return;

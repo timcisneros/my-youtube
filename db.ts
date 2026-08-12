@@ -1126,7 +1126,7 @@ const stmts = {
   getPlayerBootstrapData: db.prepare(`WITH input(user_id, video_id, include_watch_time) AS (
       VALUES (?, ?, ?)
     ), display AS (
-      SELECT rv.title, rv.channel_id AS channel_id, c.handle AS channel_handle,
+      SELECT rv.title, rv.channel_id AS channel_id, rv.published_at, c.handle AS channel_handle,
         COALESCE(
           (SELECT NULLIF(title, '') FROM subscriptions
            WHERE channel_id = rv.channel_id ORDER BY updated_at DESC LIMIT 1),
@@ -1160,7 +1160,8 @@ const stmts = {
       COALESCE(rating.rating, 0) AS rating,
       CASE WHEN input.include_watch_time = 1 THEN watch.last_position ELSE NULL END AS last_position,
       CASE WHEN input.include_watch_time = 1 THEN watch.duration ELSE NULL END AS watch_duration,
-      duration.live_status AS live_status
+      duration.live_status AS live_status,
+      COALESCE(NULLIF(duration.published_at, ''), NULLIF(display.published_at, ''), '') AS published_at
     FROM input
     LEFT JOIN display ON 1 = 1
     LEFT JOIN downloads ON downloads.video_id = input.video_id
@@ -1786,6 +1787,7 @@ api = {
       last_position: number | null;
       watch_duration: number | null;
       live_status: string | null;
+      published_at: string | null;
     };
     let tags: string[] = [];
     try {
@@ -1823,6 +1825,7 @@ api = {
         ? { last_position: Number(row.last_position) || 0, duration: Number(row.watch_duration) || 0 }
         : null,
       liveStatus: row.live_status || null,
+      publishedAt: row.published_at || '',
     } satisfies PlayerBootstrapData;
   },
   getDurations(videoIds) {

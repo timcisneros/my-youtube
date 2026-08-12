@@ -261,9 +261,15 @@ function generateSequenceLiveMPD(videoId, formats, probes, generatedAt = Date.no
   const headTime = Math.min(...available.map(format => probes.get(String(format.format_id)).headTime));
   const availabilityStartTime = new Date(generatedAt - headTime * 1000).toISOString();
   const windowSeconds = Math.max(12, Math.min(LIVE_DASH_WINDOW_SECONDS, headTime));
+  // The native player materializes a finite SegmentTemplate window whenever
+  // it parses this dynamic MPD. Refresh well before playback can consume the
+  // known live tail; the old fixed 30-second interval routinely exhausted a
+  // six-second live cushion even on an otherwise idle connection.
+  const updatePeriod = Math.max(1, Math.min(5, segmentDuration / 2));
+  const presentationDelay = Math.max(6, segmentDuration * 3);
 
   let xml = `<?xml version="1.0" encoding="UTF-8"?>\n`
-    + `<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" profiles="urn:mpeg:dash:profile:isoff-live:2011" type="dynamic" availabilityStartTime="${availabilityStartTime}" minimumUpdatePeriod="PT30S" timeShiftBufferDepth="${isoSeconds(windowSeconds)}" minBufferTime="PT1S">\n`
+    + `<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" profiles="urn:mpeg:dash:profile:isoff-live:2011" type="dynamic" availabilityStartTime="${availabilityStartTime}" minimumUpdatePeriod="${isoSeconds(updatePeriod)}" suggestedPresentationDelay="${isoSeconds(presentationDelay)}" timeShiftBufferDepth="${isoSeconds(windowSeconds)}" minBufferTime="PT1S">\n`
     + `<Period id="live" start="PT0S">\n`
     + `<AdaptationSet mimeType="video/mp4" segmentAlignment="true" startWithSAP="1">\n`;
   for (const format of videos) xml += liveRepresentationXml(videoId, format, 'video', segmentDuration);

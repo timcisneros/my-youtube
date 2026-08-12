@@ -3,6 +3,7 @@
 <script>
 <% if (typeof inlineMPD !== 'undefined' && inlineMPD) { %>
 window.__inlineMPD = <%- JSON.stringify(inlineMPD).replace(/</g, '\\u003c') %>;
+window.__inlineMPDConsumedAt = 0;
 <% } %>
 window.__playerBootstrap = <%- JSON.stringify({
   videoId: video.videoId,
@@ -21,6 +22,7 @@ window.__playerBootstrap = <%- JSON.stringify({
   startTime: startTime || 0,
   savedPosition: typeof savedPosition !== 'undefined' ? savedPosition : 0,
   nativePlayerUrl: runtimeAssetUrl('native-player-engine.min.js'),
+  liveChatWorkerUrl: runtimeAssetUrl('live-chat-worker.js'),
 }).replace(/</g, '\\u003c') %>;
 (function resolveInitialPlayerIdentity(bootstrap) {
   function applyIdentity(identity) {

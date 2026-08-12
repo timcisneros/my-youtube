@@ -13,6 +13,7 @@ const nativeMinOutputPath = path.join(root, 'public', 'native-player-engine.min.
 const telemetryOutputPath = path.join(root, 'public', 'player-telemetry.js');
 const telemetryMinOutputPath = path.join(root, 'public', 'player-telemetry.min.js');
 const appPath = path.join(root, 'public', 'app.js');
+const liveChatWorkerPath = path.join(root, 'public', 'live-chat-worker.js');
 const idbHelpersPath = path.join(root, 'public', 'idb-helpers.js');
 const stylePath = path.join(root, 'public', 'style.css');
 const serviceWorkerPath = path.join(root, 'public', 'sw.js');
@@ -126,6 +127,7 @@ const generatedAssets = new Map([
   [telemetryOutputPath, Buffer.from(telemetryOutput)],
   [telemetryMinOutputPath, Buffer.from(telemetryMinOutput)],
   [appPath, fs.readFileSync(appPath)],
+  [liveChatWorkerPath, fs.readFileSync(liveChatWorkerPath)],
   [idbHelpersPath, fs.readFileSync(idbHelpersPath)],
   [stylePath, fs.readFileSync(stylePath)],
 ]);
@@ -138,6 +140,7 @@ function versionedAssetUrl(assetPath, contents) {
 const assetUrlEntries = {
   idbHelpers: versionedAssetUrl(idbHelpersPath, generatedAssets.get(idbHelpersPath)),
   app: versionedAssetUrl(appPath, generatedAssets.get(appPath)),
+  liveChatWorker: versionedAssetUrl(liveChatWorkerPath, generatedAssets.get(liveChatWorkerPath)),
   style: versionedAssetUrl(stylePath, generatedAssets.get(stylePath)),
   nativePlayer: versionedAssetUrl(nativeMinOutputPath, generatedAssets.get(nativeMinOutputPath)),
   playerTelemetry: versionedAssetUrl(telemetryMinOutputPath, generatedAssets.get(telemetryMinOutputPath)),
