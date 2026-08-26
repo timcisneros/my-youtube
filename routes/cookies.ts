@@ -101,4 +101,23 @@ router.post('/upload', express.text({ type: '*/*', limit: '1mb' }), async (req, 
   res.json({ ok: true });
 });
 
+// Export the saved cookies.txt (Netscape format used by yt-dlp)
+router.get('/export', async (req, res) => {
+  if (!req.session.userId) return res.status(401).json({ error: 'Not logged in' });
+  const cookiesPath = cookieFilePath();
+  try {
+    const stat = await fs.stat(cookiesPath);
+    if (!stat.isFile() || stat.size === 0) {
+      return res.status(404).json({ error: 'No saved cookies yet \u2014 upload or paste cookies.txt first' });
+    }
+    const contents = await fs.readFile(cookiesPath);
+    res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+    res.setHeader('Content-Disposition', 'attachment; filename="cookies.txt"');
+    res.setHeader('Cache-Control', 'no-store');
+    res.send(contents);
+  } catch (e: unknown) {
+    res.status(404).json({ error: 'No saved cookies yet \u2014 upload or paste cookies.txt first' });
+  }
+});
+
 export default router;

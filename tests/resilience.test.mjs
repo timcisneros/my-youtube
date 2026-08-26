@@ -19,10 +19,12 @@ import {
   getOutboundMediaState,
   runYtdlpTaskWithAdmission,
 } from '../routes/stream/shared.js';
-import { compactExtractionResult } from '../lib/extraction-result.js';
+import { compactExtractionResult, mergeCaptionMetadata } from '../lib/extraction-result.js';
+import { hasCaptionTracks } from '../lib/extraction-richness.js';
 import { listAvailableSubtitleTracks } from '../routes/stream/subtitles.js';
 import { channelHandleFromEndpoint, channelHandleFromUrl, normalizeChannelHandle } from '../lib/channel-handle.js';
 import { normalizeInnertubePlayerResponse } from '../lib/innertube-player.js';
+import { isCurrentManifestShape, selectProgressiveFormats, sourceMP4Ranges } from '../routes/stream/mpd.js';
 import { mapExploreCandidateSignalRows } from '../lib/explore-candidate-signals.js';
 import { mapExploreUserSignalRows } from '../lib/explore-user-signals.js';
 import { acquireRedisSemaphore } from '../lib/distributed-semaphore.js';
@@ -46,7 +48,10 @@ import {
 import { parseInnertubeUnavailable } from '../extractors.js';
 import { isYtdlpAuthenticationChallenge } from '../lib/ytdlp-extract.js';
 import { classifyPermanentYouTubeUnavailable } from '../lib/extraction-errors.js';
-import { INNERTUBE_HEDGE_DELAY_MS } from '../lib/extraction-strategy.js';
+import {
+  INNERTUBE_HEDGE_DELAY_MS,
+  YTDLP_PLAYBACK_HEDGE_DELAY_MS,
+} from '../lib/extraction-strategy.js';
 import { parseEmbeddedJsonBuffer, parseExtractionJsonBuffer, parseJsonBuffer } from '../lib/upstream-parser.js';
 import { parseVideoMetadataResponse } from '../yt-meta.js';
 import { ytdlpBaseArgs } from '../ytdlp.js';
@@ -72,6 +77,49 @@ import {
   setLiveChatPageLoaderForTest,
   subscribeLiveChat,
 } from '../lib/live-chat-broker.js';
+import {
+  normalizeSponsorBlockResponse,
+  sponsorBlockRequestUrl,
+  sponsorBlockVideoHash,
+} from '../lib/sponsorblock.js';
+
+describe('Progressive rendition discovery', () => {
+  it('preserves one playable muxed format per height and prefers compatible codecs', () => {
+    const formats = selectProgressiveFormats([
+      { format_id: 'dash-video', url: 'https://media/video', height: 1080, vcodec: 'avc1.640028', acodec: 'none', ext: 'mp4' },
+      { format_id: 'audio-only', url: 'https://media/audio', vcodec: 'none', acodec: 'mp4a.40.2', ext: 'm4a' },
+      { format_id: '360-webm', url: 'https://media/360-webm', height: 360, vcodec: 'vp9', acodec: 'opus', ext: 'webm', tbr: 500 },
+      { format_id: '360-mp4', url: 'https://media/360-mp4', height: 360, vcodec: 'avc1.4d401e', acodec: 'mp4a.40.2', ext: 'mp4', tbr: 450 },
+      { format_id: '720-mp4', url: 'https://media/720', height: 720, vcodec: 'avc1.64001f', acodec: 'mp4a.40.2', ext: 'mp4', tbr: 1200 },
+      { format_id: '240-mp4', url: 'https://media/240', height: 240, vcodec: 'avc1.4d400d', acodec: 'mp4a.40.2', ext: 'mp4', tbr: 250 },
+    ]);
+
+    assert.deepStrictEqual(formats.map(format => format.format_id), [
+      '720-mp4',
+      '360-mp4',
+      '240-mp4',
+    ]);
+  });
+
+  it('invalidates cached progressive manifests that predate the rendition ladder', () => {
+    assert.strictEqual(isCurrentManifestShape({ progressive: '/api/stream/video/progressive' }), false);
+    assert.strictEqual(isCurrentManifestShape({
+      progressive: '/api/stream/video/fmt/18',
+      progressiveFormats: [{ id: '18', url: '/api/stream/video/fmt/18', height: 360 }],
+    }), true);
+    assert.strictEqual(isCurrentManifestShape({
+      source: {
+        type: 'progressive',
+        url: '/api/stream/video/fmt/18',
+        variants: [{ id: '18', url: '/api/stream/video/fmt/18', height: 360 }],
+      },
+    }), true);
+    assert.strictEqual(isCurrentManifestShape({
+      source: { type: 'progressive', url: '/api/stream/video/fmt/18', variants: [] },
+    }), false);
+    assert.strictEqual(isCurrentManifestShape({ hls: '/api/stream/video/hls.m3u8' }), true);
+  });
+});
 
 describe('YouTube RSS channel identity', () => {
   it('accepts the prefixless yt:channelId returned for a UC channel URL', () => {
@@ -187,6 +235,33 @@ describe('Innertube live playback normalization', () => {
     assert.strictEqual(info.is_live, false);
     assert.strictEqual(info.was_live, true);
   });
+
+  it('retains trusted MP4 box ranges so cold manifests do not need CDN probes', () => {
+    const info = normalizeInnertubePlayerResponse({
+      streamingData: { adaptiveFormats: [{
+        itag: 137,
+        url: 'https://rr1.googlevideo.com/videoplayback',
+        mimeType: 'video/mp4; codecs="avc1.640028"',
+        height: 1080,
+        width: 1920,
+        bitrate: 4_000_000,
+        initRange: { start: '0', end: '739' },
+        indexRange: { start: '740', end: '1203' },
+      }] },
+      videoDetails: { lengthSeconds: '60' },
+    }, allowed);
+
+    assert.strictEqual(info.formats[0].init_range, '0-739');
+    assert.strictEqual(info.formats[0].index_range, '740-1203');
+    assert.deepStrictEqual(sourceMP4Ranges(info.formats[0]), {
+      initRange: '0-739',
+      indexRange: '740-1203',
+    });
+    assert.deepStrictEqual(sourceMP4Ranges({ init_range: 'nope', index_range: '1-2' }), null);
+    const compacted = compactExtractionResult(info);
+    assert.strictEqual(compacted.formats[0].init_range, '0-739');
+    assert.strictEqual(compacted.formats[0].index_range, '740-1203');
+  });
 });
 
 describe('Innertube scheduled playback state', () => {
@@ -268,6 +343,8 @@ describe('yt-dlp YouTube challenge support', () => {
   it('hedges the lightweight Innertube extractor before the yt-dlp subprocess deadline', () => {
     assert.ok(INNERTUBE_HEDGE_DELAY_MS >= 0);
     assert.ok(INNERTUBE_HEDGE_DELAY_MS < 5_000);
+    assert.ok(YTDLP_PLAYBACK_HEDGE_DELAY_MS >= 0);
+    assert.ok(YTDLP_PLAYBACK_HEDGE_DELAY_MS < 5_000);
   });
 
   it('enables the application JavaScript runtime for every yt-dlp request', () => {
@@ -349,7 +426,7 @@ describe('Deployment asset caching', () => {
     const compose = readFileSync(new URL('../docker-compose.yml', import.meta.url), 'utf8');
 
     for (const config of [nginx, ansibleNginx, composeNginx]) {
-      assert.ok(config.includes('~^[0-9a-f]{16}$ "public, max-age=31536000, immutable"'));
+      assert.ok(config.includes('~^[0-9a-f]+$ "public, max-age=31536000, immutable"'));
       assert.match(config, /location = \/style\.css[\s\S]*?Cache-Control \$[A-Za-z0-9_]+ always;/);
     }
     assert.ok(varnish.includes('[?&]v=[0-9a-f]{16}(?:&|$)'));
@@ -1732,6 +1809,8 @@ describe('Extraction performance coordination', () => {
     const ytdlpSource = readFileSync(new URL('../ytdlp.ts', import.meta.url), 'utf8');
     const mpdSource = readFileSync(new URL('../routes/stream/mpd.ts', import.meta.url), 'utf8');
     const dashSource = readFileSync(new URL('../routes/stream/dash-routes.ts', import.meta.url), 'utf8');
+    const hlsSource = readFileSync(new URL('../routes/stream/hls.ts', import.meta.url), 'utf8');
+    const proxySource = readFileSync(new URL('../routes/stream/proxy.ts', import.meta.url), 'utf8');
     const appSource = readFileSync(new URL('../public/app.js', import.meta.url), 'utf8');
     const playerSource = readFileSync(new URL('../views/player.ejs', import.meta.url), 'utf8');
     const pnpmWorkspace = readFileSync(new URL('../pnpm-workspace.yaml', import.meta.url), 'utf8');
@@ -1755,11 +1834,25 @@ describe('Extraction performance coordination', () => {
     assert.match(queueSource, /state === 'completed' \|\| state === 'failed'[\s\S]*job\.remove\(\)/);
     assert.match(dashSource, /mpdCache\.deleteAsync\(videoId\)/);
     assert.match(dashSource, /formatCache\.deleteAsync\(videoId\)/);
-    assert.match(dashSource, /buildMPD\(videoId, \{ forceRefresh \}\)/);
+    assert.match(dashSource, /buildMPD\(videoId, \{[\s\S]*forceRefresh,[\s\S]*avoidHls,[\s\S]*avoidDash,[\s\S]*avoidProgressive,/);
     assert.match(dashSource, /!sequence && \(upstream\.status === 404 \|\| upstream\.status === 416\)/);
     assert.match(dashSource, /Retry-After', '1'/);
+    assert.match(dashSource, /X-Stream-Source-Exhausted/);
+    assert.match(dashSource, /status\(410\)/);
+    assert.match(extractionSource, /scheduleBasicExtractionEnrichment/);
+    assert.match(extractionSource, /priority: 'background',[\s\S]*forceRefresh: true,[\s\S]*preferRich: true/);
+    assert.match(extractionSource, /mpdCache\.deleteAsync\(videoId\)/);
+    assert.match(strategySource, /options\.preferRich !== true[\s\S]*extractionRichness\(recovery\) >= RICH_EXTRACTION/);
+    assert.match(dashSource, /urlLookup\.deleteAsync\(`\$\{videoId\}:\$\{formatId\}`\)/);
+    assert.match(dashSource, /extractFormats\(videoId, \{[\s\S]*forceRefresh: true/);
+    assert.match(proxySource, /await evictVideoCache\(videoId, String\(itag\)\)/);
+    assert.match(proxySource, /extractFormats\(videoId, \{[\s\S]*forceRefresh: true/);
+    assert.match(hlsSource, /hlsCache\.deleteAsync\(videoId\)/);
+    assert.match(hlsSource, /forceRefreshHlsEntry\(videoId\)/);
     assert.match(mpdSource, /selectStartupProbeFormats/);
     assert.match(mpdSource, /mapWithConcurrency\(formats, 4/);
+    assert.match(mpdSource, /validateDirectMP4Source/);
+    assert.match(mpdSource, /Range: 'bytes=0-0'/);
     assert.match(mpdSource, /acquireLock\(manifestLockKey/);
     assert.match(mpdSource, /manifest_lock_wait_seconds/);
     assert.doesNotMatch(appSource, /Hover prefetch: start yt-dlp extraction/);
@@ -1805,6 +1898,28 @@ describe('Bounded extraction transport', () => {
     assert.deepStrictEqual(Object.keys(compact.automatic_captions), ['en']);
     assert.strictEqual(compact.thumbnails, undefined);
   });
+
+  it('merges caption discovery without replacing the published playback generation', () => {
+    const playback = {
+      formats: [{ format_id: '136', url: 'signed-playback-url' }],
+      duration: 120,
+      _extractedVia: 'playback-generation',
+      subtitles: {},
+    };
+    const merged = mergeCaptionMetadata(playback, {
+      formats: [{ format_id: '18', url: 'different-caption-extraction-format' }],
+      duration: 119,
+      _extractedVia: 'caption-generation',
+      automatic_captions: { en: [{ ext: 'vtt', url: 'signed-caption-url' }] },
+    });
+
+    assert.strictEqual(merged.formats, playback.formats);
+    assert.strictEqual(merged.duration, 120);
+    assert.strictEqual(merged._extractedVia, 'playback-generation');
+    assert.deepStrictEqual(merged.automatic_captions, {
+      en: [{ ext: 'vtt', url: 'signed-caption-url' }],
+    });
+  });
 });
 
 describe('Live caption discovery', () => {
@@ -1814,6 +1929,12 @@ describe('Live caption discovery', () => {
       subtitles: { live_chat: [{ ext: 'json' }] },
       automatic_captions: { en: [{ ext: 'srv3' }, { ext: 'vtt', url: 'signed' }] },
     }), [{ lang: 'en', name: 'English (auto)', auto: true }]);
+  });
+
+  it('does not let live-chat metadata suppress caption-specific re-extraction', () => {
+    assert.strictEqual(hasCaptionTracks({
+      subtitles: { live_chat: [{ ext: 'json' }] },
+    }), false);
   });
 });
 
@@ -2045,7 +2166,8 @@ describe('Remaining performance coordination', () => {
     assert.match(eventsRouteSource, /router\.get\('\/video-status'/);
     assert.match(eventsRouteSource, /startVideoStatusUpdates/);
     assert.match(todayViewSource, /data-page-refresh-on-change="if-empty"/);
-    assert.match(todayViewSource, /feed=today&feedSession=/);
+    assert.doesNotMatch(todayViewSource, /feed=today|feedSession|feedStart/);
+    assert.match(todayViewSource, /watchHref: '\/watch\?v='/);
     assert.doesNotMatch(todayViewSource, /setInterval|pollToday|Check again|Updating|Still checking/i);
     assert.match(appSource, /marker\.dataset\.pageRefreshOnChange === 'if-empty'/);
     assert.match(appSource, /navigate\(window\.location\.href, \{ replaceHistory: true, preserveScroll: true \}\)/);
@@ -2171,7 +2293,12 @@ describe('Remaining performance coordination', () => {
     assert.match(downloadStorageSource, /DOWNLOAD_STORAGE_RECONCILE_INITIAL_DELAY_MS/);
     assert.match(swSource, /maybeTrimImageCache/);
     assert.match(swSource, /MAX_SEGMENT_CACHE_BYTES/);
-    assert.match(swSource, /my-youtube-runtime-v2/);
+    assert.match(swSource, /my-youtube-runtime-' \+ RUNTIME_ASSET_URLS\.revision/);
+    assert.match(swSource, /cacheValidStreamManifest/);
+    assert.match(swSource, /validatedCachedStreamManifest/);
+    assert.match(swSource, /cacheValidHlsPlaylist/);
+    assert.match(swSource, /validatedCachedHlsPlaylist/);
+    assert.match(swSource, /response\.ok && !response\.redirected/);
     assert.match(swSource, /my-youtube-offline-v1/);
     assert.match(swSource, /readResponseBufferBounded/);
     assert.doesNotMatch(swSource, /response\.clone\(\)\.arrayBuffer\(\)/);
@@ -2285,6 +2412,9 @@ describe('Remaining performance coordination', () => {
     assert.match(rssQueueSource, /prepareJobWaiter/);
     assert.match(subtitlesSource, /fetchVttDirect/);
     assert.match(subtitlesSource, /vttInflight/);
+    assert.match(subtitlesSource, /forceRefresh && !hasCaptionTracks\(cachedInfo\)/);
+    assert.match(subtitlesSource, /preferCaptions: true/);
+    assert.match(queueSource, /preferCaptions: job\.data\.preferCaptions === true \|\| options\.preferCaptions === true/);
     assert.doesNotMatch(subtitlesSource, /VTT_PREFETCH_LIMIT/);
     assert.match(hlsSource, /readBoundedHlsManifest/);
     assert.match(hlsSource, /appendHlsReloadParams/);
@@ -2630,6 +2760,132 @@ describe('WebSocket status server', () => {
       wsStatus.closeAll();
       await new Promise((resolve) => server.close(resolve));
     }
+  });
+});
+
+describe('User-visible loading deadlines', () => {
+  it('gives navigation, offline playback, comments, and live chat terminal paths', () => {
+    const appSource = readFileSync(new URL('../public/app.js', import.meta.url), 'utf8');
+    assert.match(appSource, /function withUiRequestDeadline\(/);
+    assert.match(appSource, /var visiblePlayerDeadline = 0/);
+    assert.match(appSource, /Offline playback took too long to start/);
+    assert.match(appSource, /Comments took too long to load/);
+    assert.match(appSource, /__liveChatRequestTimeoutMs/);
+    assert.match(appSource, /Offline downloads took too long to load/);
+    assert.match(appSource, /Offline download stopped making progress/);
+    assert.match(appSource, /ifAvailable: true/);
+    assert.match(appSource, /Subscription refresh took too long/);
+    assert.match(appSource, /function authenticationRedirectUrl\(/);
+    assert.match(appSource, /window\.location\.assign\(authRedirect\)/);
+  });
+
+  it('bounds every spinner-backed import and playlist request', () => {
+    const subscriptions = readFileSync(new URL('../views/subscriptions.ejs', import.meta.url), 'utf8');
+    const playlists = readFileSync(new URL('../views/playlists.ejs', import.meta.url), 'utf8');
+    const playlist = readFileSync(new URL('../views/playlist.ejs', import.meta.url), 'utf8');
+    assert.match(subscriptions, /function boundedFetch\(/);
+    assert.match(subscriptions, /Reading the cookies file timed out/);
+    assert.match(playlists, /function fetchJsonWithDeadline\(/);
+    assert.match(playlist, /function fetchJsonWithDeadline\(/);
+    assert.match(playlist, /loadMore\.textContent = 'Try again'/);
+  });
+
+  it('bounds player bundles, media startup, captions, downloads, and embeds', () => {
+    const player = readFileSync(new URL('../views/player.ejs', import.meta.url), 'utf8');
+    const captions = readFileSync(new URL('../views/player/captions.ejs', import.meta.url), 'utf8');
+    const embed = readFileSync(new URL('../public/embed-player.js', import.meta.url), 'utf8');
+    const embedView = readFileSync(new URL('../views/embed-player.ejs', import.meta.url), 'utf8');
+    const playerShell = readFileSync(new URL('../views/player-shell.ejs', import.meta.url), 'utf8');
+    const serviceWorker = readFileSync(new URL('../public/sw.js', import.meta.url), 'utf8');
+    assert.match(player, /function withPlayerRequestDeadline\(/);
+    assert.match(player, /video\.autoplay = false/);
+    assert.doesNotMatch(player, /video\.autoplay = true/);
+    assert.ok(
+      player.indexOf("container.classList.add('player-ready')")
+        < player.indexOf("requestStartupPlayback('reveal')"),
+      'startup playback must wait until the successful load is revealed',
+    );
+    assert.match(player, /__playerBundleRetryTimeoutMs/);
+    assert.match(player, /dlStatusDeadline/);
+    assert.match(captions, /Caption request timed out/);
+    assert.match(embed, /__embedPlayerTimeoutMs/);
+    assert.match(embedView, /root\.dataset\.error = 'true'/);
+    assert.match(playerShell, /function guardPlayerRuntime\(/);
+    assert.match(serviceWorker, /Offline playback took too long to start/);
+  });
+
+  it('removes a streamed Today skeleton before rendering a deadline error', () => {
+    const streaming = readFileSync(new URL('../lib/streaming-html.ts', import.meta.url), 'utf8');
+    assert.match(streaming, /getElementById\("today-loading"\)/);
+    assert.match(streaming, /window\.location\.reload\(\)/);
+  });
+});
+
+describe('SponsorBlock player integration', () => {
+  it('uses a k-anonymous hash prefix without exposing the video ID upstream', () => {
+    const videoId = 'dQw4w9WgXcQ';
+    const hash = sponsorBlockVideoHash(videoId);
+    const url = sponsorBlockRequestUrl(videoId);
+    assert.strictEqual(url.hostname, 'sponsor.ajay.app');
+    assert.strictEqual(url.pathname, `/api/skipSegments/${hash.slice(0, 4)}`);
+    assert.ok(!url.href.includes(videoId));
+    assert.match(url.searchParams.get('categories') || '', /"sponsor"/);
+    assert.match(url.searchParams.get('categories') || '', /"poi_highlight"/);
+    assert.match(url.searchParams.get('actionTypes') || '', /"chapter"/);
+  });
+
+  it('selects only the exact hashed video and sanitizes skip segments', () => {
+    const videoId = 'dQw4w9WgXcQ';
+    const result = normalizeSponsorBlockResponse([
+      {
+        videoID: 'abcdefghijk',
+        hash: sponsorBlockVideoHash('abcdefghijk'),
+        segments: [{ segment: [1, 9], category: 'sponsor', UUID: 'wrong-video' }],
+      },
+      {
+        videoID: videoId,
+        segments: [
+          { segment: [0, 0], category: 'sponsor', actionType: 'full', UUID: 'full-id', description: 'Paid promotion' },
+          { segment: [0, 45], category: 'poi_highlight', actionType: 'poi', UUID: 'poi-id' },
+          { segment: [20, 30], category: 'intro', actionType: 'skip', UUID: 'intro-id' },
+          { segment: [30, 40], category: 'chapter', actionType: 'chapter', UUID: 'chapter-id', description: 'Demo' },
+          { segment: [5, 10], category: 'sponsor', UUID: 'sponsor-id' },
+          { segment: [5, 10], category: 'sponsor', UUID: 'duplicate' },
+          { segment: [40, 35], category: 'sponsor', UUID: 'backwards' },
+          { segment: [50, 60], category: 'unknown', UUID: 'unknown' },
+          { segment: [70, 80], category: 'sponsor', actionType: 'mute', UUID: 'mute' },
+        ],
+      },
+      {
+        videoID: videoId,
+        hash: '0'.repeat(64),
+        segments: [{ segment: [90, 100], category: 'sponsor', UUID: 'bad-hash' }],
+      },
+    ], videoId);
+    assert.deepStrictEqual(result, [
+      { segment: [0, 0], category: 'sponsor', actionType: 'full', UUID: 'full-id', description: 'Paid promotion' },
+      { segment: [0, 45], category: 'poi_highlight', actionType: 'poi', UUID: 'poi-id' },
+      { segment: [5, 10], category: 'sponsor', actionType: 'skip', UUID: 'sponsor-id' },
+      { segment: [20, 30], category: 'intro', actionType: 'skip', UUID: 'intro-id' },
+      { segment: [30, 40], category: 'chapter', actionType: 'chapter', UUID: 'chapter-id', description: 'Demo' },
+      { segment: [70, 80], category: 'sponsor', actionType: 'mute', UUID: 'mute' },
+    ]);
+  });
+
+  it('embeds the dedicated player control and SponsorBlock-compatible category behavior', () => {
+    const source = readFileSync(new URL('../views/player/sponsorblock.ejs', import.meta.url), 'utf8');
+    assert.match(source, /sponsorblock-markers/);
+    assert.match(source, /sponsorblock-control/);
+    assert.match(source, /rightPill\.insertBefore\(control, ccBtn\)/);
+    assert.match(source, /sponsorblock-manual-skip/);
+    assert.match(source, /\['disabled', 'show', 'manual', 'auto'\]/);
+    assert.match(source, /poi_highlight: 'manual'/);
+    assert.match(source, /chapter: 'show'/);
+    assert.match(source, /Unskip.*Enter/);
+    assert.match(source, /Reskip.*Enter/);
+    assert.doesNotMatch(source, /makeOverflowRow/);
+    assert.match(source, /withPlayerRequestDeadline/);
+    assert.match(source, /\/api\/sponsorblock\//);
   });
 });
 

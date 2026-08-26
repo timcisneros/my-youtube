@@ -158,6 +158,11 @@
       rebufferCount: stats.rebufferCount || 0,
       rebufferDuration: stats.rebufferDuration || 0,
       recoveryCount: stats.recoveryCount || 0,
+      recoveryState: stats.recoveryState || '',
+      sourceFailoverAttempts: stats.sourceFailoverAttempts || 0,
+      providerRepairAttempts: stats.providerRepairAttempts || 0,
+      recoveryExhaustedCount: stats.recoveryExhaustedCount || 0,
+      failedSources: Array.isArray(stats.failedSources) ? stats.failedSources.join(',') : '',
       mediaFetchRetryCount: stats.mediaFetchRetryCount || 0,
       mediaUrlRefreshCount: stats.mediaUrlRefreshCount || 0,
       networkHoldCount: stats.networkHoldCount || 0,
@@ -209,6 +214,8 @@
       || type === 'native-unsupported'
       || type === 'server-down'
       || type === 'recovery'
+      || type === 'source-failover'
+      || type === 'recovery-exhausted'
       || type === 'first-frame'
     );
   };

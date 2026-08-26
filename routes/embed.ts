@@ -1,5 +1,5 @@
 import { Router, type RequestHandler } from 'express';
-import { createShareVideoToken, createStreamToken, ensureAuth } from '../auth.js';
+import { createShareVideoToken, createStreamToken, ensureAuth, loginRedirectPath } from '../auth.js';
 import db from '../db.js';
 import { runtimeAssetUrl } from '../lib/runtime-assets.js';
 import {
@@ -11,6 +11,11 @@ import { getCachedVideoDetails, getVideoDetails } from '../youtube/index.js';
 import { isCloudflareTunnelProfile } from '../lib/cloudflare-access.js';
 
 const router = Router();
+const LINK_PREVIEW_USER_AGENT = /(?:Discordbot|Twitterbot|facebookexternalhit|Facebot|Slackbot(?:-LinkExpanding)?|LinkedInBot|TelegramBot|WhatsApp|Googlebot|bingbot|Applebot|Pinterestbot|redditbot|Embedly|Iframely)/i;
+
+function isLinkPreviewRequest(req) {
+  return LINK_PREVIEW_USER_AGENT.test(String(req.get('user-agent') || ''));
+}
 
 async function resolveShareMetadata(req, videoId: string) {
   const [cachedDetails, storedDetails] = await Promise.all([
@@ -33,6 +38,11 @@ const publicWatchRoute: RequestHandler = async (req, res, next) => {
   const videoId = typeof req.query.v === 'string' ? req.query.v : '';
   if (!videoId) return res.redirect('/auth/login');
   if (!VIDEO_ID_RE.test(videoId)) return res.status(400).end('Invalid video ID');
+  res.vary('User-Agent');
+  if (!isLinkPreviewRequest(req)) {
+    res.set('Cache-Control', 'no-store');
+    return res.redirect(loginRedirectPath(req.originalUrl));
+  }
 
   try {
     const share = await resolveShareMetadata(req, videoId);

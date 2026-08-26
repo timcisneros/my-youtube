@@ -29,4 +29,4 @@ async function publishVideoDetails(details, status: 'details' | 'complete' = 'de
   });
 }
 
-export { publishVideoDetails, videoDetailsEventPayload, videoDetailsTopic };
+export { publishVideoDetails, videoDetailsTopic };

@@ -71,15 +71,18 @@ if (!parityScript) {
   fail('Missing package.json script: test:player:parity');
 } else {
   const terms = extractParityTerms(parityScript);
+  const runsFullSuite = !parityScript.includes('--grep');
   const testNames = extractTestNames(readText('tests/browser/native-player.spec.mjs'));
-  const outside = testNames.filter((name) => !terms.some((term) => name.includes(term)));
+  const outside = runsFullSuite
+    ? []
+    : testNames.filter((name) => !terms.some((term) => name.includes(term)));
   const matched = testNames.length - outside.length;
 
   if (outside.length) {
     fail(`Parity grep misses ${outside.length} native-player spec(s):\n${outside.join('\n')}`);
   }
 
-  console.log(`[player-parity-guard] parity terms=${terms.length} tests=${testNames.length} matched=${matched} outside=${outside.length}`);
+  console.log(`[player-parity-guard] parity=${runsFullSuite ? 'full-suite' : `${terms.length} terms`} tests=${testNames.length} matched=${matched} outside=${outside.length}`);
 }
 
 const playerRoute = readText('routes/player.ts');
@@ -155,12 +158,13 @@ const nativeEngine = readText('public/native-player-engine.js');
 });
 
 [
-  ['var hlsUrl = manifest.json.hls ? stampUri(self, manifest.json.hls) :', 'JSON HLS fallback must stamp stream-tokened API URLs before provider selection'],
-  ['var progressiveUrl = manifest.json.progressive ? stampUri(self, manifest.json.progressive) :', 'JSON progressive fallback must stamp stream-tokened API URLs before provider selection'],
-  ['if (hlsUrl && shouldUseFirstPartyHls(hlsUrl))', 'internal JSON HLS fallback must prefer the first-party HLS provider'],
+  ['function playbackSourceFromManifestJson(data)', 'JSON fallback responses must become atomic playback-source descriptors'],
+  ['var resolvedSource = playbackSourceFromManifestJson(manifest.json);', 'manifest fallback must normalize one atomic playback source before provider selection'],
+  ['return self._loadResolvedSource(resolvedSource);', 'manifest fallback must load its normalized source atomically'],
+  ['var hlsUrl = stampUri(this, url);', 'HLS playback sources must stamp stream-tokened API URLs before provider selection'],
+  ['if (shouldUseFirstPartyHls(hlsUrl) || !canPlayNativeHls(this.video))', 'internal HLS playback sources must prefer the first-party HLS provider'],
   ['function shouldUseFirstPartyHls(url)', 'native engine must identify internal HLS streams that need first-party refresh/retry control'],
-  ['new NativeHlsProvider(self, hlsUrl)', 'MSE HLS provider must receive the stamped HLS URL'],
-  ['new NativeHlsProvider(this, stampUri(this, url))', 'direct internal HLS loads must stamp tokens before first-party provider fetches'],
+  ['new NativeHlsProvider(this, hlsUrl)', 'MSE HLS provider must receive the stamped HLS URL'],
   ["var queryIndex = withoutHash.indexOf('?');", 'stream token stamping must preserve existing query-string separators'],
   ["return path + '?' + parts.join('&') + hash;", 'stream token restamping must not turn ?u= into &u= on HLS proxy URLs'],
   ['if (!segments.length && targetDuration > 0) timeline = (mediaSequence + skippedSegmentCount) * targetDuration;', 'HLS live and delta playlists must advance the playback timeline from the first represented media sequence'],
@@ -309,7 +313,7 @@ const nativeEngine = readText('public/native-player-engine.js');
   ["self.lastSwitchReason = 'startup-master-refresh';", 'first-party HLS master refresh must be observable in stats'],
   ["self.lastSwitchReason = 'startup-playlist-fallback';", 'first-party HLS startup variant fallback must be observable in stats'],
   ['/(range|manifest)-http-(403|404|410|416|5\\d\\d)|Failed to fetch|Load failed|network/i', 'refreshable HLS request classification must include media playlist HTTP failures'],
-  ['new NativeUrlProvider(self, progressiveUrl, \'progressive\')', 'progressive URL provider must receive the stamped progressive URL'],
+  ["new NativeUrlProvider(this, url, 'progressive', variants)", 'progressive URL provider must receive its atomic descriptor variants'],
 ].forEach(([needle, message]) => assertIncludes('public/native-player-engine.js', nativeEngine, needle, message));
 
 assertNoAssetReference(
@@ -342,10 +346,12 @@ const qualityMenu = readText('views/player/quality-menu.ejs');
 [
   ['qualityRow.button.addEventListener(\'click\', function ()', 'quality menu must rebuild from current variant tracks when opened'],
   ['rebuildQualityMenu();', 'quality menu open path must rebuild visible quality options'],
-  ['var isProgressive = !tracks.length && !assetUri;', 'quality menu must not classify adaptive HLS as progressive when variant tracks exist'],
-  ['isProgressive = !tracks.length && !player.getAssetUri();', 'quality state must not classify adaptive HLS as progressive when variant tracks exist'],
-  ['player.selectVariantTrack(track, false);', 'manual quality changes must preserve the playable buffer'],
-  ['player.selectVariantTrack(match, false);', 'saved quality restoration must switch at a segment boundary'],
+  ['var unique = uniqueQualityTracks(tracks);', 'quality menu must build options from the provider track contract'],
+  ['supportsAuto = !!(player.isAbrSupported && player.isAbrSupported())', 'quality state must ask the provider whether Auto is real ABR'],
+  ['function clearBufferForManualQualitySwitch()', 'manual quality changes must centralize their VOD/live buffer policy'],
+  ['return !(player.isLive && player.isLive());', 'manual quality changes must replace stale VOD bytes while preserving the live window'],
+  ['player.selectVariantTrack(track, clearBufferForManualQualitySwitch());', 'manual quality changes must apply the VOD/live buffer policy'],
+  ['player.selectVariantTrack(match, clearBufferForManualQualitySwitch());', 'saved quality restoration must apply the VOD/live buffer policy'],
 ].forEach(([needle, message]) => assertIncludes('views/player/quality-menu.ejs', qualityMenu, needle, message));
 
 const tsAdapterStart = nativeEngine.indexOf('function createTsTransmuxerAdapter');
@@ -410,7 +416,7 @@ const playerView = readText('views/player.ejs');
   ['if (!isLivePlayback()) {', 'player reveal must use the live helper instead of an undefined isLive flag'],
   ["requestStartupPlayback('reveal');", 'player readiness must request startup playback independently of autoplay-next'],
   ["var stored = localStorage.getItem('autoplay-next');", 'autoplay-next must use its own persisted preference'],
-  ['return playlistNextUrl || (hasTodayFeedContext ? todayNextUrl : recommendedNextUrl);', 'autoplay-next must prefer playlist order and support standalone recommendations'],
+  ['return queueNextUrl || playlistNextUrl || (hasTodayFeedContext ? todayNextUrl : recommendedNextUrl);', 'autoplay-next must prefer queue and playlist order before standalone recommendations'],
   ['Promise.race([Promise.all(pending), deadline])', 'autoplay-next must coordinate one-shot data promises without polling'],
   ['if (engine._internalStallWatch) return;', 'watch page must not duplicate the native engine startup stall watchdog'],
   ['var providerFinalDuration = Number(stats.vodFinalDuration) || 0;', 'player ended handling must honor the native provider terminal contract'],

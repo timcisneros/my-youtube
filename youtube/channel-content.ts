@@ -537,4 +537,3 @@ export {
   selectedTabContents,
   tabFromTitle,
 };
-export type { ChannelContentLoadState, ChannelContentPage };

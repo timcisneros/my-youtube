@@ -209,11 +209,13 @@
           loadTracks.then(function () {
             if (!player.getTextTracks().length) return;
             var track = player.getActiveTextTrack() || player.getTextTracks()[0];
-            return player.selectTextTrack(track).then(function () {
+            return player.selectTextTrack(track).then(function (selected) {
+              if (selected === false) return false;
               if (window._setCaptionPreference) window._setCaptionPreference(true, track);
               player.setTextTrackVisibility(true);
               ccActive = true;
               updateCcVisual();
+              return true;
             });
           });
         }
@@ -426,6 +428,12 @@
       function syncPlayerMenuState() {
         var menuOpen = isAnyMenuOpen();
         container.classList.toggle('player-menu-open', menuOpen);
+        var sponsorBlockControl = container.querySelector('#sponsorblock-control');
+        var sponsorBlockPanel = container.querySelector('#sponsorblock-panel');
+        if (sponsorBlockControl && sponsorBlockPanel) {
+          sponsorBlockControl.setAttribute('aria-expanded',
+            sponsorBlockPanel.classList.contains('player-menu-hidden') ? 'false' : 'true');
+        }
         if (!menuOpen) return;
         if (hideTimer) {
           clearPlayerTimeout(hideTimer);
@@ -443,6 +451,7 @@
       function closeAllMenus() {
         var wasOpen = isAnyMenuOpen();
         for (var i = 0; i < allMenus.length; i++) allMenus[i].classList.add('player-menu-hidden');
+        syncPlayerMenuState();
         container.classList.remove('player-menu-open');
         // Dismissing a menu is itself player interaction. Keep the controls
         // visible for the normal inactivity window instead of hiding them
@@ -468,7 +477,9 @@
 
       captionRow.button.addEventListener('click', function () {
         showPlayerMenu(captionMenu);
-        if (window._loadSubtitles) window._loadSubtitles();
+        if (window._loadSubtitles) {
+          window._loadSubtitles({ forceRefresh: player.getTextTracks().length === 0 });
+        }
       });
 
       // Menus behave as a popover layer. The first click elsewhere inside the
@@ -480,7 +491,8 @@
           if (e.target.closest('.' + allMenus[i].className.split(' ')[0])) return;
         }
         // Explicit menu toggles manage their own close/switch behavior.
-        if (e.target.closest('.player-settings-btn') || e.target.closest('.current-chapter')) return;
+        if (e.target.closest('.player-settings-btn') || e.target.closest('.current-chapter')
+          || e.target.closest('.sponsorblock-control')) return;
         closeAllMenus();
         e.preventDefault();
         e.stopPropagation();
@@ -497,7 +509,8 @@
           if (e.target.closest('.' + allMenus[i].className.split(' ')[0])) return;
         }
         // These controls may have opened a menu earlier in this bubbling click.
-        if (e.target.closest('.player-settings-btn') || e.target.closest('.current-chapter')) return;
+        if (e.target.closest('.player-settings-btn') || e.target.closest('.current-chapter')
+          || e.target.closest('.sponsorblock-control')) return;
         closeAllMenus();
       }
       document.addEventListener('click', onPlayerDocumentClick);

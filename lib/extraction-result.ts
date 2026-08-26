@@ -8,7 +8,7 @@ const FORMAT_FIELDS = [
   'format_id', 'itag', 'url', 'manifest_url', 'protocol', 'ext', 'container',
   'format', 'format_note', 'resolution', 'width', 'height', 'fps', 'aspect_ratio',
   'vcodec', 'acodec', 'abr', 'vbr', 'tbr', 'asr', 'audio_channels',
-  'target_duration',
+  'target_duration', 'init_range', 'index_range',
   'filesize', 'filesize_approx', 'language', 'language_preference',
   'quality', 'source_preference', 'preference', 'dynamic_range',
 ] as const;
@@ -114,4 +114,19 @@ function compactExtractionResult(info) {
   return result;
 }
 
-export { compactExtractionResult };
+// Caption discovery is a metadata capability, not a playback publication.
+// Keep the currently published media generation byte-for-byte stable while
+// allowing a caption-specific extraction to update only its text-track maps.
+function mergeCaptionMetadata(playbackInfo, captionInfo) {
+  if (!playbackInfo || typeof playbackInfo !== 'object') return playbackInfo;
+  if (!captionInfo || typeof captionInfo !== 'object') return playbackInfo;
+  return {
+    ...playbackInfo,
+    ...(Object.hasOwn(captionInfo, 'subtitles') ? { subtitles: captionInfo.subtitles } : {}),
+    ...(Object.hasOwn(captionInfo, 'automatic_captions')
+      ? { automatic_captions: captionInfo.automatic_captions }
+      : {}),
+  };
+}
+
+export { compactExtractionResult, mergeCaptionMetadata };

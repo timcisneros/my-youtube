@@ -150,4 +150,3 @@ function openEventStream(req: Request, res: Response, maxAgeMs: number): EventSt
 }
 
 export { openEventStream };
-export type { EventStream };

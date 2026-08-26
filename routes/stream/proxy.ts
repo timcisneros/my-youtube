@@ -8,7 +8,6 @@ import {
   formatCache,
   mpdCache,
   urlLookup,
-  dedup,
   extractionInflight,
   CACHE_TTL,
   PROACTIVE_REFRESH_AGE,
@@ -26,14 +25,18 @@ async function resolveFormat(videoId, itag) {
 }
 
 // Evict all caches for a videoId so the next extractFormats call fetches fresh data
-function evictVideoCache(videoId, _oldUrl) {
-  formatCache.delete(videoId);
-  mpdCache.delete(videoId);
+async function evictVideoCache(videoId, itag) {
+  const deletions = [
+    formatCache.deleteAsync(videoId),
+    mpdCache.deleteAsync(videoId),
+  ];
+  if (itag) deletions.push(urlLookup.deleteAsync(`${videoId}:${itag}`));
   // Remove only ephemeral upstream URL lookups. Durable downloads are
   // independent of signed CDN URL expiry and must never be deleted here.
   for (const [key] of urlLookup) {
     if (key.startsWith(videoId + ':')) urlLookup.delete(key);
   }
+  await Promise.all(deletions);
 }
 
 // Parse "bytes=START-END" from Range header
@@ -117,7 +120,7 @@ async function serveProgressiveVideo(req, res, options: {
   let upstream = await requestUpstream(fmt);
   if (upstream.status === 403 || upstream.status === 410) {
     await upstream.body?.cancel().catch(() => {});
-    evictVideoCache(videoId, fmt.url);
+    await evictVideoCache(videoId, String(fmt.format_id || ''));
     fmt = await resolveSelectedFormat(true);
     if (!fmt || !fmt.url) return res.status(404).json({ error: 'Progressive format unavailable after refresh' });
     upstream = await requestUpstream(fmt);
@@ -234,13 +237,11 @@ function mountProxyRoutes(router) {
       // Circuit breaker: deduplicate re-extraction when many users hit the same expired URL
       if (upstream.status === 403 || upstream.status === 410) {
         await upstream.body?.cancel().catch(() => {});
-        evictVideoCache(videoId, fmtUrl);
-        const info = await dedup(
-          extractionInflight,
-          `refresh:${videoId}`,
-          () => extractFormats(videoId),
-          { name: 'stream_extraction', maxEntries: 256 },
-        );
+        await evictVideoCache(videoId, String(itag));
+        const info = await extractFormats(videoId, {
+          priority: 'playback',
+          forceRefresh: true,
+        });
         const fmt = (info.formats || []).find(f => String(f.format_id) === String(itag));
         if (!fmt || !fmt.url) return res.status(404).json({ error: 'Format not found after refresh' });
         fmtUrl = fmt.url;

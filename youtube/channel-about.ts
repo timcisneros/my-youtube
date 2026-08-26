@@ -206,4 +206,3 @@ export {
   getChannelAboutMetadata,
   parseChannelAboutMetadata,
 };
-export type { ChannelAboutInfo, ChannelExternalLink };

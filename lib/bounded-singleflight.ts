@@ -51,4 +51,3 @@ function runBoundedSingleFlight<TKey, TResult>(
 }
 
 export { runBoundedSingleFlight, SingleFlightCapacityError };
-export type { SingleFlightOptions };

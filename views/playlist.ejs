@@ -30,7 +30,7 @@
         <% } %>
         <% const firstPlayable = playlist.items.find((item) => item.available && item.videoId); %>
         <% if (firstPlayable) { %>
-          <a class="playlist-play-all" href="/watch?v=<%= firstPlayable.videoId %>&list=<%= playlist.playlistId %>&index=<%= firstPlayable.index %>">Play all</a>
+          <a class="playlist-play-all" href="/watch?v=<%= firstPlayable.videoId %>">Play all</a>
         <% } %>
       </div>
     </div>
@@ -61,16 +61,33 @@
 
     <script>
     (function() {
+      function fetchJsonWithDeadline(url, options, timeoutMs) {
+        var controller = new AbortController();
+        var timedOut = false;
+        var timer = setTimeout(function() { timedOut = true; controller.abort(); }, timeoutMs || 30000);
+        return fetch(url, Object.assign({}, options || {}, { signal: controller.signal }))
+          .then(function(response) {
+            return response.json().then(function(data) {
+              if (!response.ok) throw new Error(data.error || 'Request failed');
+              return data;
+            });
+          })
+          .catch(function(error) {
+            if (timedOut) throw new Error('Request timed out. Please try again.');
+            throw error;
+          })
+          .finally(function() { clearTimeout(timer); });
+      }
       var btn = document.querySelector('.playlist-save-toggle');
       if (btn) {
         btn.addEventListener('click', function() {
           var saved = btn.classList.contains('saved');
           btn.disabled = true;
-          fetch('/playlists', {
+          fetchJsonWithDeadline('/playlists', {
             method: saved ? 'DELETE' : 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ list: btn.dataset.playlistId })
-          }).then(function(r) { return r.json(); }).then(function(data) {
+          }, 30000).then(function(data) {
             if (data.error) return;
             btn.classList.toggle('saved', !saved);
             btn.textContent = saved ? 'Save' : 'Saved';
@@ -96,9 +113,7 @@
           var row = document.createElement(playable ? 'a' : 'div');
           row.className = 'playlist-row' + (playable ? '' : ' playlist-row-unavailable');
           if (playable) {
-            row.href = '/watch?v=' + encodeURIComponent(item.videoId)
-              + '&list=' + encodeURIComponent(loadMore.dataset.playlistId)
-              + '&index=' + encodeURIComponent(item.index);
+            row.href = '/watch?v=' + encodeURIComponent(item.videoId);
           }
 
           var index = document.createElement('span');
@@ -191,14 +206,9 @@
             pageToken: loadMore.dataset.pageToken,
             start: loadMore.dataset.nextStart
           });
-          fetch('/playlist/continuation?' + params.toString(), {
+          fetchJsonWithDeadline('/playlist/continuation?' + params.toString(), {
             headers: { 'Accept': 'application/json' }
-          }).then(function(response) {
-            return response.json().then(function(data) {
-              if (!response.ok) throw new Error(data.error || 'Could not load more videos');
-              return data;
-            });
-          }).then(function(data) {
+          }, 45000).then(function(data) {
             var remaining = Math.max(0, maxItems - loaded);
             var items = Array.isArray(data.items) ? data.items.slice(0, remaining) : [];
             var metadata = data.cardMetadata || {};
@@ -253,15 +263,17 @@
           var status = addForm.querySelector('.import-status');
           var video = videoInput ? videoInput.value.trim() : '';
           if (!video) return;
+          var submit = addForm.querySelector('button[type="submit"]');
+          if (submit) submit.disabled = true;
           status.innerHTML = '<span class="import-spinner"></span>Adding...';
-          fetch('/playlists/' + addForm.dataset.playlistId + '/items', {
+          fetchJsonWithDeadline('/playlists/' + addForm.dataset.playlistId + '/items', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ video: video, title: titleInput ? titleInput.value.trim() : '' })
-          }).then(function(r) { return r.json(); }).then(function(data) {
-            if (data.error) { status.textContent = data.error; return; }
+          }, 30000).then(function(data) {
+            if (data.error) { status.textContent = data.error; if (submit) submit.disabled = false; return; }
             location.reload();
-          }).catch(function() { status.textContent = 'Add failed'; });
+          }).catch(function(error) { status.textContent = error.message || 'Add failed'; if (submit) submit.disabled = false; });
         });
       }
       document.querySelectorAll('.local-playlist-item-btn').forEach(function(itemBtn) {
@@ -290,7 +302,7 @@
             var cardChannel = v.channelTitle || metadataChannelTitles[v.videoId] || '';
           %>
           <% if (v.available && v.videoId && !isEditable) { %>
-            <a href="/watch?v=<%= v.videoId %>&list=<%= playlist.playlistId %>&index=<%= v.index %>" class="playlist-row">
+            <a href="/watch?v=<%= v.videoId %>" class="playlist-row">
           <% } else { %>
             <div class="playlist-row<%= v.available ? '' : ' playlist-row-unavailable' %><%= isEditable ? ' playlist-row-local' : '' %>">
           <% } %>
@@ -305,7 +317,7 @@
               <div class="playlist-row-info">
                 <div class="video-title">
                   <% if (isEditable && v.available && v.videoId) { %>
-                    <a href="/watch?v=<%= v.videoId %>&list=<%= playlist.playlistId %>&index=<%= v.index %>"><span class="video-title-name" data-video-id="<%= v.videoId %>" data-metadata-fill="<%= sourceTitle || metadataTitles[v.videoId] ? 'false' : 'true' %>"><%= cardTitle %></span></a>
+                    <a href="/watch?v=<%= v.videoId %>"><span class="video-title-name" data-video-id="<%= v.videoId %>" data-metadata-fill="<%= sourceTitle || metadataTitles[v.videoId] ? 'false' : 'true' %>"><%= cardTitle %></span></a>
                   <% } else { %>
                     <span class="video-title-name" data-video-id="<%= v.videoId %>" data-metadata-fill="<%= sourceTitle || metadataTitles[v.videoId] ? 'false' : 'true' %>"><%= cardTitle %></span>
                   <% } %>

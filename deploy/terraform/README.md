@@ -120,8 +120,13 @@ sudo certbot --nginx -d yourtube.example.com
 Alternatively, use the Ansible playbook for automated deployment:
 ```bash
 cd deploy/ansible
-ansible-playbook -i inventory.ini site.yml
+cp inventory.example inventory
+ansible-playbook -i inventory playbook.yml
 ```
+
+Ansible provisions and configures hosts. Ongoing application releases should use
+the immutable image workflow documented in `../DEPLOY.md`, rather than rebuilding
+a moving Git branch in place.
 
 ## Scaling
 

@@ -1,6 +1,6 @@
 // Shared TypeScript interfaces for my-youtube
 
-export type MaybePromise<T> = T | Promise<T>;
+type MaybePromise<T> = T | Promise<T>;
 
 export interface Subscription {
   channelId: string;
@@ -90,7 +90,7 @@ export type ChannelContentItem =
   | ChannelPostContent
   | ChannelPlaylistContent;
 
-export type PlayableSubscriptionKind = 'video' | 'short' | 'stream' | 'premiere';
+type PlayableSubscriptionKind = 'video' | 'short' | 'stream' | 'premiere';
 export type SubscriptionActivityKind = PlayableSubscriptionKind | 'post' | 'playlist' | 'channel';
 export type SubscriptionActivityStatus =
   | 'published'
@@ -207,7 +207,7 @@ export interface RSSCacheValidators {
   lastModified?: string;
 }
 
-export interface ExploreWatchTimeRow {
+interface ExploreWatchTimeRow {
   video_id: string;
   last_position: number;
   duration: number;
@@ -225,7 +225,7 @@ export interface VideoMetadata {
   descriptions: Record<string, string>;
 }
 
-export interface ThumbnailMetadata {
+interface ThumbnailMetadata {
   durations: Record<string, number>;
   liveStatuses: Record<string, string>;
   viewCounts: Record<string, number>;

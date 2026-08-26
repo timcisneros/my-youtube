@@ -1,7 +1,7 @@
 import { Router } from 'express';
-import { randomUUID } from 'node:crypto';
 import { ensureAuth } from '../auth.js';
 import { getTodayVideosPage } from '../youtube/index.js';
+import { createPlaybackQueue } from '../lib/playback-queue.js';
 
 const router = Router();
 
@@ -36,11 +36,15 @@ router.get('/', ensureAuth, async (req, res) => {
         .filter(video => video.channelId)
         .map(video => [video.videoId, video.channelId])),
     };
+    req.session.playbackQueue = createPlaybackQueue('today', page.videos.map(video => ({
+      videoId: video.videoId,
+      title: video.title || cardMetadata.titles[video.videoId] || '',
+      channelTitle: video.channelTitle || cardMetadata.channelTitles[video.videoId] || '',
+      channelId: video.channelId || cardMetadata.channelIds[video.videoId] || '',
+    }))) || undefined;
     await res.streamContent('today', {
       ...page,
       cardMetadata,
-      todayAutoplaySession: randomUUID(),
-      todayAutoplayStartedAt: Date.now(),
     });
   } catch (err) {
     console.error('Today error:', err.message);

@@ -164,4 +164,4 @@ export {
   mapExploreCandidateSignalRows,
   querySqliteExploreCandidateSignals,
 };
-export type { ExploreCandidateSignalArgs, SignalRow };
+export type { ExploreCandidateSignalArgs };

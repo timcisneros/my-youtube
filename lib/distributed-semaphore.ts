@@ -105,4 +105,3 @@ async function acquireRedisSemaphore(
 }
 
 export { acquireRedisSemaphore };
-export type { RedisSemaphoreClient, RedisSemaphoreOptions };

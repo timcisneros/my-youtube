@@ -8,19 +8,28 @@ import {
   mpdCache,
   urlLookup,
   sanitizeHeaders,
-  extractionInflight,
   CACHE_TTL,
-  dedup,
   streamRequestSignal,
 } from './shared.js';
 import { buildMPD, hasCachedPlayback } from './mpd.js';
 import { extractFormats } from './extraction.js';
+import { extractionRichness, RICH_EXTRACTION } from '../../lib/extraction-richness.js';
 import * as segmentCache from '../../lib/segment-cache.js';
 import { incrementMetric } from '../../lib/performance-metrics.js';
 import { getDownloadedFormat, listDownloadedFormats } from '../../lib/download-files.js';
 import { buildFixtureMPD, isPlayerFixtureVideo, serveFixtureFormat, serveFixtureProgressive, serveFixtureTemplatePart } from './player-fixture.js';
 
 function mountDashRoutes(router) {
+  const sourceGenerationUnavailable = (res, message) => {
+    // The proxy already performed the one authoritative re-extraction. Tell
+    // the player this representation generation cannot be repaired so it can
+    // migrate providers immediately instead of retrying every range and
+    // rendition against a healthy server.
+    res.set('X-Stream-Source-Exhausted', 'dash-generation');
+    res.set('Cache-Control', 'no-store');
+    return res.status(410).json({ error: message });
+  };
+
   // GET /api/stream/:videoId/dash.mpd
   router.get('/:videoId/dash.mpd', async (req, res) => {
     try {
@@ -37,8 +46,18 @@ function mountDashRoutes(router) {
         res.set('Retry-After', '60');
         return res.status(429).end('Extraction rate limit exceeded');
       }
-      // ?refresh=1 forces fresh extraction (used by client-side recovery)
-      const forceRefresh = Boolean(req.query.refresh);
+      // Runtime recovery sends the cumulative set of exhausted source types.
+      // Keep the older `fallback=non-hls` spelling for cached clients, while
+      // making source selection explicit and extensible for every provider.
+      const avoidedSources = new Set(String(req.query.avoid || '')
+        .split(',')
+        .map(value => value.trim().toLowerCase())
+        .filter(value => value === 'hls' || value === 'dash' || value === 'progressive'));
+      if (req.query.fallback === 'non-hls') avoidedSources.add('hls');
+      const avoidHls = avoidedSources.has('hls');
+      const avoidDash = avoidedSources.has('dash');
+      const avoidProgressive = avoidedSources.has('progressive');
+      const forceRefresh = Boolean(req.query.refresh) || avoidedSources.size > 0;
       if (forceRefresh) {
         // Evict the generated result and extraction data. Existing URL entries
         // remain available to in-flight segments until the rebuilt manifest
@@ -48,7 +67,12 @@ function mountDashRoutes(router) {
           formatCache.deleteAsync(videoId),
         ]);
       }
-      const result = await buildMPD(videoId, { forceRefresh });
+      const result = await buildMPD(videoId, {
+        forceRefresh,
+        avoidHls,
+        avoidDash,
+        avoidProgressive,
+      });
       if (!result) return res.status(404).json({ error: 'No suitable formats found' });
 
       // Unavailable video (upcoming livestream, premiere, etc.)
@@ -65,6 +89,11 @@ function mountDashRoutes(router) {
       if (cached && cached.meta) {
         res.set('X-Stream-Via', cached.meta.via + '/' + cached.meta.playback);
       }
+      const cachedFormats = formatCache.get(videoId) || await formatCache.getAsync(videoId);
+      res.set(
+        'X-Stream-Quality-Tier',
+        cachedFormats && extractionRichness(cachedFormats.data) < RICH_EXTRACTION ? 'basic' : 'rich',
+      );
 
       // HLS or progressive fallback
       if (typeof result === 'object' && (result.hls || result.progressive)) {
@@ -197,7 +226,7 @@ function mountDashRoutes(router) {
         // deleting a valid shared manifest and forcing a complete rebuild.
         const info = await extractFormats(videoId);
         const fmt = (info.formats || []).find((f: { format_id }) => String(f.format_id) === String(formatId));
-        if (!fmt?.url) return res.status(404).json({ error: 'Format not found' });
+        if (!fmt?.url) return sourceGenerationUnavailable(res, 'Format generation is no longer available');
         entry = { url: fmt.url, headers: sanitizeHeaders(fmt.http_headers), expires: Date.now() + CACHE_TTL };
         await urlLookup.setAsync(lookupKey, entry);
       }
@@ -218,19 +247,20 @@ function mountDashRoutes(router) {
         || (!sequence && (upstream.status === 404 || upstream.status === 416));
       if (urlExpired) {
         await upstream.body?.cancel().catch(() => {});
-        formatCache.delete(videoId);
-        mpdCache.delete(videoId);
+        await Promise.all([
+          formatCache.deleteAsync(videoId),
+          mpdCache.deleteAsync(videoId),
+          urlLookup.deleteAsync(`${videoId}:${formatId}`),
+        ]);
         for (const [key] of urlLookup) {
           if (key.startsWith(videoId + ':')) urlLookup.delete(key);
         }
-        const info = await dedup(
-          extractionInflight,
-          `refresh:${videoId}`,
-          () => extractFormats(videoId),
-          { name: 'stream_extraction', maxEntries: 256 },
-        );
+        const info = await extractFormats(videoId, {
+          priority: 'playback',
+          forceRefresh: true,
+        });
         const fmt = (info.formats || []).find((f: { format_id }) => String(f.format_id) === String(formatId));
-        if (!fmt?.url) return res.status(404).json({ error: 'Format not found after refresh' });
+        if (!fmt?.url) return sourceGenerationUnavailable(res, 'Format generation is no longer available after refresh');
         await urlLookup.setAsync(`${videoId}:${formatId}`, { url: fmt.url, headers: sanitizeHeaders(fmt.http_headers), expires: Date.now() + CACHE_TTL });
         const retryHeaders: Record<string, string> = { ...sanitizeHeaders(fmt.http_headers) };
         if (req.headers.range) retryHeaders.Range = req.headers.range as string;

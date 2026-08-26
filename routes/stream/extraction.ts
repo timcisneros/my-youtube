@@ -1,22 +1,27 @@
 import { cacheVideoDetailsFromInfo } from '../../youtube/index.js';
 import logger from '../../lib/logger.js';
 import { EXTRACTION_DEADLINE_MS, extractWithStrategy } from '../../lib/extraction-strategy.js';
+import { extractionRichness, RICH_EXTRACTION } from '../../lib/extraction-richness.js';
 import { acquireLock, renewLock, releaseLock, hasRedis, hasCacheRedis } from '../../lib/cache.js';
 import {
   withYtdlpSlot,
   formatCache,
+  mpdCache,
+  hlsCache,
   dedup,
   extractionInflight,
   CACHE_TTL,
 } from './shared.js';
 import { notifyExtractionStep } from './status.js';
 import { hasQueue as hasExtractionQueue, enqueueExtraction } from '../../lib/extraction-queue.js';
-import { compactExtractionResult } from '../../lib/extraction-result.js';
+import { compactExtractionResult, mergeCaptionMetadata } from '../../lib/extraction-result.js';
 import { incrementMetric, observeMetric } from '../../lib/performance-metrics.js';
 import { SingleFlightCapacityError } from '../../lib/bounded-singleflight.js';
+import type { ExtractionInfo } from '../../lib/ytdlp-extract.js';
 
 const EXTRACTION_LOCK_LEASE_MS = 30_000;
 const EXTRACTION_WAIT_MS = EXTRACTION_DEADLINE_MS + 10_000;
+const extractionEnrichmentInflight = new Map<string, Promise<unknown>>();
 
 // Stale-while-revalidate: return expired data immediately, refresh in background
 function getCached(videoId, { staleOk = false } = {}) {
@@ -36,18 +41,86 @@ function getCached(videoId, { staleOk = false } = {}) {
   return null;
 }
 
-function setCache(videoId, data) {
-  return formatCache.setAsync(videoId, { data, expires: Date.now() + CACHE_TTL });
+// Degraded extractions (single progressive rendition, no captions — what
+// restricted sessions receive) must not pin poor playback for the full TTL.
+// They are cached briefly so the next page load retries and converges on a
+// rich result, while rich results earn the full cache lifetime.
+const BASIC_EXTRACTION_TTL_MS = Math.min(CACHE_TTL, Number(process.env.BASIC_EXTRACTION_TTL_MS) || 45_000);
+
+async function setCache(videoId, data, options: { captionOnly?: boolean; ttlMs?: number } = {}) {
+  if (options.captionOnly) {
+    const current = await formatCache.getAsync(videoId);
+    if (!current?.data) return;
+    await formatCache.setAsync(videoId, {
+      data: mergeCaptionMetadata(current.data, data),
+      // Refreshing captions must not extend the lifetime of signed playback
+      // URLs or replace the media generation referenced by an existing MPD.
+      expires: current.expires,
+    });
+    return;
+  }
+  const ttlMs = options.ttlMs
+    ?? (extractionRichness(data) >= RICH_EXTRACTION ? CACHE_TTL : BASIC_EXTRACTION_TTL_MS);
+  await formatCache.setAsync(videoId, { data, expires: Date.now() + ttlMs });
+}
+
+function scheduleBasicExtractionEnrichment(videoId: string, info, priority: string) {
+  if (
+    priority !== 'playback'
+    || extractionRichness(info) >= RICH_EXTRACTION
+    || extractionEnrichmentInflight.has(videoId)
+  ) return;
+
+  // Startup publication and quality discovery are separate lifecycles. A
+  // basic answer starts playback immediately; this low-priority generation
+  // keeps looking for the adaptive ladder without holding the viewer behind
+  // the extraction deadline that produced it.
+  setImmediate(() => {
+    void dedup(extractionEnrichmentInflight, videoId, async () => {
+      const enrichedInfo: ExtractionInfo | null = await extractFormats(videoId, {
+        priority: 'background',
+        forceRefresh: true,
+        preferRich: true,
+      });
+      if (extractionRichness(enrichedInfo) < RICH_EXTRACTION) {
+        incrementMetric('extraction_enrichment_total', { result: 'basic' });
+        return;
+      }
+      await setCache(videoId, enrichedInfo);
+      await Promise.all([
+        mpdCache.deleteAsync(videoId),
+        hlsCache.deleteAsync(videoId),
+        cacheVideoDetailsFromInfo(videoId, enrichedInfo),
+      ]);
+      incrementMetric('extraction_enrichment_total', { result: 'rich' });
+      logger.sampledInfo('extraction-enrichment', 'extraction enrichment published', {
+        videoId,
+        via: enrichedInfo._extractedVia || 'unknown',
+        formats: enrichedInfo.formats?.length || 0,
+      });
+    }, { name: 'stream_extraction_enrichment', maxEntries: 128 }).catch(error => {
+      incrementMetric('extraction_enrichment_total', { result: 'error' });
+      logger.warn('extraction enrichment failed', {
+        videoId,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    });
+  });
 }
 
 async function extractFormats(videoId, options: {
   priority?: 'playback' | 'background' | 'prefetch';
   forceRefresh?: boolean;
+  preferRich?: boolean;
+  preferCaptions?: boolean;
 } = {}) {
   const priority = options.priority || 'playback';
+  const refreshKind = options.preferCaptions ? 'captions' : options.preferRich ? 'rich' : 'any';
+  const flightKey = options.forceRefresh ? `refresh:${refreshKind}:${videoId}` : videoId;
+  const extractionLockKey = options.forceRefresh ? `extract-refresh:${refreshKind}:${videoId}` : `extract:${videoId}`;
   const cached = options.forceRefresh ? null : getCached(videoId);
   if (cached) return cached;
-  const localRequest = extractionInflight.get(videoId);
+  const localRequest = extractionInflight.get(flightKey);
   if (localRequest) return localRequest;
 
   // Cross-worker dedup: check if another worker already has the result in Redis
@@ -63,11 +136,11 @@ async function extractFormats(videoId, options: {
   // the volatile cache Redis is temporarily unavailable.
   if (hasRedis() && hasCacheRedis()) {
     // Try to acquire extraction lock — if another worker is extracting, wait for result
-    extractionLockToken = await acquireLock(`extract:${videoId}`, EXTRACTION_LOCK_LEASE_MS);
+    extractionLockToken = await acquireLock(extractionLockKey, EXTRACTION_LOCK_LEASE_MS);
     if (!extractionLockToken) {
       // A request in this process may have populated the in-flight map while
       // the Redis checks above were pending. Join it instead of polling Redis.
-      const newlyLocalRequest = extractionInflight.get(videoId);
+      const newlyLocalRequest = extractionInflight.get(flightKey);
       if (newlyLocalRequest) return newlyLocalRequest;
       // Another worker is extracting — poll Redis for result
       const waitDeadline = Date.now() + EXTRACTION_WAIT_MS;
@@ -82,7 +155,7 @@ async function extractFormats(videoId, options: {
     }
     if (extractionLockToken !== 'local') {
       lockRenewTimer = setInterval(() => {
-        void renewLock(`extract:${videoId}`, extractionLockToken, EXTRACTION_LOCK_LEASE_MS).then((renewed) => {
+          void renewLock(extractionLockKey, extractionLockToken, EXTRACTION_LOCK_LEASE_MS).then((renewed) => {
           if (!renewed) console.warn(`[stream ${videoId}] extraction ownership lease was lost`);
         });
       }, Math.floor(EXTRACTION_LOCK_LEASE_MS / 3));
@@ -91,7 +164,7 @@ async function extractFormats(videoId, options: {
   }
 
   try {
-    return await dedup(extractionInflight, videoId, async () => {
+    return await dedup(extractionInflight, flightKey, async () => {
       const startedAt = Date.now();
       let queueWaitMs = 0;
       let metricResult = 'error';
@@ -107,6 +180,8 @@ async function extractFormats(videoId, options: {
           timeoutMs: EXTRACTION_WAIT_MS,
           priority,
           forceRefresh: options.forceRefresh === true,
+          preferRich: options.preferRich === true,
+          preferCaptions: options.preferCaptions === true,
         });
         queueWaitMs = queued?.waitMs || 0;
         if (queued?.status === 'completed' && queued.result) {
@@ -116,11 +191,17 @@ async function extractFormats(videoId, options: {
             const hlsCount = fmts.filter(f => f.protocol && f.protocol.startsWith('m3u8') && f.vcodec && f.vcodec !== 'none').length;
             const directCount = fmts.filter(f => f.url && (!f.protocol || f.protocol === 'https' || f.protocol === 'http')).length;
             console.log(`[stream ${videoId}] ${fmts.length} formats (${hlsCount} HLS, ${directCount} direct) via extraction-worker (${result._extractedVia || 'unknown'})`);
-            await setCache(videoId, result);
-            await cacheVideoDetailsFromInfo(videoId, result);
+            await setCache(videoId, result, { captionOnly: options.preferCaptions === true });
+            if (!options.preferCaptions) {
+              await cacheVideoDetailsFromInfo(videoId, result);
+              scheduleBasicExtractionEnrichment(videoId, result, priority);
+            }
           } else {
-            await formatCache.setAsync(videoId, { data: result, expires: Date.now() + 15_000 });
-            if (result.live_status && result.live_status !== 'not_live') {
+            await setCache(videoId, result, {
+              captionOnly: options.preferCaptions === true,
+              ttlMs: 15_000,
+            });
+            if (!options.preferCaptions && result.live_status && result.live_status !== 'not_live') {
               await cacheVideoDetailsFromInfo(videoId, result);
             }
           }
@@ -164,6 +245,8 @@ async function extractFormats(videoId, options: {
       const extractedInfo = await extractWithStrategy(videoId, withYtdlpSlot, {
         priority,
         forceRefresh: options.forceRefresh === true,
+        preferRich: options.preferRich === true,
+        preferCaptions: options.preferCaptions === true,
         onStep: (step) => notifyExtractionStep(videoId, step),
         logTag: 'yt-dlp',
       });
@@ -174,15 +257,18 @@ async function extractFormats(videoId, options: {
         const msg = 'Extraction failed within the bounded backend deadline. YouTube may be rate-limiting or requiring fresh cookies.';
         console.error(`[stream ${videoId}] ${msg}`);
         const empty = { formats: [], duration: 0, _unavailable: msg };
-        await formatCache.setAsync(videoId, { data: empty, expires: Date.now() + 15_000 });
+        await setCache(videoId, empty, {
+          captionOnly: options.preferCaptions === true,
+          ttlMs: 15_000,
+        });
         return empty;
       }
 
       if (info._permanent) {
         metricResult = 'permanent';
         const { _permanent, ...result } = info;
-        await setCache(videoId, result);
-        if (result.live_status && result.live_status !== 'not_live') {
+        await setCache(videoId, result, { captionOnly: options.preferCaptions === true });
+        if (!options.preferCaptions && result.live_status && result.live_status !== 'not_live') {
           await cacheVideoDetailsFromInfo(videoId, result);
         }
         return result;
@@ -192,8 +278,11 @@ async function extractFormats(videoId, options: {
       const hlsCount = fmts.filter(f => f.protocol && f.protocol.startsWith('m3u8') && f.vcodec && f.vcodec !== 'none').length;
       const directCount = fmts.filter(f => f.url && (!f.protocol || f.protocol === 'https' || f.protocol === 'http')).length;
       console.log(`[stream ${videoId}] ${fmts.length} formats (${hlsCount} HLS, ${directCount} direct), duration=${info.duration}s via ${info._extractedVia || 'yt-dlp'}`);
-      await setCache(videoId, info);
-      await cacheVideoDetailsFromInfo(videoId, info);
+      await setCache(videoId, info, { captionOnly: options.preferCaptions === true });
+      if (!options.preferCaptions) {
+        await cacheVideoDetailsFromInfo(videoId, info);
+        scheduleBasicExtractionEnrichment(videoId, info, priority);
+      }
       metricResult = 'success';
       logger.sampledInfo('extraction-perf', 'extraction-perf', {
         videoId,
@@ -219,7 +308,7 @@ async function extractFormats(videoId, options: {
           observeMetric('extraction_queue_wait_seconds', queueWaitMs / 1000, { priority });
         }
         if (lockRenewTimer) clearInterval(lockRenewTimer);
-        if (extractionLockToken) await releaseLock(`extract:${videoId}`, extractionLockToken);
+        if (extractionLockToken) await releaseLock(extractionLockKey, extractionLockToken);
       }
     }, { name: 'stream_extraction', maxEntries: 256 });
   } catch (error) {
@@ -227,7 +316,7 @@ async function extractFormats(videoId, options: {
     // the single-flight owner starts. Release that unused lease immediately.
     if (error instanceof SingleFlightCapacityError) {
       if (lockRenewTimer) clearInterval(lockRenewTimer);
-      if (extractionLockToken) await releaseLock(`extract:${videoId}`, extractionLockToken);
+      if (extractionLockToken) await releaseLock(extractionLockKey, extractionLockToken);
     }
     throw error;
   }
@@ -236,4 +325,5 @@ async function extractFormats(videoId, options: {
 export {
   getCached,
   extractFormats,
+  BASIC_EXTRACTION_TTL_MS,
 };

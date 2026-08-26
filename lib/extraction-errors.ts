@@ -15,4 +15,3 @@ function classifyPermanentYouTubeUnavailable(value: unknown): PermanentYouTubeUn
 }
 
 export { classifyPermanentYouTubeUnavailable };
-export type { PermanentYouTubeUnavailableKind };

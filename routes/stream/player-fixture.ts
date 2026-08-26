@@ -21,6 +21,12 @@ const FIXTURE_VIDEO_REPS = [
   { formatId: 'v360', width: 640, height: 360, bandwidth: 800_000, bitrate: '800k' },
   { formatId: 'v720', width: 1280, height: 720, bandwidth: 1_800_000, bitrate: '1800k' },
 ];
+// Same-height tier for presentation-resolution coverage: identical 640x360
+// dimensions to v360 with a distinct bitrate, so rendition ownership can only
+// be resolved through segment timelines rather than resolution changes.
+// Opt-in per manifest via the fixtureSameHeight query flag so existing ladder
+// expectations across the suite stay untouched.
+const SAME_HEIGHT_TIER = { formatId: 'v360hi', width: 640, height: 360, bandwidth: 1_400_000, bitrate: '1400k' };
 const fixtureFaultCounts = new Map<string, number>();
 const fixtureLiveSeq = new Map<string, number>();
 const fixtureQualityLiveStartedAt = new Map<string, number>();
@@ -70,6 +76,7 @@ function ensureFixtureFiles() {
   const audioTsPath = path.join(FIXTURE_DIR, 'audio.ts');
   const timelineTsPath = path.join(FIXTURE_DIR, 'v360-timeline.ts');
   const seekTsPaths = [0, 1].map(index => path.join(FIXTURE_DIR, `v360-seek-${index}.ts`));
+  const sameHeightPath = path.join(FIXTURE_DIR, `${SAME_HEIGHT_TIER.formatId}.mp4`);
   if (
     fs.existsSync(audioPath)
     && videoPaths.every(filePath => fs.existsSync(filePath))
@@ -79,6 +86,7 @@ function ensureFixtureFiles() {
     && fs.existsSync(audioTsPath)
     && fs.existsSync(timelineTsPath)
     && seekTsPaths.every(filePath => fs.existsSync(filePath))
+    && fs.existsSync(sameHeightPath)
   ) return;
 
   if (!fs.existsSync(audioPath) || !videoPaths.every(filePath => fs.existsSync(filePath))) {
@@ -110,6 +118,27 @@ function ensureFixtureFiles() {
       '-b:a', '64k',
       '-movflags', '+faststart+dash+frag_keyframe+global_sidx',
       audioPath,
+    ], { stdio: 'ignore' });
+  }
+
+  if (!fs.existsSync(sameHeightPath)) {
+    execFileSync('ffmpeg', [
+      '-y',
+      '-f', 'lavfi',
+      '-i', `testsrc=size=${SAME_HEIGHT_TIER.width}x${SAME_HEIGHT_TIER.height}:rate=24:duration=${FIXTURE_DURATION}`,
+      '-an',
+      '-vf', `scale=${SAME_HEIGHT_TIER.width}:${SAME_HEIGHT_TIER.height}`,
+      ...h264FixtureEncoderArgs('baseline'),
+      '-level:v', '3.1',
+      '-pix_fmt', 'yuv420p',
+      '-b:v', SAME_HEIGHT_TIER.bitrate,
+      '-maxrate', SAME_HEIGHT_TIER.bitrate,
+      '-bufsize', SAME_HEIGHT_TIER.bitrate,
+      '-g', '24',
+      '-keyint_min', '24',
+      '-sc_threshold', '0',
+      '-movflags', '+faststart+dash+frag_keyframe+global_sidx',
+      sameHeightPath,
     ], { stdio: 'ignore' });
   }
 
@@ -269,7 +298,18 @@ function fixtureVideoFormats(): Record<string, FixtureFormat> {
       height: rep.height,
     }] as const;
   });
-  return Object.fromEntries([...baseline, ...main]);
+  const sameHeightPath = path.join(FIXTURE_DIR, `${SAME_HEIGHT_TIER.formatId}.mp4`);
+  const sameHeight = [[SAME_HEIGHT_TIER.formatId, {
+    formatId: SAME_HEIGHT_TIER.formatId,
+    filePath: sameHeightPath,
+    contentType: 'video/mp4',
+    ...rangesFor(sameHeightPath),
+    bandwidth: SAME_HEIGHT_TIER.bandwidth,
+    codecs: 'avc1.42c01f',
+    width: SAME_HEIGHT_TIER.width,
+    height: SAME_HEIGHT_TIER.height,
+  }]] as const;
+  return Object.fromEntries([...baseline, ...main, ...sameHeight]);
 }
 
 function getFixtureFormats(): Record<string, FixtureFormat> {
@@ -394,12 +434,21 @@ function rangeAttr(range: BoxRange) {
   return `${range.start}-${range.end}`;
 }
 
+function fixtureLadderFor(formats: Record<string, FixtureFormat>, query: Record<string, unknown> = {}) {
+  const videos = FIXTURE_VIDEO_REPS.map(rep => formats[rep.formatId]);
+  if (firstQueryValue(query.fixtureSameHeight)) {
+    const insertAfter = videos.findIndex(video => video.height === SAME_HEIGHT_TIER.height);
+    videos.splice(insertAfter + 1, 0, formats[SAME_HEIGHT_TIER.formatId]);
+  }
+  return videos;
+}
+
 function buildFixtureMPD(videoId: string, query: Record<string, unknown> = {}) {
   if (firstQueryValue(query.fixtureLive) === 'quality1080') {
     return buildFixtureQualityLiveMPD(videoId, query);
   }
   const formats = getFixtureFormats();
-  const videos = FIXTURE_VIDEO_REPS.map(rep => formats[rep.formatId]);
+  const videos = fixtureLadderFor(formats, query);
   const audio = formats.a64;
   const faultQuery = fixtureFaultQuery(query);
   const templateMode = firstQueryValue(query.fixtureTemplate);
@@ -470,7 +519,7 @@ function buildFixtureHlsMaster(videoId: string, query: Record<string, unknown> =
   const fixtureMode = firstQueryValue(query.fixtureHls);
   const videos = fixtureMode === 'ts-timeline' || fixtureMode === 'ts-seek'
     ? [formats.v360]
-    : FIXTURE_VIDEO_REPS.map(rep => formats[rep.formatId]);
+    : fixtureLadderFor(formats, query);
   const benchmarkGroups = fixtureMode === 'benchmark-groups';
   const mediaGroups = fixtureMode === 'groups' || fixtureMode === 'ts-groups' || benchmarkGroups;
   const tsMode = fixtureMode === 'ts' || fixtureMode === 'ts-muxed' || fixtureMode === 'ts-groups' || fixtureMode === 'ts-aes' || fixtureMode === 'ts-extensionless' || fixtureMode === 'mixed-container' || fixtureMode === 'ts-timeline' || fixtureMode === 'ts-seek';

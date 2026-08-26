@@ -1,0 +1,185 @@
+name: Production release
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Commit, tag, or branch to release
+        required: true
+        default: master
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: production-release
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      release_sha: ${{ steps.release.outputs.sha }}
+      app_image: ${{ steps.release.outputs.app_image }}
+      edge_image: ${{ steps.release.outputs.edge_image }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }}
+      - id: release
+        name: Resolve immutable release identifiers
+        shell: bash
+        run: |
+          owner="${GITHUB_REPOSITORY_OWNER,,}"
+          image_name="${GITHUB_REPOSITORY#*/}"
+          image_name="${image_name,,}"
+          printf 'sha=%s\n' "$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          printf 'app_image=ghcr.io/%s/%s-app\n' "$owner" "$image_name" >> "$GITHUB_OUTPUT"
+          printf 'edge_image=ghcr.io/%s/%s-edge\n' "$owner" "$image_name" >> "$GITHUB_OUTPUT"
+
+  verify:
+    needs: prepare
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.release_sha }}
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+      - name: Install media fixture dependency
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes ffmpeg
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm run check:player-page
+      - run: pnpm run typecheck
+      - run: pnpm run build
+      - run: pnpm run test:all
+
+  publish:
+    needs: [prepare, verify]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.release_sha }}
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Refuse to overwrite an existing release
+        env:
+          APP_TAG: ${{ needs.prepare.outputs.app_image }}:${{ needs.prepare.outputs.release_sha }}
+          EDGE_TAG: ${{ needs.prepare.outputs.edge_image }}:${{ needs.prepare.outputs.release_sha }}
+        run: |
+          if docker buildx imagetools inspect "$APP_TAG" >/dev/null 2>&1; then
+            echo "Release image already exists: $APP_TAG" >&2
+            exit 1
+          fi
+          if docker buildx imagetools inspect "$EDGE_TAG" >/dev/null 2>&1; then
+            echo "Release image already exists: $EDGE_TAG" >&2
+            exit 1
+          fi
+      - id: app
+        name: Build and publish application image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          target: app
+          push: true
+          tags: ${{ needs.prepare.outputs.app_image }}:${{ needs.prepare.outputs.release_sha }}
+          labels: |
+            org.opencontainers.image.revision=${{ needs.prepare.outputs.release_sha }}
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+          cache-from: type=gha,scope=production-images
+          cache-to: type=gha,mode=max,scope=production-images
+      - id: edge
+        name: Build and publish edge image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          target: edge
+          push: true
+          tags: ${{ needs.prepare.outputs.edge_image }}:${{ needs.prepare.outputs.release_sha }}
+          labels: |
+            org.opencontainers.image.revision=${{ needs.prepare.outputs.release_sha }}
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+          cache-from: type=gha,scope=production-images
+          cache-to: type=gha,mode=max,scope=production-images
+      - name: Attest application image
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-name: ${{ needs.prepare.outputs.app_image }}
+          subject-digest: ${{ steps.app.outputs.digest }}
+          push-to-registry: true
+      - name: Attest edge image
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-name: ${{ needs.prepare.outputs.edge_image }}
+          subject-digest: ${{ steps.edge.outputs.digest }}
+          push-to-registry: true
+
+  deploy:
+    needs: [prepare, publish]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: production
+    env:
+      PROD_HOST: ${{ vars.PRODUCTION_HOST }}
+      PROD_USER: ${{ vars.PRODUCTION_USER }}
+      PROD_PATH: ${{ vars.PRODUCTION_DEPLOY_PATH }}
+      PUBLIC_HEALTH_URL: ${{ vars.PRODUCTION_HEALTH_URL }}
+      PROD_SSH_KEY: ${{ secrets.PRODUCTION_SSH_PRIVATE_KEY }}
+      PROD_KNOWN_HOSTS: ${{ secrets.PRODUCTION_SSH_KNOWN_HOSTS }}
+      APP_IMAGE: ${{ needs.prepare.outputs.app_image }}
+      EDGE_IMAGE: ${{ needs.prepare.outputs.edge_image }}
+      RELEASE_SHA: ${{ needs.prepare.outputs.release_sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.release_sha }}
+      - name: Validate deployment configuration
+        shell: bash
+        run: |
+          : "${PROD_HOST:?Set the production environment variable PRODUCTION_HOST}"
+          : "${PROD_USER:?Set the production environment variable PRODUCTION_USER}"
+          : "${PROD_PATH:?Set the production environment variable PRODUCTION_DEPLOY_PATH}"
+          : "${PROD_SSH_KEY:?Set the production secret PRODUCTION_SSH_PRIVATE_KEY}"
+          : "${PROD_KNOWN_HOSTS:?Set the production secret PRODUCTION_SSH_KNOWN_HOSTS}"
+          [[ "$PROD_USER" =~ ^[a-z_][a-z0-9_-]*$ ]]
+          [[ "$PROD_PATH" =~ ^/[a-zA-Z0-9._/-]+$ ]]
+      - name: Configure SSH
+        shell: bash
+        run: |
+          install -d -m 700 "$HOME/.ssh"
+          printf '%s\n' "$PROD_SSH_KEY" > "$HOME/.ssh/production"
+          printf '%s\n' "$PROD_KNOWN_HOSTS" > "$HOME/.ssh/known_hosts"
+          chmod 600 "$HOME/.ssh/production" "$HOME/.ssh/known_hosts"
+      - name: Upload release controller
+        shell: bash
+        run: |
+          ssh -i "$HOME/.ssh/production" "$PROD_USER@$PROD_HOST" \
+            "install -d -m 750 '$PROD_PATH/deploy'"
+          scp -i "$HOME/.ssh/production" docker-compose.prod.yml \
+            "$PROD_USER@$PROD_HOST:$PROD_PATH/docker-compose.prod.yml"
+          scp -i "$HOME/.ssh/production" deploy/production-release.sh \
+            "$PROD_USER@$PROD_HOST:$PROD_PATH/deploy/production-release.sh"
+      - name: Deploy and verify
+        shell: bash
+        run: |
+          printf -v remote_command \
+            "cd %q && chmod 750 deploy/production-release.sh && APP_IMAGE=%q EDGE_IMAGE=%q RELEASE_SHA=%q PUBLIC_HEALTH_URL=%q deploy/production-release.sh deploy" \
+            "$PROD_PATH" "$APP_IMAGE" "$EDGE_IMAGE" "$RELEASE_SHA" "$PUBLIC_HEALTH_URL"
+          ssh -i "$HOME/.ssh/production" "$PROD_USER@$PROD_HOST" "$remote_command"

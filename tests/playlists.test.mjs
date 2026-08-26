@@ -271,7 +271,7 @@ describe('playlist parsing', () => {
     assert.doesNotMatch(playlistRouteSource, /getExpandedPlaylistDetails/);
     assert.match(playlistViewSource, /class="import-btn playlist-load-more"/);
     assert.match(playlistViewSource, /data-max-items="500"/);
-    assert.match(playlistViewSource, /fetch\('\/playlist\/continuation\?'/);
+    assert.match(playlistViewSource, /fetchJsonWithDeadline\('\/playlist\/continuation\?'/);
     assert.match(playlistViewSource, /createDocumentFragment\(\)/);
     assert.match(playlistRouteSource, /cardMetadata/);
     assert.match(playlistViewSource, /data\.cardMetadata/);

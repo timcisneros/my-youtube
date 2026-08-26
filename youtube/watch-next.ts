@@ -488,4 +488,3 @@ export {
   mergeWatchNextSnapshots,
   parseWatchNextSnapshot,
 };
-export type { WatchNextOptions, WatchNextSnapshot };

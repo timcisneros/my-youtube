@@ -205,4 +205,3 @@ export {
   retryTransientUpstream,
   upstreamHostLabel,
 };
-export type { BoundedFetchOptions, TransientRetryOptions };

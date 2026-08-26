@@ -246,8 +246,5 @@ export {
   createCloudflareAccessVerifier,
   getConfiguredCloudflareAccessVerifier,
   isCloudflareTunnelProfile,
-  isPublicSharePath,
-  normalizeTeamOrigin,
   validateCloudflareTunnelEnvironment,
 };
-export type { AccessVerifier, CloudflareAccessIdentity };

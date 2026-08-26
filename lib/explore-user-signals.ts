@@ -194,4 +194,3 @@ export {
   mapExploreUserSignalRows,
   querySqliteExploreUserSignals,
 };
-export type { ExploreUserSignalRow };

@@ -17,12 +17,26 @@ import db from '../db.js';
 import { listDownloadedFormats } from '../lib/download-files.js';
 import { runtimeAssetUrl } from '../lib/runtime-assets.js';
 import { subscribeTaskEvents } from '../lib/task-events.js';
+import {
+  VIDEO_ID_PATTERN,
+  addPlaybackQueueItem,
+  activatePlaybackQueue,
+  clearPlaybackQueue,
+  createPlaybackQueue,
+  filterPlaybackQueueItems,
+  normalizePlaybackQueue,
+  removePlaybackQueueItem,
+  reorderPlaybackQueueItems,
+  setRecommendedQueueNext,
+} from '../lib/playback-queue.js';
 
 const router = Router();
 const TODAY_AUTOPLAY_EVENT_WAIT_MS = Math.max(1_000,
   Number(process.env.TODAY_AUTOPLAY_EVENT_WAIT_MS) || 5_000);
-const INITIAL_PLAYER_DETAILS_WAIT_MS = Math.max(500,
-  Number(process.env.INITIAL_PLAYER_DETAILS_WAIT_MS) || 3_000);
+const INITIAL_PLAYER_DETAILS_WAIT_MS = Math.max(250,
+  Number(process.env.INITIAL_PLAYER_DETAILS_WAIT_MS) || 750);
+const PLAYER_OPTIONAL_DATA_WAIT_MS = Math.max(250,
+  Number(process.env.PLAYER_OPTIONAL_DATA_WAIT_MS) || 1_000);
 
 type AutoplayNextCandidate = {
   videoId: string;
@@ -161,6 +175,8 @@ async function getLocalPlaylistDetails(userId: string, playlistId: string, reque
     'next',
   ));
   const rows = page.items;
+  const liveStatuses = await Promise.resolve(db.getLiveStatuses(rows.map(row => row.video_id)))
+    .catch(() => ({} as Record<string, string>));
   const items = rows.map(row => ({
     videoId: row.video_id,
     title: row.title || row.video_id,
@@ -168,8 +184,9 @@ async function getLocalPlaylistDetails(userId: string, playlistId: string, reque
     channelId: row.channel_id || '',
     lengthText: '',
     index: row.position,
-    available: true,
-    unavailableReason: '',
+    liveStatus: liveStatuses[row.video_id] || '',
+    available: liveStatuses[row.video_id] !== 'is_upcoming',
+    unavailableReason: liveStatuses[row.video_id] === 'is_upcoming' ? 'Upcoming video' : '',
   }));
   return {
     playlistId,
@@ -198,7 +215,7 @@ function buildPlaylistContext(fetchedPlaylist: PlaylistSource | null, videoId: s
     ? fetchedPlaylist.items.slice(foundArrayIndex + 1).find((item) => item.available && item.videoId) || null
     : null;
   const buildPlaylistWatchUrl = (item: { videoId: string; index: number } | null) => item
-    ? `/watch?v=${item.videoId}&list=${encodeURIComponent(fetchedPlaylist.playlistId)}&index=${item.index}`
+    ? `/watch?v=${item.videoId}`
     : '';
   return {
     ...fetchedPlaylist,
@@ -208,18 +225,9 @@ function buildPlaylistContext(fetchedPlaylist: PlaylistSource | null, videoId: s
   };
 }
 
-// Preserve data that is already cached/synchronous without allowing optional
-// remote metadata to hold the player document open.
-function resolveThisTurn<T>(promise: Promise<T>): Promise<T | null> {
-  return Promise.race([
-    promise,
-    new Promise<null>((resolve) => setTimeout(() => resolve(null), 0)),
-  ]);
-}
-
 // The shell and its media preloads are flushed first. While the browser starts
-// those downloads, give Watch Next a bounded opportunity to provide the title,
-// description, and public channel stats for the initial server-rendered body.
+// those downloads, give the lightweight identity lookup a bounded opportunity
+// to provide the title for the initial server-rendered body.
 function resolveWithin<T>(promise: Promise<T>, timeoutMs: number): Promise<T | null> {
   return new Promise(resolve => {
     let settled = false;
@@ -244,23 +252,17 @@ function resolveWithin<T>(promise: Promise<T>, timeoutMs: number): Promise<T | n
 }
 
 async function getInitialPlayerDetails(videoId: string) {
-  const video = await getVideoDetails(videoId);
-  const subscriberCountUnresolved = video.subscriberCount == null
-    && video.subscriberCountResolved !== true;
-  const publishedAtUnresolved = !Number.isFinite(Date.parse(String(video.publishedAt || '')));
-  await enrichFromNext(video, {
-    // Upgrade an old "complete" cache record immediately. New records can use
-    // a fresh shared Watch Next snapshot without bypassing its cache.
-    forceRefresh: (subscriberCountUnresolved || publishedAtUnresolved)
-      && Boolean(video.enrichmentAttemptedAt),
-  });
-  return video;
+  // Watch Next is supplemental and already starts after playback. Starting it
+  // here competes with extraction for the same upstream budget and can hold an
+  // otherwise ready player document open.
+  return getVideoDetails(videoId);
 }
 
 router.get('/', ensureAuth, async (req, res) => {
   const videoId = req.query.v as string;
   if (!videoId) return res.redirect('/');
-  if (!/^[A-Za-z0-9_-]{11}$/.test(videoId)) return res.status(400).end('Invalid video ID');
+  if (!VIDEO_ID_PATTERN.test(videoId)) return res.status(400).end('Invalid video ID');
+  req.session.playbackQueue = activatePlaybackQueue(req.session.playbackQueue, videoId);
   const playlistId = sanitizePlaylistId(req.query.list);
   const requestedPlaylistIndex = Math.max(1, parseInt(String(req.query.index || '0'), 10) || 0);
   const tRaw = String(req.query.t || '0').replace(/s$/, '');
@@ -283,16 +285,6 @@ router.get('/', ensureAuth, async (req, res) => {
   buildMPD(videoId).catch(() => {});
 
   const videoP = getInitialPlayerDetails(videoId).catch(() => null);
-  const bootstrapP = Promise.resolve(
-    db.getPlayerBootstrapData(req.session.userId, videoId, startTime === 0),
-  );
-  const downloadedFormatsP = listDownloadedFormats(videoId);
-  // Local playlists are an inexpensive DB lookup. Remote YouTube playlist
-  // context starts in the browser only after the playback provider is ready,
-  // so it cannot consume an extraction slot or bandwidth during startup.
-  const playlistP = playlistId
-    ? getLocalPlaylistDetails(req.session.userId, playlistId, requestedPlaylistIndex).catch(() => null)
-    : Promise.resolve(null);
 
   // Flush shell with the native player + preload in head. Runtime asset hashes
   // are captured at process startup, so the dev command watches generated JS
@@ -309,30 +301,54 @@ router.get('/', ensureAuth, async (req, res) => {
       `  <script src="${runtimeAssetUrl('player-page.min.js')}" defer fetchpriority="low"><\/script>`
   });
 
+  // Start local, optional page data only after the browser has received the
+  // document shell. A busy SQLite/file-system read must never delay navigation
+  // commit or make a clicked Today card appear to do nothing.
+  const bootstrapP = Promise.resolve(
+    db.getPlayerBootstrapData(req.session.userId, videoId, startTime === 0),
+  );
+  const downloadedFormatsP = listDownloadedFormats(videoId);
+  // Remote YouTube playlist context starts in the browser only after the
+  // playback provider is ready, so it cannot consume an extraction slot or
+  // bandwidth during startup.
+  const playlistP = playlistId
+    ? getLocalPlaylistDetails(req.session.userId, playlistId, requestedPlaylistIndex).catch(() => null)
+    : Promise.resolve(null);
+
   try {
     const [initialVideo, fetchedPlaylist, bootstrap, downloadedFormats] = await Promise.all([
       resolveWithin(videoP, INITIAL_PLAYER_DETAILS_WAIT_MS),
-      resolveThisTurn(playlistP),
-      bootstrapP,
-      downloadedFormatsP,
+      resolveWithin(playlistP, PLAYER_OPTIONAL_DATA_WAIT_MS),
+      resolveWithin(bootstrapP, PLAYER_OPTIONAL_DATA_WAIT_MS),
+      resolveWithin(downloadedFormatsP, PLAYER_OPTIONAL_DATA_WAIT_MS),
     ]);
+    const safeBootstrap = bootstrap || {
+      display: null,
+      download: null,
+      publishedAt: '',
+      liveStatus: '',
+      watchTime: null,
+      tags: [],
+      rating: 0,
+    };
+    const safeDownloadedFormats = downloadedFormats || [];
     let video = initialVideo;
     if (!video || !video.title) {
-      if (bootstrap.display) {
+      if (safeBootstrap.display) {
         video = {
           videoId,
-          title: bootstrap.display.title,
-          channelTitle: bootstrap.display.channelTitle,
-          channelId: bootstrap.display.channelId,
-          channelHandle: bootstrap.display.channelHandle || '',
-          description: '', publishedAt: bootstrap.publishedAt, viewCount: null, likeCount: null,
+          title: safeBootstrap.display.title,
+          channelTitle: safeBootstrap.display.channelTitle,
+          channelId: safeBootstrap.display.channelId,
+          channelHandle: safeBootstrap.display.channelHandle || '',
+          description: '', publishedAt: safeBootstrap.publishedAt, viewCount: null, likeCount: null,
         };
-      } else if (bootstrap.download) {
+      } else if (safeBootstrap.download) {
         video = {
           videoId,
-          title: bootstrap.download.title,
-          channelTitle: bootstrap.download.channel_title,
-          description: '', channelId: '', publishedAt: bootstrap.publishedAt, viewCount: null, likeCount: null,
+          title: safeBootstrap.download.title,
+          channelTitle: safeBootstrap.download.channel_title,
+          description: '', channelId: '', publishedAt: safeBootstrap.publishedAt, viewCount: null, likeCount: null,
         };
       }
     }
@@ -343,19 +359,19 @@ router.get('/', ensureAuth, async (req, res) => {
         channelTitle: '',
         description: '',
         channelId: '',
-        publishedAt: bootstrap.publishedAt,
+        publishedAt: safeBootstrap.publishedAt,
         viewCount: null,
         likeCount: null,
-        liveStatus: bootstrap.liveStatus || undefined,
+        liveStatus: safeBootstrap.liveStatus || undefined,
       };
     } else if (!video.title) {
       video = { ...video, title: '' };
     }
-    if (!video.publishedAt && bootstrap.publishedAt) {
-      video = { ...video, publishedAt: bootstrap.publishedAt };
+    if (!video.publishedAt && safeBootstrap.publishedAt) {
+      video = { ...video, publishedAt: safeBootstrap.publishedAt };
     }
-    if (!video.liveStatus && bootstrap.liveStatus) {
-      video = { ...video, liveStatus: bootstrap.liveStatus };
+    if (!video.liveStatus && safeBootstrap.liveStatus) {
+      video = { ...video, liveStatus: safeBootstrap.liveStatus };
     }
     // The ID is an internal routing key, not user-facing metadata. Older
     // caches may contain it as a title fallback; keep the title pending until
@@ -363,7 +379,7 @@ router.get('/', ensureAuth, async (req, res) => {
     if (video.title === videoId) video = { ...video, title: '' };
     // Pass saved watch position so the player can seek before buffering starts
     const savedPosition = startTime === 0
-      ? (bootstrap.watchTime?.last_position || 0)
+      ? (safeBootstrap.watchTime?.last_position || 0)
       : 0;
     // Check if this video has a completed local download — pass the height
     // so the player can pin ABR and serve from disk instead of YouTube.
@@ -378,17 +394,28 @@ router.get('/', ensureAuth, async (req, res) => {
       '399': 1080, '400': 1440, '401': 2160, '571': 4320,
     };
     let downloadedHeight = 0;
-    for (const entry of downloadedFormats) {
+    for (const entry of safeDownloadedFormats) {
       const h = itagHeight[entry.formatId] || 0;
       if (h > downloadedHeight) downloadedHeight = h;
     }
     const playlist = buildPlaylistContext(fetchedPlaylist, videoId, requestedPlaylistIndex);
+    if (playlist) {
+      req.session.playbackQueue = createPlaybackQueue(
+        'playlist',
+        playlist.items.filter(item => item.available && item.videoId),
+        videoId,
+      ) || activatePlaybackQueue(req.session.playbackQueue, videoId, video);
+    } else {
+      req.session.playbackQueue = activatePlaybackQueue(req.session.playbackQueue, videoId, video);
+    }
+    req.session.playbackQueue = await filterKnownUpcomingQueueItems(req.session.playbackQueue, videoId);
+    const playbackQueue = req.session.playbackQueue;
     await res.streamContent('player-shell', {
       video,
-      tags: bootstrap.tags,
+      tags: safeBootstrap.tags,
       startTime,
       streamToken,
-      currentRating: bootstrap.rating,
+      currentRating: safeBootstrap.rating,
       savedPosition,
       inlineMPD,
       inlineVia,
@@ -397,11 +424,114 @@ router.get('/', ensureAuth, async (req, res) => {
       playlist,
       requestedPlaylistId: playlistId,
       requestedPlaylistIndex,
+      playbackQueue,
     });
   } catch (err) {
     console.error('Player error:', err.message);
     res.streamError('Failed to load video');
   }
+});
+
+function savePlaybackQueueSession(req: Request) {
+  return new Promise<void>((resolve, reject) => {
+    req.session.save(error => error ? reject(error) : resolve());
+  });
+}
+
+async function filterKnownUpcomingQueueItems(value: unknown, currentVideoId: string) {
+  const state = activatePlaybackQueue(value, currentVideoId);
+  const futureVideoIds = state.items.slice(state.currentIndex + 1).map(item => item.videoId);
+  if (!futureVideoIds.length) return state;
+  const statuses = await Promise.resolve(db.getLiveStatuses(futureVideoIds))
+    .catch(() => ({} as Record<string, string>));
+  const blocked = futureVideoIds.filter(videoId => statuses[videoId] === 'is_upcoming');
+  return blocked.length ? filterPlaybackQueueItems(state, currentVideoId, blocked) : state;
+}
+
+router.get('/queue', ensureAuth, async (req, res) => {
+  const currentVideoId = String(req.query.v || '');
+  if (!VIDEO_ID_PATTERN.test(currentVideoId)) {
+    return res.status(400).json({ error: 'Invalid current video ID' });
+  }
+  req.session.playbackQueue = await filterKnownUpcomingQueueItems(req.session.playbackQueue, currentVideoId);
+  await savePlaybackQueueSession(req);
+  return res.json(req.session.playbackQueue);
+});
+
+router.post('/queue', ensureAuth, async (req, res) => {
+  const action = String(req.body?.action || '');
+  const currentVideoId = String(req.body?.currentVideoId || '');
+  if (!VIDEO_ID_PATTERN.test(currentVideoId)) {
+    return res.status(400).json({ error: 'Invalid current video ID' });
+  }
+
+  req.session.playbackQueue = await filterKnownUpcomingQueueItems(
+    req.session.playbackQueue,
+    currentVideoId,
+  );
+
+  if (action === 'replace') {
+    const source = req.body?.source === 'today' || req.body?.source === 'playlist'
+      ? req.body.source
+      : 'recommended';
+    const replacement = createPlaybackQueue(source, req.body?.items, currentVideoId);
+    if (!replacement || replacement.currentIndex < 0) {
+      return res.status(400).json({ error: 'Queue must include the current video' });
+    }
+    req.session.playbackQueue = replacement;
+  } else if (action === 'set-next') {
+    req.session.playbackQueue = setRecommendedQueueNext(
+      req.session.playbackQueue, currentVideoId, req.body?.item,
+    );
+  } else if (action === 'add') {
+    const videoId = String(req.body?.videoId || '');
+    if (!VIDEO_ID_PATTERN.test(videoId)) return res.status(400).json({ error: 'Invalid queue video ID' });
+    if (videoId === currentVideoId) return res.status(409).json({ error: 'This video is already playing' });
+    const [details, storedStatuses] = await Promise.all([
+      resolveWithin(getVideoDetails(videoId), 3_000).catch(() => null),
+      Promise.resolve(db.getLiveStatuses([videoId])).catch(() => ({} as Record<string, string>)),
+    ]);
+    const liveStatus = details?.liveStatus || storedStatuses[videoId] || '';
+    const publishedAt = details?.publishedAt || '';
+    if (!details && !liveStatus) {
+      return res.status(503).json({ error: 'Could not verify that this video has been released' });
+    }
+    const publishedMs = Date.parse(publishedAt);
+    if (liveStatus === 'is_upcoming' || (Number.isFinite(publishedMs) && publishedMs > Date.now() + 5 * 60_000)) {
+      return res.status(409).json({ error: 'Upcoming videos cannot be added until they are released' });
+    }
+    req.session.playbackQueue = addPlaybackQueueItem(
+      req.session.playbackQueue,
+      currentVideoId,
+      {
+        videoId,
+        title: details?.title || '',
+        channelTitle: details?.channelTitle || '',
+        channelId: details?.channelId || '',
+        liveStatus,
+        publishedAt,
+      },
+    );
+  } else if (action === 'reorder') {
+    req.session.playbackQueue = reorderPlaybackQueueItems(
+      req.session.playbackQueue,
+      currentVideoId,
+      req.body?.videoIds,
+    );
+  } else if (action === 'remove') {
+    const videoId = String(req.body?.videoId || '');
+    if (!VIDEO_ID_PATTERN.test(videoId)) return res.status(400).json({ error: 'Invalid queue video ID' });
+    req.session.playbackQueue = removePlaybackQueueItem(
+      req.session.playbackQueue, currentVideoId, videoId,
+    );
+  } else if (action === 'clear') {
+    req.session.playbackQueue = clearPlaybackQueue(req.session.playbackQueue, currentVideoId);
+  } else {
+    return res.status(400).json({ error: 'Invalid queue action' });
+  }
+
+  await savePlaybackQueueSession(req);
+  return res.json(normalizePlaybackQueue(req.session.playbackQueue));
 });
 
 // Playlist UI and previous/next actions are secondary to playback startup.
@@ -513,6 +643,14 @@ router.post('/today-next', ensureAuth, async (req, res) => {
       refresh.status === 'pending',
       findCandidate,
     );
+    if (videoId && VIDEO_ID_PATTERN.test(videoId)) {
+      req.session.playbackQueue = setRecommendedQueueNext(
+        req.session.playbackQueue,
+        currentVideoId,
+        { videoId, title: '', channelTitle: '', channelId: '' },
+      );
+      await savePlaybackQueueSession(req);
+    }
     return res.json({ videoId });
   } catch {
     return res.status(503).json({ error: 'Today playback is temporarily unavailable' });

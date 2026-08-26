@@ -7,7 +7,7 @@ services:
     environment:
       POSTGRES_DB: myyoutube
       POSTGRES_USER: myyoutube
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-changeme}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
     volumes:
       - pg_data:/var/lib/postgresql/data
     healthcheck:
@@ -55,7 +55,7 @@ services:
     volumes:
       - thumbnail_cache:/var/cache/nginx/thumbnails
     healthcheck:
-      test: ["CMD", "wget", "-q", "--spider", "http://localhost/favicon.svg"]
+      test: ["CMD", "wget", "-q", "--spider", "http://localhost/health/ready"]
       interval: 10s
       timeout: 5s
       retries: 3
@@ -69,7 +69,7 @@ services:
         condition: service_healthy
     environment:
       NODE_ENV: production
-      DATABASE_URL: postgres://myyoutube:${POSTGRES_PASSWORD:-changeme}@postgres:5432/myyoutube
+      DATABASE_URL: postgres://myyoutube:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}@postgres:5432/myyoutube
       RSS_LEGACY_MIGRATION_BATCH_SIZE: ${RSS_LEGACY_MIGRATION_BATCH_SIZE:-200}
       EXPLORE_COWATCH_MAX_AGE_DAYS: ${EXPLORE_COWATCH_MAX_AGE_DAYS:-90}
       EXPLORE_COWATCH_PER_USER_LIMIT: ${EXPLORE_COWATCH_PER_USER_LIMIT:-50}
@@ -97,7 +97,7 @@ services:
       NODE_ENV: production
       PORT: 3000
       WEB_CONCURRENCY: ${WEB_CONCURRENCY:-4}
-      DATABASE_URL: postgres://myyoutube:${POSTGRES_PASSWORD:-changeme}@postgres:5432/myyoutube
+      DATABASE_URL: postgres://myyoutube:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}@postgres:5432/myyoutube
       DATABASE_POOL_MAX: ${DATABASE_POOL_MAX:-5}
       DATABASE_CONNECT_TIMEOUT_MS: ${DATABASE_CONNECT_TIMEOUT_MS:-3000}
       DATABASE_IDLE_TIMEOUT_MS: ${DATABASE_IDLE_TIMEOUT_MS:-30000}
@@ -121,7 +121,7 @@ services:
       PLAYLIST_REFRESH_CONCURRENCY: ${PLAYLIST_REFRESH_CONCURRENCY:-2}
       PLAYLIST_REFRESH_GLOBAL_CONCURRENCY: ${PLAYLIST_REFRESH_GLOBAL_CONCURRENCY:-4}
       PLAYLIST_REFRESH_MAX_QUEUE: ${PLAYLIST_REFRESH_MAX_QUEUE:-500}
-      SESSION_SECRET: ${SESSION_SECRET:-change-this-in-production}
+      SESSION_SECRET: ${SESSION_SECRET:?Set SESSION_SECRET in .env}
       STREAM_SECRET: ${STREAM_SECRET:-}
       MAX_CONCURRENT_YTDLP: ${MAX_CONCURRENT_YTDLP:-4}
       YTDLP_MAX_QUEUE: ${YTDLP_MAX_QUEUE:-128}
@@ -173,10 +173,15 @@ services:
       - app_data:/app/data
       - ./cookies.txt:/app/cookies.txt:ro
     healthcheck:
-      test: ["CMD", "wget", "-q", "--spider", "http://localhost:3000/favicon.ico"]
+      test:
+        - CMD
+        - node
+        - -e
+        - fetch('http://127.0.0.1:3000/health/ready').then(r=>{if(!r.ok)process.exit(1)}).catch(()=>process.exit(1))
       interval: 10s
       timeout: 5s
-      retries: 3
+      retries: 6
+      start_period: 30s
 
   extraction-worker:
     build: .
@@ -193,7 +198,7 @@ services:
         condition: service_completed_successfully
     environment:
       NODE_ENV: production
-      DATABASE_URL: postgres://myyoutube:${POSTGRES_PASSWORD:-changeme}@postgres:5432/myyoutube
+      DATABASE_URL: postgres://myyoutube:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}@postgres:5432/myyoutube
       SKIP_DATABASE_MIGRATIONS: "1"
       REDIS_URL: redis://redis:6379
       QUEUE_REDIS_URL: redis://redis:6379
@@ -221,7 +226,7 @@ services:
         condition: service_completed_successfully
     environment:
       NODE_ENV: production
-      DATABASE_URL: postgres://myyoutube:${POSTGRES_PASSWORD:-changeme}@postgres:5432/myyoutube
+      DATABASE_URL: postgres://myyoutube:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}@postgres:5432/myyoutube
       SKIP_DATABASE_MIGRATIONS: "1"
       REDIS_URL: redis://redis:6379
       QUEUE_REDIS_URL: redis://redis:6379

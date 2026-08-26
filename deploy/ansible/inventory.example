@@ -15,7 +15,9 @@ certbot_email=admin@example.com
 repo_url=https://github.com/your-org/my-youtube.git
 
 # --- Optional (defaults shown) ---
-# repo_branch=main
+# repo_branch=master
+# Prefer an exact reviewed commit for repeatable provisioning:
+# repo_ref=0123456789abcdef0123456789abcdef01234567
 # use_redis=true
 # use_postgres=false
 # max_concurrent_ytdlp=4

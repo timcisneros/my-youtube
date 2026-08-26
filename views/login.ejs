@@ -12,7 +12,7 @@
     <div class="login-card">
       <h1 class="login-brand">my-youtube</h1>
       <p class="login-desc">Watch your YouTube subscriptions privately.</p>
-      <form action="/auth/free" method="POST">
+      <form action="/auth/free?returnTo=<%= encodeURIComponent(returnTo) %>" method="POST">
         <button type="submit" class="login-btn login-btn-free">Enter</button>
       </form>
     </div>

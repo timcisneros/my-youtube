@@ -24,4 +24,3 @@ function insertPriorityItem<T extends OrderedPriorityItem>(queue: T[], item: T) 
 }
 
 export { insertPriorityItem };
-export type { OrderedPriorityItem };

@@ -14,4 +14,4 @@ function projectPath(...parts: string[]) {
   return path.join(projectRoot, ...parts);
 }
 
-export { projectPath, projectRoot };
+export { projectPath };

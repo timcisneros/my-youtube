@@ -1,4 +1,4 @@
-import type { DatabaseAPI, Download, LocalPlaylistItem, PlayerBootstrapData, SavedPlaylist, SyncDatabaseAPI } from './types.js';
+import type { DatabaseAPI, Download, LocalPlaylistItem, PlayerBootstrapData, SavedPlaylist, SubscriptionActivity, SyncDatabaseAPI } from './types.js';
 import path from 'path';
 import fs from 'fs';
 import { projectPath } from './lib/project-paths.js';
@@ -1663,7 +1663,7 @@ api = {
     return rows.map(row => {
       let metadata: Record<string, unknown> = {};
       try { metadata = JSON.parse(String(row.metadata || '{}')); } catch { /* malformed legacy metadata */ }
-      return { ...row, metadata } as unknown as import('./types.js').SubscriptionActivity;
+      return { ...row, metadata } as unknown as SubscriptionActivity;
     });
   },
   getStaleSubscriptionActivityCandidatesForUser(userId, staleBefore, limit) {

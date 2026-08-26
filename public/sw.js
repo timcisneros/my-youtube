@@ -1,17 +1,21 @@
 // RUNTIME_ASSET_URLS_START
-var RUNTIME_ASSET_URLS = {"idbHelpers":"/idb-helpers.js?v=4524b91f47e936e5","app":"/app.js?v=74bc138d7b00d876","liveChatWorker":"/live-chat-worker.js?v=1a53dc18a29b2fb2","style":"/style.css?v=0884edc13b5c8caf","nativePlayer":"/native-player-engine.min.js?v=e38fd3f76a27e3c5","playerTelemetry":"/player-telemetry.min.js?v=38f6d2ea55cc9638","playerPage":"/player-page.min.js?v=f4436d25cea91244","revision":"db6dd74ae58cbc0a"};
+var RUNTIME_ASSET_URLS = {"idbHelpers":"/idb-helpers.js?v=4524b91f47e936e5","app":"/app.js?v=96bc5c8c49f035d4","liveChatWorker":"/live-chat-worker.js?v=1a53dc18a29b2fb2","style":"/style.css?v=d30c271e1f9cd923","nativePlayer":"/native-player-engine.min.js?v=dfe950ac22d657ff","playerTelemetry":"/player-telemetry.min.js?v=3851b22ea7703496","playerPage":"/player-page.min.js?v=e41a157fee43587f","revision":"5608c4634fde28bc"};
 // RUNTIME_ASSET_URLS_END
 importScripts(RUNTIME_ASSET_URLS.idbHelpers);
 // Service Worker — cache-first for static assets, segment caching for video proxy
 var STATIC_CACHE = 'my-youtube-static-' + RUNTIME_ASSET_URLS.revision;
 var SEGMENT_CACHE = 'my-youtube-segments-v7';
 var IMAGE_CACHE = 'my-youtube-images-v1';
-var RUNTIME_CACHE = 'my-youtube-runtime-v2';
+// Navigation and manifest fallbacks are coupled to the currently deployed
+// player runtime. Revisioning this cache prevents a truncated manifest from a
+// previous server process from surviving a deploy/restart indefinitely.
+var RUNTIME_CACHE = 'my-youtube-runtime-' + RUNTIME_ASSET_URLS.revision;
 var OFFLINE_CACHE = 'my-youtube-offline-v1';
 var MAX_SEGMENT_CACHE_SIZE = 200; // max cached segment responses
 var MAX_SEGMENT_CACHE_BYTES = 256 * 1024 * 1024;
 var MAX_CACHEABLE_MEDIA_OBJECT_BYTES = 8 * 1024 * 1024;
 var MAX_CACHEABLE_PLAYLIST_BYTES = 2 * 1024 * 1024;
+var MAX_CACHEABLE_MANIFEST_BYTES = 2 * 1024 * 1024;
 var MAX_IMAGE_CACHE_SIZE = 500; // max cached poster/thumb responses
 var MAX_RUNTIME_CACHE_SIZE = 100;
 var segmentPutsSinceTrim = 0;
@@ -160,6 +164,93 @@ function networkMissResponse() {
   return new Response('', { status: 503, headers: headers });
 }
 
+function isValidStreamManifestBody(body, contentType) {
+  var text = String(body || '').replace(/^\uFEFF/, '').trim();
+  if (!text) return false;
+  var type = String(contentType || '').toLowerCase();
+  if (type.indexOf('json') !== -1 || text.charAt(0) === '{') {
+    try {
+      var parsed = JSON.parse(text);
+      return !!(parsed && typeof parsed === 'object'
+        && ((typeof parsed.hls === 'string' && parsed.hls)
+          || (typeof parsed.progressive === 'string' && parsed.progressive)));
+    } catch (e) {
+      return false;
+    }
+  }
+  return /<MPD(?:\s|>)/i.test(text) && /<\/MPD\s*>\s*$/i.test(text);
+}
+
+function isValidHlsPlaylistBody(body) {
+  var text = String(body || '').replace(/^\uFEFF/, '').trim();
+  return text.indexOf('#EXTM3U') === 0
+    && /#EXT-X-(?:STREAM-INF|I-FRAME-STREAM-INF|MEDIA|MAP|PART)|#EXTINF:/i.test(text);
+}
+
+function readValidatedStreamManifest(response) {
+  if (!response || !response.ok) return Promise.resolve(null);
+  return readResponseBufferBounded(response.clone(), MAX_CACHEABLE_MANIFEST_BYTES).then(function (buffer) {
+    if (!buffer) return null;
+    var body = new TextDecoder().decode(buffer);
+    return isValidStreamManifestBody(body, response.headers.get('Content-Type')) ? body : null;
+  }).catch(function () { return null; });
+}
+
+function cacheValidStreamManifest(cache, cacheKey, response) {
+  return readValidatedStreamManifest(response).then(function (body) {
+    if (!body) return cache.delete(cacheKey).then(function () { return false; });
+    var headers = new Headers(response.headers);
+    headers.set('Content-Length', String(new TextEncoder().encode(body).byteLength));
+    return cache.put(cacheKey, new Response(body, {
+      status: response.status,
+      statusText: response.statusText,
+      headers: headers
+    })).then(function () { return trimRuntimeCache(cache); }).then(function () { return true; });
+  });
+}
+
+function validatedCachedStreamManifest(cache, cacheKey) {
+  return cache.match(cacheKey).then(function (response) {
+    if (!response) return null;
+    return readValidatedStreamManifest(response).then(function (body) {
+      if (body) return response;
+      return cache.delete(cacheKey).then(function () { return null; });
+    });
+  });
+}
+
+function readValidatedHlsPlaylist(response) {
+  if (!response || !response.ok) return Promise.resolve(null);
+  return readResponseBufferBounded(response.clone(), MAX_CACHEABLE_PLAYLIST_BYTES).then(function (buffer) {
+    if (!buffer) return null;
+    var body = new TextDecoder().decode(buffer);
+    return isValidHlsPlaylistBody(body) ? body : null;
+  }).catch(function () { return null; });
+}
+
+function cacheValidHlsPlaylist(cache, cacheKey, response) {
+  return readValidatedHlsPlaylist(response).then(function (body) {
+    if (!body) return cache.delete(cacheKey).then(function () { return false; });
+    var headers = new Headers(response.headers);
+    headers.set('Content-Length', String(new TextEncoder().encode(body).byteLength));
+    return cache.put(cacheKey, new Response(body, {
+      status: response.status,
+      statusText: response.statusText,
+      headers: headers
+    })).then(function () { return trimRuntimeCache(cache); }).then(function () { return true; });
+  });
+}
+
+function validatedCachedHlsPlaylist(cache, cacheKey) {
+  return cache.match(cacheKey).then(function (response) {
+    if (!response) return null;
+    return readValidatedHlsPlaylist(response).then(function (body) {
+      if (body) return response;
+      return cache.delete(cacheKey).then(function () { return null; });
+    });
+  });
+}
+
 function responseBytes(response) {
   var markedHeader = response && response.headers && response.headers.get('X-SW-Cache-Bytes');
   if (markedHeader !== null && markedHeader !== '') {
@@ -302,7 +393,11 @@ self.addEventListener('install', function (event) {
       caches.open(RUNTIME_CACHE).then(function (cache) {
         return cache.add('/offline');
       })
-    ])
+    ]).then(function () {
+      // The runtime assets are content-addressed, so the new worker can safely
+      // take over existing tabs without forcing a disruptive page reload.
+      return self.skipWaiting();
+    })
   );
 });
 
@@ -363,6 +458,10 @@ self.addEventListener('message', function (event) {
     invalidateOfflineFormatMeta(bundle.videoId + ':' + formatId);
   });
   var bundleTask = Promise.resolve().then(function () {
+
+    if (!isValidStreamManifestBody(bundle.mpd, 'application/dash+xml')) {
+      throw new Error('Offline bundle manifest is incomplete');
+    }
 
     var watchPageHtml = buildOfflineWatchPage(bundle);
     var watchUrl = self.location.origin + '/watch?v=' + bundle.videoId;
@@ -487,11 +586,33 @@ function buildOfflineWatchPage(bundle) {
     + '  }\n'
     + '  var container = document.getElementById("player-container");\n'
     + '  var video = document.getElementById("player");\n'
-    + '  if (!container || !video || !window.PlayerEngine) return;\n'
+    + '  function showError(message) {\n'
+    + '    if (!container) return;\n'
+    + '    var error = document.createElement("div");\n'
+    + '    error.className = "player-error";\n'
+    + '    error.textContent = message || "This video is not available offline.";\n'
+    + '    var retry = document.createElement("button");\n'
+    + '    retry.type = "button"; retry.textContent = "Try again";\n'
+    + '    retry.onclick = function() { window.location.reload(); };\n'
+    + '    error.appendChild(document.createElement("br")); error.appendChild(retry);\n'
+    + '    container.replaceChildren(error);\n'
+    + '  }\n'
+    + '  if (!container || !video) return;\n'
+    + '  if (!window.PlayerEngine) { showError("The offline video player could not be loaded."); return; }\n'
     + '  var engine = new PlayerEngine(video, { videoId: "' + bundle.videoId + '", streamToken: "' + bundle.streamToken + '" });\n'
     + '  window._playerEngine = engine;\n'
     + '  window._player = engine.getPlayer();\n'
-    + '  engine.init().then(function () { return engine.load(); }).catch(function (err) { console.error("[player-engine] offline load failed:", err); });\n'
+    + '  var settled = false;\n'
+    + '  var startupTimer = setTimeout(function() {\n'
+    + '    if (settled) return; settled = true; engine.destroy();\n'
+    + '    showError("Offline playback took too long to start.");\n'
+    + '  }, 60000);\n'
+    + '  engine.init().then(function () { return engine.load(); }).then(function() {\n'
+    + '    if (settled) return; settled = true; clearTimeout(startupTimer);\n'
+    + '  }).catch(function (err) {\n'
+    + '    if (settled) return; settled = true; clearTimeout(startupTimer);\n'
+    + '    console.error("[player-engine] offline load failed:", err); showError();\n'
+    + '  });\n'
     + '})();\n'
     + '<\/script>\n'
     + '</body>\n'
@@ -588,6 +709,123 @@ function isOfflineCapablePage(url) {
   return url.pathname === '/downloads' || (url.pathname === '/watch' && url.search.indexOf('v=') !== -1);
 }
 
+var EXPLICIT_OFFLINE_PARAM = '_offline';
+
+function serviceWorkerIsDefinitelyOffline() {
+  return !!(self.navigator && 'onLine' in self.navigator && self.navigator.onLine === false);
+}
+
+function navigationCacheUrl(url) {
+  var cleanUrl = new URL(url.href || String(url), self.location.origin);
+  cleanUrl.searchParams.delete(EXPLICIT_OFFLINE_PARAM);
+  return cleanUrl.href;
+}
+
+function cachedNavigationResponse(url) {
+  var cacheKey = navigationCacheUrl(url);
+  return caches.open(OFFLINE_CACHE).then(function (offlineCache) {
+    return offlineCache.match(cacheKey).then(function (durable) {
+      if (durable) return withSourceHeaders(durable, 'offline-navigation', true);
+      return caches.open(RUNTIME_CACHE).then(function (cache) {
+        return cache.match(cacheKey).then(function (cached) {
+          if (cached) return withSourceHeaders(cached, 'runtime-navigation', true);
+          return cache.match('/offline').then(function (offlinePage) {
+            if (!offlinePage) {
+              return new Response('<h1>Offline</h1>', {
+                status: 503,
+                headers: {
+                  'Content-Type': 'text/html; charset=utf-8',
+                  'Cache-Control': 'no-store',
+                  'X-SW-Offline': '1'
+                }
+              });
+            }
+            return offlinePage.text().then(function (body) {
+              return new Response(body, {
+                status: 200,
+                headers: {
+                  'Content-Type': 'text/html; charset=utf-8',
+                  'Cache-Control': 'no-store',
+                  'X-SW-Cached': '1',
+                  'X-SW-Source': 'offline-fallback',
+                  'X-SW-Offline': '1',
+                  'X-SW-Fallback': '1'
+                }
+              });
+            });
+          });
+        });
+      });
+    });
+  });
+}
+
+function escapeRecoveryHtml(value) {
+  return String(value)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+// A server restart is not an offline session. Returning a cached navigation here
+// can boot an old HTML/runtime revision and leave the tab stuck until a hard reload.
+// Keep the requested URL in place and probe the network until the current server is
+// ready, then perform a real navigation so redirects (including login) are honored.
+function serverRestartRecoveryResponse(url) {
+  var target = navigationCacheUrl(url);
+  var targetJson = JSON.stringify(target)
+    .replace(/</g, '\\u003c')
+    .replace(/\u2028/g, '\\u2028')
+    .replace(/\u2029/g, '\\u2029');
+  var cleanUrl = new URL(target);
+  var offlineLink = '';
+  if (isOfflineCapablePage(cleanUrl)) {
+    cleanUrl.searchParams.set(EXPLICIT_OFFLINE_PARAM, '1');
+    offlineLink = '<a class="offline-link" href="' + escapeRecoveryHtml(cleanUrl.href)
+      + '">Use the saved offline copy</a>';
+  }
+
+  var body = '<!doctype html><html lang="en"><head><meta charset="utf-8">'
+    + '<meta name="viewport" content="width=device-width,initial-scale=1">'
+    + '<title>Reconnecting…</title><style>'
+    + ':root{color-scheme:dark}*{box-sizing:border-box}body{margin:0;min-height:100vh;display:grid;place-items:center;'
+    + 'background:#0f0f0f;color:#f1f1f1;font:14px/1.5 system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif}'
+    + 'main{width:min(420px,calc(100% - 40px));text-align:center}.spinner{width:34px;height:34px;margin:0 auto 20px;'
+    + 'border:3px solid #3f3f3f;border-top-color:#fff;border-radius:50%;animation:spin .8s linear infinite}'
+    + 'h1{margin:0 0 8px;font-size:20px}p{margin:0;color:#aaa}.offline-link{display:inline-block;margin-top:22px;color:#3ea6ff}'
+    + '@keyframes spin{to{transform:rotate(360deg)}}@media(prefers-reduced-motion:reduce){.spinner{animation-duration:1.8s}}'
+    + '</style></head><body><main><div class="spinner" aria-hidden="true"></div>'
+    + '<h1>Reconnecting to the server</h1><p id="status" role="status" aria-live="polite">The server may be restarting. Your page will resume automatically.</p>'
+    + offlineLink + '</main><script>(function(){'
+    + 'var target=' + targetJson + ';var delay=700;var timer=null;var probing=false;var attempts=0;'
+    + 'var status=document.getElementById("status");'
+    + 'function schedule(wait){if(timer)clearTimeout(timer);timer=setTimeout(probe,wait);}'
+    + 'function probe(){if(probing)return;probing=true;attempts+=1;'
+    + 'fetch(target,{cache:"no-store",credentials:"same-origin",redirect:"follow",headers:{Accept:"application/x-my-youtube-recovery-probe"}})'
+    + '.then(function(response){var destination=target;try{var responseUrl=new URL(response.url);'
+    + 'if(response.redirected&&responseUrl.origin===location.origin)destination=responseUrl.href;}catch(error){}'
+    + 'if(response.status>=500)throw new Error("server-not-ready");location.replace(destination);})'
+    + '.catch(function(){probing=false;status.textContent="Still reconnecting… attempt "+attempts;'
+    + 'delay=Math.min(5000,Math.round(delay*1.6));schedule(delay);});}'
+    + 'addEventListener("online",function(){delay=700;schedule(0);});'
+    + 'document.addEventListener("visibilitychange",function(){if(!document.hidden)schedule(0);});schedule(350);'
+    + '}());<\/script></body></html>';
+
+  return new Response(body, {
+    status: 503,
+    statusText: 'Service Unavailable',
+    headers: {
+      'Content-Type': 'text/html; charset=utf-8',
+      'Cache-Control': 'no-store',
+      'Content-Security-Policy': "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'",
+      'Referrer-Policy': 'same-origin',
+      'X-SW-Recovery': 'server-restart'
+    }
+  });
+}
+
 self.addEventListener('fetch', function (event) {
   var url = new URL(event.request.url);
 
@@ -595,46 +833,39 @@ self.addEventListener('fetch', function (event) {
   if (url.origin !== self.location.origin) return;
   if (url.pathname.startsWith('/auth/')) return;
 
-  // Navigation requests: network-first with offline fallback
+  // Navigation requests: network-first. A cached page is only selected when the
+  // browser is truly offline or the user explicitly requests its offline copy.
   if (isNavigationRequest(event.request)) {
+    if (url.searchParams.get(EXPLICIT_OFFLINE_PARAM) === '1' && isOfflineCapablePage(url)) {
+      event.respondWith(cachedNavigationResponse(url));
+      return;
+    }
+    var finishNavigationCacheWrite;
+    var navigationCacheWriteLifetime = new Promise(function (resolve) {
+      finishNavigationCacheWrite = resolve;
+    });
+    event.waitUntil(navigationCacheWriteLifetime);
     event.respondWith(
       fetch(event.request).then(function (response) {
-        if (response.ok && (isOfflineCapablePage(url) || url.pathname === '/offline')) {
+        if (response.status === 502 || response.status === 503 || response.status === 504) {
+          finishNavigationCacheWrite();
+          return serverRestartRecoveryResponse(url);
+        }
+        // Never store a followed login redirect under the originally requested
+        // watch URL. Doing so can resurrect an expired-session page offline.
+        if (response.ok && !response.redirected
+          && (isOfflineCapablePage(url) || url.pathname === '/offline')) {
           var clone = response.clone();
           caches.open(RUNTIME_CACHE).then(function (cache) {
-            cache.put(event.request, clone).then(function () { return trimRuntimeCache(cache); });
-          });
-        }
+            return cache.put(navigationCacheUrl(url), clone)
+              .then(function () { return trimRuntimeCache(cache); });
+          }).then(finishNavigationCacheWrite, finishNavigationCacheWrite);
+        } else finishNavigationCacheWrite();
         return response;
       }).catch(function () {
-        return caches.open(OFFLINE_CACHE).then(function (offlineCache) {
-          return offlineCache.match(event.request).then(function (durable) {
-            if (durable) return durable;
-            return caches.open(RUNTIME_CACHE).then(function (cache) {
-              return cache.match(event.request).then(function (cached) {
-            if (cached) return cached;
-            // Serving /offline as fallback — mark with header so client can detect
-            return cache.match('/offline').then(function (offlinePage) {
-              if (!offlinePage) {
-                return new Response('<h1>Offline</h1>', {
-                  status: 503,
-                  headers: { 'Content-Type': 'text/html' }
-                });
-              }
-              return offlinePage.text().then(function (body) {
-                return new Response(body, {
-                  status: 200,
-                  headers: {
-                    'Content-Type': 'text/html; charset=utf-8',
-                    'X-SW-Fallback': '1'
-                  }
-                });
-              });
-            });
-              });
-            });
-          });
-        });
+        finishNavigationCacheWrite();
+        if (serviceWorkerIsDefinitelyOffline()) return cachedNavigationResponse(url);
+        return serverRestartRecoveryResponse(url);
       })
     );
     return;
@@ -644,23 +875,26 @@ self.addEventListener('fetch', function (event) {
   // Cache by pathname only (strip token) so offline playback works
   if (url.pathname.match(/^\/api\/stream\/[^/]+\/dash\.mpd$/)) {
     var mpdCacheKey = new Request(url.origin + url.pathname);
+    var finishManifestWrite;
+    var manifestWriteLifetime = new Promise(function (resolve) { finishManifestWrite = resolve; });
+    event.waitUntil(manifestWriteLifetime);
     event.respondWith(
       fetch(event.request).then(function (response) {
         if (response.ok) {
-          var clone = response.clone();
           caches.open(RUNTIME_CACHE).then(function (cache) {
-            cache.put(mpdCacheKey, clone).then(function () { return trimRuntimeCache(cache); });
-          });
-        }
+            return cacheValidStreamManifest(cache, mpdCacheKey, response);
+          }).then(finishManifestWrite, finishManifestWrite);
+        } else finishManifestWrite();
         return response;
       }).catch(function () {
+        finishManifestWrite();
         return caches.open(OFFLINE_CACHE).then(function (offlineCache) {
-          return offlineCache.match(mpdCacheKey).then(function (durable) {
+          return validatedCachedStreamManifest(offlineCache, mpdCacheKey).then(function (durable) {
             if (durable) return withSourceHeaders(durable, 'offline-bundle', true);
             return caches.open(RUNTIME_CACHE).then(function (cache) {
-              return cache.match(mpdCacheKey).then(function (cached) {
-            if (!cached) return new Response('', { status: 503 });
-            var online = self.navigator && 'onLine' in self.navigator ? self.navigator.onLine : false;
+              return validatedCachedStreamManifest(cache, mpdCacheKey).then(function (cached) {
+                if (!cached) return networkMissResponse();
+                var online = self.navigator && 'onLine' in self.navigator ? self.navigator.onLine : false;
                 return withSourceHeaders(cached, 'runtime', !online);
               });
             });
@@ -674,18 +908,28 @@ self.addEventListener('fetch', function (event) {
   // HLS playlists: network-first with cache fallback, matching DASH MPD behavior.
   if (url.pathname.match(/^\/api\/stream\/[^/]+\/hls\.m3u8$/) || url.pathname.match(/^\/api\/stream\/[^/]+\/hls\/[^/]+\.m3u8$/)) {
     var hlsPlaylistCacheKey = new Request(stripToken(event.request.url));
+    var finishHlsPlaylistWrite;
+    var hlsPlaylistWriteLifetime = new Promise(function (resolve) { finishHlsPlaylistWrite = resolve; });
+    event.waitUntil(hlsPlaylistWriteLifetime);
     event.respondWith(
       caches.open(RUNTIME_CACHE).then(function (cache) {
         return fetch(event.request).then(function (response) {
-          if (response.ok) cache.put(hlsPlaylistCacheKey, response.clone()).then(function () { return trimRuntimeCache(cache); });
+          if (response.ok) {
+            cacheValidHlsPlaylist(cache, hlsPlaylistCacheKey, response)
+              .then(finishHlsPlaylistWrite, finishHlsPlaylistWrite);
+          } else finishHlsPlaylistWrite();
           return response;
         }).catch(function () {
-          return cache.match(hlsPlaylistCacheKey).then(function (cached) {
+          finishHlsPlaylistWrite();
+          return validatedCachedHlsPlaylist(cache, hlsPlaylistCacheKey).then(function (cached) {
             if (!cached) return networkMissResponse();
             var online = self.navigator && 'onLine' in self.navigator ? self.navigator.onLine : false;
             return withSourceHeaders(cached, 'runtime', !online);
           });
         });
+      }).catch(function () {
+        finishHlsPlaylistWrite();
+        return fetch(event.request).catch(function () { return networkMissResponse(); });
       })
     );
     return;
@@ -733,7 +977,7 @@ self.addEventListener('fetch', function (event) {
             return readResponseBufferBounded(response.clone(), MAX_CACHEABLE_PLAYLIST_BYTES).then(function (buffer) {
               if (!buffer) return response;
               var body = new TextDecoder().decode(buffer);
-              if (body.indexOf('#EXT-X-ENDLIST') !== -1) {
+              if (body.indexOf('#EXT-X-ENDLIST') !== -1 && isValidHlsPlaylistBody(body)) {
                 var headers = new Headers(response.headers);
                 var playlistBytes = new TextEncoder().encode(body).byteLength;
                 headers.set('Content-Length', String(playlistBytes));
@@ -749,7 +993,7 @@ self.addEventListener('fetch', function (event) {
               return response;
             }, function () { return response; });
           }).catch(function () {
-            return cache.match(hlsProxyCacheKey).then(function (cached) {
+            return validatedCachedHlsPlaylist(cache, hlsProxyCacheKey).then(function (cached) {
               return cached ? cachedHlsPlaylistResponse(cached, event.request.url) : networkMissResponse();
             });
           });

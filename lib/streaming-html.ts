@@ -43,7 +43,12 @@ function createStreamingHtmlMiddleware(options: StreamingHtmlOptions = {}): Requ
     res.on('close', clearStreamDeadline);
 
     res.streamError = function (message: string) {
-      return endStreamDocument(`<p class="error">${escapeHtmlText(message)}</p>`);
+      return endStreamDocument(
+        '<script>(function(){var loading=document.getElementById("today-loading");' +
+        'if(loading)loading.remove();})();</script>' +
+        `<div class="today-error" role="alert"><p class="error">${escapeHtmlText(message)}</p>` +
+        '<button type="button" onclick="window.location.reload()">Try again</button></div>',
+      );
     };
 
     res.flushShell = function (opts = {}) {

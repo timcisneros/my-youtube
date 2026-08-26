@@ -493,4 +493,4 @@ export {
   getLiveChatPage,
   parseLiveChatResponse,
 };
-export type { LiveChatMessage, LiveChatMode, LiveChatPage };
+export type { LiveChatPage };

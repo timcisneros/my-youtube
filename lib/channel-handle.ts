@@ -34,4 +34,4 @@ function channelHandleFromEndpoint(endpoint: unknown): string {
     || channelHandleFromUrl(value.urlEndpoint?.url);
 }
 
-export { CHANNEL_HANDLE_PATTERN, channelHandleFromEndpoint, channelHandleFromUrl, normalizeChannelHandle };
+export { channelHandleFromEndpoint, channelHandleFromUrl, normalizeChannelHandle };

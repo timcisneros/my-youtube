@@ -27,13 +27,21 @@ import {
 const MAX_HLS_MANIFEST_BYTES = Math.max(64 * 1024, Number(process.env.MAX_HLS_MANIFEST_BYTES) || 8 * 1024 * 1024);
 const LIVE_HLS_WINDOW_SEGMENTS = Math.max(12, Number(process.env.LIVE_HLS_WINDOW_SEGMENTS) || 360);
 
-async function refreshHlsEntry(videoId) {
-  const info = await extractFormats(videoId);
+async function refreshHlsEntryWithOptions(videoId, forceRefresh) {
+  const info = await extractFormats(videoId, { priority: 'playback', forceRefresh });
   const hlsFmt = selectBestHlsFormat(info.formats || [], info.language);
   if (!hlsFmt) return null;
   const entry = { url: hlsFmt.manifest_url || hlsFmt.url, headers: sanitizeHeaders(hlsFmt.http_headers), expires: Date.now() + CACHE_TTL };
   await hlsCache.setAsync(videoId, entry);
   return entry;
+}
+
+async function refreshHlsEntry(videoId) {
+  return refreshHlsEntryWithOptions(videoId, false);
+}
+
+async function forceRefreshHlsEntry(videoId) {
+  return refreshHlsEntryWithOptions(videoId, true);
 }
 
 async function readBoundedHlsManifest(response: Response) {
@@ -84,10 +92,12 @@ function mountHlsRoutes(router) {
       // If the master manifest URL expired, re-extract fresh HLS URL and retry
       if (upstream.status === 403 || upstream.status === 404 || upstream.status === 410) {
         await upstream.body?.cancel().catch(() => {});
-        hlsCache.delete(videoId);
-        formatCache.delete(videoId);
-        mpdCache.delete(videoId);
-        const refreshed = await refreshHlsEntry(videoId);
+        await Promise.all([
+          hlsCache.deleteAsync(videoId),
+          formatCache.deleteAsync(videoId),
+          mpdCache.deleteAsync(videoId),
+        ]);
+        const refreshed = await forceRefreshHlsEntry(videoId);
         const hlsFmt = refreshed ? { manifest_url: refreshed.url, url: refreshed.url, http_headers: refreshed.headers } : null;
         if (!hlsFmt) return res.status(404).json({ error: 'HLS not available after refresh' });
         entry = refreshed;
@@ -184,11 +194,14 @@ function mountHlsRoutes(router) {
       // permanently gone — it will re-fetch the manifest and get new segment URLs.
       if (upstream.status === 403 || upstream.status === 404 || upstream.status === 410) {
         await upstream.body?.cancel().catch(() => {});
-        hlsCache.delete(videoId);
-        formatCache.delete(videoId);
-        mpdCache.delete(videoId);
+        await Promise.all([
+          hlsCache.deleteAsync(videoId),
+          formatCache.deleteAsync(videoId),
+          mpdCache.deleteAsync(videoId),
+        ]);
         // Pre-warm: trigger extraction so next manifest fetch is instant
-        extractFormats(videoId).catch(err => console.warn(`[pre-warm ${videoId}]`, err.message));
+        extractFormats(videoId, { priority: 'playback', forceRefresh: true })
+          .catch(err => console.warn(`[pre-warm ${videoId}]`, err.message));
         return res.status(410).end();
       }
 

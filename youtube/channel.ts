@@ -7,7 +7,6 @@ import { fetchChannelRSS } from './rss.js';
 import { getClientVersion } from '../extractors.js';
 import { fetchWithBodyTimeout, readJsonBounded, readTextBounded } from '../lib/bounded-fetch.js';
 import { runBoundedSingleFlight } from '../lib/bounded-singleflight.js';
-import { parseChannelBrowseMetadata } from './channel-metadata.js';
 import { normalizeChannelHandle } from '../lib/channel-handle.js';
 
 const CHANNEL_NEGATIVE_TTL = 5 * 60 * 1000;
@@ -166,7 +165,6 @@ async function resolveChannelHandle(rawHandle: string) {
 
 export {
   getChannelInfo,
-  parseChannelBrowseMetadata,
   publishBrowseChannelInfo,
   resolveChannelHandle,
 };

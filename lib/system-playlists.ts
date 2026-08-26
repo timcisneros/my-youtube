@@ -70,11 +70,9 @@ async function getWatchLaterVideoIds(database: SystemPlaylistDatabase, userId: s
 export {
   WATCH_LATER_PLAYLIST_ID,
   WATCH_LATER_PLAYLIST_TITLE,
-  LIKED_VIDEOS_PLAYLIST_ID,
   addToWatchLater,
   ensureWatchLaterPlaylist,
   getWatchLaterVideoIds,
   isSystemPlaylistId,
   removeFromWatchLater,
-  writeWatchLaterSummary,
 };

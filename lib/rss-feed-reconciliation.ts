@@ -29,4 +29,3 @@ function buildRssFeedReconciliationPlan(
 }
 
 export { buildRssFeedReconciliationPlan };
-export type { RSSFeedReconciliationPlan };

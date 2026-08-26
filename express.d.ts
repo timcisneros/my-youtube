@@ -2,6 +2,7 @@ declare module 'express-session' {
   interface SessionData {
     userId: string;
     cloudflareAccessSubject?: string;
+    playbackQueue?: ReturnType<typeof import('./lib/playback-queue.js').activatePlaybackQueue>;
   }
 }
 

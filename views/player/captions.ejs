@@ -3,6 +3,12 @@
       window._captionCues = [];
       window._captionsVisible = false;
       var captionCuePromises = {};
+      var captionTrackLoadStates = {};
+      function setCaptionTrackLoadState(track, state) {
+        if (!track) return;
+        track.loadState = state;
+        if (track.id) captionTrackLoadStates[track.id] = state;
+      }
       var captionPreferenceKey = 'player-captions-v1';
       function readCaptionPreference() {
         try {
@@ -188,6 +194,37 @@
           + encodeURIComponent(track.language) + '.vtt?token=' + streamToken;
       }
 
+      function refreshedCaptionTrackUrl(url) {
+        if (!url) return url;
+        try {
+          var parsed = new URL(url, window.location.href);
+          parsed.searchParams.set('captionRefresh', String(Date.now()));
+          if (parsed.origin === window.location.origin && /^\/api\/stream(?:\/|$)/.test(parsed.pathname)) {
+            parsed.searchParams.set('refresh', '1');
+          }
+          return parsed.toString();
+        } catch (e) {
+          return url + (url.indexOf('?') === -1 ? '?' : '&') + 'captionRefresh=' + Date.now();
+        }
+      }
+
+      function requestCaptionTrack(track, url, forceRefresh) {
+        var requestUrl = forceRefresh ? refreshedCaptionTrackUrl(url) : url;
+        return withPlayerRequestDeadline(function (signal) {
+          return fetch(requestUrl, {
+            cache: forceRefresh ? 'no-store' : 'default',
+            signal: signal
+          }).then(function (response) {
+            if (!response.ok) throw new Error('Caption request failed (' + response.status + ')');
+            return response.text();
+          });
+        }, 7000, 'Caption request timed out').then(function (payload) {
+          var cues = payload ? parseCaptionPayload(payload, track.mimeType, url) : [];
+          if (!cues.length) throw new Error('Caption track was empty');
+          return cues;
+        });
+      }
+
       function loadCaptionTrackCues(track, options) {
         options = options || {};
         var url = captionTrackUrl(track);
@@ -195,16 +232,11 @@
         var key = String(track.id || track.language || url) + ':' + url;
         if (options.forceRefresh) delete captionCuePromises[key];
         if (captionCuePromises[key]) return captionCuePromises[key];
-        var requestUrl = options.forceRefresh
-          ? url + (url.indexOf('?') === -1 ? '?' : '&') + 'captionRefresh=' + Date.now()
-          : url;
-        captionCuePromises[key] = fetch(requestUrl, options.forceRefresh ? { cache: 'no-store' } : undefined)
-          .then(function (response) {
-            if (!response.ok) throw new Error('Caption request failed (' + response.status + ')');
-            return response.text();
-          })
-          .then(function (payload) {
-            return payload ? parseCaptionPayload(payload, track.mimeType, url) : [];
+        captionCuePromises[key] = requestCaptionTrack(track, url, !!options.forceRefresh)
+          .catch(function (error) {
+            if (options.forceRefresh || error && error.name === 'AbortError') throw error;
+            track.retryCount = (track.retryCount || 0) + 1;
+            return requestCaptionTrack(track, url, true);
           })
           .catch(function (error) {
             delete captionCuePromises[key];
@@ -279,6 +311,28 @@
       var _lastCaptionTime = -1;
       var liveCaptionRefreshPromise = null;
       var lastLiveCaptionRefreshAt = 0;
+      var captionSelectionGeneration = 0;
+      var captionRetryTimer = 0;
+      var captionRetryDelays = [750, 2000, 5000];
+      function clearCaptionRetry() {
+        if (captionRetryTimer) clearPlayerTimeout(captionRetryTimer);
+        captionRetryTimer = 0;
+      }
+      function scheduleCaptionRetry(track, generation, attempt) {
+        clearCaptionRetry();
+        if (!captionPreference.enabled || generation !== captionSelectionGeneration || attempt >= captionRetryDelays.length) return;
+        setCaptionTrackLoadState(track, 'retrying');
+        rebuildCaptionSubmenu();
+        captionRetryTimer = setPlayerTimeout(function () {
+          captionRetryTimer = 0;
+          if (!captionPreference.enabled || generation !== captionSelectionGeneration) return;
+          window._selectCaptionTrack(track, {
+            generation: generation,
+            recoveryAttempt: attempt + 1,
+            forceRefresh: true
+          });
+        }, captionRetryDelays[attempt]);
+      }
       function refreshLiveCaptionWindow() {
         if (document.hidden) return;
         if (liveCaptionRefreshPromise || !window._captionsVisible || !textController.activeTrackId) return;
@@ -291,7 +345,7 @@
           .then(function (cues) {
             if (!cues.length || textController.activeTrackId !== track.id) return;
             window._captionCues = cues;
-            track.loadState = 'loaded';
+            setCaptionTrackLoadState(track, 'loaded');
             renderCaptions();
           })
           .catch(function () {})
@@ -323,6 +377,8 @@
       }
 
       var textController = {
+        includesProviderTracks: true,
+        ownsTextRendering: true,
         tracks: [],
         activeTrackId: '',
         visible: false,
@@ -337,7 +393,7 @@
               mimeType: track.mimeType || 'text/vtt',
               url: track.url || '',
               supported: track.supported !== false,
-              loadState: track.loadState || 'idle',
+              loadState: captionTrackLoadStates[track.id] || track.loadState || 'idle',
               autoGenerated: Boolean(track.raw && track.raw.auto),
               active: activeId === track.id
             };
@@ -360,7 +416,7 @@
               mimeType: nativeTrack.mimeType || '',
               url: nativeTrack.url || '',
               supported: nativeTrack.supported !== false,
-              loadState: nativeTrack.loadState || 'idle',
+              loadState: captionTrackLoadStates[nativeTrack.id] || nativeTrack.loadState || 'idle',
               roles: nativeTrack.roles || [],
               accessibility: nativeTrack.accessibility || [],
               autoGenerated: nativeTrack.autoGenerated === true,
@@ -396,49 +452,72 @@
       };
       if (engine.setTextController) engine.setTextController(textController);
 
-      window._selectCaptionTrack = function (track) {
-        if (!track || track.supported === false) return Promise.resolve();
+      window._selectCaptionTrack = function (track, options) {
+        options = options || {};
+        if (!track || track.supported === false) return Promise.resolve(false);
         var isNative = track.source === 'native-dash' || track.source === 'native-hls' || !!track.url;
         var url = captionTrackUrl(track);
-        if (!url) return Promise.resolve();
-        track.loadState = 'loading';
-        return loadCaptionTrackCues(track)
+        if (!url) return Promise.resolve(false);
+        var generation = options.generation || ++captionSelectionGeneration;
+        var recoveryAttempt = Number(options.recoveryAttempt) || 0;
+        if (!options.generation) clearCaptionRetry();
+        setCaptionPreference(true, track);
+        setCaptionTrackLoadState(track, 'loading');
+        rebuildCaptionSubmenu();
+        return loadCaptionTrackCues(track, { forceRefresh: !!options.forceRefresh })
           .then(function (cues) {
+            if (generation !== captionSelectionGeneration) return false;
+            clearCaptionRetry();
             window._captionCues = cues;
             window._captionsVisible = true;
             textController.visible = true;
             textController.activeTrackId = track.id;
             window._activeCaptionIdx = textController.getTextTracks().findIndex(function (item) { return item.id === track.id; });
-            track.loadState = window._captionCues.length ? 'loaded' : 'empty';
-            if (isNative && engine._provider && engine._provider.selectTextTrack) {
-              engine._provider.selectTextTrack(track);
+            setCaptionTrackLoadState(track, window._captionCues.length ? 'loaded' : 'empty');
+            if (isNative && engine._provider) {
+              if (engine._provider.syncTextTrackSelection) {
+                engine._provider.syncTextTrackSelection(track, true);
+              } else if (engine._provider.selectTextTrack) {
+                engine._provider.selectTextTrack(track);
+              }
             }
-            setCaptionPreference(true, track);
             if (window._ccUpdateVisual) window._ccUpdateVisual(true);
             startCaptionLoop();
             renderCaptions();
             rebuildCaptionSubmenu();
             player.emit('texttrackchanged', textController.getActiveTextTrack());
+            return true;
           })
           .catch(function () {
-            track.loadState = 'error';
+            if (generation !== captionSelectionGeneration) return false;
+            setCaptionTrackLoadState(track, 'error');
             window._captionCues = [];
-            textController.activeTrackId = '';
+            textController.activeTrackId = track.id;
+            textController.visible = true;
+            window._activeCaptionIdx = textController.getTextTracks().findIndex(function (item) { return item.id === track.id; });
             window._captionsVisible = false;
             stopCaptionLoop();
+            scheduleCaptionRetry(track, generation, recoveryAttempt);
+            if (window._ccUpdateVisual) window._ccUpdateVisual(true);
             rebuildCaptionSubmenu();
-            player.emit('texttrackchanged', null);
+            player.emit('texttrackchanged', textController.getActiveTextTrack());
+            return false;
           });
       };
 
       window._selectCaption = function (idx) {
         var tracks = textController.getTextTracks();
         if (idx < 0 || idx >= tracks.length) {
+          captionSelectionGeneration++;
+          clearCaptionRetry();
           window._captionsVisible = false;
           window._captionCues = [];
           textController.activeTrackId = '';
           textController.visible = false;
-          if (engine._provider && engine._provider.setTextTrackVisibility) engine._provider.setTextTrackVisibility(false);
+          if (engine._provider) {
+            if (engine._provider.syncTextTrackSelection) engine._provider.syncTextTrackSelection(null, false);
+            else if (engine._provider.setTextTrackVisibility) engine._provider.setTextTrackVisibility(false);
+          }
           stopCaptionLoop();
           window._activeCaptionIdx = -1;
           setCaptionPreference(false);
@@ -448,6 +527,16 @@
         }
         return window._selectCaptionTrack(tracks[idx]);
       };
+
+      function onCaptionConnectivityRestored() {
+        if (!captionPreference.enabled) return;
+        var track = textController.getActiveTextTrack();
+        if (!track) return;
+        var state = captionTrackLoadStates[track.id] || track.loadState;
+        if (state === 'loaded' || state === 'loading') return;
+        window._selectCaptionTrack(track, { forceRefresh: true });
+      }
+      window.addEventListener('online', onCaptionConnectivityRestored);
 
       window._activeCaptionIdx = -1;
 
@@ -497,7 +586,11 @@
             var btn = document.createElement('button');
             btn.disabled = langs[idx].supported === false;
             var span = document.createElement('span');
-            span.textContent = langs[idx].label || langs[idx].language;
+            var loadState = langs[idx].loadState || 'idle';
+            var stateSuffix = loadState === 'loading' ? ' (loading…)'
+              : loadState === 'retrying' ? ' (retrying…)'
+                : loadState === 'error' ? ' (unavailable)' : '';
+            span.textContent = (langs[idx].label || langs[idx].language) + stateSuffix;
             if (langs[idx].active) {
               span.classList.add('player-chosen-item');
               btn.appendChild(makeCheckmark());
@@ -868,7 +961,9 @@
         if (transcriptCopyResetTimer) clearTimeout(transcriptCopyResetTimer);
         transcriptCopy.disabled = true;
         transcriptCopy.textContent = 'Copying…';
-        writeTranscriptClipboard(text).then(function () {
+        withPlayerRequestDeadline(function () {
+          return writeTranscriptClipboard(text);
+        }, 5000, 'Copying the transcript timed out').then(function () {
           transcriptCopy.textContent = 'Copied';
           transcriptCopyResetTimer = setTimeout(function () {
             transcriptCopyResetTimer = 0;
@@ -907,17 +1002,28 @@
       });
 
       var _subtitleListPromise = null;
+      function requestSubtitleList(forceRefresh) {
+        var listUrl = '/api/stream/<%= video.videoId %>/subtitles?token=' + streamToken
+          + (forceRefresh ? '&refresh=1&captionListRefresh=' + Date.now() : '');
+        return withPlayerRequestDeadline(function (signal) {
+          return fetch(listUrl, {
+            cache: forceRefresh ? 'no-store' : 'default',
+            signal: signal
+          }).then(function (response) {
+            if (!response.ok) throw new Error('Subtitle listing unavailable');
+            return response.json();
+          });
+        }, 7000, 'Subtitle listing timed out').then(function (langs) {
+          if (!Array.isArray(langs)) throw new Error('Subtitle listing was malformed');
+          return langs;
+        });
+      }
       window._loadSubtitles = function (options) {
         options = options || {};
         if (options.reload || options.forceRefresh) _subtitleListPromise = null;
         if (_subtitleListPromise) return _subtitleListPromise;
-        var listUrl = '/api/stream/<%= video.videoId %>/subtitles?token=' + streamToken
-          + (options.forceRefresh ? '&refresh=1' : '');
-        _subtitleListPromise = fetch(listUrl)
-          .then(function (r) {
-            if (!r.ok) throw new Error('Subtitle listing unavailable');
-            return r.json();
-          })
+        _subtitleListPromise = requestSubtitleList(!!options.forceRefresh)
+          .catch(function () { return requestSubtitleList(true); })
           .then(function (langs) {
             window._subtitleList = langs;
             var mapped = langs.map(function (sub, idx) {
@@ -941,7 +1047,7 @@
           })
           .catch(function () {
             _subtitleListPromise = null;
-            if (transcriptPanel) transcriptPanel.hidden = true;
+            if (transcriptPanel && !transcriptTracks().length) transcriptPanel.hidden = true;
             return [];
           });
         return _subtitleListPromise;
@@ -954,7 +1060,7 @@
       window._loadSubtitles().then(function (langs) {
         if (langs.length || typeof _onExtractionDone !== 'function') return;
         releaseCaptionExtractionListener = _onExtractionDone(function () {
-          window._loadSubtitles({ reload: true });
+          window._loadSubtitles({ reload: true, forceRefresh: true });
         });
       });
       function onCaptionTracksChanged() {
@@ -965,7 +1071,11 @@
       }
       function onCaptionPlayerLoaded() {
         captionPlayerLoaded = true;
-        restoreCaptionPreference();
+        if (captionPreference.enabled && !textController.getTextTracks().length) {
+          window._loadSubtitles({ forceRefresh: true });
+        } else {
+          restoreCaptionPreference();
+        }
       }
       player.addEventListener('trackschanged', onCaptionTracksChanged);
       player.addEventListener('loaded', onCaptionPlayerLoaded);
@@ -973,6 +1083,10 @@
         player.removeEventListener('trackschanged', onCaptionTracksChanged);
         player.removeEventListener('loaded', onCaptionPlayerLoaded);
         if (releaseCaptionExtractionListener) releaseCaptionExtractionListener();
+        window.removeEventListener('online', onCaptionConnectivityRestored);
+        captionSelectionGeneration++;
+        clearCaptionRetry();
+        captionTrackLoadStates = {};
         window._captionsVisible = false;
         stopCaptionLoop();
         liveCaptionRefreshPromise = null;

@@ -22,17 +22,6 @@ function formatDuration(s) {
   return m + ':' + (sec < 10 ? '0' : '') + sec;
 }
 
-// Returns a map of videoId -> formatted duration string from DB (instant, non-blocking).
-async function getDurationsForVideos(videoIds: string[]) {
-  const unique = [...new Set(videoIds)];
-  const dbDurations = await db.getDurations(unique);
-  const result: Record<string, string> = {};
-  for (const id of unique) {
-    if (dbDurations[id]) result[id] = formatDuration(dbDurations[id]);
-  }
-  return result;
-}
-
 // Single query returning both formatted durations and live statuses.
 async function getThumbnailMetadata(videoIds: string[]): Promise<VideoCardMetadata> {
   const unique = [...new Set(videoIds)];
@@ -53,4 +42,4 @@ async function getThumbnailMetadata(videoIds: string[]): Promise<VideoCardMetada
   };
 }
 
-export { formatDuration, getCachedDuration, getDurationsForVideos, getThumbnailMetadata };
+export { formatDuration, getCachedDuration, getThumbnailMetadata };

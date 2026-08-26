@@ -126,4 +126,4 @@ async function releaseQueueJob(
 }
 
 export { queueAdmissionKeys, releaseQueueJob, reserveQueueJob };
-export type { QueueAdmissionClient, QueueAdmissionOptions, QueueAdmissionResult, QueueAdmissionStatus };
+export type { QueueAdmissionClient };

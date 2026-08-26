@@ -3,27 +3,54 @@ import crypto from 'crypto';
 import { isCloudflareTunnelProfile } from './lib/cloudflare-access.js';
 
 const router = Router();
+const MAX_RETURN_TO_LENGTH = 2_048;
+
+function safeReturnTo(value) {
+  if (typeof value !== 'string' || value.length === 0 || value.length > MAX_RETURN_TO_LENGTH) return '/';
+  if (!value.startsWith('/') || value.startsWith('//') || value.includes('\\') || /[\0\r\n]/.test(value)) return '/';
+  try {
+    const parsed = new URL(value, 'http://my-youtube.local');
+    if (parsed.origin !== 'http://my-youtube.local') return '/';
+    return parsed.pathname + parsed.search;
+  } catch {
+    return '/';
+  }
+}
+
+function loginRedirectPath(returnTo) {
+  const target = safeReturnTo(returnTo);
+  return '/auth/login?returnTo=' + encodeURIComponent(target);
+}
 
 function ensureAuth(req, res, next) {
-  if (!req.session.userId) return res.redirect('/auth/login');
+  if (!req.session.userId) {
+    res.set('Cache-Control', 'no-store');
+    const returnTo = req.method === 'GET' || req.method === 'HEAD' ? req.originalUrl : '/';
+    return res.redirect(loginRedirectPath(returnTo));
+  }
   next();
 }
 
 router.get('/login', (req, res) => {
+  const returnTo = safeReturnTo(req.query.returnTo);
   if (req.session.userId) {
-    const returnTo = typeof req.query.returnTo === 'string' ? req.query.returnTo : '';
-    if (returnTo.startsWith('/') && !returnTo.startsWith('//') && !returnTo.includes('\\')) {
-      return res.redirect(returnTo);
-    }
-    return res.redirect('/');
+    return res.redirect(returnTo);
   }
-  res.render('login');
+  res.set('Cache-Control', 'no-store');
+  res.render('login', { returnTo });
 });
 
-router.post('/free', (req, res) => {
+router.post('/free', (req, res, next) => {
   if (isCloudflareTunnelProfile()) return res.status(404).end();
-  req.session.userId = 'local';
-  res.redirect('/');
+  const returnTo = safeReturnTo(req.query.returnTo);
+  req.session.regenerate((regenerateError) => {
+    if (regenerateError) return next(regenerateError);
+    req.session.userId = 'local';
+    return req.session.save((saveError) => {
+      if (saveError) return next(saveError);
+      return res.redirect(303, returnTo);
+    });
+  });
 });
 
 router.get('/logout', (req, res) => {
@@ -100,6 +127,7 @@ function validateShareVideoToken(videoId, token) {
 export default router;
 export {
   ensureAuth,
+  loginRedirectPath,
   createShareVideoToken,
   createStreamToken,
   validateShareVideoToken,

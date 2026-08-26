@@ -37,7 +37,10 @@
   var SEGMENT_BUSY_WATCHDOG_MS = 2500;
   var MAX_NETWORK_HOLD_CYCLES = 2;
   var MANIFEST_REQUEST_TIMEOUT_MS = 120000;
-  var SEGMENT_REQUEST_TIMEOUT_MS = 20000;
+  // Googlevideo commonly throttle-holds the first byte of a fresh URL set for
+  // ~20-25s before delivering. Requests that are mid-hold are alive, not dead;
+  // timing out under the hold guarantees every retry hits the same wall.
+  var SEGMENT_REQUEST_TIMEOUT_MS = 35000;
   var AUX_REQUEST_TIMEOUT_MS = 15000;
   var STARTUP_STALL_RECOVERY_MS = 8000;
   var PLAYBACK_STALL_RECOVERY_MS = 14000;
@@ -46,6 +49,331 @@
   var BUFFERED_SEEK_PADDING = 0.05;
   var TS_STARTUP_ALIGNMENT_MIN_GAP = 0.1;
   var DYNAMIC_TEMPLATE_SEGMENT_LIMIT = 360;
+  var RECOVERY_STABLE_RESET_MS = 30000;
+  var MAX_SOURCE_FAILOVER_ATTEMPTS = 3;
+  var MAX_RECOVERY_TRACE_ENTRIES = 40;
+  // Server-side URL healing (cache purge + re-extraction after upstream
+  // signed URLs die) takes seconds. A single immediate manifest refresh can
+  // therefore receive the same doomed manifest; one bounded regrouped refresh
+  // per storm rides out that window before append-failure escalation begins.
+  var DASH_MEDIA_REGROUP_DELAY_MS = 2000;
+  var DASH_MEDIA_REGROUP_MAX_ATTEMPTS = 2;
+
+  function playbackFailureKind(code) {
+    code = String(code || 'native-playback-failed');
+    if (/auth|token|401/i.test(code)) return 'authentication';
+    if (/Failed to fetch|Load failed|NetworkError|network|server|http-5\d\d/i.test(code)) return 'network';
+    if (/stall|buffer-underrun/i.test(code)) return 'stall';
+    if (/append|sourcebuffer|quota/i.test(code)) return 'append';
+    if (/manifest|mpd|playlist|JSON|Unexpected token|Unexpected end/i.test(code)) return 'manifest';
+    if (/video-error|decode|media-error/i.test(code)) return 'decode';
+    if (/unsupported|no-supported|encrypted|drm|mse-unavailable/i.test(code)) return 'capability';
+    return 'source';
+  }
+
+  function createPlaybackFailure(error, context) {
+    context = context || {};
+    var existing = error && error.playbackFailure;
+    if (existing && existing.code) {
+      return Object.assign({}, existing, context, {
+        code: existing.code,
+        kind: existing.kind,
+        recoveryAction: existing.recoveryAction,
+        retryable: existing.retryable,
+        permanent: existing.permanent
+      });
+    }
+    var code = String(context.code || (error && error.message) || error || 'native-playback-failed').slice(0, 160);
+    var kind = context.kind || playbackFailureKind(code);
+    var permanent = context.permanent === true || !!(error && error.permanent);
+    var retryable = context.retryable == null ? !permanent : context.retryable === true;
+    var recoveryAction = context.recoveryAction || (
+      permanent ? 'terminal'
+        : kind === 'authentication' ? 'refresh-auth'
+          : kind === 'network' ? 'wait-network'
+            : 'source-failover'
+    );
+    return {
+      code: code,
+      kind: kind,
+      scope: context.scope || (kind === 'network' ? 'request' : 'provider'),
+      source: context.source || context.provider || '',
+      provider: context.provider || context.source || '',
+      phase: context.phase || 'runtime',
+      recoveryAction: recoveryAction,
+      retryable: retryable,
+      permanent: permanent,
+      generation: context.generation == null ? -1 : context.generation,
+      at: context.at == null ? 0 : context.at,
+      cause: context.cause || ''
+    };
+  }
+
+  function attachPlaybackFailure(error, context) {
+    error = error instanceof Error ? error : new Error(String(error || 'native-playback-failed'));
+    error.playbackFailure = createPlaybackFailure(error, context);
+    return error;
+  }
+
+  function PlaybackRecoveryCoordinator(engine, options) {
+    options = options || {};
+    this.engine = engine;
+    this.state = 'idle';
+    this.sequence = 0;
+    this.activeSourceTicket = null;
+    this.failedSources = {};
+    this.sourceFailoverAttempts = 0;
+    this.providerRepairAttempts = 0;
+    this.networkHoldCount = 0;
+    this.exhaustedCount = 0;
+    this.stableSince = 0;
+    this.stableMediaTime = 0;
+    this.lastProgressTime = 0;
+    this.maxSourceFailoverAttempts = Math.max(1,
+      Number(options.maxSourceFailoverAttempts) || MAX_SOURCE_FAILOVER_ATTEMPTS);
+    this.stableResetMs = Math.max(1000,
+      Number(options.stableResetMs) || RECOVERY_STABLE_RESET_MS);
+    this.trace = [];
+  }
+
+  PlaybackRecoveryCoordinator.prototype._transition = function (state, failure, metadata) {
+    var previousState = this.state;
+    this.state = state;
+    var entry = {
+      sequence: ++this.sequence,
+      state: state,
+      previousState: previousState,
+      code: failure && failure.code ? failure.code : '',
+      kind: failure && failure.kind ? failure.kind : '',
+      action: failure && failure.recoveryAction ? failure.recoveryAction : '',
+      at: Date.now(),
+      metadata: metadata || {}
+    };
+    this.trace.push(entry);
+    if (this.trace.length > MAX_RECOVERY_TRACE_ENTRIES) this.trace.shift();
+    this.engine.emit('recovery-state', entry);
+    if (this.engine._player) this.engine._player.emit('recoverystatechanged', entry);
+    return entry;
+  };
+
+  PlaybackRecoveryCoordinator.prototype.beginNetworkHold = function (failure) {
+    this.networkHoldCount++;
+    this.stableSince = 0;
+    this._transition('network-hold', failure);
+  };
+
+  PlaybackRecoveryCoordinator.prototype.endNetworkHold = function () {
+    this._transition('rebuffering', null, { resumed: true });
+  };
+
+  PlaybackRecoveryCoordinator.prototype.noteProviderRepair = function (failure) {
+    this.providerRepairAttempts++;
+    this.stableSince = 0;
+    this._transition('provider-repair', failure, { attempt: this.providerRepairAttempts });
+  };
+
+  PlaybackRecoveryCoordinator.prototype.noteTerminalCandidate = function (failure) {
+    this.stableSince = 0;
+    this._transition(
+      failure.recoveryAction === 'source-failover' && failure.retryable ? 'source-required' : 'terminal',
+      failure
+    );
+  };
+
+  PlaybackRecoveryCoordinator.prototype.requestSourceFailover = function (failure) {
+    failure = createPlaybackFailure(failure && failure.error ? failure.error : failure, failure || {});
+    if (failure.recoveryAction !== 'source-failover' || !failure.retryable || failure.permanent) return null;
+    if (this.activeSourceTicket) {
+      return Object.assign({ alreadyActive: true }, this.activeSourceTicket);
+    }
+    if (this.sourceFailoverAttempts >= this.maxSourceFailoverAttempts) {
+      this.exhaustedCount++;
+      this._transition('terminal', failure, { exhausted: true });
+      this.engine._telemetry.record('recovery-exhausted', {
+        lastError: failure.code,
+        recoveryState: this.state,
+        sourceFailoverAttempts: this.sourceFailoverAttempts
+      });
+      return null;
+    }
+    this.sourceFailoverAttempts++;
+    var failedSource = failure.source === 'native-hls' ? 'hls'
+      : failure.source === 'native-dash' ? 'dash'
+        : failure.source === 'native-url' ? 'progressive' : '';
+    if (failedSource) this.failedSources[failedSource] = true;
+    var ticket = {
+      id: this.sequence + 1,
+      failure: failure,
+      attempt: this.sourceFailoverAttempts,
+      avoidSource: failedSource,
+      avoidSources: Object.keys(this.failedSources),
+      resumeTime: failure.at > 0 ? failure.at : Math.max(
+        Number(this.engine.video && this.engine.video.currentTime) || 0,
+        Number(this.engine.lastGoodTime) || 0
+      )
+    };
+    this.activeSourceTicket = ticket;
+    this.engine._recovering = true;
+    this.engine._setState('recovering');
+    this._transition('source-failover', failure, {
+      attempt: ticket.attempt,
+      avoidSource: ticket.avoidSource,
+      avoidSources: ticket.avoidSources.slice()
+    });
+    this.engine._telemetry.record('source-failover', {
+      lastError: failure.code,
+      recoveryState: this.state,
+      sourceFailoverAttempts: this.sourceFailoverAttempts
+    });
+    return ticket;
+  };
+
+  PlaybackRecoveryCoordinator.prototype.completeSourceFailover = function (ticket, success, error) {
+    if (!ticket || !this.activeSourceTicket || ticket.id !== this.activeSourceTicket.id) return false;
+    this.activeSourceTicket = null;
+    this.engine._recovering = false;
+    if (success) {
+      this._transition(this.state === 'stable' ? 'stable' : 'rebuffering', ticket.failure, {
+        attempt: ticket.attempt,
+        completed: true
+      });
+      return true;
+    }
+    var selectedProvider = ticket.selectedSource === 'hls' ? 'native-hls'
+      : ticket.selectedSource === 'dash' ? 'native-dash'
+        : ticket.selectedSource === 'progressive' ? 'native-url' : '';
+    var failure = createPlaybackFailure(error, {
+      source: selectedProvider || this.engine._providerName || ticket.failure.source,
+      provider: selectedProvider || this.engine._providerName || ticket.failure.provider,
+      phase: 'runtime',
+      generation: this.engine._loadGeneration,
+      at: ticket.resumeTime,
+      cause: ticket.failure.code
+    });
+    this._transition('terminal', failure, { attempt: ticket.attempt, completed: false });
+    return false;
+  };
+
+  PlaybackRecoveryCoordinator.prototype.selectSource = function (ticket, source) {
+    if (!ticket || !this.activeSourceTicket || ticket.id !== this.activeSourceTicket.id) return false;
+    if (source !== 'hls' && source !== 'dash' && source !== 'progressive') return false;
+    ticket.selectedSource = source;
+    this.activeSourceTicket.selectedSource = source;
+    return true;
+  };
+
+  PlaybackRecoveryCoordinator.prototype.notePlaying = function () {
+    var now = Date.now();
+    this.stableSince = now;
+    this.stableMediaTime = Number(this.engine.video && this.engine.video.currentTime) || 0;
+    this.lastProgressTime = this.stableMediaTime;
+    this._transition('stable', null);
+  };
+
+  PlaybackRecoveryCoordinator.prototype.noteProgress = function (mediaTime) {
+    mediaTime = Number(mediaTime) || 0;
+    if (mediaTime <= this.lastProgressTime + 0.1) return;
+    this.lastProgressTime = mediaTime;
+    // A resumed MediaSource does not consistently emit a second `playing`
+    // event. Actual clock movement is the authoritative recovery signal.
+    if (this.state === 'rebuffering' || this.state === 'provider-repair') {
+      this.stableSince = Date.now();
+      this.stableMediaTime = mediaTime;
+      this._transition('stable', null, { resumedByProgress: true });
+      return;
+    }
+    if (!this.stableSince || this.state !== 'stable') return;
+    if (Date.now() - this.stableSince < this.stableResetMs || mediaTime - this.stableMediaTime < 5) return;
+    if (this.sourceFailoverAttempts || this.providerRepairAttempts) {
+      this.sourceFailoverAttempts = 0;
+      this.providerRepairAttempts = 0;
+      this.failedSources = {};
+      this._transition('stable', null, { budgetsReset: true });
+    }
+    this.stableSince = Date.now();
+    this.stableMediaTime = mediaTime;
+  };
+
+  PlaybackRecoveryCoordinator.prototype.snapshot = function () {
+    return {
+      recoveryState: this.state,
+      sourceFailoverAttempts: this.sourceFailoverAttempts,
+      providerRepairAttempts: this.providerRepairAttempts,
+      networkHoldCount: this.networkHoldCount,
+      recoveryExhaustedCount: this.exhaustedCount,
+      failedSources: Object.keys(this.failedSources),
+      recoveryTrace: this.trace.slice()
+    };
+  };
+
+  PlaybackRecoveryCoordinator.prototype.reset = function () {
+    this.state = 'idle';
+    this.sequence = 0;
+    this.activeSourceTicket = null;
+    this.sourceFailoverAttempts = 0;
+    this.providerRepairAttempts = 0;
+    this.networkHoldCount = 0;
+    this.exhaustedCount = 0;
+    this.failedSources = {};
+    this.stableSince = 0;
+    this.stableMediaTime = 0;
+    this.lastProgressTime = 0;
+    this.trace = [];
+  };
+
+  function inferPlaybackSourceType(url, mimeType) {
+    url = String(url || '');
+    if (isHlsMimeType(mimeType) || /\.m3u8(?:\?|$)/i.test(url)) return 'hls';
+    if (isNativeMediaMimeType(mimeType) || isLikelyNativeUrl(url)) return 'progressive';
+    return 'manifest';
+  }
+
+  function normalizePlaybackSource(source, fallbackUrl, fallbackMimeType) {
+    if (typeof source === 'string') source = { url: source, mimeType: fallbackMimeType };
+    source = source && typeof source === 'object' ? source : {};
+    var url = String(source.url || fallbackUrl || '');
+    var mimeType = String(source.mimeType || fallbackMimeType || '');
+    var type = String(source.type || inferPlaybackSourceType(url, mimeType)).toLowerCase();
+    if (type !== 'hls' && type !== 'progressive' && type !== 'dash' && type !== 'manifest') {
+      type = inferPlaybackSourceType(url, mimeType);
+    }
+    if (!mimeType) {
+      if (type === 'hls') mimeType = 'application/x-mpegurl';
+      else if (type === 'progressive') mimeType = 'video/mp4';
+      else if (type === 'dash') mimeType = 'application/dash+xml';
+    }
+    return {
+      type: type,
+      url: url,
+      mimeType: mimeType,
+      variants: Array.isArray(source.variants) ? source.variants.slice(0, 20) : [],
+      selectedVariantId: source.selectedVariantId == null ? '' : String(source.selectedVariantId),
+      via: String(source.via || '')
+    };
+  }
+
+  function playbackSourceFromManifestJson(data) {
+    data = data || {};
+    if (data.source && data.source.url) return normalizePlaybackSource(data.source);
+    if (data.hls) {
+      return normalizePlaybackSource({
+        type: 'hls',
+        url: data.hls,
+        mimeType: 'application/x-mpegurl',
+        via: data.via
+      });
+    }
+    if (data.progressive) {
+      return normalizePlaybackSource({
+        type: 'progressive',
+        url: data.progressive,
+        mimeType: 'video/mp4',
+        variants: data.progressiveFormats,
+        via: data.via
+      });
+    }
+    return null;
+  }
 
   function PlayerEngine(videoElement, opts) {
     this.video = videoElement;
@@ -82,6 +410,7 @@
     this._loadGeneration = 0;
     this._loadedUrl = '';
     this._loadedMimeType = '';
+    this._loadedSource = null;
     this._activeLoadPromise = null;
     this._audioOnlyTransition = null;
     this._startupTransaction = null;
@@ -107,6 +436,7 @@
     this.recovering = false;
     this.recoveryTransition = false;
     this.networkTrouble = false;
+    this._recoveryCoordinator = new PlaybackRecoveryCoordinator(this, opts.recovery);
     this._networkingEngine = new NativeNetworkingEngine(this);
     this._player = new PlayerAdapter(this);
     // Production builds split telemetry out of the critical playback bundle.
@@ -171,6 +501,7 @@
     this._listen(this.video, 'timeupdate', function () {
       if (!self.video.seeking && !self.video.paused && isFinite(self.video.currentTime)) {
         self.lastGoodTime = self.video.currentTime;
+        self._recoveryCoordinator.noteProgress(self.video.currentTime);
       }
     });
     this._listen(this.video, 'waiting', function () {
@@ -191,6 +522,7 @@
       self._stallWatchWaiting = false;
       self._stallWatchLastTime = Number(self.video.currentTime) || 0;
       self._stallWatchLastProgressAt = Date.now();
+      self._recoveryCoordinator.notePlaying();
     });
     this._listen(this.video, 'pause', function () { self._resetInternalStallWatch(); });
     this._listen(this.video, 'ended', function () { self._resetInternalStallWatch(); });
@@ -258,7 +590,7 @@
         startup: !providerStarted,
         currentTime: currentTime
       });
-      self.reportStall();
+      self.reportStall({ confirmedNoProgress: true });
     }, intervalMs);
   };
 
@@ -280,6 +612,34 @@
   PlayerEngine.prototype.setTextController = function (controller) { this._textController = controller; };
   PlayerEngine.prototype.setLive = function (live) { this.isLive = live; };
   PlayerEngine.prototype.isRecovering = function () { return this._serverDown || this._recovering; };
+
+  PlayerEngine.prototype.getRecoveryState = function () {
+    return this._recoveryCoordinator.snapshot();
+  };
+
+  PlayerEngine.prototype.requestSourceRecovery = function (detail) {
+    detail = detail || {};
+    var generation = detail.loadGeneration == null ? this._loadGeneration : detail.loadGeneration;
+    if (this.destroyed || detail.phase === 'load' || generation !== this._loadGeneration) return null;
+    var error = detail.error || new Error(detail.reason || 'native-playback-failed');
+    var failure = createPlaybackFailure(error, Object.assign({}, detail.failure || {}, {
+      code: detail.failure && detail.failure.code ? detail.failure.code : (detail.reason || error.message),
+      source: detail.provider || (detail.failure && detail.failure.source) || this._providerName,
+      provider: detail.provider || (detail.failure && detail.failure.provider) || this._providerName,
+      phase: detail.phase || (detail.failure && detail.failure.phase) || 'runtime',
+      generation: generation,
+      at: Math.max(Number(this.video.currentTime) || 0, Number(this.lastGoodTime) || 0)
+    }));
+    return this._recoveryCoordinator.requestSourceFailover(failure);
+  };
+
+  PlayerEngine.prototype.completeSourceRecovery = function (ticket, success, error) {
+    return this._recoveryCoordinator.completeSourceFailover(ticket, success, error);
+  };
+
+  PlayerEngine.prototype.selectSourceRecovery = function (ticket, source) {
+    return this._recoveryCoordinator.selectSource(ticket, source);
+  };
 
   PlayerEngine.prototype._cancelStartupReadiness = function (err) {
     var transaction = this._startupTransaction;
@@ -326,14 +686,61 @@
     if (this._state === 'loading') this._setState('buffering');
     if (!transaction.timer) {
       var self = this;
-      transaction.timer = setTimeout(function () {
+      var fireStartupDeadline = function () {
         if (self._startupTransaction !== transaction || transaction.settled) return;
+        // A stalled media request can eat the whole window through retries.
+        // Give it one 30s window (healthy YouTube throttle holds normally
+        // release within ~20-25s), then perform one clean recovery with fresh
+        // URLs. A second consecutive expiry is a real source failure; the
+        // watch page can then move to HLS/progressive instead of displaying a
+        // spinner through a third full window.
+        var recoveryCycle = transaction.recoveryCycles || (transaction.recoveryCycles = 0);
+        if (recoveryCycle < 1) {
+          transaction.recoveryCycles = recoveryCycle + 1;
+          self._telemetry.record('startup-recovery-granted', { loadGeneration: generation, cycle: recoveryCycle + 1 });
+          var recoveryProvider = transaction.provider;
+          // Upstream hangs (timeouts, not 403s) never trip the server's own
+          // per-request healing, so recovery must mint a different URL set.
+          var forcedRefresh = recoveryProvider && recoveryProvider.manifestUrl;
+          if (forcedRefresh) {
+            recoveryProvider.manifestUrl += (recoveryProvider.manifestUrl.indexOf('?') === -1 ? '?' : '&') + 'refresh=1';
+          }
+          var refresh = recoveryProvider && recoveryProvider._refreshPlaybackManifest
+            ? Promise.resolve(recoveryProvider._refreshPlaybackManifest('startup-recovery', true))
+            : Promise.resolve();
+          // Fresh URLs must exist before the requeue, or the resumed fetches
+          // reuse the same doomed set. Cap the wait so a hung manifest fetch
+          // cannot silently eat the entire next window.
+          var settleCap = new Promise(function (resolve) { setTimeout(resolve, 6000); });
+          Promise.race([refresh.catch(function () {}), settleCap]).then(function () {
+            if (forcedRefresh && recoveryProvider) {
+              recoveryProvider.manifestUrl = recoveryProvider.manifestUrl.replace(/([?&])refresh=1/, '$1').replace(/[?&]$/, '');
+            }
+            if (self._startupTransaction !== transaction || transaction.settled || self.destroyed) return;
+            // Install the forced-fresh URL set on a clean request slate.
+            if (forcedRefresh) {
+              try {
+                if (recoveryProvider && recoveryProvider._abortRequests) {
+                  recoveryProvider._abortRequests('startup-recovery');
+                }
+              } catch (recoveryError) {}
+            }
+            try {
+              if (recoveryProvider && recoveryProvider.resumeAfterServerRecovery) {
+                recoveryProvider.resumeAfterServerRecovery();
+              }
+            } catch (recoveryError) {}
+            transaction.timer = setTimeout(fireStartupDeadline, self._startupReadyTimeoutMs);
+          });
+          return;
+        }
         var err = nativeTerminalError(transaction.provider, 'startup-buffer-timeout');
         err.name = 'TimeoutError';
         self._telemetry.record('startup-buffer-timeout', { loadGeneration: generation });
         self._setRecovering(true);
         self._rejectStartupReadiness(transaction, err);
-      }, this._startupReadyTimeoutMs);
+      };
+      transaction.timer = setTimeout(fireStartupDeadline, this._startupReadyTimeoutMs);
     }
     return true;
   };
@@ -420,15 +827,24 @@
   };
 
   PlayerEngine.prototype.load = function (url, startTime, mimeType) {
+    return this.loadSource(normalizePlaybackSource({
+      url: url || this.manifestUrl,
+      mimeType: mimeType || ''
+    }), startTime);
+  };
+
+  PlayerEngine.prototype.loadSource = function (source, startTime) {
     var self = this;
     if (this.destroyed) return Promise.reject(new Error('player-destroyed'));
+    source = normalizePlaybackSource(source, this.manifestUrl);
+    if (!source.url) return Promise.reject(new Error('playback-source-url-required'));
     var generation = ++this._loadGeneration;
     this._networkingEngine.abortAll();
     this._beginStartupReadiness(generation);
     this._resetInternalStallWatch();
-    url = url || this.manifestUrl;
-    this._loadedUrl = url;
-    this._loadedMimeType = mimeType || '';
+    this._loadedSource = source;
+    this._loadedUrl = source.url;
+    this._loadedMimeType = source.mimeType;
     this._pendingLoadStartTime = startTime != null && isFinite(Number(startTime)) && Number(startTime) >= 0
       ? Number(startTime)
       : null;
@@ -441,7 +857,7 @@
     this._telemetry.record('load-start');
     this._setState('loading');
     var loadWork = Promise.resolve().then(function () {
-      return self._loadNative(url, mimeType, generation);
+      return self._loadNative(source, generation);
     }).then(function () {
       if (generation !== self._loadGeneration) throw abortError();
       if (self._terminalError && self._terminalErrorGeneration === generation) throw self._terminalError;
@@ -530,8 +946,10 @@
       return Promise.resolve(currentState);
     }
 
-    var loadUrl = this._loadedUrl || this.manifestUrl;
-    var loadMimeType = this._loadedMimeType || undefined;
+    var loadSource = this._loadedSource || normalizePlaybackSource({
+      url: this._loadedUrl || this.manifestUrl,
+      mimeType: this._loadedMimeType || ''
+    });
     var position = Number(this.video.currentTime) || Number(this.lastGoodTime) || 0;
     var shouldResume = !this.video.paused && !this.video.ended;
 
@@ -539,7 +957,7 @@
       if (shouldResume) return self.video.play().catch(function () {});
     }
 
-    var transition = this.load(loadUrl, position, loadMimeType).then(function () {
+    var transition = this.loadSource(loadSource, position).then(function () {
       return restorePlayback();
     }).then(function () {
       var state = self.getAudioOnlyState();
@@ -551,7 +969,7 @@
       // cannot start, restore the previous mode and playback position instead
       // of leaving the media element in a terminal half-loaded state.
       self._player.config.streaming.audioOnly = previousEnabled;
-      return self.load(loadUrl, position, loadMimeType).then(function () {
+      return self.loadSource(loadSource, position).then(function () {
         return restorePlayback();
       }).then(function () {
         var restoredState = self.getAudioOnlyState();
@@ -570,79 +988,55 @@
     });
   };
 
-  PlayerEngine.prototype._loadNative = function (url, mimeType, generation) {
+  PlayerEngine.prototype._loadResolvedSource = function (source) {
+    source = normalizePlaybackSource(source);
+    var url = source.url;
+    if (source.via) {
+      this._finalVia = source.via + (source.via.slice(-source.type.length - 1) === '/' + source.type ? '' : '/' + source.type);
+      this.emit('via', this._finalVia);
+    }
+    if (source.type === 'hls') {
+      var hlsUrl = stampUri(this, url);
+      if (shouldUseFirstPartyHls(hlsUrl) || !canPlayNativeHls(this.video)) {
+        if (!window.MediaSource) throw new Error('mse-unavailable');
+        this._provider = new NativeHlsProvider(this, hlsUrl);
+      } else {
+        this._provider = new NativeUrlProvider(this, hlsUrl, 'hls', []);
+      }
+    } else if (source.type === 'progressive') {
+      var variants = source.variants.map(function (variant) {
+        if (!variant || typeof variant !== 'object') return variant;
+        var copy = Object.assign({}, variant);
+        if (source.selectedVariantId) copy.selected = String(copy.id) === source.selectedVariantId;
+        return copy;
+      });
+      this._provider = new NativeUrlProvider(this, url, 'progressive', variants);
+    } else {
+      throw new Error('playback-source-provider-required');
+    }
+    this._providerName = this._provider.name;
+    window._playerProvider = this._providerName;
+    console.log('[player-engine] provider=' + this._providerName + ' mode=' + source.type);
+    return this._provider.load();
+  };
+
+  PlayerEngine.prototype._loadNative = function (source, generation) {
     var self = this;
+    source = normalizePlaybackSource(source, this.manifestUrl);
     if (generation != null && generation !== this._loadGeneration) return Promise.reject(abortError());
     this._destroyProvider();
-    if (isLikelyNativeUrl(url) || isHlsMimeType(mimeType)) {
-      if ((/\.m3u8(\?|$)/i.test(url) || isHlsMimeType(mimeType)) && shouldUseFirstPartyHls(url)) {
-        this._provider = new NativeHlsProvider(this, stampUri(this, url));
-        this._providerName = this._provider.name;
-        window._playerProvider = this._providerName;
-        console.log('[player-engine] provider=' + this._providerName + ' mode=hls');
-        return this._provider.load();
-      }
-      if ((/\.m3u8(\?|$)/i.test(url) || isHlsMimeType(mimeType)) && !canPlayNativeHls(this.video)) {
-        if (!window.MediaSource) throw new Error('mse-unavailable');
-        this._provider = new NativeHlsProvider(this, stampUri(this, url));
-        this._providerName = this._provider.name;
-        window._playerProvider = this._providerName;
-        console.log('[player-engine] provider=' + this._providerName + ' mode=hls');
-        return this._provider.load();
-      }
-      this._provider = new NativeUrlProvider(this, url, isHlsMimeType(mimeType) ? 'hls' : undefined);
-      this._providerName = this._provider.name;
-      window._playerProvider = this._providerName;
-      console.log('[player-engine] provider=' + this._providerName);
-      return this._provider.load();
+    if (source.type === 'hls' || source.type === 'progressive') {
+      return this._loadResolvedSource(source);
     }
-    return fetchManifest(self, url).then(function (manifest) {
+    return fetchManifest(self, source.url).then(function (manifest) {
       if (generation != null && generation !== self._loadGeneration) throw abortError();
       self._recordManifestSource(manifest);
       self._finalVia = manifest.via || self._finalVia;
       if (manifest.via) self.emit('via', manifest.via);
       if (manifest.downloadedHeight) self.emit('downloaded-height', manifest.downloadedHeight);
-        if (manifest.json) {
-        var hlsUrl = manifest.json.hls ? stampUri(self, manifest.json.hls) : '';
-        var progressiveUrl = manifest.json.progressive ? stampUri(self, manifest.json.progressive) : '';
-        if (hlsUrl && shouldUseFirstPartyHls(hlsUrl)) {
-          if (!window.MediaSource) throw new Error('mse-unavailable');
-          self._finalVia = (manifest.json.via || 'yt-dlp') + '/hls';
-          self.emit('via', self._finalVia);
-          self._provider = new NativeHlsProvider(self, hlsUrl);
-          self._providerName = self._provider.name;
-          window._playerProvider = self._providerName;
-          console.log('[player-engine] provider=' + self._providerName + ' mode=hls');
-          return self._provider.load();
-        }
-        if (hlsUrl && canPlayNativeHls(self.video)) {
-          self._finalVia = (manifest.json.via || 'yt-dlp') + '/hls';
-          self.emit('via', self._finalVia);
-          self._provider = new NativeUrlProvider(self, hlsUrl, 'hls');
-          self._providerName = self._provider.name;
-          window._playerProvider = self._providerName;
-          console.log('[player-engine] provider=' + self._providerName + ' mode=hls');
-          return self._provider.load();
-        }
-        if (hlsUrl && !progressiveUrl) {
-          if (!window.MediaSource) throw new Error('mse-unavailable');
-          self._finalVia = (manifest.json.via || 'yt-dlp') + '/hls';
-          self.emit('via', self._finalVia);
-          self._provider = new NativeHlsProvider(self, hlsUrl);
-          self._providerName = self._provider.name;
-          window._playerProvider = self._providerName;
-          console.log('[player-engine] provider=' + self._providerName + ' mode=hls');
-          return self._provider.load();
-        }
-        if (progressiveUrl) {
-          self._finalVia = (manifest.json.via || 'yt-dlp') + '/progressive';
-          self.emit('via', self._finalVia);
-          self._provider = new NativeUrlProvider(self, progressiveUrl, 'progressive');
-          self._providerName = self._provider.name;
-          window._playerProvider = self._providerName;
-          console.log('[player-engine] provider=' + self._providerName + ' mode=progressive');
-          return self._provider.load();
-        }
+      if (manifest.json) {
+        var resolvedSource = playbackSourceFromManifestJson(manifest.json);
+        if (resolvedSource) return self._loadResolvedSource(resolvedSource);
         var jsonErr = new Error(manifest.json.error || 'No suitable formats found');
         jsonErr.serverError = true;
         jsonErr.permanent = /live event|Premieres in|not currently live/i.test(jsonErr.message);
@@ -670,6 +1064,27 @@
     err.phase = phase;
     err.loadGeneration = generation;
     err.provider = this._providerName || 'native-terminal';
+    err = attachPlaybackFailure(err, {
+      code: reason,
+      source: err.provider,
+      provider: err.provider,
+      phase: phase,
+      generation: generation,
+      at: Math.max(Number(this.video.currentTime) || 0, Number(this.lastGoodTime) || 0),
+      permanent: !!err.permanent
+    });
+    var failure = err.playbackFailure;
+    // Network requests already received bounded hold/retry treatment before a
+    // provider can make them terminal. At that point the same URL is the
+    // exhausted source, so the next coherent action is source failover rather
+    // than entering another unbounded network wait.
+    if (phase === 'runtime' && failure.recoveryAction === 'wait-network' && failure.retryable) {
+      failure = Object.assign({}, failure, {
+        scope: 'source',
+        recoveryAction: 'source-failover'
+      });
+      err.playbackFailure = failure;
+    }
     this._nativeTerminalReason = reason;
     this._terminalError = err;
     this._terminalErrorGeneration = generation;
@@ -698,6 +1113,7 @@
     this._clearHeldRequests('player-terminal');
     try { if (!this.video.paused) this.video.pause(); } catch (pauseError) {}
     this._setState('error');
+    this._recoveryCoordinator.noteTerminalCandidate(failure);
     this._telemetry.record('native-unsupported', {
       lastError: reason,
       hlsEncryptionMethod: err && err.hlsEncryptionMethod ? err.hlsEncryptionMethod : '',
@@ -708,7 +1124,8 @@
       reason: reason,
       phase: phase,
       loadGeneration: generation,
-      provider: err.provider
+      provider: err.provider,
+      failure: failure
     };
     this.emit('terminal-error', detail);
     if (this._player) this._player.emit('error', detail);
@@ -779,6 +1196,16 @@
     this._serverDown = true;
     this.networkTrouble = true;
     this.lastGoodTime = this.video.currentTime || this.lastGoodTime || 0;
+    this._recoveryCoordinator.beginNetworkHold(createPlaybackFailure(reason, {
+      code: reason || 'network-error',
+      kind: 'network',
+      scope: 'request',
+      source: this._providerName,
+      provider: this._providerName,
+      recoveryAction: 'wait-network',
+      generation: this._loadGeneration,
+      at: this.lastGoodTime
+    }));
     console.log('[player-engine] server down (' + reason + '), lastGoodTime=' + this.lastGoodTime.toFixed(1));
     this.emit('server-down', reason);
     this._startServerProbe();
@@ -832,6 +1259,7 @@
     this.networkTrouble = false;
     this._stopServerProbe();
     this.lastGoodTime = Math.max(this.lastGoodTime, this.video.currentTime || 0);
+    this._recoveryCoordinator.endNetworkHold();
     console.log('[player-engine] server back, releasing ' + this._heldRequests.length + ' held requests');
     if (this._provider && this._provider.resumeAfterServerRecovery) {
       try { this._provider.resumeAfterServerRecovery(); } catch (e) {
@@ -959,20 +1387,35 @@
     this.recovering = false;
     this.recoveryTransition = false;
     this.networkTrouble = false;
+    this._recoveryCoordinator.reset();
     this._stopServerProbe();
     this._clearHeldRequests('player-destroyed');
     this._networkHoldStartedAt = 0;
     this._destroyProvider();
+    // Provider teardown aborts network/MSE work, but a detached media element
+    // can continue playing already-buffered audio. Destruction is terminal:
+    // pause and detach the source before a replacement player is initialized.
+    clearMediaElement(this.video);
     this._runCleanups();
     this._telemetry.destroy();
     this._listeners = {};
   };
 
-  PlayerEngine.prototype.reportStall = function () {
+  PlayerEngine.prototype.reportStall = function (options) {
     if (this._serverDown) return;
+    this._recoveryCoordinator.noteProviderRepair(createPlaybackFailure('playback-stall', {
+      code: 'playback-stall',
+      kind: 'stall',
+      scope: 'provider',
+      source: this._providerName,
+      provider: this._providerName,
+      recoveryAction: 'repair-provider',
+      generation: this._loadGeneration,
+      at: Number(this.video.currentTime) || 0
+    }));
     this._telemetry.record('stall-report');
     if (this._provider && this._provider.reportStall) {
-      this._provider.reportStall();
+      this._provider.reportStall(options);
       return;
     }
     this._enterServerDown('stall');
@@ -1120,6 +1563,11 @@
       rebufferCount: stats.rebufferCount || 0,
       rebufferDuration: stats.rebufferDuration || 0,
       recoveryCount: stats.recoveryCount || 0,
+      recoveryState: stats.recoveryState || '',
+      sourceFailoverAttempts: stats.sourceFailoverAttempts || 0,
+      providerRepairAttempts: stats.providerRepairAttempts || 0,
+      recoveryExhaustedCount: stats.recoveryExhaustedCount || 0,
+      failedSources: Array.isArray(stats.failedSources) ? stats.failedSources.join(',') : '',
       mediaFetchRetryCount: stats.mediaFetchRetryCount || 0,
       mediaUrlRefreshCount: stats.mediaUrlRefreshCount || 0,
       networkHoldCount: stats.networkHoldCount || 0,
@@ -1171,6 +1619,8 @@
       || type === 'native-unsupported'
       || type === 'server-down'
       || type === 'recovery'
+      || type === 'source-failover'
+      || type === 'recovery-exhausted'
       || type === 'first-frame'
     );
   };
@@ -1255,10 +1705,10 @@
     this.config = {
       abr: {
         enabled: true,
-        // Start conservatively and promote from measured segment throughput.
-        // Navigator.connection is frequently coarse or reports the host link
-        // rather than the effective path to the media origin.
-        useNetworkInformation: false,
+        // Use the browser's connection estimate only for the cold start. Real
+        // media samples replace it immediately, but a known-fast connection
+        // should not be forced through a visibly soft startup rendition.
+        useNetworkInformation: true,
         // Match the mature Hls.js cold-start prior: a slow first connection is
         // much more expensive than one early conservative rendition, and real
         // segment samples promote quality immediately after playback begins.
@@ -1296,6 +1746,10 @@
 
   PlayerAdapter.prototype.load = function (url, startTime, mimeType) {
     return this.engine.load(url, startTime, mimeType);
+  };
+
+  PlayerAdapter.prototype.loadSource = function (source, startTime) {
+    return this.engine.loadSource(source, startTime);
   };
 
   PlayerAdapter.prototype.configure = function (keyOrConfig, value) {
@@ -1366,6 +1820,12 @@
       : null;
   };
 
+  PlayerAdapter.prototype.getPresentedVariantTrack = function () {
+    return this.engine._provider && this.engine._provider.getPresentedVariantTrack
+      ? this.engine._provider.getPresentedVariantTrack()
+      : this.getActiveVariantTrack();
+  };
+
   PlayerAdapter.prototype.getAudioTracks = function () {
     return this.engine._provider && this.engine._provider.getAudioTracks
       ? this.engine._provider.getAudioTracks()
@@ -1386,6 +1846,7 @@
 
   PlayerAdapter.prototype.getTextTracks = function () {
     var tracks = this.engine._textController ? this.engine._textController.getTextTracks() : [];
+    if (this.engine._textController && this.engine._textController.includesProviderTracks) return tracks;
     if (this.engine._provider && this.engine._provider.getTextTracks) {
       tracks = tracks.concat(this.engine._provider.getTextTracks());
     }
@@ -1410,6 +1871,15 @@
   };
 
   PlayerAdapter.prototype.setTextTrackVisibility = function (visible) {
+    var controller = this.engine._textController;
+    var provider = this.engine._provider;
+    if (controller && controller.ownsTextRendering) {
+      return Promise.resolve(controller.setTextTrackVisibility(visible)).then(function () {
+        if (provider && provider.syncTextTrackSelection) {
+          return provider.syncTextTrackSelection(controller.getActiveTextTrack(), visible);
+        }
+      });
+    }
     var providerPromise = this.engine._provider && this.engine._provider.setTextTrackVisibility
       ? this.engine._provider.setTextTrackVisibility(visible)
       : Promise.resolve();
@@ -1444,6 +1914,14 @@
     stats.audioOnlyEnabled = audioOnlyState.enabled;
     stats.audioOnly = audioOnlyState.active;
     stats.audioOnlySupported = audioOnlyState.supported;
+    var recoveryState = this.engine._recoveryCoordinator.snapshot();
+    stats.recoveryState = recoveryState.recoveryState;
+    stats.sourceFailoverAttempts = recoveryState.sourceFailoverAttempts;
+    stats.providerRepairAttempts = recoveryState.providerRepairAttempts;
+    stats.networkHoldCount = recoveryState.networkHoldCount;
+    stats.recoveryExhaustedCount = recoveryState.recoveryExhaustedCount;
+    stats.failedSources = recoveryState.failedSources;
+    stats.recoveryTrace = recoveryState.recoveryTrace;
     return stats;
   };
 
@@ -1541,6 +2019,13 @@
 
   PlayerAdapter.prototype.getAssetUri = function () {
     return this.engine._provider && this.engine._provider.isAdaptive ? this.engine._assetUri : null;
+  };
+
+  PlayerAdapter.prototype.isAbrSupported = function () {
+    var provider = this.engine && this.engine._provider;
+    if (!provider) return false;
+    if (provider.supportsAbr) return provider.supportsAbr();
+    return provider.isAdaptive === true;
   };
 
   PlayerAdapter.prototype.isLive = function () {
@@ -1730,7 +2215,7 @@
         err = networkTimeoutError();
       }
       if (err && err.name === "AbortError") throw err;
-      if (shouldHoldNetworkError(self.engine, type, err, opts)) {
+      if (shouldHoldNetworkError(self.engine, type, err, opts, uri)) {
         return self._holdAndRetry(type, request, opts, started, "network-error", 0);
       }
       throw err;
@@ -1785,12 +2270,61 @@
     this.stats.networkHoldMs += Math.max(0, performance.now() - (holdStarted || performance.now()));
   };
 
-  function NativeUrlProvider(engine, url, mode) {
+  function progressiveVariantPlayable(video, variant) {
+    if (!variant || !variant.url) return false;
+    if (!video || typeof video.canPlayType !== 'function' || !variant.mimeType) return true;
+    var contentType = variant.mimeType;
+    if (variant.codecs) contentType += '; codecs="' + variant.codecs + '"';
+    try { return video.canPlayType(contentType) !== ''; } catch (e) { return true; }
+  }
+
+  function normalizeProgressiveVariants(video, url, variants) {
+    var normalized = [];
+    var ids = {};
+    (Array.isArray(variants) ? variants : []).slice(0, 20).forEach(function (variant, index) {
+      if (!variant || !variant.url) return;
+      var id = String(variant.id == null ? index : variant.id);
+      if (ids[id]) return;
+      ids[id] = true;
+      var item = {
+        id: id,
+        url: String(variant.url),
+        width: Math.max(0, Number(variant.width) || 0),
+        height: Math.max(0, Number(variant.height) || 0),
+        bandwidth: Math.max(0, Number(variant.bandwidth) || 0),
+        codecs: String(variant.codecs || ''),
+        mimeType: String(variant.mimeType || 'video/mp4'),
+        selected: variant.selected === true
+      };
+      item.supported = progressiveVariantPlayable(video, item);
+      normalized.push(item);
+    });
+    if (!normalized.length) return normalized;
+    var absoluteUrl = resolveUrl(url, window.location.href);
+    var matched = normalized.find(function (variant) {
+      return resolveUrl(variant.url, window.location.href) === absoluteUrl;
+    });
+    var active = (matched && matched.supported ? matched : null)
+      || normalized.find(function (variant) { return variant.selected && variant.supported; })
+      || normalized.find(function (variant) { return variant.supported; })
+      || matched
+      || normalized[0];
+    normalized.forEach(function (variant) { variant.active = variant === active; });
+    return normalized;
+  }
+
+  function NativeUrlProvider(engine, url, mode, variants) {
     this.engine = engine;
     this.video = engine.video;
-    this.url = url;
     this.mode = mode || (url.indexOf('.m3u8') !== -1 ? 'hls' : 'progressive');
+    this.variants = this.mode === 'progressive'
+      ? normalizeProgressiveVariants(this.video, url, variants)
+      : [];
+    this.activeVariant = this.variants.find(function (variant) { return variant.active; }) || null;
+    this.url = this.activeVariant ? this.activeVariant.url : url;
     this.name = 'native-url';
+    // Multiple standalone muxed files are selectable, but they are not an
+    // adaptive stream. Source changes require a transactional media reload.
     this.isAdaptive = false;
     this._usesStartupReadiness = true;
     this.retryCount = 0;
@@ -1809,6 +2343,12 @@
     this._terminalQuiesced = false;
     this._loadCleanup = null;
     this._rejectLoad = null;
+    this._variantSwitchInFlight = false;
+    this._variantSwitchCleanup = null;
+    this._variantRollbackCleanup = null;
+    this._pendingProgressiveVariant = null;
+    this._variantSwitchRollback = false;
+    this.manualTrackId = '';
   }
 
   NativeUrlProvider.prototype.load = function () {
@@ -1906,6 +2446,11 @@
     if (this._boundWaiting) this.video.removeEventListener('waiting', this._boundWaiting);
     if (this._boundPlaying) this.video.removeEventListener('playing', this._boundPlaying);
     if (this._boundRuntimeError) this.video.removeEventListener('error', this._boundRuntimeError);
+    if (this._variantSwitchCleanup) this._variantSwitchCleanup();
+    if (this._variantRollbackCleanup) this._variantRollbackCleanup();
+    this._pendingProgressiveVariant = null;
+    this._variantSwitchInFlight = false;
+    this._variantSwitchRollback = false;
     this._clearStartupReadyListeners();
     return true;
   };
@@ -1917,14 +2462,140 @@
   };
 
   NativeUrlProvider.prototype.getVariantTracks = function () {
+    if (this.variants.length) {
+      var activeId = this.activeVariant && this.activeVariant.id;
+      return this.variants.map(function (variant) {
+        return {
+          id: variant.id,
+          height: variant.height,
+          width: variant.width,
+          bandwidth: variant.bandwidth,
+          codecs: variant.codecs,
+          codecFamily: codecFamily(variant.codecs),
+          capabilityStatus: variant.supported ? 'supported' : 'unsupported',
+          supported: variant.supported,
+          restricted: false,
+          selectable: variant.supported,
+          autoSelectable: false,
+          smooth: true,
+          powerEfficient: false,
+          active: variant.id === activeId
+        };
+      });
+    }
     var h = this.video.videoHeight || 0;
-    return h ? [{ id: 'native', height: h, active: true }] : [];
+    return h ? [{ id: 'native', height: h, supported: true, selectable: true, autoSelectable: false, active: true }] : [];
   };
 
   NativeUrlProvider.prototype.getActiveVariantTrack = function () {
-    var h = this.video.videoHeight || 0;
-    return h ? { id: 'native', height: h, active: true } : null;
+    var tracks = this.getVariantTracks();
+    for (var i = 0; i < tracks.length; i++) if (tracks[i].active) return tracks[i];
+    return tracks[0] || null;
   };
+
+  NativeUrlProvider.prototype.getPresentedVariantTrack = function () {
+    return this.getActiveVariantTrack();
+  };
+
+  NativeUrlProvider.prototype._flushProgressiveVariantSwitch = function () {
+    var pending = this._pendingProgressiveVariant;
+    this._pendingProgressiveVariant = null;
+    if (pending && pending !== this.activeVariant && !this.destroyed) this._switchProgressiveVariant(pending);
+  };
+
+  NativeUrlProvider.prototype._switchProgressiveVariant = function (variant) {
+    if (!variant || !variant.supported || variant === this.activeVariant || this.destroyed) return false;
+    if (this._variantSwitchInFlight) {
+      this._pendingProgressiveVariant = variant;
+      return true;
+    }
+    var self = this;
+    var previous = this.activeVariant;
+    var position = Number(this.video.currentTime) || Number(this.engine.lastGoodTime) || 0;
+    var shouldResume = !this.video.paused && !this.video.ended;
+    this._variantSwitchInFlight = true;
+
+    function cleanup() {
+      self.video.removeEventListener('loadedmetadata', onMetadata);
+      self.video.removeEventListener('loadeddata', onReady);
+      self.video.removeEventListener('canplay', onReady);
+      self.video.removeEventListener('error', onError);
+      if (self._variantSwitchCleanup === cleanup) self._variantSwitchCleanup = null;
+    }
+    function onMetadata() {
+      if (position > 0) assignInternalMediaTime(self, position);
+    }
+    function onReady() {
+      cleanup();
+      self._variantSwitchInFlight = false;
+      self.activeVariant = variant;
+      self.url = variant.url;
+      self.assetUri = stampUri(self.engine, self.url);
+      self.retryCount = 0;
+      self.variants.forEach(function (item) { item.active = item === variant; });
+      self.engine._player.emit('variantchanged', self.getActiveVariantTrack());
+      self.engine._player.emit('trackschanged');
+      if (shouldResume) self.video.play().catch(function () {});
+      self._flushProgressiveVariantSwitch();
+    }
+    function onError() {
+      cleanup();
+      self._variantSwitchInFlight = false;
+      self.lastError = 'progressive-quality-switch-failed';
+      if (!previous) {
+        self._onRuntimeError();
+        return;
+      }
+      self._variantSwitchRollback = true;
+      function cleanupRollback() {
+        self.video.removeEventListener('loadedmetadata', restorePreviousVariant);
+        self.video.removeEventListener('error', failedToRestoreVariant);
+        if (self._variantRollbackCleanup === cleanupRollback) self._variantRollbackCleanup = null;
+      }
+      function restorePreviousVariant() {
+        cleanupRollback();
+        self._variantSwitchRollback = false;
+        if (position > 0) assignInternalMediaTime(self, position);
+        if (shouldResume) self.video.play().catch(function () {});
+        self._flushProgressiveVariantSwitch();
+      }
+      function failedToRestoreVariant() {
+        cleanupRollback();
+        self._variantSwitchRollback = false;
+        self._onRuntimeError();
+      }
+      self._variantRollbackCleanup = cleanupRollback;
+      self.video.addEventListener('loadedmetadata', restorePreviousVariant);
+      self.video.addEventListener('error', failedToRestoreVariant);
+      self.video.src = stampUri(self.engine, previous.url);
+      self.video.load();
+    }
+    this._variantSwitchCleanup = cleanup;
+    this.video.addEventListener('loadedmetadata', onMetadata);
+    this.video.addEventListener('loadeddata', onReady);
+    this.video.addEventListener('canplay', onReady);
+    this.video.addEventListener('error', onError);
+    this.video.src = stampUri(this.engine, variant.url);
+    this.video.load();
+    return true;
+  };
+
+  NativeUrlProvider.prototype.selectVariantTrack = function (track) {
+    var variant = this.variants.find(function (item) {
+      return item.id === String(track && track.id) || item.height === Number(track && track.height);
+    });
+    if (!variant || !variant.supported) return false;
+    this.manualTrackId = variant.id;
+    this.engine._player.config.abr.enabled = false;
+    return this._switchProgressiveVariant(variant);
+  };
+
+  NativeUrlProvider.prototype.configure = function () {
+    // Progressive renditions are discrete files, so ABR configuration is not
+    // applied. The quality menu exposes explicit manual choices only.
+  };
+
+  NativeUrlProvider.prototype.supportsAbr = function () { return false; };
 
   NativeUrlProvider.prototype.getAudioTracks = function () {
     return [{ id: 'native', active: true, language: '', label: 'Default', bandwidth: 0, codecs: '', audioSamplingRate: 0 }];
@@ -1965,6 +2636,9 @@
       activeVariant: this.getActiveVariantTrack(),
       activeAudio: this.getActiveAudioTrack(),
       audioTrackCount: this.getAudioTracks().length,
+      variantCount: this.getVariantTracks().length,
+      abrEnabled: false,
+      abrSupported: false,
       activeTextTrack: this.engine && this.engine._player ? this.engine._player.getActiveTextTrack() : null,
       textTrackCount: this.engine && this.engine._player ? this.engine._player.getTextTracks().length : 0,
       droppedFrames: quality ? quality.droppedVideoFrames : 0,
@@ -2011,6 +2685,7 @@
 
   NativeUrlProvider.prototype._onRuntimeError = function () {
     if (this.destroyed) return;
+    if (this._variantSwitchInFlight || this._variantSwitchRollback) return;
     var mediaError = this.video.error;
     if (mediaError && mediaError.code === 2 && isOnline() && this.engine && !this.engine._serverDown) {
       this.lastError = 'native-url-network-error';
@@ -2230,6 +2905,8 @@
     this.hlsTransmuxedTimestampResolutionCount = 0;
     this.hlsTimestampGenerationPruneCount = 0;
     this.hlsTsTimelineByGeneration = {};
+    this.hlsTsProgramByGeneration = {};
+    this.hlsTsProgramMapReuseCount = 0;
     this.hlsTsSharedDemuxCount = 0;
     this.hlsTsTimestampRolloverCount = 0;
     this.hlsTsOutOfOrderSegmentCount = 0;
@@ -2406,7 +3083,7 @@
           return self._loadStartupMediaPlaylists();
         });
       }
-      self.variants = [{ id: 'hls', url: self.playlistUrl, bandwidth: 0, height: 0, codecs: parsed.codecs || 'avc1.42c01f,mp4a.40.2', active: true }];
+      self.variants = [{ id: 'hls', url: self.playlistUrl, bandwidth: 0, height: 0, codecs: parsed.codecs || 'avc1.42c01f,mp4a.40.2' }];
       self.variants[0].kind = 'video';
       self.variants[0].mimeType = 'video/mp4';
       self.variants[0].rawCodecs = self.variants[0].codecs;
@@ -2735,6 +3412,16 @@
         variant.codecs = videoCodecsOnly(rawCodecs) || rawCodecs;
         return variant;
       }).sort(compareVideoReps);
+      // Master reloads recreate every variant object. Re-point the active
+      // pointer onto the fresh instance by id, or the provider would keep
+      // reading an orphaned rendition while the new ladder reads inactive.
+      if (self.activeVariant) {
+        var refreshedActive = null;
+        for (var rv = 0; rv < self.variants.length; rv++) {
+          if (self.variants[rv].id === self.activeVariant.id) { refreshedActive = self.variants[rv]; break; }
+        }
+        if (refreshedActive) self.activeVariant = refreshedActive;
+      }
       self.audioRenditions.forEach(function (rendition) {
         var rawCodecs = rendition.codecs || parsed.codecs || '';
         rendition.kind = 'audio';
@@ -3552,7 +4239,21 @@
         next.state = 'failed';
         next.appended = false;
         delete next._appendStartedAt;
-        if (isHlsTsTerminalError(err)) {
+        // A finalized HLS replay can contain a duplicate or overlapping tail
+        // object after a live-to-VOD transition. Chromium may reject that
+        // append even though the complete playable tail is already present in
+        // the intersected media buffer. Do not tear down healthy buffered
+        // playback or walk the viewer down every rendition in that case.
+        if (bufferedVodTailCoversSegment(self, next)) {
+          next.state = 'appended';
+          next.appended = true;
+          self.appendFailures = 0;
+          self.vodTailAppendSuppressedCount = (self.vodTailAppendSuppressedCount || 0) + 1;
+          if (next._parentSegment) markCompletedHlsParent(next._parentSegment, null);
+          if (self._maybeEndVodStream) self._maybeEndVodStream();
+          return;
+        }
+        if (isHlsTsTerminalError(err) && !isHlsTsSegmentDataError(err)) {
           self._completeNativeRuntimeTerminal(err.message || 'hls-first-party-ts-transmuxer-unavailable');
           return;
         }
@@ -4370,8 +5071,11 @@
     var recoveryReason = track.kind === 'video' ? 'hls-video-append' : 'hls-audio-append';
     this.nativeRecoveryReasons = this.nativeRecoveryReasons || {};
     if (this._tryNativeRecovery && !this.nativeRecoveryReasons[recoveryReason]) {
-      this._tryNativeRecovery(recoveryReason).then(function () {}).catch(function () {});
-      return;
+      var recovery = this._tryNativeRecovery(recoveryReason);
+      // Callers may ignore this, but returning the transaction gives lifecycle
+      // owners and tests a deterministic completion boundary.
+      recovery.catch(function () {});
+      return recovery;
     }
     if (track.kind === 'video') {
       if (this.activeVariant) this.blacklisted[this.activeVariant.id] = true;
@@ -4384,6 +5088,7 @@
       return;
     }
     if (this.appendFailures >= 2) this._completeNativeRuntimeTerminal('hls-audio-append-failed');
+    return Promise.resolve(false);
   };
 
   NativeHlsProvider.prototype._completeNativeRuntimeTerminal = function (reason) {
@@ -4484,7 +5189,7 @@
       self.nativeRecoverySuccessCount++;
       self.appendFailures = 0;
       if (preserveLiveEdge) self.followLiveEdge = true;
-      if (reason === 'hls-stall') scheduleStallRecoveryVerification(self);
+      if (reason === 'hls-stall') scheduleStallRecoveryVerification(self, 2, 1000, true);
       else self.stallReports = 0;
       self.nativeRecoveryInProgress = false;
       self._tick(true);
@@ -5252,11 +5957,42 @@
     return jumpDeclaredManifestGap(this, 'hls');
   };
 
-  NativeHlsProvider.prototype.reportStall = function () {
+  // Every provider implements the same server-recovery hook. The networking
+  // layer resumes the held request first; this hook repairs provider-local
+  // scheduler state so failed segments are eligible again without replacing
+  // the MediaSource or losing the viewer's position.
+  NativeHlsProvider.prototype.resumeAfterServerRecovery = function () {
+    if (this.destroyed || !this.engine || this.engine.destroyed) return false;
+    var currentTime = Math.max(
+      Number(this.video.currentTime) || 0,
+      Number(this.engine.lastGoodTime) || 0
+    );
+    this.recoveryCount++;
+    this.lastError = 'server-recovery';
+    this.nativeRecoveryReasons = this.nativeRecoveryReasons || {};
+    delete this.nativeRecoveryReasons['hls-stall'];
+    prepareVodStreamRefill(this);
+    markSegmentsForTime(this, currentTime, Math.max(2, this._bufferAheadGoal()));
+    if (this.activeAudio) {
+      markSegmentsForTime(this.activeAudio, currentTime, Math.max(2, this._bufferAheadGoal()));
+    }
+    this._tick(true);
+    if (this.live && this._refreshMediaPlaylist) {
+      this._refreshMediaPlaylist('server-recovery').then(function () {}).catch(function () {});
+    }
+    return true;
+  };
+
+  NativeHlsProvider.prototype.reportStall = function (options) {
+    var confirmedNoProgress = !!(options && options.confirmedNoProgress);
     if (this._jumpManifestGap && this._jumpManifestGap()) return;
     var reopeningEndedVod = prepareVodStreamRefill(this);
     this._tick(true);
-    if (getBufferAhead(this.video) >= 0.5) return;
+    // A decoder/timestamp deadlock can leave a nominally healthy buffered
+    // range around currentTime while the playback clock never advances. Only
+    // the engine's elapsed no-progress watchdog may override this cheap guard;
+    // ordinary transient `waiting` events remain non-destructive.
+    if (getBufferAhead(this.video) >= 0.5 && !confirmedNoProgress) return;
     if (this._jumpSmallGap()) return;
     this.stallReports++;
     this.lastError = 'stall';
@@ -5271,6 +6007,7 @@
         if (this.activeAudio) markSegmentsForTime(this.activeAudio, this.video.currentTime || 0, Math.max(2, this._bufferAheadGoal()));
       }
       this._tick(true);
+      if (confirmedNoProgress) scheduleStallRecoveryVerification(this, 1, 750, true);
       return;
     }
     if (this.stallRecoveryStage === 1 && (this.activeVariant || this.audioOnly)) {
@@ -5315,7 +6052,14 @@
       uris: [url],
       method: 'GET',
       headers: headers
-    }, { signal: controller.signal, forceNetworkHold: opts.forceNetworkHold || attempt >= attempts }).then(function (resp) {
+    }, {
+      signal: controller.signal,
+      // Let the media provider own bounded transient retries. The shared
+      // outage coordinator takes over only when those attempts are exhausted,
+      // so a single CDN/proxy response cannot freeze every in-flight track.
+      disableNetworkHold: !opts.forceNetworkHold && attempt < attempts,
+      forceNetworkHold: opts.forceNetworkHold || attempt >= attempts
+    }).then(function (resp) {
       removeItem(self.controllers, controller);
       var swInfo = readServiceWorkerSource(resp);
       self._recordServiceWorkerFetch(swInfo, 'segment');
@@ -5496,7 +6240,6 @@
     var transaction = this._beginTrackTransition('content-steering');
     if (!transaction) return null;
     this.activeVariant = next;
-    for (var i = 0; i < this.variants.length; i++) this.variants[i].active = this.variants[i] === next;
     this.activeAudio = this._chooseAudioRendition(next) || this.activeAudio;
     this.lastSwitchReason = 'content-steering';
     this.lastSwitchAt = performance.now();
@@ -5535,7 +6278,6 @@
       if (manual) return manual;
     }
     var chosen = this._chooseForBudget(candidates, 0.8);
-    for (var i = 0; i < this.variants.length; i++) this.variants[i].active = this.variants[i] === chosen;
     return chosen;
   };
 
@@ -5544,11 +6286,11 @@
     var currentHeight = this.activeVariant.height || Infinity;
     var family = codecFamily(this.activeVariant.codecs);
     var candidates = this.variants.filter(function (variant) {
-      return !this.blacklisted[variant.id] && capabilityAllowed(this, variant) && variant !== this.activeVariant && (variant.height || 0) < currentHeight && codecFamily(variant.codecs) === family;
+      return !this.blacklisted[variant.id] && variantSelectable(this, variant) && variant !== this.activeVariant && (variant.height || 0) < currentHeight && codecFamily(variant.codecs) === family;
     }, this);
     if (!candidates.length) {
       candidates = this.variants.filter(function (variant) {
-        return !this.blacklisted[variant.id] && capabilityAllowed(this, variant) && variant !== this.activeVariant && (variant.height || 0) < currentHeight;
+        return !this.blacklisted[variant.id] && variantSelectable(this, variant) && variant !== this.activeVariant && (variant.height || 0) < currentHeight;
       }, this);
     }
     candidates.sort(function (a, b) { return (b.height || 0) - (a.height || 0); });
@@ -5559,7 +6301,6 @@
     if (!variant) return;
     this.activeVariant = variant;
     this.activeAudio = audio || this.activeAudio;
-    for (var i = 0; i < this.variants.length; i++) this.variants[i].active = this.variants[i] === variant;
     for (var j = 0; j < this.audioRenditions.length; j++) this.audioRenditions[j].active = this.audioRenditions[j] === this.activeAudio;
   };
 
@@ -5605,7 +6346,6 @@
     this.variantSwitchInFlight = true;
     this.activeVariant = variant;
     this.lastSwitchAt = performance.now();
-    for (var i = 0; i < this.variants.length; i++) this.variants[i].active = this.variants[i] === variant;
     this.activeAudio = this._chooseAudioRendition(variant) || this.activeAudio;
     this.lastSwitchReason = reason || (clearBuffer ? 'manual' : 'auto');
     this._refreshMediaPlaylist('variant-switch').then(function () {
@@ -5703,7 +6443,7 @@
     if (!pending || this.destroyed || this.variantSwitchInFlight || this.trackTransitionInFlight) return false;
     this.pendingManualVariantSwitch = null;
     var variant = this.variants.find(function (item) { return item.id === pending.variantId; });
-    if (!variant || !variantSelectable(this, variant)) return false;
+    if (!variant || !variantManuallySelectable(this, variant)) return false;
     if (this.activeVariant === variant) {
       // A cancelled automatic transition restores its pre-switch ABR
       // snapshot. If that restored rendition is also the viewer's queued
@@ -5713,7 +6453,6 @@
       this.engine._player.config.abr.enabled = false;
       this.lastSwitchAt = performance.now();
       this.lastSwitchReason = 'manual';
-      for (var i = 0; i < this.variants.length; i++) this.variants[i].active = this.variants[i] === variant;
       return false;
     }
     this._switchVariant(variant, pending.clearBuffer, 'manual');
@@ -5722,6 +6461,7 @@
 
   NativeHlsProvider.prototype._maybeSwitchAuto = function () {
     if (this.audioOnly || this.suppressedVideoGapTrack || this.qualityReplacementInFlight || !this.engine._player.config.abr.enabled || this.variantSwitchInFlight || this.trackTransitionInFlight || this.variants.length < 2 || !this.activeVariant) return;
+    if (!automaticAbrSwitchHasRunway(this)) return;
     var now = performance.now();
     if (sampleFramePressure(this, now)) {
       var smootherVariant = this._lowerVariant();
@@ -5773,8 +6513,12 @@
 
   NativeHlsProvider.prototype.selectVariantTrack = function (track, clearBuffer) {
     if (this.audioOnly || this.suppressedVideoGapTrack) return;
-    var variant = this.variants.find(function (item) { return item.id === track.id || item.height === track.height; });
-    if (!variant || !variantSelectable(this, variant)) return;
+    // Resolve by exact id across the whole ladder first. A combined
+    // per-item `id || height` test let an earlier same-height rendition
+    // shadow the viewer's actual choice whenever it sorted first.
+    var variant = this.variants.find(function (item) { return item.id === track.id; })
+      || this.variants.find(function (item) { return item.height === track.height; });
+    if (!variant || !variantManuallySelectable(this, variant)) return;
     // Viewer intent takes effect immediately even when the media transition
     // must wait behind an automatic switch. The transaction owns playback
     // state; manual ABR policy remains the viewer's preference.
@@ -5812,6 +6556,11 @@
     var self = this;
     return this.variants.map(function (variant) {
       var restricted = variantRestricted(self, variant);
+      // The activeVariant pointer is the single source of truth. Variant
+      // objects are recreated on every master-playlist load, so identity
+      // alone cannot survive a refresh — match by id against the pointer.
+      var isActive = !!(!self.audioOnly && self.activeVariant
+        && (variant === self.activeVariant || variant.id === self.activeVariant.id));
       return {
         id: variant.id,
         bandwidth: variant.bandwidth || 0,
@@ -5821,12 +6570,13 @@
         pathwayId: variant.pathwayId || '',
         codecFamily: codecFamily(variant.codecs),
         capabilityStatus: capabilityStatus(variant.capability || defaultCapability(variant)),
-        supported: capabilityAllowed(self, variant),
+        supported: capabilityPlayable(self, variant),
         restricted: restricted,
-        selectable: capabilityAllowed(self, variant) && !restricted,
+        selectable: variantManuallySelectable(self, variant),
+        autoSelectable: variantSelectable(self, variant),
         smooth: !(variant.capability && variant.capability.smooth === false),
         powerEfficient: !!(variant.capability && variant.capability.powerEfficient === true),
-        active: !self.audioOnly && !!variant.active
+        active: isActive
       };
     });
   };
@@ -5835,7 +6585,14 @@
     if (this.audioOnly) return null;
     var tracks = this.getVariantTracks();
     for (var i = 0; i < tracks.length; i++) if (tracks[i].active) return tracks[i];
-    return tracks[0] || null;
+    // Nothing is flagged active yet (startup or mid-switch). Reporting the
+    // highest rendition here made the quality badge claim HD while the player
+    // was still presenting a much lower startup rendition.
+    return null;
+  };
+
+  NativeHlsProvider.prototype.getPresentedVariantTrack = function () {
+    return presentedVariantTrack(this);
   };
 
   NativeHlsProvider.prototype.getAudioTracks = function () {
@@ -5952,6 +6709,18 @@
       for (var i = 0; i < this.subtitleRenditions.length; i++) this.subtitleRenditions[i].active = active && this.subtitleRenditions[i] === rendition;
       this.activeTextTrackId = active ? rendition.id : '';
     });
+  };
+
+  NativeHlsProvider.prototype.syncTextTrackSelection = function (track, visible) {
+    var rendition = track && (this.subtitleRenditions || []).find(function (item) {
+      return item.id === track.id || item.language === track.language;
+    });
+    this.textTrackVisibility = !!visible;
+    for (var i = 0; i < this.subtitleRenditions.length; i++) {
+      this.subtitleRenditions[i].active = !!visible && this.subtitleRenditions[i] === rendition;
+    }
+    this.activeTextTrackId = visible && rendition ? rendition.id : '';
+    return Promise.resolve();
   };
 
   NativeHlsProvider.prototype.setTextTrackVisibility = function (visible) {
@@ -6166,6 +6935,7 @@
       nativeAudioTrackCount: this.audioRenditions.length || 1,
       nativeTextTrackCount: this.subtitleRenditions.length,
       lastTextTrackError: this.lastTextTrackError || '',
+      textTrackRetryCount: this.textTrackRetryCount || 0,
       timelineRegionCount: this.timelineRegions ? this.timelineRegions.length : 0,
       lastTimelineRegion: this.lastTimelineRegion || null,
       sessionDataCount: this.sessionDataCount || 0,
@@ -6217,6 +6987,7 @@
       vodEndOfStreamRetryCount: this.vodEndOfStreamRetryCount || 0,
       vodEndOfStreamRefillPending: !!this.vodEndOfStreamRefillPending,
       vodEndOfStreamReopenCount: this.vodEndOfStreamReopenCount || 0,
+      vodTailAppendSuppressedCount: this.vodTailAppendSuppressedCount || 0,
       vodFinalDuration: this.vodFinalDuration || 0,
       liveToVodTransitionCount: this.liveToVodTransitionCount || 0,
       liveRefreshInFlight: !!this.liveRefreshInFlight,
@@ -6270,6 +7041,8 @@
       hlsTransmuxedTimestampResolutionCount: this.hlsTransmuxedTimestampResolutionCount || 0,
       hlsTimestampGenerationPruneCount: this.hlsTimestampGenerationPruneCount || 0,
       hlsTsTimelineGenerationCount: countKeys(this.hlsTsTimelineByGeneration),
+      hlsTsProgramGenerationCount: countKeys(this.hlsTsProgramByGeneration),
+      hlsTsProgramMapReuseCount: this.hlsTsProgramMapReuseCount || 0,
       hlsTsSharedDemuxCount: this.hlsTsSharedDemuxCount || 0,
       hlsTsTimestampRolloverCount: this.hlsTsTimestampRolloverCount || 0,
       hlsTsOutOfOrderSegmentCount: this.hlsTsOutOfOrderSegmentCount || 0,
@@ -6403,7 +7176,15 @@
     // intervals made an otherwise recoverable live underrun visible for
     // several extra seconds.
     this.reportStall();
-    if (this.stallRecoveryStage === 1) scheduleStallRecoveryVerification(this, 1, 750);
+    // A nominal buffered range can still be a decoder/timestamp deadlock.
+    // Confirm a persistent waiting state promptly instead of leaving the
+    // global 14-second clock watchdog as the only escape hatch.
+    scheduleStallRecoveryVerification(
+      this,
+      this.stallRecoveryStage === 1 ? 1 : 0,
+      this.stallRecoveryStage === 1 ? 750 : 2000,
+      true
+    );
   };
 
   NativeHlsProvider.prototype._onPlaying = function () {
@@ -6694,8 +7475,11 @@
     var supportedVideo = parsed.video.filter(function (rep) { return isSupportedRepresentation(rep); });
     var supportedAudio = parsed.audio.filter(function (rep) { return isSupportedRepresentation(rep); });
     return this._probeCapabilities(supportedVideo.concat(supportedAudio)).then(function () {
-    self.videoReps = supportedVideo.filter(function (rep) { return self._isCapabilityAllowed(rep); });
-    self.audioReps = supportedAudio.filter(function (rep) { return self._isCapabilityAllowed(rep); });
+    // MediaCapabilities `smooth=false` is advice for automatic selection, not
+    // proof that a rendition cannot play. Keep technically supported tracks
+    // available for explicit viewer selection and let ABR prefer smooth ones.
+    self.videoReps = supportedVideo.filter(function (rep) { return capabilityPlayable(self, rep); });
+    self.audioReps = supportedAudio.filter(function (rep) { return capabilityPlayable(self, rep); });
     self.unsupportedCapabilityCount = supportedVideo.concat(supportedAudio).length - self.videoReps.length - self.audioReps.length;
     if (self.unsupportedCapabilityCount > 0) {
       self.engine._telemetry.record('capability-skip', { unsupportedCapabilityCount: self.unsupportedCapabilityCount });
@@ -6960,7 +7744,13 @@
       uris: [url],
       method: 'GET',
       headers: headers
-    }, { signal: controller.signal, forceNetworkHold: opts.forceNetworkHold || (attempt >= attempts && phase === 'media') }).then(function (resp) {
+    }, {
+      signal: controller.signal,
+      // Preserve the provider's retry budget before escalating a persistent
+      // failure into the server-recovery hold shared by all playback traffic.
+      disableNetworkHold: !opts.forceNetworkHold && attempt < attempts,
+      forceNetworkHold: opts.forceNetworkHold || (attempt >= attempts && phase === 'media')
+    }).then(function (resp) {
       removeItem(self.controllers, controller);
       if (generation !== self.requestGeneration) throw abortError();
       var swInfo = readServiceWorkerSource(resp);
@@ -6980,11 +7770,15 @@
         }
         if (phase !== 'media') self.engine._enterServerDown(resp.status === 401 ? 'token-expired' : 'server-error');
         if (phase === 'media' && resp.status === 401) self.engine._refreshToken();
-        throw rangeHttpError(resp.status);
+        var authFailure = rangeHttpError(resp.status);
+        authFailure.sourceExhausted = headerValue(resp.headers, 'x-stream-source-exhausted') || '';
+        throw authFailure;
       }
       if (resp.status === 408 || resp.status === 429) {
         self.lastHttpStatus = resp.status;
-        throw rangeHttpError(resp.status);
+        var rangeFailure = rangeHttpError(resp.status);
+        rangeFailure.sourceExhausted = headerValue(resp.headers, 'x-stream-source-exhausted') || '';
+        throw rangeFailure;
       }
       if (!networkResponseOk(resp) && resp.status !== 206) {
         self.lastHttpStatus = resp.status;
@@ -6992,7 +7786,9 @@
           self.lastOfflineError = 'offline-segment-http-' + resp.status;
           self.engine._recordOfflineError(new Error(self.lastOfflineError));
         }
-        throw rangeHttpError(resp.status);
+        var mediaFailure = rangeHttpError(resp.status);
+        mediaFailure.sourceExhausted = headerValue(resp.headers, 'x-stream-source-exhausted') || '';
+        throw mediaFailure;
       }
       var buf = resp.data;
       if (generation !== self.requestGeneration) throw abortError();
@@ -7006,8 +7802,18 @@
       return buf;
     }).catch(function (err) {
       removeItem(self.controllers, controller);
-      if (err.name === 'AbortError' || generation !== self.requestGeneration) throw abortError();
-      if (attempt < attempts && isTransientRequestError(err)) {
+      if (err.name === 'AbortError') throw abortError();
+      if (generation !== self.requestGeneration) {
+        // A real HTTP or network failure on a superseded request still
+        // describes the health of this URL. Surface it instead of masking it
+        // as an abort — persistent URL death must reach segment recovery
+        // planning even when ABR switched renditions mid-flight. Retrying a
+        // dead request generation only delays the current one's recovery.
+        err.staleRequestGeneration = true;
+        self._recordRangeError(err);
+        throw err;
+      }
+      if (!err.sourceExhausted && attempt < attempts && isTransientRequestError(err)) {
         var delay = retryDelay(retry, attempt);
         self._recordRangeRecovery(err);
         console.warn('[native-dash] retrying range request attempt=' + (attempt + 1) + ' reason=' + err.message);
@@ -7197,6 +8003,10 @@
       delete self.activeRanges[rangeKey];
       next.state = 'fetched';
       next._data = data;
+      // Healthy streaming restores the regroup budget so later, unrelated
+      // URL-death storms still receive their own bounded patience window.
+      self.mediaErrorRegroupCount = 0;
+      self.mediaErrorRegroupAt = 0;
       var elapsed = Math.max(1, performance.now() - (next._fetchStartedAt || performance.now()));
       self.mediaFetchCompletedCount++;
       self.mediaFetchTotalMs += elapsed;
@@ -7209,21 +8019,37 @@
     }).catch(function (err) {
       delete self.activeRanges[rangeKey];
       delete next._fetchStartedAt;
-      if (err.name !== 'AbortError') {
-        if (self._shouldRefreshAfterMediaError(err, next)) {
+        if (err.name !== 'AbortError') {
+        var refreshPlan = self._planMediaErrorRefresh(err, next);
+        if (refreshPlan) {
           next._nativeRecovered = true;
           next.state = 'recovering';
           next.appended = false;
-          self._recoverMediaRequest(rep, err).then(function () {
-            if (self.destroyed) return;
-            next.state = '';
-            next.appended = false;
-            self._tick(true);
-          }).catch(function (refreshErr) {
-            next.state = 'failed';
-            next.appended = false;
-            self._handleAppendFailure(rep, refreshErr);
-          });
+          var beginMediaRecovery = function () {
+            self._recoverMediaRequest(rep, err).then(function () {
+              if (self.destroyed) return;
+              next.state = '';
+              next.appended = false;
+              self._tick(true);
+            }).catch(function (refreshErr) {
+              next.state = 'failed';
+              next.appended = false;
+              if (isNativeTerminalError(refreshErr)) {
+                self._completeNativeRuntimeTerminal(refreshErr.message || 'dash-manifest-source-changed');
+                return;
+              }
+              self._handleAppendFailure(rep, refreshErr);
+            });
+          };
+          if (refreshPlan === 'regroup') {
+            self.mediaErrorRegroupCount = (self.mediaErrorRegroupCount || 0) + 1;
+            self.mediaErrorRegroupAt = Date.now();
+            if (err && err.message) self.lastError = err.message;
+            console.warn('[native-dash] regrouping media recovery while the server refreshes stream URLs rep=' + (rep && rep.id ? rep.id : ''));
+            wait(DASH_MEDIA_REGROUP_DELAY_MS).then(beginMediaRecovery);
+          } else {
+            beginMediaRecovery();
+          }
           return;
         }
         next.state = 'failed';
@@ -7234,11 +8060,18 @@
     return true;
   };
 
-  NativeDashProvider.prototype._shouldRefreshAfterMediaError = function (err, seg) {
-    if (!err || !seg || seg._nativeRecovered) return false;
-    if (this.destroyed || err.name === 'AbortError') return false;
-    if (this.engine && this.engine._offlinePlayback) return false;
-    return isRefreshableRequestError(err);
+  // Decides whether a failed media request should trigger a playback-manifest
+  // refresh ('fresh' = first recovery for this segment, 'regroup' = a delayed
+  // second chance once the server has had time to re-extract dying URLs) or
+  // null to let normal append-failure handling take over.
+  NativeDashProvider.prototype._planMediaErrorRefresh = function (err, seg) {
+    if (!err || !seg || this.destroyed || err.name === 'AbortError') return null;
+    if (this.engine && this.engine._offlinePlayback) return null;
+    if (!isRefreshableRequestError(err)) return null;
+    if (!seg._nativeRecovered) return 'fresh';
+    if ((this.mediaErrorRegroupCount || 0) >= DASH_MEDIA_REGROUP_MAX_ATTEMPTS) return null;
+    if (this.mediaErrorRegroupAt && Date.now() - this.mediaErrorRegroupAt < DASH_MEDIA_REGROUP_DELAY_MS) return null;
+    return 'regroup';
   };
 
   NativeDashProvider.prototype._recoverMediaRequest = function (rep, err) {
@@ -8271,7 +9104,7 @@
       self.nativeRecoverySuccessCount++;
       self.appendFailures = 0;
       if (preserveLiveEdge) self.followLiveEdge = true;
-      if (reason === 'native-stall') scheduleStallRecoveryVerification(self);
+      if (reason === 'native-stall') scheduleStallRecoveryVerification(self, 2, 1000, true);
       else self.stallReports = 0;
       if (reason === 'dash-sourcebuffer-config-reconcile') self.lastDashSourceBufferRecoveryError = '';
       commitDashSourceBufferConfiguration(self, transaction);
@@ -8300,6 +9133,7 @@
 
   NativeDashProvider.prototype._maybeSwitchAuto = function () {
     if (this.audioOnly || !this.activeVideo || this.dashSourceBufferConfigUncertain || this.qualityReplacementInFlight || !this.engine._player.config.abr.enabled || this.manualTrackId || this.videoSwitchInFlight || this.dashControlTransitionInFlight) return;
+    if (!automaticAbrSwitchHasRunway(this)) return;
     var ahead = getBufferAhead(this.video);
     var current = this.activeVideo;
     var candidates = this._candidateVideos();
@@ -8375,11 +9209,11 @@
     var currentHeight = this.activeVideo.height || 0;
     var family = codecFamily(this.activeVideo.codecs);
     var candidates = this.videoReps.filter(function (rep) {
-      return !this.blacklisted[rep.id] && rep.id !== this.activeVideo.id && (rep.height || 0) < currentHeight && codecFamily(rep.codecs) === family;
+      return !this.blacklisted[rep.id] && variantSelectable(this, rep) && rep.id !== this.activeVideo.id && (rep.height || 0) < currentHeight && codecFamily(rep.codecs) === family;
     }, this);
     if (!candidates.length) {
       candidates = this.videoReps.filter(function (rep) {
-        return !this.blacklisted[rep.id] && rep.id !== this.activeVideo.id && (rep.height || 0) < currentHeight;
+        return !this.blacklisted[rep.id] && variantSelectable(this, rep) && rep.id !== this.activeVideo.id && (rep.height || 0) < currentHeight;
       }, this);
     }
     candidates.sort(function (a, b) { return (b.height || 0) - (a.height || 0); });
@@ -8550,7 +9384,7 @@
     if (!pending || this.destroyed || this.videoSwitchInFlight || this.dashControlTransitionInFlight) return false;
     this.pendingManualVideoSwitch = null;
     var rep = this.videoReps.find(function (item) { return item.id === pending.repId; });
-    if (!rep || !variantSelectable(this, rep)) return false;
+    if (!rep || !variantManuallySelectable(this, rep)) return false;
     if (this.activeVideo === rep) {
       this.lastSwitchReason = 'manual';
       return false;
@@ -8607,7 +9441,8 @@
         capabilityStatus: capabilityStatus(cap),
         supported: cap.supported !== false,
         restricted: restricted,
-        selectable: cap.supported !== false && cap.smooth !== false && !restricted,
+        selectable: variantManuallySelectable(self, rep),
+        autoSelectable: variantSelectable(self, rep),
         smooth: cap.smooth !== false,
         powerEfficient: cap.powerEfficient === true,
         active: active && rep.id === active.id
@@ -8628,16 +9463,24 @@
       capabilityStatus: capabilityStatus(rep.capability || defaultCapability(rep)),
       supported: !(rep.capability && rep.capability.supported === false),
       restricted: variantRestricted(this, rep),
-      selectable: variantSelectable(this, rep),
+      selectable: variantManuallySelectable(this, rep),
+      autoSelectable: variantSelectable(this, rep),
       smooth: !(rep.capability && rep.capability.smooth === false),
       powerEfficient: !!(rep.capability && rep.capability.powerEfficient === true),
       active: true
     };
   };
 
+  NativeDashProvider.prototype.getPresentedVariantTrack = function () {
+    return presentedVariantTrack(this);
+  };
+
   NativeDashProvider.prototype.selectVariantTrack = function (track, clearBuffer) {
-    var rep = this.videoReps.find(function (r) { return r.id === track.id || r.height === track.height; });
-    if (!rep || !variantSelectable(this, rep)) return;
+    // Same two-pass resolution as the HLS provider: exact id wins before any
+    // height fallback, so same-height renditions stay individually reachable.
+    var rep = this.videoReps.find(function (r) { return r.id === track.id; })
+      || this.videoReps.find(function (r) { return r.height === track.height; });
+    if (!rep || !variantManuallySelectable(this, rep)) return;
     this.manualTrackId = rep.id;
     this.engine._player.config.abr.enabled = false;
     if (this.videoSwitchInFlight || this.dashControlTransitionInFlight) {
@@ -8689,6 +9532,15 @@
     return selectNativeTextTrack(this, rep, function (active) {
       this.activeTextTrackId = active ? rep.id : '';
     });
+  };
+
+  NativeDashProvider.prototype.syncTextTrackSelection = function (track, visible) {
+    var rep = track && (this.textReps || []).find(function (item) {
+      return item.id === track.id || item.language === track.language;
+    });
+    this.textTrackVisibility = !!visible;
+    this.activeTextTrackId = visible && rep ? rep.id : '';
+    return Promise.resolve();
   };
 
   NativeDashProvider.prototype.setTextTrackVisibility = function (visible) {
@@ -8944,6 +9796,7 @@
       textTrackCount: this.engine && this.engine._player ? this.engine._player.getTextTracks().length : 0,
       nativeTextTrackCount: this.textReps ? this.textReps.length : 0,
       lastTextTrackError: this.lastTextTrackError || '',
+      textTrackRetryCount: this.textTrackRetryCount || 0,
       timelineRegionCount: this.timelineRegions ? this.timelineRegions.length : 0,
       lastTimelineRegion: this.lastTimelineRegion || null,
       imageVariantCount: this.imageRepCount || 0,
@@ -9200,7 +10053,12 @@
     this.engine._telemetry.record('rebuffer-start');
     console.debug('[native-dash] rebuffer start bufferAhead=' + getBufferAhead(this.video).toFixed(2));
     this.reportStall();
-    if (this.stallRecoveryStage === 1) scheduleStallRecoveryVerification(this, 1, 750);
+    scheduleStallRecoveryVerification(
+      this,
+      this.stallRecoveryStage === 1 ? 1 : 0,
+      this.stallRecoveryStage === 1 ? 750 : 2000,
+      true
+    );
   };
 
   NativeDashProvider.prototype._onPlaying = function () {
@@ -9513,7 +10371,21 @@
     }
     var refreshPromise = fetchManifest(this.engine, this.manifestUrl).then(function (manifest) {
       if (self.destroyed) return;
-      var parsed = parseMPD(manifest.text || self.manifestText, manifest.url || self.manifestUrl);
+      // Extraction can legitimately change playback protocols after a stale
+      // DASH media URL is refreshed (for example DASH -> progressive JSON).
+      // Do not feed that JSON, or the old exhausted MPD, back through the DASH
+      // parser. Surface an explicit source migration so the page can reload
+      // the new provider at the preserved playback position.
+      if (manifest.json) throw nativeTerminalError(self, 'dash-manifest-source-changed');
+      var parsed;
+      try {
+        parsed = parseMPD(manifest.text || self.manifestText, manifest.url || self.manifestUrl);
+      } catch (parseError) {
+        if (parseError && parseError.message === 'mpd-parse-failed') {
+          throw nativeTerminalError(self, 'mpd-parse-failed');
+        }
+        throw parseError;
+      }
       if (self.presentationEnded && parsed.type === 'dynamic') {
         self.staleManifestResponseCount = (self.staleManifestResponseCount || 0) + 1;
         self.engine._telemetry.record('manifest-refresh', {
@@ -9625,11 +10497,32 @@
     evictExpiredSegments(this.audioReps, this.liveWindow.start);
   };
 
-  NativeDashProvider.prototype.reportStall = function () {
+  NativeDashProvider.prototype.resumeAfterServerRecovery = function () {
+    if (this.destroyed || !this.engine || this.engine.destroyed) return false;
+    var currentTime = Math.max(
+      Number(this.video.currentTime) || 0,
+      Number(this.engine.lastGoodTime) || 0
+    );
+    this.recoveryCount++;
+    this.lastError = 'server-recovery';
+    this.nativeRecoveryReasons = this.nativeRecoveryReasons || {};
+    delete this.nativeRecoveryReasons['native-stall'];
+    prepareVodStreamRefill(this);
+    markSegmentsForTime(this.activeVideo, currentTime, Math.max(2, this._bufferAheadGoal()));
+    markSegmentsForTime(this.audio, currentTime, Math.max(2, this._bufferAheadGoal()));
+    this._tick(true);
+    if (this.live && this._refreshPlaybackManifest) {
+      this._refreshPlaybackManifest('server-recovery', true).then(function () {}).catch(function () {});
+    }
+    return true;
+  };
+
+  NativeDashProvider.prototype.reportStall = function (options) {
+    var confirmedNoProgress = !!(options && options.confirmedNoProgress);
     if (this._jumpManifestGap && this._jumpManifestGap()) return;
     var reopeningEndedVod = prepareVodStreamRefill(this);
     this._tick(true);
-    if (getBufferAhead(this.video) < 0.5) {
+    if (getBufferAhead(this.video) < 0.5 || confirmedNoProgress) {
       if (this._jumpSmallGap && this._jumpSmallGap()) return;
       this.stallReports++;
       this.lastError = 'stall';
@@ -9647,6 +10540,7 @@
           markSegmentsForTime(this.audio, this.video.currentTime, Math.max(2, this._bufferAheadGoal()));
         }
         this._tick(true);
+        if (confirmedNoProgress) scheduleStallRecoveryVerification(this, 1, 750, true);
         return;
       }
       if (this.stallRecoveryStage === 1 && (this.activeVideo || this.audioOnly)) {
@@ -9727,7 +10621,12 @@
     if (this.objectUrl) URL.revokeObjectURL(this.objectUrl);
   };
 
-  function fetchManifest(engine, url) {
+  function isIncompleteManifestBodyError(err) {
+    return !!(err && /Unexpected end of JSON input|unexpected end of data|unterminated/i.test(err.message || ''));
+  }
+
+  function fetchManifest(engine, url, bodyRecoveryAttempt) {
+    bodyRecoveryAttempt = bodyRecoveryAttempt || 0;
     if (url.indexOf('data:') === 0) {
       return Promise.resolve(decodeDataUri(url)).then(function (text) {
         return { url: url, text: text };
@@ -9746,7 +10645,28 @@
       var downloadedHeight = parseInt(headerValue(networkResp.headers, 'x-downloaded-height') || '0', 10);
       var swInfo = readServiceWorkerSource(networkResp);
       if (ct.indexOf('json') !== -1) {
-        return merge({ url: networkResp.uri || url, json: JSON.parse(arrayBufferToString(networkResp.data)), via: via, downloadedHeight: downloadedHeight }, swInfo);
+        var json;
+        try {
+          json = JSON.parse(arrayBufferToString(networkResp.data));
+        } catch (parseError) {
+          if (
+            bodyRecoveryAttempt < MAX_NETWORK_HOLD_CYCLES
+            && isOnline()
+            && isApplicationStreamRequest(url)
+            && isIncompleteManifestBodyError(parseError)
+            && engine
+            && engine._enterServerDown
+            && engine._waitForServerRecovery
+          ) {
+            engine._telemetry.record('server-down', { networkHoldReason: 'manifest-body-incomplete' });
+            engine._enterServerDown('manifest-body-incomplete');
+            return engine._waitForServerRecovery().then(function () {
+              return fetchManifest(engine, url, bodyRecoveryAttempt + 1);
+            });
+          }
+          throw parseError;
+        }
+        return merge({ url: networkResp.uri || url, json: json, via: via, downloadedHeight: downloadedHeight }, swInfo);
       }
       return merge({ url: networkResp.uri || url, text: arrayBufferToString(networkResp.data), via: via, downloadedHeight: downloadedHeight }, swInfo);
     });
@@ -10199,7 +11119,14 @@
   }
 
   function nativeTerminalError(provider, reason) {
-    var err = new Error(reason || 'native-unsupported');
+    var err = attachPlaybackFailure(new Error(reason || 'native-unsupported'), {
+      code: reason || 'native-unsupported',
+      source: provider && provider.name ? provider.name : '',
+      provider: provider && provider.name ? provider.name : '',
+      phase: provider && provider.engine && provider.engine._state === 'loading' ? 'load' : 'runtime',
+      generation: provider && provider.engine ? provider.engine._loadGeneration : -1,
+      at: provider && provider.video ? Number(provider.video.currentTime) || 0 : 0
+    });
     err.nativeTerminal = true;
     if (provider) {
       provider.lastError = err.message;
@@ -10226,6 +11153,11 @@
   function isHlsTsTerminalError(err) {
     var reason = err && err.message ? err.message : '';
     return /^hls-first-party-ts-/.test(reason) || /^hls-ts-transmuxer-/.test(reason);
+  }
+
+  function isHlsTsSegmentDataError(err) {
+    var reason = err && err.message ? err.message : '';
+    return /^hls-first-party-ts-(no-(video|audio)(-samples)?|missing-avc-config)$/.test(reason);
   }
 
   function nextHlsUri(lines, start) {
@@ -10444,21 +11376,42 @@
   function shouldHoldNetworkResponse(engine, type, response, opts) {
     if (!response || opts && opts.disableNetworkHold) return false;
     if (!(response.status === 401 || response.status === 403 || response.status >= 500)) return false;
+    if (type === NativeNetworkingEngine.RequestType.SEGMENT
+      && (response.status === 403 || response.status === 404 || response.status === 410 || response.status === 416)) {
+      // Expired signed URLs are per-URL failures, not server outages. Holding
+      // them in the shared outage queue stalls every track while probes keep
+      // succeeding against a healthy server, then resumes into the same dead
+      // URL. Let the provider see the status so its manifest refresh fetches
+      // fresh URLs instead.
+      return false;
+    }
     var swInfo = readServiceWorkerSource(response);
     // Older service workers stamped every synthetic network-miss response as offline.
     // Trust that hint only when the window also reports offline; otherwise hold the
     // request so the server-down probe can resume it after a server restart.
     if (swInfo && swInfo.offline && !isOnline()) return false;
-    return shouldHoldNetworkRequest(engine, type, opts);
+    return shouldHoldNetworkRequest(engine, type, opts, response.originalUri || response.uri);
   }
 
-  function shouldHoldNetworkError(engine, type, err, opts) {
+  function shouldHoldNetworkError(engine, type, err, opts, uri) {
     if (opts && opts.disableNetworkHold) return false;
     if (!err || err.name === "AbortError") return false;
-    return shouldHoldNetworkRequest(engine, type, opts) && /network|Failed to fetch|Load failed/i.test(err.message || "");
+    return shouldHoldNetworkRequest(engine, type, opts, uri) && /network|Failed to fetch|Load failed/i.test(err.message || "");
   }
 
-  function shouldHoldNetworkRequest(engine, type, opts) {
+  function isApplicationStreamRequest(uri) {
+    if (!uri) return false;
+    try {
+      var base = window.location && window.location.href ? window.location.href : 'http://localhost/';
+      var parsed = new URL(uri, base);
+      var currentOrigin = window.location && window.location.origin ? window.location.origin : new URL(base).origin;
+      return parsed.origin === currentOrigin && /^\/api\/stream(?:\/|$)/.test(parsed.pathname);
+    } catch (e) {
+      return /^\/api\/stream(?:\/|$)/.test(String(uri));
+    }
+  }
+
+  function shouldHoldNetworkRequest(engine, type, opts, uri) {
     if (!engine || engine.destroyed || !engine._waitForServerRecovery) return false;
     if (type !== NativeNetworkingEngine.RequestType.MANIFEST && type !== NativeNetworkingEngine.RequestType.SEGMENT && type !== NativeNetworkingEngine.RequestType.KEY && type !== NativeNetworkingEngine.RequestType.LICENSE) return false;
     if (opts && opts.__networkHoldAttempts >= MAX_NETWORK_HOLD_CYCLES) return false;
@@ -10468,6 +11421,10 @@
     // returns. Explicit service-worker offline-miss responses are still
     // handled above and remain terminal for genuinely unavailable downloads.
     if (!isOnline()) return !engine._offlinePlayback;
+    // Stopping only this application server does not change navigator.onLine.
+    // Hold same-origin stream failures immediately so playlist refreshes cannot
+    // escape the recovery queue as terminal Failed-to-fetch errors.
+    if (isApplicationStreamRequest(uri)) return true;
     return !!(opts && opts.forceNetworkHold) || !!engine._serverDown;
   }
 
@@ -11482,6 +12439,40 @@
     provider.video.addEventListener('seeking', provider._boundNativeTextCueUpdate);
   }
 
+  function refreshedNativeTextUrl(url) {
+    if (!url) return url;
+    try {
+      var parsed = new URL(url, window.location.href);
+      if (parsed.origin === window.location.origin && /^\/api\/stream(?:\/|$)/.test(parsed.pathname)) {
+        parsed.searchParams.set('refresh', '1');
+        parsed.searchParams.set('captionRefresh', String(Date.now()));
+        return parsed.toString();
+      }
+    } catch (e) {}
+    return url;
+  }
+
+  function fetchNativeTextCues(provider, rep, attempt) {
+    attempt = attempt || 0;
+    var url = attempt > 0 ? refreshedNativeTextUrl(rep.url) : rep.url;
+    return fetchText(provider.engine, url, null, {
+      timeoutMs: 7000,
+      // A single text-track error is local to captions. Escalate through the
+      // shared outage hold only after the bounded retry is exhausted.
+      disableNetworkHold: attempt === 0
+    }).then(function (text) {
+      var cues = parseNativeTextCues(text, rep.mimeType || '');
+      if (!cues.length) throw new Error('text-track-empty');
+      return cues;
+    }).catch(function (err) {
+      if (attempt < 1 && !(err && err.name === 'AbortError')) {
+        provider.textTrackRetryCount = (provider.textTrackRetryCount || 0) + 1;
+        return wait(200).then(function () { return fetchNativeTextCues(provider, rep, attempt + 1); });
+      }
+      throw err;
+    });
+  }
+
   function selectNativeTextTrack(provider, rep, setActive) {
     ensureNativeTextState(provider);
     provider.textTrackVisibility = true;
@@ -11508,22 +12499,25 @@
     rep.loadState = 'loading';
     provider.textLoadStates[rep.id] = 'loading';
     provider.engine._player.emit('texttrackchanged', provider.getActiveTextTrack());
-    return fetch(stampUri(provider.engine, rep.url)).then(function (res) {
-      if (!res.ok) throw new Error('http-' + res.status);
-      return res.text();
-    }).then(function (text) {
-      provider.textCueCache[rep.id] = parseNativeTextCues(text, rep.mimeType || '');
+    return fetchNativeTextCues(provider, rep, 0).then(function (cues) {
+      provider.textCueCache[rep.id] = cues;
       rep.loadState = 'loaded';
       provider.textLoadStates[rep.id] = 'loaded';
+      provider.lastTextTrackError = '';
       updateNativeTextOverlay(provider);
       provider.engine._player.emit('texttrackchanged', provider.getActiveTextTrack());
+      return true;
     }).catch(function (err) {
       rep.loadState = 'error';
       provider.textLoadStates[rep.id] = 'error';
-      provider.lastTextTrackError = err && err.message ? err.message : 'text-track-load-failed';
-      provider.textCueCache[rep.id] = [];
+      var reason = err && err.message ? err.message : 'text-track-load-failed';
+      provider.lastTextTrackError = reason.replace(/^manifest-/, '');
+      // A failure is not a loaded empty track. Leave the cache absent so a
+      // later click, reconnect, or refreshed manifest can retry it.
+      delete provider.textCueCache[rep.id];
       updateNativeTextOverlay(provider);
       provider.engine._player.emit('texttrackchanged', provider.getActiveTextTrack());
+      return false;
     });
   }
 
@@ -12215,6 +13209,26 @@
     return false;
   }
 
+  function bufferedVodTailCoversSegment(provider, segment) {
+    if (!provider || provider.live || !provider.video || !segment || segment.gap) return false;
+    var expectedEnd = providerPlayableEnd(provider);
+    if (!isFinite(expectedEnd) || expectedEnd <= 0) expectedEnd = Number(provider.duration) || 0;
+    if (!isFinite(expectedEnd) || expectedEnd <= 0 || segment.end < expectedEnd - 0.25) return false;
+    var ranges = provider.video.buffered;
+    var currentTime = Number(provider.video.currentTime) || 0;
+    if (!ranges || !isFinite(currentTime)) return false;
+    try {
+      for (var i = 0; i < ranges.length; i++) {
+        if (
+          currentTime >= ranges.start(i) - 0.05
+          && currentTime <= ranges.end(i) + 0.05
+          && ranges.end(i) >= expectedEnd - 0.25
+        ) return true;
+      }
+    } catch (e) {}
+    return false;
+  }
+
   function providerPlayableEnd(provider) {
     if (!provider) return 0;
     if (provider.name === 'native-dash' || provider.activeVideo) {
@@ -12643,7 +13657,7 @@
     } else if (!provider.startupBufferComplete) {
       var pending = pendingLoadStartTime(provider);
       if (pending != null) target = pending;
-      else if (isFinite(Number(provider.startupLiveTarget))) {
+      else if (provider.startupLiveTarget != null && isFinite(Number(provider.startupLiveTarget))) {
         target = Number(provider.startupLiveTarget);
       }
     }
@@ -12994,7 +14008,7 @@
     }
   }
 
-  function scheduleStallRecoveryVerification(provider, minimumStage, delayMs) {
+  function scheduleStallRecoveryVerification(provider, minimumStage, delayMs, confirmedNoProgress) {
     minimumStage = minimumStage == null ? 2 : minimumStage;
     delayMs = delayMs == null ? 1000 : delayMs;
     clearTimeout(provider.stallRecoveryVerificationTimer);
@@ -13005,9 +14019,9 @@
         || provider.stallRecoveryStage < minimumStage
         || provider.video.paused
         || provider.video.seeking
-        || getBufferAhead(provider.video) >= 0.5
+        || (!confirmedNoProgress && getBufferAhead(provider.video) >= 0.5)
       ) return;
-      provider.reportStall();
+      provider.reportStall(confirmedNoProgress ? { confirmedNoProgress: true } : undefined);
     }, delayMs);
   }
 
@@ -13084,6 +14098,22 @@
       }
     }
     return 4;
+  }
+
+  function automaticAbrSwitchHasRunway(provider) {
+    if (!provider || provider.live) return true;
+    if (
+      provider.vodEndOfStreamPending
+      || provider.vodEndOfStreamRefillPending
+      || (provider.mediaSource && provider.mediaSource.readyState === 'ended')
+    ) return false;
+    var duration = Number(provider.duration || (provider.video && provider.video.duration));
+    var currentTime = Number(provider.video && provider.video.currentTime) || 0;
+    if (!isFinite(duration) || duration <= 0 || currentTime <= 0) return true;
+    // Once only the terminal media interval remains, a rendition transition
+    // cannot improve enough frames to justify invalidating the active segment
+    // ledger. Let the current generation reach endOfStream instead.
+    return duration - currentTime > Math.max(4, abrSegmentDuration(provider) * 2);
   }
 
   function abrUpgradeIsSafe(provider, candidate, bufferAhead) {
@@ -13329,6 +14359,32 @@
       bandwidth: Math.max(0, Number(rep.bandwidth) || 0),
       codecs: String(rep.codecs || rep.rawCodecs || '')
     };
+  }
+
+  function presentedVariantTrack(provider) {
+    if (!provider || provider.audioOnly || provider.suppressedVideoGapTrack || !provider.video) return null;
+    pruneBufferedVideoQuality(provider);
+    var target = Number(provider.video.currentTime);
+    if (!isFinite(target)) return null;
+    var quality = null;
+    var ranges = provider.videoBufferQualities || [];
+    for (var i = ranges.length - 1; i >= 0; i--) {
+      if (target >= ranges[i].start - 0.01 && target < ranges[i].end - 0.001) {
+        quality = ranges[i].quality;
+        break;
+      }
+    }
+    if (!quality || !provider.getVariantTracks) return null;
+    var tracks = provider.getVariantTracks();
+    var track = tracks.find(function (item) { return String(item.id) === quality.id; });
+    if (!track) {
+      track = tracks.find(function (item) {
+        return (Number(item.height) || 0) === quality.height
+          && (Number(item.bandwidth) || 0) === quality.bandwidth;
+      });
+    }
+    if (!track) return null;
+    return Object.assign({}, track, { active: true, presented: true, selected: !!track.active });
   }
 
   function sameVideoQuality(a, b) {
@@ -14752,6 +15808,9 @@
     if (provider.hlsTsTimelineByGeneration) {
       for (var timelineIndex = 0; timelineIndex < removedKeys.length; timelineIndex++) {
         delete provider.hlsTsTimelineByGeneration[removedKeys[timelineIndex]];
+        if (provider.hlsTsProgramByGeneration) {
+          delete provider.hlsTsProgramByGeneration[removedKeys[timelineIndex]];
+        }
       }
     }
     provider.hlsTimestampGenerationPruneCount = (provider.hlsTimestampGenerationPruneCount || 0) + removedKeys.length;
@@ -15005,8 +16064,19 @@
   }
 
   function prepareHlsTsTransmuxContext(provider, track, seg, data, preparedDemux) {
-    var demux = preparedDemux || demuxMpegTs(data);
     var generationKey = hlsTsTimelineGenerationKey(track, seg);
+    provider.hlsTsProgramByGeneration = provider.hlsTsProgramByGeneration || {};
+    var previousProgram = provider.hlsTsProgramByGeneration[generationKey] || null;
+    var demux = preparedDemux || demuxMpegTs(data, previousProgram);
+    if (!preparedDemux && demux && countKeys(demux.streams)) {
+      provider.hlsTsProgramByGeneration[generationKey] = {
+        pmtPid: demux.pmtPid,
+        streams: demux.streams
+      };
+      if (demux.programMapReused) {
+        provider.hlsTsProgramMapReuseCount = (provider.hlsTsProgramMapReuseCount || 0) + 1;
+      }
+    }
     provider.hlsTsTimelineByGeneration = provider.hlsTsTimelineByGeneration || {};
     var timeline = provider.hlsTsTimelineByGeneration[generationKey];
     if (!timeline) {
@@ -15219,13 +16289,18 @@
   FirstPartyTsTransmuxerAdapter.prototype.transmux = function (data, context) {
     this.lastDemux = context && context.demux ? context.demux : demuxMpegTs(data);
     if (this.contentType === 'video') {
-      return Promise.resolve(remuxH264ToFragmentedMp4(this.lastDemux, {
+      var videoOutput = remuxH264ToFragmentedMp4(this.lastDemux, {
         codecs: this.codecs,
         height: context && context.activeVariant ? context.activeVariant.height : 0,
+        pps: this.pps || null,
         sequenceNumber: this.sequenceNumber++,
+        sps: this.sps || null,
         timeline: context && context.timeline,
         width: context && context.activeVariant ? context.activeVariant.width : 0
-      }));
+      });
+      this.sps = videoOutput.sps;
+      this.pps = videoOutput.pps;
+      return Promise.resolve(videoOutput);
     }
     if (this.contentType === 'audio') {
       return Promise.resolve(remuxAacToFragmentedMp4(this.lastDemux, {
@@ -15256,6 +16331,8 @@
         if (nal.type === 8 && !pps) pps = nal.data;
       }
     }
+    sps = sps || options.sps;
+    pps = pps || options.pps;
     if (!sps || !pps) throw new Error('hls-first-party-ts-missing-avc-config');
     var width = options.width || 0;
     var height = options.height || 0;
@@ -15296,6 +16373,8 @@
       }).buffer,
       compositionOffsetSampleCount: compositionOffsetSampleCount,
       maxCompositionOffsetMs: maxCompositionOffsetTicks / timescale * 1000,
+      pps: pps,
+      sps: sps,
       timelineGenerationKey: timeline && timeline.key || '',
       timestampOffset: timeline && hlsFiniteTimestamp(timeline.timestampOffset) ? timeline.timestampOffset : NaN
     };
@@ -15600,15 +16679,30 @@
     return concatUint8Arrays([mp4Uint32(high), mp4Uint32(low)]);
   }
 
-  function demuxMpegTs(data) {
+  function demuxMpegTs(data, previousProgram) {
     var bytes = toUint8Array(data);
+    var previousStreams = previousProgram && previousProgram.streams || {};
+    var seededStreams = {};
+    for (var previousPid in previousStreams) {
+      if (!Object.prototype.hasOwnProperty.call(previousStreams, previousPid)) continue;
+      var previousStream = previousStreams[previousPid];
+      if (!previousStream || (previousStream.type !== 'video' && previousStream.type !== 'audio')) continue;
+      seededStreams[previousPid] = {
+        pid: Number(previousStream.pid),
+        streamType: Number(previousStream.streamType),
+        type: previousStream.type
+      };
+    }
     var state = {
-      pmtPid: -1,
-      streams: {},
+      pmtPid: previousProgram && Number.isInteger(previousProgram.pmtPid) ? previousProgram.pmtPid : -1,
+      streams: seededStreams,
       pesByPid: {},
       tracks: {},
       packetCount: 0,
-      invalidSyncCount: 0
+      invalidSyncCount: 0,
+      patCount: 0,
+      pmtCount: 0,
+      programMapSeeded: countKeys(seededStreams) > 0
     };
     for (var offset = 0; offset + 188 <= bytes.length; offset += 188) {
       if (bytes[offset] !== 0x47) {
@@ -15626,6 +16720,10 @@
       packetCount: state.packetCount,
       invalidSyncCount: state.invalidSyncCount,
       pmtPid: state.pmtPid,
+      streams: state.streams,
+      patCount: state.patCount,
+      pmtCount: state.pmtCount,
+      programMapReused: state.programMapSeeded && state.pmtCount === 0,
       tracks: tracks
     };
   }
@@ -15656,6 +16754,7 @@
   function parsePat(bytes, start, end, payloadUnitStart, state) {
     if (payloadUnitStart) start += (bytes[start] || 0) + 1;
     if (start + 12 > end || bytes[start] !== 0x00) return;
+    state.patCount++;
     var sectionLength = ((bytes[start + 1] & 0x0f) << 8) | bytes[start + 2];
     var sectionEnd = Math.min(end, start + 3 + sectionLength - 4);
     for (var pos = start + 8; pos + 4 <= sectionEnd; pos += 4) {
@@ -15667,6 +16766,7 @@
   function parsePmt(bytes, start, end, payloadUnitStart, state) {
     if (payloadUnitStart) start += (bytes[start] || 0) + 1;
     if (start + 12 > end || bytes[start] !== 0x02) return;
+    state.pmtCount++;
     var sectionLength = ((bytes[start + 1] & 0x0f) << 8) | bytes[start + 2];
     var sectionEnd = Math.min(end, start + 3 + sectionLength - 4);
     var programInfoLength = ((bytes[start + 10] & 0x0f) << 8) | bytes[start + 11];
@@ -16391,6 +17491,21 @@
     return cap.supported !== false && cap.smooth !== false;
   }
 
+  function capabilityPlayable(provider, rep) {
+    if (!rep) return false;
+    if (provider && provider.name === 'native-hls') {
+      if (!window.MediaSource || !rep.mimeType || !rep.codecs || !window.MediaSource.isTypeSupported(mime(rep))) return false;
+    }
+    var cap = rep.capability || defaultCapability(rep);
+    rep.capability = cap;
+    return cap.supported !== false;
+  }
+
+  function variantManuallySelectable(provider, rep) {
+    if (!capabilityPlayable(provider, rep)) return false;
+    return !(provider && provider.blacklisted && provider.blacklisted[rep.id]);
+  }
+
   function activeAbrRestrictions(provider) {
     var abr = provider && provider.engine && provider.engine._player ? provider.engine._player.config.abr || {} : {};
     var cfg = abr.restrictions || {};
@@ -16662,6 +17777,10 @@
     return /mpegurl|vnd\.apple\.mpegurl/i.test(mimeType || '');
   }
 
+  function isNativeMediaMimeType(mimeType) {
+    return /^(?:video|audio)\//i.test(mimeType || '');
+  }
+
   function canPlayNativeHls(video) {
     if (!video || !video.canPlayType) return false;
     return !!(
@@ -16695,6 +17814,10 @@
   }
 
   window.PlayerEngine = PlayerEngine;
+  window.PlaybackRecoveryForTest = {
+    createPlaybackFailure: createPlaybackFailure,
+    PlaybackRecoveryCoordinator: PlaybackRecoveryCoordinator
+  };
   window.NativeUrlProviderForTest = {
     load: NativeUrlProvider.prototype.load,
     quiesce: NativeUrlProvider.prototype.quiesce,
@@ -16705,6 +17828,7 @@
     getBufferedInfo: NativeUrlProvider.prototype.getBufferedInfo,
     getVariantTracks: NativeUrlProvider.prototype.getVariantTracks,
     getActiveVariantTrack: NativeUrlProvider.prototype.getActiveVariantTrack,
+    getPresentedVariantTrack: NativeUrlProvider.prototype.getPresentedVariantTrack,
     getAudioTracks: NativeUrlProvider.prototype.getAudioTracks,
     getActiveAudioTrack: NativeUrlProvider.prototype.getActiveAudioTrack,
     supportsAudioOnly: NativeUrlProvider.prototype.supportsAudioOnly,
@@ -16713,6 +17837,7 @@
   window.NativeDashProviderForTest = {
     _open: NativeDashProvider.prototype._open,
     quiesce: NativeDashProvider.prototype.quiesce,
+    resumeAfterServerRecovery: NativeDashProvider.prototype.resumeAfterServerRecovery,
     _maybeEndVodStream: NativeDashProvider.prototype._maybeEndVodStream,
     _candidateVideos: NativeDashProvider.prototype._candidateVideos,
     _chooseForBudget: NativeDashProvider.prototype._chooseForBudget,
@@ -16733,6 +17858,7 @@
     _scheduleMediaRequests: NativeDashProvider.prototype._scheduleMediaRequests,
     _buildSegmentCandidates: NativeDashProvider.prototype._buildSegmentCandidates,
     _startSegmentFetch: NativeDashProvider.prototype._startSegmentFetch,
+    _planMediaErrorRefresh: NativeDashProvider.prototype._planMediaErrorRefresh,
     _recoverMediaRequest: NativeDashProvider.prototype._recoverMediaRequest,
     _drainAppendQueue: NativeDashProvider.prototype._drainAppendQueue,
     createDashAppendTransaction: createDashAppendTransaction,
@@ -16777,6 +17903,7 @@
     _switchVideo: NativeDashProvider.prototype._switchVideo,
     _switchAudio: NativeDashProvider.prototype._switchAudio,
     _maybeSwitchAuto: NativeDashProvider.prototype._maybeSwitchAuto,
+    automaticAbrSwitchHasRunway: automaticAbrSwitchHasRunway,
     _flushPendingVideoSwitch: NativeDashProvider.prototype._flushPendingVideoSwitch,
     _flushPendingDashControlTransition: NativeDashProvider.prototype._flushPendingDashControlTransition,
     _recordBandwidthSample: NativeDashProvider.prototype._recordBandwidthSample,
@@ -16795,6 +17922,7 @@
     setTextTrackVisibility: NativeDashProvider.prototype.setTextTrackVisibility,
     getVariantTracks: NativeDashProvider.prototype.getVariantTracks,
     getActiveVariantTrack: NativeDashProvider.prototype.getActiveVariantTrack,
+    getPresentedVariantTrack: NativeDashProvider.prototype.getPresentedVariantTrack,
     getIFrameTracks: NativeDashProvider.prototype.getIFrameTracks,
     getIFramePreview: NativeDashProvider.prototype.getIFramePreview,
     getLiveRange: NativeDashProvider.prototype.getLiveRange,
@@ -16826,6 +17954,7 @@
   window.NativeHlsProviderForTest = {
     _open: NativeHlsProvider.prototype._open,
     quiesce: NativeHlsProvider.prototype.quiesce,
+    resumeAfterServerRecovery: NativeHlsProvider.prototype.resumeAfterServerRecovery,
     _applyTrackLifecycle: NativeHlsProvider.prototype._applyTrackLifecycle,
     _reconcileTrackLifecycle: NativeHlsProvider.prototype._reconcileTrackLifecycle,
     _transitionTrackSourceBuffer: NativeHlsProvider.prototype._transitionTrackSourceBuffer,
@@ -16845,6 +17974,7 @@
     _drainAppendQueue: NativeHlsProvider.prototype._drainAppendQueue,
     _syncPresentationState: NativeHlsProvider.prototype._syncPresentationState,
     _maybeEndVodStream: NativeHlsProvider.prototype._maybeEndVodStream,
+    bufferedVodTailCoversSegment: bufferedVodTailCoversSegment,
     _prepareDiscontinuityAppend: NativeHlsProvider.prototype._prepareDiscontinuityAppend,
     _refreshHlsGenerationInit: NativeHlsProvider.prototype._refreshHlsGenerationInit,
     _appendSegmentData: NativeHlsProvider.prototype._appendSegmentData,
@@ -16910,7 +18040,11 @@
     reportStall: NativeHlsProvider.prototype.reportStall,
     chooseVariant: NativeHlsProvider.prototype.chooseVariant,
     _switchVariant: NativeHlsProvider.prototype._switchVariant,
+    _maybeSwitchAuto: NativeHlsProvider.prototype._maybeSwitchAuto,
+    automaticAbrSwitchHasRunway: automaticAbrSwitchHasRunway,
     getVariantTracks: NativeHlsProvider.prototype.getVariantTracks,
+    getActiveVariantTrack: NativeHlsProvider.prototype.getActiveVariantTrack,
+    getPresentedVariantTrack: NativeHlsProvider.prototype.getPresentedVariantTrack,
     selectVariantTrack: NativeHlsProvider.prototype.selectVariantTrack,
     _flushPendingVariantSwitch: NativeHlsProvider.prototype._flushPendingVariantSwitch,
     getIFrameTracks: NativeHlsProvider.prototype.getIFrameTracks,
@@ -16954,6 +18088,7 @@
     removeAfter: removeBufferAfter,
     removeRange: removeBufferRange,
     videoQualityDescriptor: videoQualityDescriptor,
+    presentedVariantTrack: presentedVariantTrack,
     replaceBufferedVideoQualityRange: replaceBufferedVideoQualityRange,
     inferiorBufferedVideoRangeAt: inferiorBufferedVideoRangeAt,
     beginVideoQualityReplacement: beginVideoQualityReplacement,

@@ -17,6 +17,7 @@ import {
   dedup,
 } from './shared.js';
 import { getCached, extractFormats } from './extraction.js';
+import { hasCaptionTracks } from '../../lib/extraction-richness.js';
 
 const execFileAsync = promisify(execFile);
 const MAX_VTT_BYTES = Math.max(256 * 1024, Number(process.env.MAX_VTT_BYTES) || 5 * 1024 * 1024);
@@ -104,9 +105,18 @@ async function fetchVttViaDlp(videoId, lang, isAuto) {
   }
 }
 
-async function fetchVtt(videoId, lang, isAuto, info) {
-  const isLive = info.live_status === 'is_live' || info.is_live === true;
-  const cacheKey = `v2:${videoId}:${isAuto ? 'auto' : 'manual'}:${lang}`;
+async function fetchVtt(
+  videoId,
+  lang,
+  isAuto,
+  info,
+  refreshInfo,
+) {
+  let currentInfo = info;
+  let currentIsAuto = isAuto;
+  let isLive = currentInfo.live_status === 'is_live' || currentInfo.is_live === true;
+  const cacheKeyFor = (auto: boolean) => `v2:${videoId}:${auto ? 'auto' : 'manual'}:${lang}`;
+  const cacheKey = cacheKeyFor(currentIsAuto);
   if (!isLive) {
     const cached = await vttCache.getAsync(cacheKey);
     if (cached) return cached.vtt;
@@ -115,18 +125,32 @@ async function fetchVtt(videoId, lang, isAuto, info) {
   return dedup(vttInflight, cacheKey, async () => {
     let vtt: string | null = null;
     try {
-      vtt = await fetchVttDirect(info, lang, isAuto);
+      vtt = await fetchVttDirect(currentInfo, lang, currentIsAuto);
       if (vtt) incrementMetric('subtitle_fetches_total', { backend: 'direct', result: 'success' });
     } catch {
       incrementMetric('subtitle_fetches_total', { backend: 'direct', result: 'error' });
     }
+    // Compact extraction results intentionally retain signed caption URLs,
+    // which can expire before the video metadata itself. Refresh extraction
+    // once and retry the cheap direct path before starting a yt-dlp process.
+    if (!vtt && refreshInfo) {
+      try {
+        currentInfo = await refreshInfo();
+        currentIsAuto = !currentInfo?.subtitles?.[lang];
+        isLive = currentInfo.live_status === 'is_live' || currentInfo.is_live === true;
+        vtt = await fetchVttDirect(currentInfo, lang, currentIsAuto);
+        incrementMetric('subtitle_fetches_total', { backend: 'direct_refresh', result: vtt ? 'success' : 'error' });
+      } catch {
+        incrementMetric('subtitle_fetches_total', { backend: 'direct_refresh', result: 'error' });
+      }
+    }
     if (!vtt) {
-      vtt = await fetchVttViaDlp(videoId, lang, isAuto);
+      vtt = await fetchVttViaDlp(videoId, lang, currentIsAuto);
       incrementMetric('subtitle_fetches_total', { backend: 'yt_dlp', result: vtt ? 'success' : 'error' });
     }
     // Live VTT is a rolling window. Caching it as a completed transcript makes
     // captions stop at the point where the first request was made.
-    if (vtt && !isLive) await vttCache.setAsync(cacheKey, { vtt, expires: Date.now() + VTT_CACHE_TTL });
+    if (vtt && !isLive) await vttCache.setAsync(cacheKeyFor(currentIsAuto), { vtt, expires: Date.now() + VTT_CACHE_TTL });
     return vtt;
   }, { name: 'stream_subtitles', maxEntries: 64 });
 }
@@ -144,10 +168,21 @@ function listAvailableSubtitleTracks(info) {
     langs.push({ lang, name, auto: false });
     manualLangs.add(lang);
   }
-  for (const lang of Object.keys(auto)) {
+  // Compact results can retain both "<lang>-orig" and "<lang>" automatic
+  // tracks. They are the same spoken-language captions to viewers, so expose
+  // one entry per language — preferring the exact key over its -orig twin.
+  const autoBaseLanguages = new Set();
+  const autoKeys = Object.keys(auto).sort((a, b) => {
+    const aOrig = /-orig$/i.test(a) ? 1 : 0;
+    const bOrig = /-orig$/i.test(b) ? 1 : 0;
+    return aOrig - bOrig;
+  });
+  for (const lang of autoKeys) {
     const baseLanguage = lang.replace(/-orig$/i, '');
     if (manualLangs.has(lang) || manualLangs.has(baseLanguage)) continue;
+    if (autoBaseLanguages.has(baseLanguage)) continue;
     if (!Array.isArray(auto[lang]) || !auto[lang].some(t => t.ext === 'vtt')) continue;
+    autoBaseLanguages.add(baseLanguage);
     let name;
     try { name = displayNames.of(baseLanguage); } catch { name = baseLanguage; }
     langs.push({ lang, name: `${name || baseLanguage} (auto)`, auto: true });
@@ -167,10 +202,23 @@ function mountSubtitleRoutes(router) {
       // Check the completed-content cache first.
       // Prefer the compact extraction result's direct VTT URL; use yt-dlp only
       // when that URL is missing, invalid, or expired.
-      const info = getCached(videoId, { staleOk: true }) || await extractFormats(videoId);
+      const info = getCached(videoId, { staleOk: true }) || await extractFormats(videoId, {
+        priority: 'playback',
+        preferCaptions: true,
+      });
       const subs = info.subtitles || {};
       const isAuto = !subs[lang];
-      const vtt = await fetchVtt(videoId, lang, isAuto, info);
+      const vtt = await fetchVtt(
+        videoId,
+        lang,
+        isAuto,
+        info,
+        () => extractFormats(videoId, {
+          priority: 'playback',
+          forceRefresh: true,
+          preferCaptions: true,
+        }),
+      );
       if (!vtt) return res.status(404).json({ error: 'Caption not available' });
 
       res.set('Content-Type', 'text/vtt; charset=utf-8');
@@ -193,9 +241,14 @@ function mountSubtitleRoutes(router) {
         return res.status(400).json({ error: 'Invalid video ID' });
       }
       const forceRefresh = req.query.refresh === '1';
-      const info = forceRefresh
-        ? await extractFormats(videoId, { priority: 'playback', forceRefresh: true })
-        : getCached(videoId, { staleOk: true }) || await extractFormats(videoId);
+      const cachedInfo = getCached(videoId, { staleOk: true });
+      const info = forceRefresh && !hasCaptionTracks(cachedInfo)
+        ? await extractFormats(videoId, {
+          priority: 'playback',
+          forceRefresh: true,
+          preferCaptions: true,
+        })
+        : cachedInfo || await extractFormats(videoId);
       res.json(listAvailableSubtitleTracks(info));
     } catch (err) {
       if (!res.headersSent) res.status(502).json({ error: 'Failed to list subtitles' });

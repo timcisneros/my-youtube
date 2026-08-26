@@ -216,7 +216,6 @@ async function importYouTubePlaylists(database: DatabaseAPI, userId: string, coo
 }
 
 export {
-  IMPORTED_LIKED_PLAYLIST_ID,
   importYouTubePlaylists,
   importedLocalPlaylistId,
   parseFlatPlaylist,

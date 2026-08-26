@@ -71,6 +71,16 @@ import {
   getWatchLaterVideoIds,
   removeFromWatchLater,
 } from '../lib/system-playlists.js';
+import {
+  addPlaybackQueueItem,
+  activatePlaybackQueue,
+  clearPlaybackQueue,
+  createPlaybackQueue,
+  filterPlaybackQueueItems,
+  removePlaybackQueueItem,
+  reorderPlaybackQueueItems,
+  setRecommendedQueueNext,
+} from '../lib/playback-queue.js';
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -79,6 +89,69 @@ import {
 const TEST_USER = 'test-user-integration';
 const TEST_VIDEO = 'dQw4w9WgXcQ';
 const TEST_CHANNEL = 'UCuAXFkgsw1L7xaCfnd5JJOw'; // valid-looking channel ID
+
+describe('Playback queue', () => {
+  const items = [
+    { videoId: 'QUEUEITEM01', title: 'First', channelTitle: 'Channel', channelId: 'channel-1' },
+    { videoId: 'QUEUEITEM02', title: 'Second', channelTitle: 'Channel', channelId: 'channel-1' },
+    { videoId: 'QUEUEITEM03', title: 'Third', channelTitle: 'Channel', channelId: 'channel-1' },
+  ];
+
+  it('advances an explicit queue without replacing its next item with a recommendation', () => {
+    const queue = createPlaybackQueue('today', items, 'QUEUEITEM01');
+    const active = activatePlaybackQueue(queue, 'QUEUEITEM02');
+    const withRecommendation = setRecommendedQueueNext(active, 'QUEUEITEM02', {
+      videoId: 'RECOMMEND01', title: 'Recommendation', channelTitle: '', channelId: '',
+    });
+
+    assert.equal(active.currentIndex, 1);
+    assert.deepEqual(withRecommendation.items.map(item => item.videoId), items.map(item => item.videoId));
+  });
+
+  it('only removes future items and clears back to the current video', () => {
+    const queue = createPlaybackQueue('playlist', items, 'QUEUEITEM01');
+    const keptCurrent = removePlaybackQueueItem(queue, 'QUEUEITEM01', 'QUEUEITEM01');
+    const removedFuture = removePlaybackQueueItem(keptCurrent, 'QUEUEITEM01', 'QUEUEITEM02');
+    const cleared = clearPlaybackQueue(removedFuture, 'QUEUEITEM01');
+
+    assert.deepEqual(removedFuture.items.map(item => item.videoId), ['QUEUEITEM01', 'QUEUEITEM03']);
+    assert.deepEqual(cleared.items.map(item => item.videoId), ['QUEUEITEM01']);
+    assert.equal(cleared.source, 'recommended');
+  });
+
+  it('filters unreleased items and preserves only released queue entries', () => {
+    const queue = createPlaybackQueue('playlist', [
+      items[0],
+      { ...items[1], liveStatus: 'is_upcoming' },
+      { ...items[2], available: false },
+      { videoId: 'QUEUEITEM04', title: 'Released', publishedAt: '2025-01-01T00:00:00.000Z' },
+      { videoId: 'QUEUEITEM05', title: 'Future', publishedAt: '2099-01-01T00:00:00.000Z' },
+    ], 'QUEUEITEM01');
+
+    assert.deepEqual(queue.items.map(item => item.videoId), ['QUEUEITEM01', 'QUEUEITEM04']);
+  });
+
+  it('adds and reorders only future items without moving the current entry', () => {
+    const queue = createPlaybackQueue('today', items, 'QUEUEITEM01');
+    const added = addPlaybackQueueItem(queue, 'QUEUEITEM01', {
+      videoId: 'QUEUEITEM04', title: 'Fourth', channelTitle: '', channelId: '',
+    });
+    const reordered = reorderPlaybackQueueItems(
+      added,
+      'QUEUEITEM01',
+      ['QUEUEITEM04', 'QUEUEITEM03', 'QUEUEITEM02'],
+    );
+    const filtered = filterPlaybackQueueItems(reordered, 'QUEUEITEM01', ['QUEUEITEM03']);
+
+    assert.deepEqual(reordered.items.map(item => item.videoId), [
+      'QUEUEITEM01', 'QUEUEITEM04', 'QUEUEITEM03', 'QUEUEITEM02',
+    ]);
+    assert.deepEqual(filtered.items.map(item => item.videoId), [
+      'QUEUEITEM01', 'QUEUEITEM04', 'QUEUEITEM02',
+    ]);
+    assert.equal(filtered.currentIndex, 0);
+  });
+});
 
 describe('Public subscription activity parsing', () => {
   it('keeps activity links inside the proxy origin', () => {
@@ -306,7 +379,7 @@ describe('Streaming HTML completion deadline', () => {
     const app = express();
     app.render = function (template, _data, callback) {
       const html = template === 'partials/shell-start'
-        ? '<!doctype html><html><body><main>'
+        ? '<!doctype html><html><body><main><section id="today-loading">Loading</section>'
         : '<p>complete</p>';
       callback(null, html);
     };
@@ -333,6 +406,8 @@ describe('Streaming HTML completion deadline', () => {
     const elapsed = Date.now() - started;
     assert.strictEqual(res.status, 200);
     assert.match(res.body, /This page took too long to load/);
+    assert.match(res.body, /getElementById\("today-loading"\)/);
+    assert.match(res.body, /Try again/);
     assert.match(res.body, /<\/body>\s*<\/html>$/);
     assert.ok(elapsed >= 25 && elapsed < 1000, `Expected bounded completion, got ${elapsed}ms`);
   });
@@ -2341,6 +2416,54 @@ describe('HTTP endpoint smoke tests', () => {
     assert.ok(res.body.length > 0, 'Should have response body');
   });
 
+  it('redirects a browser with a stale session to login and resumes its watch URL', async () => {
+    const wanted = `/watch?v=${TEST_VIDEO}&t=37`;
+    const staleCookie = 'connect.sid=s%3Astale-session.invalid-signature';
+    const redirect = await httpGet(TEST_PORT, wanted, {
+      Cookie: staleCookie,
+      'User-Agent': 'Mozilla/5.0 AppleWebKit/537.36 Chrome/126 Safari/537.36',
+    });
+    const loginPath = '/auth/login?returnTo=' + encodeURIComponent(wanted);
+    assert.strictEqual(redirect.status, 302);
+    assert.strictEqual(redirect.headers.location, loginPath);
+    assert.match(redirect.headers['cache-control'] || '', /no-store/);
+
+    const loginPage = await httpGet(TEST_PORT, loginPath, { Cookie: staleCookie });
+    assert.strictEqual(loginPage.status, 200);
+    assert.ok(loginPage.body.includes(
+      `action="/auth/free?returnTo=${encodeURIComponent(wanted)}"`,
+    ));
+
+    const login = await httpRequest(TEST_PORT, 'POST', `/auth/free?returnTo=${encodeURIComponent(wanted)}`, undefined, {
+      Cookie: staleCookie,
+    });
+    assert.strictEqual(login.status, 303);
+    assert.strictEqual(login.headers.location, wanted);
+    const cookie = Array.isArray(login.headers['set-cookie'])
+      ? login.headers['set-cookie'].map(value => value.split(';')[0]).join('; ')
+      : '';
+    assert.ok(cookie, 'Expected a regenerated auth session cookie');
+
+    const resumed = await httpGetUntil(
+      TEST_PORT,
+      login.headers.location,
+      body => /<main[^>]*class="[^"]*player-page/.test(body),
+      { Cookie: cookie },
+    );
+    assert.strictEqual(resumed.status, 200);
+    assert.match(resumed.body, /<main[^>]*class="[^"]*player-page/);
+  });
+
+  it('rejects external post-login return URLs', async () => {
+    const external = await httpRequest(
+      TEST_PORT,
+      'POST',
+      '/auth/free?returnTo=' + encodeURIComponent('https://evil.example/watch?v=' + TEST_VIDEO),
+    );
+    assert.strictEqual(external.status, 303);
+    assert.strictEqual(external.headers.location, '/');
+  });
+
   it('serves crawler-readable video metadata without exposing authenticated watch state', async () => {
     const res = await httpGet(TEST_PORT, `/watch?v=${TEST_VIDEO}`, {
       'User-Agent': 'Mozilla/5.0 (compatible; Discordbot/2.0; +https://discordapp.com)',
@@ -2365,7 +2488,9 @@ describe('HTTP endpoint smoke tests', () => {
   });
 
   it('serves a signed Discord-frameable player without granting stream authorization', async () => {
-    const metadata = await httpGet(TEST_PORT, `/watch?v=${TEST_VIDEO}`);
+    const metadata = await httpGet(TEST_PORT, `/watch?v=${TEST_VIDEO}`, {
+      'User-Agent': 'Mozilla/5.0 (compatible; Discordbot/2.0; +https://discordapp.com)',
+    });
     const tokenMatch = metadata.body.match(new RegExp(
       `/share/${TEST_VIDEO}/player\\?token=(\\d+\\.[a-f0-9]{16})`,
     ));
@@ -2420,6 +2545,52 @@ describe('HTTP endpoint smoke tests', () => {
     assert.ok(
       res.headers.location === '/' || res.headers.location === './',
       `Expected redirect to /, got ${res.headers.location}`
+    );
+  });
+
+  it('persists the authenticated playback queue independently of watch URLs', async () => {
+    const login = await httpRequest(TEST_PORT, 'POST', '/auth/free');
+    const cookie = Array.isArray(login.headers['set-cookie'])
+      ? login.headers['set-cookie'].map(value => value.split(';')[0]).join('; ')
+      : '';
+    assert.ok(cookie, 'Expected auth cookie from /auth/free');
+
+    const seeded = await httpRequest(TEST_PORT, 'POST', '/watch/queue', {
+      action: 'replace',
+      source: 'today',
+      currentVideoId: 'QUEUEITEM01',
+      items: [
+        { videoId: 'QUEUEITEM01', title: 'Current' },
+        { videoId: 'QUEUEITEM02', title: 'Next' },
+        { videoId: 'QUEUEITEM03', title: 'After next' },
+      ],
+    }, { Cookie: cookie });
+    assert.strictEqual(seeded.status, 200);
+    assert.deepStrictEqual(
+      JSON.parse(seeded.body).items.map(item => item.videoId),
+      ['QUEUEITEM01', 'QUEUEITEM02', 'QUEUEITEM03'],
+    );
+
+    const reordered = await httpRequest(TEST_PORT, 'POST', '/watch/queue', {
+      action: 'reorder',
+      currentVideoId: 'QUEUEITEM01',
+      videoIds: ['QUEUEITEM03', 'QUEUEITEM02'],
+    }, { Cookie: cookie });
+    assert.strictEqual(reordered.status, 200);
+    assert.deepStrictEqual(
+      JSON.parse(reordered.body).items.map(item => item.videoId),
+      ['QUEUEITEM01', 'QUEUEITEM03', 'QUEUEITEM02'],
+    );
+
+    const removed = await httpRequest(TEST_PORT, 'POST', '/watch/queue', {
+      action: 'remove',
+      currentVideoId: 'QUEUEITEM01',
+      videoId: 'QUEUEITEM02',
+    }, { Cookie: cookie });
+    assert.strictEqual(removed.status, 200);
+    assert.deepStrictEqual(
+      JSON.parse(removed.body).items.map(item => item.videoId),
+      ['QUEUEITEM01', 'QUEUEITEM03'],
     );
   });
 
@@ -2526,6 +2697,12 @@ describe('HTTP endpoint smoke tests', () => {
       duration: 300,
     });
     assert.strictEqual(res.status, 401);
+  });
+
+  it('keeps SponsorBlock segment lookups behind the player session', async () => {
+    const res = await httpGet(TEST_PORT, `/api/sponsorblock/${TEST_VIDEO}`);
+    assert.strictEqual(res.status, 401);
+    assert.deepStrictEqual(JSON.parse(res.body), { error: 'Not logged in' });
   });
 
   it('keeps the live chat polling endpoint behind the watch-page session', async () => {

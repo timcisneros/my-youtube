@@ -276,8 +276,6 @@ function setLiveChatPageLoaderForTest(loader: typeof getLiveChatPage | null) {
 
 export {
   closeLiveChatBrokers,
-  liveChatTopic,
   setLiveChatPageLoaderForTest,
   subscribeLiveChat,
 };
-export type { SharedLiveChatPage };

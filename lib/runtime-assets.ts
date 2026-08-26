@@ -30,5 +30,4 @@ function runtimeAssetUrl(assetName: string) {
 
 export {
   runtimeAssetUrl,
-  runtimeAssetVersion,
 };

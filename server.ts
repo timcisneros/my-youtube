@@ -827,6 +827,7 @@ engine.init()
     { default: ratingsRouter },
     { default: topicFiltersRouter },
     { default: eventsRouter },
+    { default: sponsorBlockRouter },
   ] = await Promise.all([
     import('./auth.js'),
     import('./routes/today.js'),
@@ -851,6 +852,7 @@ engine.init()
     import('./routes/ratings.js'),
     import('./routes/topic-filters.js'),
     import('./routes/events.js'),
+    import('./routes/sponsorblock.js'),
   ]);
 
   // Mount route modules
@@ -882,6 +884,7 @@ engine.init()
   app.use('/api/ratings', ratingsRouter);
   app.use('/api/topic-filters', topicFiltersRouter);
   app.use('/api/events', eventsRouter);
+  app.use('/api/sponsorblock', sponsorBlockRouter);
   app.use('/queue', legacyQueueRouter);
 }
 
@@ -1005,12 +1008,14 @@ const PLAYER_EVENT_TYPES = new Set([
   'media-fetch-complete', 'native-unsupported', 'playback-rate-change',
   'playback-started', 'quality-switch', 'rebuffer-end', 'rebuffer-start',
   'recovery', 'request-cancel', 'scheduler-backpressure', 'scheduler-drain',
+  'recovery-exhausted', 'source-failover',
   'seek-buffer-ready', 'seek-complete', 'server-down', 'server-up',
   'stall-report', 'startup-buffer-ready', 'startup-buffer-timeout',
   'startup-load-timeout', 'unload-summary', 'video-error',
 ]);
 const PLAYER_DIAGNOSTIC_EVENT_TYPES = new Set([
-  'fatal-error', 'native-unsupported', 'recovery', 'server-down', 'video-error',
+  'fatal-error', 'native-unsupported', 'recovery', 'recovery-exhausted',
+  'server-down', 'source-failover', 'video-error',
 ]);
 const PLAYER_METRIC_PROVIDERS = new Set(['', 'native-dash', 'native-hls', 'native-url']);
 const PLAYER_EVENT_LOG_SAMPLE_RATE = Math.max(0, Math.min(1, Number(process.env.PLAYER_EVENT_LOG_SAMPLE_RATE) || 0.01));
@@ -1038,6 +1043,11 @@ function sanitizePlayerEvent(event: unknown) {
     rebufferCount: clampNumber(src.rebufferCount, 0, 10_000),
     rebufferDuration: clampNumber(src.rebufferDuration, 0, 86_400),
     recoveryCount: clampNumber(src.recoveryCount, 0, 10_000),
+    recoveryState: clampText(src.recoveryState, 40),
+    sourceFailoverAttempts: clampNumber(src.sourceFailoverAttempts, 0, 100),
+    providerRepairAttempts: clampNumber(src.providerRepairAttempts, 0, 10_000),
+    recoveryExhaustedCount: clampNumber(src.recoveryExhaustedCount, 0, 10_000),
+    failedSources: clampText(src.failedSources, 80),
     mediaFetchRetryCount: clampNumber(src.mediaFetchRetryCount, 0, 10_000),
     mediaUrlRefreshCount: clampNumber(src.mediaUrlRefreshCount, 0, 10_000),
     networkTimeoutCount: clampNumber(src.networkTimeoutCount, 0, 10_000),

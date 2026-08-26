@@ -108,7 +108,5 @@ function videoIdFromSharedUrl(value: unknown) {
 export {
   VIDEO_ID_RE,
   buildVideoShareMetadata,
-  requestPublicOrigin,
   videoIdFromSharedUrl,
 };
-export type { ShareVideoDetails, VideoShareMetadata };

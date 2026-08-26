@@ -22,7 +22,8 @@ import {
   selectBestHlsFormat,
 } from './shared.js';
 import { listDownloadedFormats, recordDownloadedFormatRanges } from '../../lib/download-files.js';
-import { extractFormats } from './extraction.js';
+import { extractFormats, BASIC_EXTRACTION_TTL_MS } from './extraction.js';
+import { extractionRichness, RICH_EXTRACTION } from '../../lib/extraction-richness.js';
 import { notifyExtractionStep, notifyExtractionDone } from './status.js';
 import { incrementMetric, observeMetric, setMetricGauge } from '../../lib/performance-metrics.js';
 import { readBodyBounded } from '../../lib/bounded-fetch.js';
@@ -46,6 +47,42 @@ function recordManifestBuild(
   if (options.probedFormats !== undefined) {
     setMetricGauge('manifest_last_probed_formats', options.probedFormats, { playback });
   }
+}
+
+function progressiveFormatScore(format) {
+  const container = String(format.ext || format.container || '').toLowerCase();
+  const videoCodec = String(format.vcodec || '').toLowerCase();
+  const audioCodec = String(format.acodec || '').toLowerCase();
+  let score = 0;
+  if (container === 'mp4' || container.startsWith('mp4')) score += 100;
+  if (/^(?:avc|h264)/.test(videoCodec)) score += 40;
+  if (/^(?:mp4a|aac)/.test(audioCodec)) score += 20;
+  return score;
+}
+
+// Progressive playback still has a rendition ladder. Preserve one best
+// muxed format per resolution instead of collapsing the provider to a single
+// URL before the player can present or switch quality.
+function selectProgressiveFormats(formats) {
+  const candidates = (formats || [])
+    .filter(format => format?.url
+      && (!format.protocol || format.protocol === 'https' || format.protocol === 'http')
+      && format.vcodec && format.vcodec !== 'none'
+      && format.acodec && format.acodec !== 'none')
+    .sort((a, b) => progressiveFormatScore(b) - progressiveFormatScore(a)
+      || (Number(b.height) || 0) - (Number(a.height) || 0)
+      || (Number(b.tbr) || 0) - (Number(a.tbr) || 0));
+  const byHeight = new Map();
+  for (const format of candidates) {
+    const height = Number(format.height) || 0;
+    const key = height > 0 ? height : String(format.format_id || 'unknown');
+    if (!byHeight.has(key)) byHeight.set(key, format);
+  }
+  return [...byHeight.values()]
+    .sort((a, b) => (Number(b.height) || 0) - (Number(a.height) || 0)
+      || progressiveFormatScore(b) - progressiveFormatScore(a)
+      || (Number(b.tbr) || 0) - (Number(a.tbr) || 0))
+    .slice(0, 20);
 }
 
 // Probe MP4 byte ranges (init + index) by walking box headers
@@ -111,6 +148,43 @@ async function probeMP4Ranges(url, headers) {
   }
 
   return (initEnd > 0 && sidxStart >= 0) ? { initRange: '0-' + initEnd, indexRange: sidxStart + '-' + sidxEnd } : null;
+}
+
+function sourceMP4Ranges(format) {
+  const validRange = value => {
+    const match = /^(\d+)-(\d+)$/.exec(String(value || ''));
+    if (!match) return '';
+    const start = Number(match[1]);
+    const end = Number(match[2]);
+    return Number.isSafeInteger(start) && Number.isSafeInteger(end) && start >= 0 && end >= start
+      ? `${start}-${end}`
+      : '';
+  };
+  const initRange = validRange(format?.init_range);
+  const indexRange = validRange(format?.index_range);
+  return initRange && indexRange ? { initRange, indexRange } : null;
+}
+
+async function validateDirectMP4Source(format) {
+  try {
+    const response = await fetchWithConnTimeout(format.url, {
+      headers: {
+        ...sanitizeHeaders(format.http_headers),
+        // A metadata-provided box range proves only the MP4 layout. Validate
+        // the signed media generation before publishing it into a manifest.
+        // A single byte is enough to catch post-live URLs that have already
+        // rolled over without downloading the initialization segment twice.
+        Range: 'bytes=0-0',
+      },
+      bodyIdleMs: 5_000,
+      outboundPriority: 'interactive',
+    }, 5_000);
+    const available = response.ok || response.status === 206;
+    await response.body?.cancel().catch(() => {});
+    return available;
+  } catch {
+    return false;
+  }
 }
 
 // Probe MP4 byte ranges from a local file (no network)
@@ -304,7 +378,10 @@ function representativeFormats(formats, maxCount) {
 function selectStartupProbeFormats(videoFormats, audioFormats, language) {
   const avc = videoFormats.filter(f => /^avc1/i.test(f.vcodec || ''));
   const preferredVideoFamily = avc.length ? avc : videoFormats;
-  const videos = representativeFormats(preferredVideoFamily, 6);
+  // Four probes fit in one concurrency wave. Source-provided ranges make this
+  // a no-network fast path; yt-dlp-only results still avoid making optional
+  // qualities add two more 12-second waves to first playback.
+  const videos = representativeFormats(preferredVideoFamily, 3);
 
   const preferredAudio = audioFormats.filter(f => /^mp4a/i.test(f.acodec || ''));
   const audioPool = preferredAudio.length ? preferredAudio : audioFormats;
@@ -315,7 +392,7 @@ function selectStartupProbeFormats(videoFormats, audioFormats, language) {
       const bOriginal = /original/i.test(b.format_note || '') || (languageRoot && String(b.language || '').split('-')[0] === languageRoot) ? 1 : 0;
       return bOriginal - aOriginal || (Number(b.tbr) || 0) - (Number(a.tbr) || 0);
     })
-    .slice(0, 2);
+    .slice(0, 1);
   return { videos, audios };
 }
 
@@ -335,16 +412,39 @@ const mpdInflight = new Map();
 const MANIFEST_LOCK_LEASE_MS = 30_000;
 const MANIFEST_LOCK_WAIT_MS = 15_000;
 
-async function getSharedManifest(videoId: string) {
+function isCurrentManifestShape(data) {
+  if (!data || typeof data !== 'object') return true;
+  const source = data.source;
+  if (source?.type === 'progressive') {
+    return typeof source.url === 'string'
+      && source.url.length > 0
+      && Array.isArray(source.variants)
+      && source.variants.length > 0;
+  }
+  if (!data.progressive) return true;
+  return Array.isArray(data.progressiveFormats) && data.progressiveFormats.length > 0;
+}
+
+async function getSharedManifest(videoId: string, exclusions: {
+  avoidHls?: boolean;
+  avoidDash?: boolean;
+  avoidProgressive?: boolean;
+} = {}) {
   const entry = await mpdCache.getAsync(videoId);
-  return entry?.data && Date.now() < entry.expires ? entry.data : null;
+  if (!entry?.data || Date.now() >= entry.expires || !isCurrentManifestShape(entry.data)) return null;
+  if (exclusions.avoidHls && typeof entry.data === 'object'
+    && (entry.data.hls || entry.data.source?.type === 'hls')) return null;
+  if (exclusions.avoidProgressive && typeof entry.data === 'object'
+    && (entry.data.progressive || entry.data.source?.type === 'progressive')) return null;
+  if (exclusions.avoidDash && typeof entry.data === 'string') return null;
+  return entry.data;
 }
 
 // Route admission must consult both cache tiers. A worker-local miss does not
 // mean extraction is needed when another worker already published the result.
 async function hasCachedPlayback(videoId) {
   const manifest = await mpdCache.getAsync(videoId);
-  if (manifest && Date.now() < manifest.expires) return true;
+  if (manifest && Date.now() < manifest.expires && isCurrentManifestShape(manifest.data)) return true;
   const formats = await formatCache.getAsync(videoId);
   return Boolean(formats?.data && Date.now() < formats.expires);
 }
@@ -354,23 +454,30 @@ async function buildMPD(videoId, options: {
   priority?: 'playback' | 'background' | 'prefetch';
   preferLocal?: boolean;
   forceRefresh?: boolean;
+  avoidHls?: boolean;
+  avoidDash?: boolean;
+  avoidProgressive?: boolean;
 } = {}) {
   const priority = options.priority || 'playback';
   const preferLocal = options.preferLocal === true;
   const forceRefresh = options.forceRefresh === true;
+  const avoidHls = options.avoidHls === true;
+  const avoidDash = options.avoidDash === true;
+  const avoidProgressive = options.avoidProgressive === true;
+  const sourceExclusions = { avoidHls, avoidDash, avoidProgressive };
   const buildStartedAt = Date.now();
-  if (!preferLocal && !forceRefresh) {
+  if (!preferLocal && !forceRefresh && !avoidHls && !avoidDash && !avoidProgressive) {
     const cached = mpdCache.get(videoId);
-    if (cached && Date.now() < cached.expires) {
+    if (cached && Date.now() < cached.expires && isCurrentManifestShape(cached.data)) {
       incrementMetric('manifest_requests_total', { result: 'l1_hit' });
       return cached.data;
     }
   }
 
   // Check Redis for cross-worker cache hit before rebuilding
-  if (!preferLocal && !forceRefresh && hasCacheRedis()) {
+  if (!preferLocal && !forceRefresh && !avoidHls && !avoidDash && !avoidProgressive && hasCacheRedis()) {
     const redisEntry = await mpdCache.getAsync(videoId);
-    if (redisEntry && redisEntry.data && Date.now() < redisEntry.expires) {
+    if (redisEntry && redisEntry.data && Date.now() < redisEntry.expires && isCurrentManifestShape(redisEntry.data)) {
       incrementMetric('manifest_requests_total', { result: 'l2_hit' });
       return redisEntry.data;
     }
@@ -379,7 +486,11 @@ async function buildMPD(videoId, options: {
 
   if (priority === 'playback') void promoteExtraction(videoId);
 
-  return dedup(mpdInflight, `${videoId}:${preferLocal ? 'local' : forceRefresh ? 'refresh' : 'default'}`, async () => {
+  return dedup(mpdInflight,
+    `${videoId}:${preferLocal ? 'local' : forceRefresh ? 'refresh' : 'default'}:`
+      + `${avoidHls ? 'no-hls' : 'hls'}:${avoidDash ? 'no-dash' : 'dash'}:`
+      + `${avoidProgressive ? 'no-progressive' : 'progressive'}`,
+  async () => {
     const manifestLockKey = `manifest:${videoId}`;
     let manifestLockToken: string | null = null;
     let manifestLockRenewTimer: NodeJS.Timeout | null = null;
@@ -396,7 +507,7 @@ async function buildMPD(videoId, options: {
         const waitDeadline = waitStartedAt + MANIFEST_LOCK_WAIT_MS;
         while (Date.now() < waitDeadline) {
           await new Promise(resolve => setTimeout(resolve, 500 + Math.random() * 250));
-          const sharedManifest = await getSharedManifest(videoId);
+          const sharedManifest = await getSharedManifest(videoId, sourceExclusions);
           if (sharedManifest) {
             observeMetric('manifest_lock_wait_seconds', (Date.now() - waitStartedAt) / 1000, { result: 'cache_hit' });
             incrementMetric('manifest_requests_total', { result: 'lock_wait_hit' });
@@ -414,7 +525,7 @@ async function buildMPD(videoId, options: {
       // The first cache check and lock acquisition are separate operations.
       // Re-check after becoming owner in case the preceding worker published
       // immediately before releasing its lease.
-      const sharedManifest = await getSharedManifest(videoId);
+      const sharedManifest = await getSharedManifest(videoId, sourceExclusions);
       if (sharedManifest) {
         await releaseLock(manifestLockKey, manifestLockToken);
         incrementMetric('manifest_requests_total', { result: 'lock_double_check_hit' });
@@ -439,7 +550,7 @@ async function buildMPD(videoId, options: {
         size: entry.size,
         ranges: entry.ranges,
       }));
-    if (localFormats.length >= 2) { // need at least video + audio
+    if (!avoidDash && localFormats.length >= 2) { // need at least video + audio
       const rangeMap = {};
       const fakeFormats = [];
       // Known itag metadata for MPD generation
@@ -541,6 +652,12 @@ async function buildMPD(videoId, options: {
     }
     notifyExtractionStep(videoId, 'building');
 
+    // Degraded extractions produce degraded manifests. Publishing those
+    // payloads with the short basic-extraction TTL lets the next playback
+    // attempt rebuild from a fresher extraction instead of pinning single-
+    // quality, caption-less playback for the full cache lifetime.
+    const publishTtlMs = extractionRichness(info) >= RICH_EXTRACTION ? CACHE_TTL : BASIC_EXTRACTION_TTL_MS;
+
     try {
     const isDirect = f => f.url && (!f.protocol || f.protocol === 'https' || f.protocol === 'http');
     const allFmts = (info.formats || []).filter(f => isDirect(f));
@@ -553,11 +670,22 @@ async function buildMPD(videoId, options: {
     let dashProbeMs = 0;
     let probedFormatsCount = 0;
 
-    const publishHls = async (hlsFmt) => {
+    const publishHls = async (hlsFmt, ttlMs = CACHE_TTL) => {
       const via = info._extractedVia || 'yt-dlp';
       console.log(`[stream ${videoId}] using HLS (${hlsFmt.height || '?'}p), duration=${info.duration}s via ${via}`);
-      const expires = Date.now() + CACHE_TTL;
-      const hlsResult = { hls: `/api/stream/${videoId}/hls.m3u8`, via };
+      const expires = Date.now() + ttlMs;
+      const hlsUrl = `/api/stream/${videoId}/hls.m3u8`;
+      const hlsResult = {
+        source: {
+          type: 'hls',
+          url: hlsUrl,
+          mimeType: 'application/x-mpegurl',
+          via,
+        },
+        // Rolling-deploy compatibility for older player bundles.
+        hls: hlsUrl,
+        via,
+      };
       await Promise.all([
         hlsCache.setAsync(videoId, { url: hlsFmt.manifest_url || hlsFmt.url, headers: sanitizeHeaders(hlsFmt.http_headers), expires }),
         mpdCache.setAsync(videoId, { data: hlsResult, meta: { playback: 'hls', via }, expires }),
@@ -585,7 +713,7 @@ async function buildMPD(videoId, options: {
     // the edge. Independent live formats expose the authoritative fragment
     // sequence and clock through response headers, which lets us build a real
     // bounded DVR window while retaining separate audio and video tracks.
-    if (isLive) {
+    if (isLive && !avoidDash) {
       const liveVideos = videoFmts.filter(isSequenceAddressedLiveFormat);
       const liveAudios = audioFmts.filter(isSequenceAddressedLiveFormat);
       const selectedLive = selectStartupProbeFormats(liveVideos, liveAudios, info.language);
@@ -625,10 +753,10 @@ async function buildMPD(videoId, options: {
 
     // HLS remains the reliable fallback when an upstream client does not
     // expose sequence-addressed independent tracks.
-    const liveHls = isLive ? selectBestHlsFormat(info.formats || [], info.language) : null;
+    const liveHls = !avoidHls && isLive ? selectBestHlsFormat(info.formats || [], info.language) : null;
     if (liveHls) return publishHls(liveHls);
 
-    if (mp4Video.length && mp4Audio.length) {
+    if (!avoidDash && mp4Video.length && mp4Audio.length) {
       // Probe a representative, broadly-compatible startup ladder. Probing
       // every duplicate codec/height caused dozens of simultaneous CDN range
       // requests and made the slowest optional rendition gate first playback.
@@ -639,8 +767,22 @@ async function buildMPD(videoId, options: {
       const probeFormats = async (formats) => mapWithConcurrency(formats, 4, async (f) => {
         const probeKey = `${videoId}:${f.format_id}`;
         const cached = mp4ProbeCache.get(probeKey);
-        if (cached) { rangeMap[f.format_id] = cached; return; }
+        if (cached) {
+          probedFormatsCount++;
+          if (await validateDirectMP4Source(f)) rangeMap[f.format_id] = cached;
+          return;
+        }
+        const sourceRanges = sourceMP4Ranges(f);
+        if (sourceRanges) {
+          probedFormatsCount++;
+          if (await validateDirectMP4Source(f)) {
+            rangeMap[f.format_id] = sourceRanges;
+            mp4ProbeCache.set(probeKey, sourceRanges);
+          }
+          return;
+        }
         try {
+          probedFormatsCount++;
           const ranges = await probeMP4Ranges(f.url, sanitizeHeaders(f.http_headers));
           if (ranges) {
             rangeMap[f.format_id] = ranges;
@@ -666,14 +808,13 @@ async function buildMPD(videoId, options: {
         audioCount = manifestFormats.filter(f => f.acodec && f.acodec !== 'none' && rangeMap[f.format_id]).length;
       }
       dashProbeMs = Date.now() - probeStartedAt;
-      probedFormatsCount = manifestFormats.length;
 
       const hasRanges = videoCount > 0 && audioCount > 0;
       if (hasRanges) {
         const mpd = generateMPD(videoId, info.duration || 0, manifestFormats, rangeMap);
         const via = info._extractedVia || 'yt-dlp';
         console.log(`[stream ${videoId}] using DASH (${videoCount} video + ${audioCount} audio), duration=${info.duration}s via ${via}`);
-        const expires = Date.now() + CACHE_TTL;
+        const expires = Date.now() + publishTtlMs;
         const publishedFormats = manifestFormats.filter(f => rangeMap[f.format_id]);
         await Promise.all([
           ...publishedFormats.map(f => urlLookup.setAsync(`${videoId}:${f.format_id}`, {
@@ -702,23 +843,53 @@ async function buildMPD(videoId, options: {
     }
 
     // HLS fallback
-    const hlsFmt = selectBestHlsFormat(info.formats || [], info.language);
+    const hlsFmt = avoidHls ? null : selectBestHlsFormat(info.formats || [], info.language);
 
-    if (hlsFmt) return publishHls(hlsFmt);
+    if (hlsFmt) return publishHls(hlsFmt, publishTtlMs);
 
     // Progressive fallback
-    const muxed = allFmts
-      .filter(f => f.vcodec && f.vcodec !== 'none' && f.acodec && f.acodec !== 'none')
-      .sort((a, b) => (b.height || 0) - (a.height || 0))[0];
-    if (muxed) {
+    const progressiveFormats = selectProgressiveFormats(allFmts);
+    const defaultProgressive = [...progressiveFormats].sort((a, b) =>
+      progressiveFormatScore(b) - progressiveFormatScore(a)
+      || (Number(b.height) || 0) - (Number(a.height) || 0)
+      || (Number(b.tbr) || 0) - (Number(a.tbr) || 0))[0];
+    if (defaultProgressive && !avoidProgressive) {
       const via = info._extractedVia || 'yt-dlp';
-      const expires = Date.now() + CACHE_TTL;
-      const result = { progressive: `/api/stream/${videoId}/progressive`, via };
+      const expires = Date.now() + publishTtlMs;
+      const publishedProgressiveFormats = progressiveFormats.map(format => ({
+        id: String(format.format_id),
+        url: `/api/stream/${videoId}/fmt/${encodeURIComponent(String(format.format_id))}`,
+        width: Number(format.width) || 0,
+        height: Number(format.height) || 0,
+        bandwidth: Math.max(0, Math.round((Number(format.tbr) || 0) * 1000)),
+        codecs: [format.vcodec, format.acodec].filter(Boolean).join(','),
+        mimeType: String(format.ext || '').toLowerCase() === 'webm' ? 'video/webm' : 'video/mp4',
+        selected: String(format.format_id) === String(defaultProgressive.format_id),
+      }));
+      const defaultPublishedFormat = publishedProgressiveFormats.find(format => format.selected)!;
+      const result = {
+        source: {
+          type: 'progressive',
+          url: defaultPublishedFormat.url,
+          mimeType: defaultPublishedFormat.mimeType,
+          variants: publishedProgressiveFormats,
+          selectedVariantId: defaultPublishedFormat.id,
+          via,
+        },
+        // Rolling-deploy compatibility for older player bundles.
+        progressive: defaultPublishedFormat.url,
+        progressiveFormats: publishedProgressiveFormats,
+        via,
+      };
       await Promise.all([
-        urlLookup.setAsync(`${videoId}:${muxed.format_id}`, { url: muxed.url, headers: sanitizeHeaders(muxed.http_headers), expires }),
+        ...progressiveFormats.map(format => urlLookup.setAsync(`${videoId}:${format.format_id}`, {
+          url: format.url,
+          headers: sanitizeHeaders(format.http_headers),
+          expires,
+        })),
         mpdCache.setAsync(videoId, { data: result, meta: { playback: 'progressive', via }, expires }),
       ]);
-      console.log(`[stream ${videoId}] using progressive (${muxed.height || '?'}p), duration=${info.duration}s via ${via}`);
+      console.log(`[stream ${videoId}] using progressive (${progressiveFormats.length} qualities, default ${defaultProgressive.height || '?'}p), duration=${info.duration}s via ${via}`);
       logger.sampledInfo('manifest-perf', 'manifest-perf', {
         videoId,
         priority,
@@ -752,5 +923,8 @@ export {
   buildMPD,
   generateSequenceLiveMPD,
   hasCachedPlayback,
+  isCurrentManifestShape,
   isSequenceAddressedLiveFormat,
+  selectProgressiveFormats,
+  sourceMP4Ranges,
 };

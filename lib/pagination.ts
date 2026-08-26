@@ -37,4 +37,3 @@ async function loadOffsetPage<T>(
 }
 
 export { loadOffsetPage };
-export type { OffsetPageResult };

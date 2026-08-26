@@ -797,8 +797,22 @@ test('first-party MPEG-TS adapter opt-in emits video fMP4 without loading Shaka'
       segment.buffer,
       'video'
     );
+    // Valid HLS TS segments do not have to repeat PAT/PMT or AVC SPS/PPS in
+    // every media object. The next segment must inherit both from the same
+    // playlist/discontinuity generation instead of becoming "no video".
+    const nextH264 = pes(0xe0, 2, new Uint8Array([
+      0x00, 0x00, 0x01, 0x65, 0x99, 0x84,
+    ]));
+    const nextOutput = await window.NativeHlsProviderForTest._transmuxTsSegment.call(
+      provider,
+      { id: 'v360', kind: 'video' },
+      { start: 1, end: 2, duration: 1, url: '/video-2.ts' },
+      packet(0x101, nextH264, true).buffer,
+      'video'
+    );
     const init = new Uint8Array(output.init);
     const data = new Uint8Array(output.data);
+    const nextData = new Uint8Array(nextOutput.data);
     const mdat = findBox(data, 'mdat');
     return {
       provider: provider.tsTransmuxerProvider,
@@ -811,26 +825,30 @@ test('first-party MPEG-TS adapter opt-in emits video fMP4 without loading Shaka'
       initByteLength: init.byteLength,
       dataByteLength: data.byteLength,
       mdatByteLength: mdat ? mdat.byteLength : 0,
+      nextMediaBoxes: boxTypes(nextData),
+      programMapReuseCount: provider.hlsTsProgramMapReuseCount,
     };
   });
 
   expect(state.provider).toBe('first-party-ts');
   expect(state.warned).toBe(true);
-  expect(state.segmentCount).toBe(1);
-  expect(state.videoSegmentCount).toBe(1);
-  expect(state.demuxPacketCount).toBe(3);
+  expect(state.segmentCount).toBe(2);
+  expect(state.videoSegmentCount).toBe(2);
+  expect(state.demuxPacketCount).toBe(1);
   expect(state.initBoxes).toEqual(['ftyp', 'moov']);
   expect(state.mediaBoxes).toEqual(['moof', 'mdat']);
   expect(state.initByteLength).toBeGreaterThan(100);
   expect(state.dataByteLength).toBeGreaterThan(40);
   expect(state.mdatByteLength).toBeGreaterThan(16);
+  expect(state.nextMediaBoxes).toEqual(['moof', 'mdat']);
+  expect(state.programMapReuseCount).toBe(1);
   expect(shakaRequests).toHaveLength(0);
 });
 
 test('first-party MPEG-TS timeline unwraps 33-bit PTS rollover per discontinuity generation', async ({ page }) => {
   await setPlayerContent(page, '<video id="player"></video>');
 
-  const state = await page.evaluate(() => {
+  const state = await page.evaluate(async () => {
     const rolloverSeconds = 8589934592 / 90000;
     const timeline = { clockByPid: {}, rolloverCount: 0 };
     const before = {
@@ -1066,6 +1084,1024 @@ test('watch page loads native player without eager-loading Shaka', async ({ requ
   expect(html).not.toContain('/vendor/shaka/shaka-player.compiled.js');
   expect(html).toContain('var playerDrmServers = ');
   expect(html).toContain('player.configure({ drm: { servers: playerDrmServers } });');
+});
+
+test('watch page replaces an exhausted runtime HLS source and resumes through non-HLS playback', async ({ page }) => {
+  await page.goto('/auth/login');
+  await page.setContent([
+    '<nav><span id="stream-via"></span><span id="load-timer"></span></nav>',
+    '<main><div class="player-embed" id="player-container">',
+    '<div class="player-loading"><div class="player-spinner"></div></div>',
+    '<video id="player" class="player-video" muted playsinline></video></div>',
+    '<h1 class="player-title">HLS recovery fixture</h1>',
+    '<span class="player-channel">Fixture channel</span>',
+    '<div id="player-stats"></div><pre id="player-desc-text"></pre></main>',
+  ].join(''));
+  await page.addScriptTag({ content: `
+    localStorage.setItem('autoplay-next', '0');
+    window.__playerBootstrap = {
+      videoId: 'PLAYERTEST1', streamToken: '', playerDrmServers: {},
+      liveStatus: '', title: 'HLS recovery fixture', channelTitle: 'Fixture channel',
+      duration: 10, startTime: 0, savedPosition: 0,
+      nativePlayerUrl: '/native-player-engine.js'
+    };
+  ` });
+  await page.addScriptTag({ path: 'public/native-player-engine.js' });
+  await page.addScriptTag({ path: 'public/player-page.js' });
+  await expect(page.locator('#player-container')).toHaveClass(/player-ready/, { timeout: 15_000 });
+
+  await page.evaluate(() => {
+    const engine = window._playerEngine;
+    const originalLoad = engine.load.bind(engine);
+    window.__runtimeRecoveryLoads = [];
+    engine.load = function (url, startTime, mimeType) {
+      window.__runtimeRecoveryLoads.push({ url: String(url), startTime, mimeType: mimeType || '' });
+      return originalLoad(url, startTime, mimeType);
+    };
+    engine.lastGoodTime = 2.5;
+    engine._state = 'error';
+    const error = new Error('hls-video-append-exhausted');
+    error.loadGeneration = engine._loadGeneration;
+    const detail = {
+      phase: 'runtime',
+      provider: 'native-hls',
+      reason: 'hls-video-append-exhausted',
+      error,
+      loadGeneration: engine._loadGeneration,
+    };
+    window._player.emit('error', detail);
+    window._player.emit('error', detail);
+  });
+
+  await expect.poll(() => page.evaluate(() => window.__runtimeRecoveryLoads.length)).toBe(1);
+  const recoveryLoad = await page.evaluate(() => window.__runtimeRecoveryLoads[0]);
+  expect(recoveryLoad.url).toContain('/api/stream/PLAYERTEST1/dash.mpd?token=&refresh=1');
+  expect(recoveryLoad.url).not.toContain('avoid=');
+  expect(recoveryLoad.startTime).toBeGreaterThanOrEqual(2.5);
+  expect(recoveryLoad.mimeType).toBe('');
+  await expect(page.locator('#player-container')).toHaveClass(/player-ready/, { timeout: 15_000 });
+  await expect(page.locator('#player-container')).not.toHaveClass(/player-fallback/);
+  await expect(page.locator('.player-error')).toHaveCount(0);
+});
+
+test('recovery coordinator advances across sources and resets only after healthy playback', async ({ page }) => {
+  await page.setContent('<video id="video"></video>');
+  await page.addScriptTag({ content: 'window.__disablePlayerTelemetry = true;' });
+  await page.addScriptTag({ path: 'public/native-player-engine.js' });
+
+  const state = await page.evaluate(() => {
+    const engine = new window.PlayerEngine(document.querySelector('#video'), {
+      videoId: 'RECOVERYTEST1',
+      streamToken: '',
+      recovery: { maxSourceFailoverAttempts: 2, stableResetMs: 1000 },
+    });
+    engine._loadGeneration = 7;
+    engine.lastGoodTime = 12;
+
+    function request(provider, reason) {
+      engine._providerName = provider;
+      const error = new Error(reason);
+      return engine.requestSourceRecovery({
+        phase: 'runtime',
+        provider,
+        reason,
+        error,
+        loadGeneration: 7,
+      });
+    }
+
+    const first = request('native-hls', 'hls-video-append-exhausted');
+    const duplicate = request('native-hls', 'hls-video-append-exhausted');
+    engine.completeSourceRecovery(first, true);
+    const second = request('native-dash', 'mpd-parse-failed');
+    engine.completeSourceRecovery(second, true);
+    const exhausted = request('native-url', 'native-url-error');
+
+    engine._recoveryCoordinator.notePlaying();
+    engine._recoveryCoordinator.stableSince = Date.now() - 1500;
+    engine._recoveryCoordinator.stableMediaTime = 12;
+    engine._recoveryCoordinator.lastProgressTime = 12;
+    engine._recoveryCoordinator.noteProgress(18);
+    const afterStable = request('native-url', 'native-url-error');
+    const snapshot = engine.getRecoveryState();
+
+    return {
+      first,
+      duplicate,
+      second,
+      exhausted: exhausted === null,
+      afterStable,
+      snapshot,
+    };
+  });
+
+  expect(state.first.avoidSources).toEqual(['hls']);
+  expect(state.duplicate.alreadyActive).toBe(true);
+  expect(state.second.avoidSources).toEqual(['hls', 'dash']);
+  expect(state.exhausted).toBe(true);
+  expect(state.afterStable.attempt).toBe(1);
+  expect(state.afterStable.avoidSources).toEqual(['progressive']);
+  expect(state.snapshot.sourceFailoverAttempts).toBe(1);
+  expect(state.snapshot.recoveryExhaustedCount).toBe(1);
+});
+
+test('adaptive providers requeue failed media after server recovery', async ({ page }) => {
+  await page.setContent('<video id="video"></video>');
+  await page.addScriptTag({ path: 'public/native-player-engine.js' });
+
+  const state = await page.evaluate(() => {
+    const video = document.querySelector('#video');
+    const engine = { destroyed: false, lastGoodTime: 4 };
+    const hls = {
+      destroyed: false,
+      engine,
+      video,
+      recoveryCount: 0,
+      lastError: '',
+      live: false,
+      segments: [{ start: 3, end: 6, state: 'failed', appended: false }],
+      activeAudio: { segments: [{ start: 3, end: 6, state: 'failed', appended: false }] },
+      _bufferAheadGoal: () => 10,
+      _tick() { this.ticks = (this.ticks || 0) + 1; },
+    };
+    const dash = {
+      destroyed: false,
+      engine,
+      video,
+      recoveryCount: 0,
+      lastError: '',
+      live: false,
+      activeVideo: { segments: [{ start: 3, end: 6, state: 'failed', appended: false }] },
+      audio: { segments: [{ start: 3, end: 6, state: 'failed', appended: false }] },
+      _bufferAheadGoal: () => 10,
+      _tick() { this.ticks = (this.ticks || 0) + 1; },
+    };
+
+    const hlsResumed = window.NativeHlsProviderForTest.resumeAfterServerRecovery.call(hls);
+    const dashResumed = window.NativeDashProviderForTest.resumeAfterServerRecovery.call(dash);
+    return {
+      hlsResumed,
+      dashResumed,
+      hlsVideoState: hls.segments[0].state,
+      hlsAudioState: hls.activeAudio.segments[0].state,
+      dashVideoState: dash.activeVideo.segments[0].state,
+      dashAudioState: dash.audio.segments[0].state,
+      hlsTicks: hls.ticks,
+      dashTicks: dash.ticks,
+    };
+  });
+
+  expect(state).toMatchObject({
+    hlsResumed: true,
+    dashResumed: true,
+    hlsVideoState: 'pending',
+    hlsAudioState: 'pending',
+    dashVideoState: 'pending',
+    dashAudioState: 'pending',
+    hlsTicks: 1,
+    dashTicks: 1,
+  });
+});
+
+test('watch recovery advances again when the first alternate source also fails', async ({ page }) => {
+  const avoided = [];
+  await page.route('**/api/stream/PLAYERTEST1/dash.mpd**', route => {
+    const url = new URL(route.request().url());
+    const avoid = url.searchParams.get('avoid') || '';
+    if (!avoid) return route.continue();
+    avoided.push(avoid);
+    if (!avoid.split(',').includes('dash')) {
+      return route.fulfill({
+        status: 200,
+        contentType: 'application/dash+xml',
+        body: '<MPD>This alternate is intentionally invalid</MPD>',
+      });
+    }
+    return route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({
+        source: {
+          type: 'progressive',
+          url: '/api/stream/PLAYERTEST1/progressive.mp4',
+          mimeType: 'video/mp4',
+          variants: [{ id: 'fixture', url: '/api/stream/PLAYERTEST1/progressive.mp4', height: 360, mimeType: 'video/mp4' }],
+          selectedVariantId: 'fixture',
+          via: 'fixture-second-alternate',
+        },
+      }),
+    });
+  });
+
+  await page.goto('/auth/login');
+  await page.setContent([
+    '<nav><span id="stream-via"></span><span id="load-timer"></span></nav>',
+    '<main><div class="player-embed" id="player-container">',
+    '<div class="player-loading"><div class="player-spinner"></div></div>',
+    '<video id="player" class="player-video" muted playsinline></video></div>',
+    '<h1 class="player-title">Repeated recovery fixture</h1>',
+    '<span class="player-channel">Fixture channel</span>',
+    '<div id="player-stats"></div><pre id="player-desc-text"></pre></main>',
+  ].join(''));
+  await page.addScriptTag({ content: `
+    localStorage.setItem('autoplay-next', '0');
+    window.__playerBootstrap = {
+      videoId: 'PLAYERTEST1', streamToken: '', playerDrmServers: {},
+      liveStatus: '', title: 'Repeated recovery fixture', channelTitle: 'Fixture channel',
+      duration: 10, startTime: 0, savedPosition: 0,
+      nativePlayerUrl: '/native-player-engine.js'
+    };
+  ` });
+  await page.addScriptTag({ path: 'public/native-player-engine.js' });
+  await page.addScriptTag({ path: 'public/player-page.js' });
+  await expect(page.locator('#player-container')).toHaveClass(/player-ready/, { timeout: 15_000 });
+
+  await page.evaluate(() => {
+    const engine = window._playerEngine;
+    const error = new Error('video-error-4');
+    window._player.emit('error', {
+      phase: 'runtime',
+      provider: 'native-hls',
+      reason: error.message,
+      error,
+      loadGeneration: engine._loadGeneration,
+    });
+  });
+
+  await expect.poll(() => page.evaluate(() => window._playerEngine.getPlayer().getStats().provider), {
+    timeout: 15_000,
+  }).toBe('native-url');
+  expect(new Set(avoided)).toEqual(new Set(['hls', 'hls,dash']));
+  await expect(page.locator('#player-container')).toHaveClass(/player-ready/);
+  await expect(page.locator('.player-error')).toHaveCount(0);
+});
+
+test('watch failover retries the same protocol with fresh URLs before avoiding it', async ({ page }) => {
+  const recoveryRequests = [];
+  await page.route('**/api/stream/PLAYERTEST1/dash.mpd**', route => {
+    const url = new URL(route.request().url());
+    if (url.searchParams.get('refresh') !== '1') return route.continue();
+    recoveryRequests.push(url.searchParams.get('avoid') || '');
+    if (recoveryRequests.length <= 2) {
+      // First the failover probe, then player.load() re-fetching the same
+      // fresh-URL manifest. Both intentionally unparseable: the second
+      // failure escalates to a probe that steers away from DASH.
+      return route.fulfill({
+        status: 200,
+        contentType: 'application/dash+xml',
+        body: '<MPD>this fresh retry is intentionally invalid</MPD>',
+      });
+    }
+    return route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({
+        source: {
+          type: 'progressive',
+          url: '/api/stream/PLAYERTEST1/progressive.mp4',
+          mimeType: 'video/mp4',
+          variants: [{ id: 'fixture', url: '/api/stream/PLAYERTEST1/progressive.mp4', height: 360, mimeType: 'video/mp4' }],
+          selectedVariantId: 'fixture',
+          via: 'fixture-fresh-retry-exhausted',
+        },
+      }),
+    });
+  });
+
+  await page.goto('/auth/login');
+  await page.setContent([
+    '<nav><span id="stream-via"></span><span id="load-timer"></span></nav>',
+    '<main><div class="player-embed" id="player-container">',
+    '<div class="player-loading"><div class="player-spinner"></div></div>',
+    '<video id="player" class="player-video" muted playsinline></video></div>',
+    '<h1 class="player-title">Fresh URL retry fixture</h1>',
+    '<span class="player-channel">Fixture channel</span>',
+    '<div id="player-stats"></div><pre id="player-desc-text"></pre></main>',
+  ].join(''));
+  await page.addScriptTag({ content: `
+    localStorage.setItem('autoplay-next', '0');
+    window.__playerBootstrap = {
+      videoId: 'PLAYERTEST1', streamToken: '', playerDrmServers: {},
+      liveStatus: '', title: 'Fresh URL retry fixture', channelTitle: 'Fixture channel',
+      duration: 10, startTime: 0, savedPosition: 0,
+      nativePlayerUrl: '/native-player-engine.js'
+    };
+  ` });
+  await page.addScriptTag({ path: 'public/native-player-engine.js' });
+  await page.addScriptTag({ path: 'public/player-page.js' });
+  await expect(page.locator('#player-container')).toHaveClass(/player-ready/, { timeout: 15_000 });
+
+  await page.evaluate(() => {
+    const engine = window._playerEngine;
+    const error = new Error('range-http-403');
+    window._player.emit('error', {
+      phase: 'runtime',
+      provider: 'native-dash',
+      reason: error.message,
+      error,
+      loadGeneration: engine._loadGeneration,
+    });
+  });
+
+  await expect.poll(() => page.evaluate(() => window._playerEngine.getPlayer().getStats().provider), {
+    timeout: 15_000,
+  }).toBe('native-url');
+  expect(recoveryRequests).toEqual(['', '', 'dash']);
+  await expect(page.locator('#player-container')).toHaveClass(/player-ready/);
+  await expect(page.locator('.player-error')).toHaveCount(0);
+});
+
+test('watch DASH playback rides out a transient segment failure without leaving the provider', async ({ page }) => {
+  const failuresByUrl = new Map();
+  await page.route('**/api/stream/PLAYERTEST1/tmpl/*/seg/*', async route => {
+    const key = new URL(route.request().url()).pathname;
+    const hits = (failuresByUrl.get(key) || 0) + 1;
+    if (hits <= 3) {
+      failuresByUrl.set(key, hits);
+      return route.fulfill({ status: 403, body: 'fixture upstream url expired' });
+    }
+    return route.continue();
+  });
+  await blockShakaScript(page);
+
+  await page.goto('/auth/login');
+  await page.setContent('<video id="player" muted playsinline style="width:640px;height:360px"></video>');
+  await page.addScriptTag({ path: 'public/native-player-engine.js' });
+  await page.evaluate(async () => {
+    const video = document.getElementById('player');
+    video.muted = true;
+    const engine = new window.PlayerEngine(video, { videoId: 'PLAYERTEST1', streamToken: '' });
+    window.__engine = engine;
+    window.__player = engine.getPlayer();
+    window.__player.configure({
+      streaming: { bufferingGoal: 2, startupBufferGoal: 1, maxConcurrentRequests: 2 },
+    });
+    await engine.init();
+    await window.__player.load('/api/stream/PLAYERTEST1/dash.mpd?fixtureTemplate=timeline');
+    await video.play();
+  });
+
+  await page.waitForFunction(() => document.getElementById('player').currentTime > 0.15, null, { timeout: 12_000 });
+  const before = await page.evaluate(() => document.getElementById('player').currentTime);
+
+  await expect.poll(() => failuresByUrl.size, { timeout: 10_000 }).toBeGreaterThan(0);
+  await expect.poll(() => page.evaluate(() => ({
+    provider: window.__player.getStats().provider,
+    recovering: window.__engine.isRecovering(),
+    manifestRefreshes: window.__player.getStats().manifestNetworkRefreshCount || 0,
+  })), { timeout: 15_000 }).toMatchObject({ provider: 'native-dash', manifestRefreshes: 1 });
+
+  await page.waitForFunction(
+    target => document.getElementById('player').currentTime > target + 0.75,
+    before,
+    { timeout: 15_000 }
+  );
+  const state = await page.evaluate(() => ({
+    provider: window.__player.getStats().provider,
+    fallbackReason: window.__player.getStats().fallbackReason,
+    manifestRefreshes: window.__player.getStats().manifestNetworkRefreshCount || 0,
+    time: document.getElementById('player').currentTime,
+  }));
+  expect(state.provider).toBe('native-dash');
+  expect(state.fallbackReason).toBe('');
+  expect(state.manifestRefreshes).toBeGreaterThanOrEqual(1);
+  expect(state.time).toBeGreaterThan(before + 0.5);
+});
+
+test('startup deadline grants one recovery cycle before declaring terminal', async ({ page }) => {
+  const delaysByUrl = new Map();
+  await page.route('**/api/stream/PLAYERTEST1/tmpl/*/seg/*', async route => {
+    const key = new URL(route.request().url()).pathname;
+    if (key.includes('/init')) return route.continue();
+    const hits = (delaysByUrl.get(key) || 0) + 1;
+    delaysByUrl.set(key, hits);
+    if (hits === 1) await new Promise(resolve => setTimeout(resolve, 1800));
+    return route.continue();
+  });
+  await page.goto('/auth/login');
+  await page.setContent('<video id="player" muted playsinline></video>');
+  await page.addScriptTag({ path: 'public/native-player-engine.js' });
+
+  const outcome = await page.evaluate(async () => {
+    const video = document.getElementById('player');
+    video.muted = true;
+    const engine = new window.PlayerEngine(video, {
+      videoId: 'PLAYERTEST1',
+      streamToken: '',
+      startupReadyTimeoutMs: 1200,
+    });
+    window.__engine = engine;
+    window.__player = engine.getPlayer();
+    const events = [];
+    const originalRecord = engine._telemetry.record.bind(engine._telemetry);
+    engine._telemetry.record = (type, detail) => { events.push(type); return originalRecord(type, detail); };
+    window.__events = events;
+    window.__player.configure({ streaming: { bufferingGoal: 2, startupBufferGoal: 1, maxConcurrentRequests: 2 } });
+    await engine.init();
+    await window.__player.load('/api/stream/PLAYERTEST1/dash.mpd?fixtureTemplate=timeline');
+    await video.play();
+    return new Promise(resolve => {
+      const started = Date.now();
+      const poll = () => {
+        if (video.currentTime > 0 || engine._state === 'error') {
+          resolve({ time: video.currentTime, state: engine._state, events: events.slice() });
+          return;
+        }
+        if (Date.now() - started > 12_000) {
+          resolve({ time: video.currentTime, state: engine._state, events: events.slice(), timedOut: true });
+          return;
+        }
+        setTimeout(poll, 200);
+      };
+      poll();
+    });
+  });
+
+  expect(outcome.state).not.toBe('error');
+  expect(outcome.time).toBeGreaterThan(0);
+  expect(outcome.events).toContain('startup-recovery-granted');
+  expect(outcome.events).not.toContain('startup-buffer-timeout');
+});
+
+test('a second consecutive startup expiry stays terminal', async ({ page }) => {
+  await page.route('**/api/stream/PLAYERTEST1/tmpl/*/seg/*', async route => {
+    if (new URL(route.request().url()).pathname.includes('/init')) return route.continue();
+    await new Promise(resolve => setTimeout(resolve, 60_000));
+    return route.continue();
+  });
+  await page.goto('/auth/login');
+  await page.setContent('<video id="player" muted playsinline></video>');
+  await page.addScriptTag({ path: 'public/native-player-engine.js' });
+
+  const outcome = await page.evaluate(async () => {
+    const video = document.getElementById('player');
+    video.muted = true;
+    const engine = new window.PlayerEngine(video, {
+      videoId: 'PLAYERTEST1',
+      streamToken: '',
+      startupReadyTimeoutMs: 900,
+    });
+    window.__engine = engine;
+    window.__player = engine.getPlayer();
+    const events = [];
+    const originalRecord = engine._telemetry.record.bind(engine._telemetry);
+    engine._telemetry.record = (type, detail) => { events.push(type); return originalRecord(type, detail); };
+    window.__player.configure({ streaming: { bufferingGoal: 2, startupBufferGoal: 1, maxConcurrentRequests: 2 } });
+    await engine.init();
+    try {
+      await window.__player.load('/api/stream/PLAYERTEST1/dash.mpd?fixtureTemplate=timeline');
+    } catch (loadError) {
+      return { reason: loadError.message || '', events: events.slice(), state: engine._state };
+    }
+    await new Promise(resolve => setTimeout(resolve, 500));
+    return { reason: '', events: events.slice(), state: engine._state, neverRejected: true };
+  });
+
+  expect(outcome.reason).toBe('startup-buffer-timeout');
+  expect(outcome.events.filter(e => e === 'startup-recovery-granted')).toHaveLength(1);
+  expect(outcome.events).toContain('startup-buffer-timeout');
+});
+
+test('watch startup timeout automatically moves from stalled DASH to HLS', async ({ page }) => {
+  const alternateRequests = [];
+  await page.route('**/api/stream/PLAYERTEST1/dash.mpd**', async route => {
+    const url = new URL(route.request().url());
+    if (!String(url.searchParams.get('avoid') || '').split(',').includes('dash')) {
+      url.searchParams.set('fixtureTemplate', 'timeline');
+      return route.continue({ url: url.toString() });
+    }
+    alternateRequests.push(url.toString());
+    return route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({
+        source: {
+          type: 'hls',
+          url: '/api/stream/PLAYERTEST1/hls.m3u8?fixtureHls=1',
+          mimeType: 'application/x-mpegurl',
+          via: 'fixture',
+        },
+      }),
+    });
+  });
+  await page.route('**/api/stream/PLAYERTEST1/tmpl/*/seg/**', async route => {
+    await new Promise(resolve => setTimeout(resolve, 10_000));
+    return route.continue();
+  });
+
+  await page.goto('/auth/login');
+  await page.setContent([
+    '<nav><span id="stream-via"></span><span id="load-timer"></span></nav>',
+    '<main><div class="player-embed" id="player-container" style="width:1280px;height:720px">',
+    '<div class="player-loading"><div class="player-spinner"></div></div>',
+    '<video id="player" class="player-video" muted playsinline></video></div>',
+    '<h1 class="player-title">Startup failover fixture</h1>',
+    '<span class="player-channel">Fixture channel</span>',
+    '<div id="player-stats"></div><pre id="player-desc-text"></pre></main>',
+  ].join(''));
+  await page.addScriptTag({ content: `
+    localStorage.setItem('autoplay-next', '0');
+    window.__playerLoadTransactionTimeoutMs = 1000;
+    window.__playerBootstrap = {
+      videoId: 'PLAYERTEST1', streamToken: '', playerDrmServers: {},
+      liveStatus: '', title: 'Startup failover fixture', channelTitle: 'Fixture channel',
+      duration: 6, startTime: 0, savedPosition: 0,
+      nativePlayerUrl: '/native-player-engine.js'
+    };
+  ` });
+  await page.addScriptTag({ path: 'public/native-player-engine.js' });
+  await page.addScriptTag({ path: 'public/player-page.js' });
+
+  await expect(page.locator('#player-container')).toHaveClass(/player-ready/, { timeout: 15_000 });
+  await page.waitForFunction(() => document.getElementById('player').currentTime > 0.2, null, { timeout: 15_000 });
+  expect(alternateRequests).toHaveLength(1);
+  expect(await page.evaluate(() => window._player.getStats().provider)).toBe('native-hls');
+  await expect(page.locator('.player-error')).toHaveCount(0);
+});
+
+test('native DASH media-error refresh regroups once per URL storm before escalating', async ({ page }) => {  await page.setContent('<video id="video"></video>');
+  await page.addScriptTag({ path: 'public/native-player-engine.js' });
+
+  const state = await page.evaluate(() => {
+    const dash = window.NativeDashProviderForTest;
+    const seg = { state: 'failed', appended: false };
+    const provider = {
+      destroyed: false,
+      engine: {},
+      mediaErrorRegroupCount: 0,
+      mediaErrorRegroupAt: 0,
+    };
+    const err403 = Object.assign(new Error('range-http-403'), { status: 403 });
+    const abortErr = Object.assign(new Error('aborted'), { name: 'AbortError' });
+    const first = dash._planMediaErrorRefresh.call(provider, err403, seg);
+    seg._nativeRecovered = true;
+    const secondWhileBudgeted = dash._planMediaErrorRefresh.call(provider, err403, seg);
+    provider.mediaErrorRegroupCount = 1;
+    provider.mediaErrorRegroupAt = Date.now();
+    const throttledInsideDelay = dash._planMediaErrorRefresh.call(provider, err403, seg);
+    provider.mediaErrorRegroupAt = Date.now() - 5000;
+    const allowedAfterDelay = dash._planMediaErrorRefresh.call(provider, err403, seg);
+    provider.mediaErrorRegroupCount = 2;
+    const exhaustedBudget = dash._planMediaErrorRefresh.call(provider, err403, seg);
+    const nonRefreshable = dash._planMediaErrorRefresh.call(provider, new Error('native-video-append'), seg);
+    const abortable = dash._planMediaErrorRefresh.call(provider, abortErr, seg);
+    return {
+      first,
+      secondWhileBudgeted,
+      throttledInsideDelay,
+      allowedAfterDelay,
+      exhaustedBudget,
+      nonRefreshable,
+      abortable,
+    };
+  });
+
+  expect(state).toEqual({
+    first: 'fresh',
+    secondWhileBudgeted: 'regroup',
+    throttledInsideDelay: null,
+    allowedAfterDelay: 'regroup',
+    exhaustedBudget: null,
+    nonRefreshable: null,
+    abortable: null,
+  });
+});
+
+test('native HLS active-variant state is derived from a single pointer', async ({ page }) => {
+  await page.setContent('<video id="video"></video>');
+  await page.addScriptTag({ path: 'public/native-player-engine.js' });
+
+  const state = await page.evaluate(() => {
+    const hls = window.NativeHlsProviderForTest;
+    function makeVariants() {
+      return [
+        { id: '1080', height: 1080, bandwidth: 4_000_000, codecs: 'avc1.640028', capability: { supported: true } },
+        { id: '360', height: 360, bandwidth: 800_000, codecs: 'avc1.42c01e', capability: { supported: true } },
+      ];
+    }
+    const provider = {
+      audioOnly: false,
+      engine: { _player: { config: { abr: {} } } },
+      getVariantTracks: hls.getVariantTracks,
+      getActiveVariantTrack: hls.getActiveVariantTrack,
+      variants: makeVariants(),
+      activeVariant: null,
+    };
+    const activeHeight = () => {
+      const active = provider.getActiveVariantTrack();
+      return active ? active.height : null;
+    };
+    const flaggedActiveIds = () => hls.getVariantTracks.call(provider)
+      .filter(t => t.active).map(t => t.id);
+
+    const beforeAnyPointer = {
+      track: activeHeight(),
+      flagged: flaggedActiveIds(),
+    };
+
+    // Pointer assignment alone must drive every active report.
+    provider.activeVariant = provider.variants[1];
+    const lowPointer = { track: activeHeight(), flagged: flaggedActiveIds() };
+
+    provider.activeVariant = provider.variants[0];
+    const highPointer = { track: activeHeight(), flagged: flaggedActiveIds() };
+
+    // A master reload recreates every variant object. Even before the
+    // provider repoints its reference, id-based derivation keeps reporting
+    // the same rendition active; repointing restores object identity.
+    const previousId = provider.activeVariant.id;
+    const previousHeight = provider.activeVariant.height;
+    provider.variants = makeVariants();
+    const recreatedObjectsTrack = activeHeight();
+    provider.activeVariant = provider.variants.find(v => v.id === previousId);
+    const repointedTrack = activeHeight();
+
+    return {
+      beforeAnyPointer,
+      lowPointer,
+      highPointer,
+      recreatedObjectsTrack,
+      previousHeight,
+      repointedTrack,
+    };
+  });
+
+  expect(state.beforeAnyPointer).toEqual({ track: null, flagged: [] });
+  expect(state.lowPointer).toEqual({ track: 360, flagged: ['360'] });
+  expect(state.highPointer).toEqual({ track: 1080, flagged: ['1080'] });
+  expect(state.previousHeight).toBe(1080);
+  expect(state.recreatedObjectsTrack).toBe(1080);
+  expect(state.repointedTrack).toBe(1080);
+});
+
+test('native HLS active variant follows manual quality selection across the HD boundary', async ({ page }) => {
+  await blockShakaScript(page);
+  await page.goto('/auth/login');
+  await page.setContent('<video id="player" muted playsinline style="width:1280px;height:720px"></video>');
+  await page.addScriptTag({ path: 'public/native-player-engine.js' });
+  await page.evaluate(async () => {
+    const video = document.getElementById('player');
+    video.muted = true;
+    const engine = new window.PlayerEngine(video, { videoId: 'PLAYERTEST1', streamToken: '' });
+    window.__player = engine.getPlayer();
+    window.__player.configure({ streaming: { bufferingGoal: 2, startupBufferGoal: 1, maxConcurrentRequests: 2 } });
+    await engine.init();
+    await window.__player.load('/api/stream/PLAYERTEST1/hls.m3u8');
+    await video.play();
+  });
+
+  await expect.poll(() => page.evaluate(() => {
+    const active = window.__player.getActiveVariantTrack();
+    return active ? active.height : 0;
+  }), { timeout: 15_000 }).toBeGreaterThan(0);
+
+  const ladder = await page.evaluate(() => ({
+    current: window.__player.getActiveVariantTrack().height,
+    heights: window.__player.getVariantTracks().map(t => t.height).sort((a, b) => b - a),
+  }));
+  expect(ladder.heights).toContain(720);
+  const targetHeight = ladder.current >= 720
+    ? Math.max(...ladder.heights.filter(h => h < 720))
+    : 720;
+
+  const switchTime = await page.evaluate(height => {
+    const target = window.__player.getVariantTracks()
+      .filter(t => t.height === height && t.selectable !== false)[0];
+    window.__player.configure({ abr: { enabled: false } });
+    window.__player.selectVariantTrack(target, true);
+    return document.getElementById('player').currentTime;
+  }, targetHeight);
+  await expect.poll(() => page.evaluate(() => {
+    const active = window.__player.getActiveVariantTrack();
+    return active ? active.height : 0;
+  }), { timeout: 20_000 }).toBe(targetHeight);
+  await expect.poll(() => page.evaluate(() => document.getElementById('player').currentTime), {
+    timeout: 15_000,
+  }).toBeGreaterThan(switchTime + 0.5);
+  expect(await page.evaluate(() => document.getElementById('player').paused)).toBe(false);
+  const stats = await page.evaluate(() => window.__player.getStats());
+  expect(stats.provider).toBe('native-hls');
+  // Switching aborts superseded startup requests; that churn must not be
+  // mistaken for playback trouble.
+  expect(['', 'request-aborted']).toContain(stats.lastError);
+});
+
+test('same-height fixture ladder exposes distinct renditions resolvable only by segment ownership', async ({ page }) => {
+  await blockShakaScript(page);
+  await page.goto('/auth/login');
+  await page.setContent('<video id="player" muted playsinline style="width:640px;height:360px"></video>');
+  await page.addScriptTag({ path: 'public/native-player-engine.js' });
+
+  const mpd = await page.request.get('/api/stream/PLAYERTEST1/dash.mpd?fixtureTemplate=timeline&fixtureSameHeight=1')
+    .then(r => r.text());
+  const representationHeights = [...mpd.matchAll(/Representation id="([^"]+)"[^>]*height="(\d+)"/g)]
+    .filter(([, id]) => id.startsWith('v'))
+    .map(([, id, height]) => ({ id, height: Number(height) }));
+  expect(representationHeights).toEqual([
+    { id: 'v240', height: 240 },
+    { id: 'v360', height: 360 },
+    { id: 'v360hi', height: 360 },
+    { id: 'v720', height: 720 },
+  ]);
+  const v360Bandwidth = Number(mpd.match(/id="v360" bandwidth="(\d+)"/)[1]);
+  const v360hiBandwidth = Number(mpd.match(/id="v360hi" bandwidth="(\d+)"/)[1]);
+  expect(v360hiBandwidth).toBeGreaterThan(v360Bandwidth);
+
+  // The DASH provider shares the two-pass id/height resolution contract.
+  await page.evaluate(async () => {
+    const video = document.createElement('video');
+    video.id = 'dash-same-height';
+    video.muted = true;
+    document.body.appendChild(video);
+    const engine = new window.PlayerEngine(video, { videoId: 'PLAYERTEST1', streamToken: '' });
+    window.__dashPlayer = engine.getPlayer();
+    window.__dashEngine = engine;
+    window.__dashPlayer.configure({ streaming: { bufferingGoal: 2, startupBufferGoal: 1, maxConcurrentRequests: 2 } });
+    await engine.init();
+    await window.__dashPlayer.load('/api/stream/PLAYERTEST1/dash.mpd?fixtureTemplate=timeline&fixtureSameHeight=1');
+    await video.play();
+  });
+  await expect.poll(() => page.evaluate(() => {
+    const active = window.__dashPlayer.getActiveVariantTrack();
+    return active ? active.height : 0;
+  }), { timeout: 15_000 }).toBeGreaterThan(0);
+  const dashSwitchTime = await page.evaluate(() => {
+    const target = window.__dashPlayer.getVariantTracks()
+      .filter(t => t.height === 360 && t.selectable !== false)
+      .sort((a, b) => b.bandwidth - a.bandwidth)[0];
+    window.__dashPlayer.configure({ abr: { enabled: false } });
+    window.__dashPlayer.selectVariantTrack(target, true);
+    return document.getElementById('dash-same-height').currentTime;
+  });
+  await expect.poll(() => page.evaluate(() => {
+    const active = window.__dashPlayer.getActiveVariantTrack();
+    return active ? active.bandwidth : 0;
+  }), { timeout: 20_000 }).toBe(1_400_000);
+  await expect.poll(() => page.evaluate(() => document.getElementById('dash-same-height').currentTime), {
+    timeout: 15_000,
+  }).toBeGreaterThan(dashSwitchTime + 0.5);
+  expect(await page.evaluate(() => document.getElementById('dash-same-height').paused)).toBe(false);
+  await page.evaluate(() => { window.__dashEngine.destroy(); });
+
+  await page.evaluate(async () => {
+    const video = document.getElementById('player');
+    video.muted = true;
+    const engine = new window.PlayerEngine(video, { videoId: 'PLAYERTEST1', streamToken: '' });
+    window.__player = engine.getPlayer();
+    window.__player.configure({ streaming: { bufferingGoal: 2, startupBufferGoal: 1, maxConcurrentRequests: 2 } });
+    await engine.init();
+    await window.__player.load('/api/stream/PLAYERTEST1/hls.m3u8?fixtureSameHeight=1');
+    await video.play();
+  });
+
+  await expect.poll(() => page.evaluate(() =>
+    window.__player.getVariantTracks().length), { timeout: 15_000 }).toBe(4);
+  const ladder = await page.evaluate(() =>
+    window.__player.getVariantTracks()
+      .filter(t => t.height === 360)
+      .map(t => ({ id: t.id, bandwidth: t.bandwidth }))
+      .sort((a, b) => a.bandwidth - b.bandwidth));
+  expect(ladder).toHaveLength(2);
+  expect(ladder[0].bandwidth).toBeLessThan(ladder[1].bandwidth);
+
+  // HLS track ids are positional; the same-height tier is identified by its
+  // unique bandwidth within the shared 360p height.
+  await page.evaluate(() => {
+    const tracks = window.__player.getVariantTracks();
+    const target = tracks
+      .filter(t => t.height === 360 && t.selectable !== false)
+      .sort((a, b) => b.bandwidth - a.bandwidth)[0];
+    window.__player.configure({ abr: { enabled: false } });
+    return window.__player.selectVariantTrack(target, false);
+  });
+  await expect.poll(() => page.evaluate(() => {
+    const active = window.__player.getActiveVariantTrack();
+    return active ? active.bandwidth : 0;
+  }), { timeout: 20_000 }).toBe(1_400_000);
+  await page.waitForFunction(() => document.getElementById('player').currentTime > 0.5, null, { timeout: 15_000 });
+  const finalStats = await page.evaluate(() => window.__player.getStats());
+  expect(finalStats.provider).toBe('native-hls');
+  expect(['', 'request-aborted']).toContain(finalStats.lastError);
+});
+
+test('watch quality state lands during recovery but holds during server outages', async ({ page }) => {
+  await page.goto('/auth/login');
+  await page.setContent([
+    '<nav><span id="stream-via"></span><span id="load-timer"></span></nav>',
+    '<main><div class="player-embed" id="player-container">',
+    '<div class="player-loading"><div class="player-spinner"></div></div>',
+    '<video id="player" class="player-video" muted playsinline></video></div>',
+    '<h1 class="player-title">Quality state fixture</h1>',
+    '<span class="player-channel">Fixture channel</span>',
+    '<div id="player-stats"></div><pre id="player-desc-text"></pre></main>',
+  ].join(''));
+  await page.addScriptTag({ content: `
+    localStorage.setItem('autoplay-next', '0');
+    window.__playerBootstrap = {
+      videoId: 'PLAYERTEST1', streamToken: '', playerDrmServers: {},
+      liveStatus: '', title: 'Quality state fixture', channelTitle: 'Fixture channel',
+      duration: 10, startTime: 0, savedPosition: 0,
+      nativePlayerUrl: '/native-player-engine.js'
+    };
+  ` });
+  await page.addScriptTag({ path: 'public/native-player-engine.js' });
+  await page.addScriptTag({ path: 'public/player-page.js' });
+  await expect(page.locator('#player-container')).toHaveClass(/player-ready/, { timeout: 15_000 });
+
+  const outcome = await page.evaluate(() => {
+    const engine = window._playerEngine;
+    const btn = document.querySelector('.player-settings-btn');
+    const stateSpan = document.querySelector('.player-overflow-state');
+    const results = {};
+    const originalPresentedTrack = window._player.getPresentedVariantTrack;
+    const originalActiveTrack = window._player.getActiveVariantTrack;
+    window._player.getActiveVariantTrack = () => ({ id: '720', width: 1280, height: 720, active: true });
+    window._player.getPresentedVariantTrack = () => ({ id: '240', width: 426, height: 240, active: true });
+    btn.classList.add('yt-hd-active');
+    window._updateQualityState();
+    results.selectedHdPresentedLowClearsBadge = !btn.classList.contains('yt-hd-active');
+    window._player.getPresentedVariantTrack = () => ({ id: '720', width: 1280, height: 720, active: true });
+    window._updateQualityState();
+    results.presentedHdSetsBadge = btn.classList.contains('yt-hd-active');
+    window._player.getPresentedVariantTrack = originalPresentedTrack;
+    window._player.getActiveVariantTrack = originalActiveTrack;
+    btn.classList.add('yt-hd-active');
+
+    // A recovery-driven downswitch completing while the coordinator still
+    // owns playback must refresh the badge and label.
+    window._updateQualityState();
+    results.staleHdClearedWhenIdle = !btn.classList.contains('yt-hd-active');
+
+    btn.classList.add('yt-hd-active');
+    engine._setState('recovering');
+    window._updateQualityState();
+    results.staleHdClearedWhileRecovering = !btn.classList.contains('yt-hd-active');
+    results.labelWhileRecovering = stateSpan.textContent;
+
+    // A server-outage hold freezes provider state; the label must not churn.
+    btn.classList.add('yt-hd-active');
+    engine._serverDown = true;
+    engine.networkTrouble = true;
+    window._updateQualityState();
+    results.heldDuringOutage = btn.classList.contains('yt-hd-active');
+    engine._serverDown = false;
+    engine.networkTrouble = false;
+    return results;
+  });
+
+  expect(outcome).toEqual({
+    selectedHdPresentedLowClearsBadge: true,
+    presentedHdSetsBadge: true,
+    staleHdClearedWhenIdle: true,
+    staleHdClearedWhileRecovering: true,
+    labelWhileRecovering: expect.any(String),
+    heldDuringOutage: true,
+  });
+  await expect(page.locator('#player-container')).toHaveClass(/player-ready/);
+});
+
+test('watch page holds a truncated JSON refresh and migrates stale DASH playback after restart', async ({ page }) => {
+  let serverAvailable = true;
+  let truncateRefresh = true;
+  await page.route('**/api/stream/PLAYERTEST1/dash.mpd**', route => {
+    const url = new URL(route.request().url());
+    if (url.searchParams.get('refresh') !== '1') {
+      return serverAvailable ? route.continue() : route.abort('connectionrefused');
+    }
+    if (truncateRefresh) {
+      truncateRefresh = false;
+      serverAvailable = false;
+      return route.fulfill({ status: 200, contentType: 'application/json', body: '' });
+    }
+    if (!serverAvailable) return route.abort('connectionrefused');
+    return route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({
+        progressive: '/api/stream/PLAYERTEST1/progressive.mp4',
+        via: 'fixture-refresh',
+      }),
+    });
+  });
+  await page.goto('/auth/login');
+  await page.setContent([
+    '<nav><span id="stream-via"></span><span id="load-timer"></span></nav>',
+    '<main><div class="player-embed" id="player-container">',
+    '<div class="player-loading"><div class="player-spinner"></div></div>',
+    '<video id="player" class="player-video" muted playsinline></video></div>',
+    '<h1 class="player-title">DASH migration fixture</h1>',
+    '<span class="player-channel">Fixture channel</span>',
+    '<div id="player-stats"></div><pre id="player-desc-text"></pre></main>',
+  ].join(''));
+  await page.addScriptTag({ content: `
+    localStorage.setItem('autoplay-next', '0');
+    window.__playerBootstrap = {
+      videoId: 'PLAYERTEST1', streamToken: '', playerDrmServers: {},
+      liveStatus: '', title: 'DASH migration fixture', channelTitle: 'Fixture channel',
+      duration: 10, startTime: 0, savedPosition: 0,
+      nativePlayerUrl: '/native-player-engine.js'
+    };
+  ` });
+  await page.addScriptTag({ path: 'public/native-player-engine.js' });
+  await page.addScriptTag({ path: 'public/player-page.js' });
+  await expect(page.locator('#player-container')).toHaveClass(/player-ready/, { timeout: 15_000 });
+
+  await page.evaluate(() => {
+    const engine = window._playerEngine;
+    const originalLoadSource = engine.loadSource.bind(engine);
+    window.__dashMigrationLoads = [];
+    engine.loadSource = function (source, startTime) {
+      window.__dashMigrationLoads.push({ source: JSON.parse(JSON.stringify(source)), startTime });
+      return originalLoadSource(source, startTime);
+    };
+    engine.lastGoodTime = 37;
+    engine._state = 'error';
+    const error = new Error('mpd-parse-failed');
+    error.loadGeneration = engine._loadGeneration;
+    window._player.emit('error', {
+      phase: 'runtime',
+      provider: 'native-dash',
+      reason: 'mpd-parse-failed',
+      error,
+      loadGeneration: engine._loadGeneration,
+    });
+  });
+
+  await expect.poll(() => page.evaluate(() => window._playerEngine.isRecovering())).toBe(true);
+  await expect(page.locator('#stream-via')).toContainText('reconnecting');
+  await page.waitForTimeout(750);
+  await expect(page.locator('#player')).toHaveCount(1);
+  await expect(page.locator('.player-error')).toHaveCount(0);
+  expect(await page.evaluate(() => window.__dashMigrationLoads.length)).toBe(0);
+
+  serverAvailable = true;
+  await expect.poll(() => page.evaluate(() => window.__dashMigrationLoads.length)).toBe(1);
+  const migrationLoad = await page.evaluate(() => window.__dashMigrationLoads[0]);
+  expect(migrationLoad.source).toMatchObject({
+    type: 'progressive',
+    url: '/api/stream/PLAYERTEST1/progressive.mp4',
+    mimeType: 'video/mp4',
+  });
+  expect(migrationLoad.startTime).toBeGreaterThanOrEqual(37);
+  await expect(page.locator('#player-container')).toHaveClass(/player-ready/, { timeout: 15_000 });
+  await expect(page.locator('#player-container')).not.toHaveClass(/player-fallback/);
+  await expect(page.locator('.player-error')).toHaveCount(0);
+});
+
+test('watch page keeps the player mounted while the application server restarts', async ({ page }) => {
+  let serverAvailable = true;
+  await page.route('**/api/stream/PLAYERTEST1/**', route => {
+    if (serverAvailable) return route.continue();
+    return route.abort('connectionrefused');
+  });
+  await page.goto('/auth/login');
+  await page.setContent([
+    '<nav><span id="stream-via"></span><span id="load-timer"></span></nav>',
+    '<main><div class="player-embed" id="player-container">',
+    '<div class="player-loading"><div class="player-spinner"></div></div>',
+    '<video id="player" class="player-video" muted playsinline></video></div>',
+    '<h1 class="player-title">Server recovery fixture</h1>',
+    '<span class="player-channel">Fixture channel</span>',
+    '<div id="player-stats"></div><pre id="player-desc-text"></pre></main>',
+  ].join(''));
+  await page.addScriptTag({ content: `
+    localStorage.setItem('autoplay-next', '0');
+    window.__playerBootstrap = {
+      videoId: 'PLAYERTEST1', streamToken: '', playerDrmServers: {},
+      liveStatus: '', title: 'Server recovery fixture', channelTitle: 'Fixture channel',
+      duration: 10, startTime: 0, savedPosition: 0,
+      nativePlayerUrl: '/native-player-engine.js'
+    };
+  ` });
+  await page.addScriptTag({ path: 'public/native-player-engine.js' });
+  await page.addScriptTag({ path: 'public/player-page.js' });
+  await expect(page.locator('#player-container')).toHaveClass(/player-ready/, { timeout: 15_000 });
+
+  serverAvailable = false;
+  await page.evaluate(() => {
+    const networking = window._player.getNetworkingEngine();
+    window.__serverRestartRequestResolved = false;
+    window.__serverRestartRequest = networking.request(networking.RequestType.MANIFEST, {
+      uris: ['/api/stream/PLAYERTEST1/hls.m3u8?fixtureHls=1'],
+    }).then(() => { window.__serverRestartRequestResolved = true; });
+  });
+  await expect.poll(() => page.evaluate(() => window._playerEngine.isRecovering())).toBe(true);
+  await expect(page.locator('#stream-via')).toContainText('reconnecting');
+  await page.waitForTimeout(1000);
+  await expect(page.locator('#player-container')).toHaveClass(/player-ready/);
+  await expect(page.locator('#player')).toHaveCount(1);
+  await expect(page.locator('.player-error')).toHaveCount(0);
+  expect(await page.evaluate(() => window.__serverRestartRequestResolved)).toBe(false);
+
+  serverAvailable = true;
+  await expect.poll(
+    () => page.evaluate(() => window.__serverRestartRequestResolved),
+    { timeout: 12_000 }
+  ).toBe(true);
+  await expect.poll(() => page.evaluate(() => window._playerEngine.isRecovering())).toBe(false);
+  await expect(page.locator('#player-container')).toHaveClass(/player-ready/);
+  await expect(page.locator('#player-container')).not.toHaveClass(/player-fallback/);
+  await expect(page.locator('.player-error')).toHaveCount(0);
 });
 
 test('watch navigation loading bar timer and stream status badge complete in browser', async ({ page }) => {
@@ -1364,6 +2400,72 @@ test('stalled PJAX page navigation falls back to a full document request', async
   await page.click('#stalled-page');
   await expect(page.locator('#recovered-page')).toHaveText('Recovered page');
   await expect(page).toHaveURL(/\/channel\/stalled$/);
+});
+
+test('watch runtime watchdog replaces an orphaned spinner with a retry state', async ({ page }) => {
+  await page.goto('/auth/login');
+  await page.setContent([
+    '<nav><span id="stream-via"></span><span id="load-timer"></span></nav>',
+    '<main><div id="player-container" class="player-embed">',
+    '<div class="player-loading"><div class="player-spinner"></div></div>',
+    '<video id="player" class="player-video"></video>',
+    '</div></main>',
+  ].join(''));
+  await page.addScriptTag({ content: 'window.__visiblePlayerTimeoutMs = 1000;' });
+  await page.addScriptTag({ path: 'public/app.js' });
+
+  await expect(page.locator('#player-container')).toHaveClass(/player-fallback/, { timeout: 3_000 });
+  await expect(page.locator('#player-container .player-error')).toContainText('took too long to start');
+  await expect(page.locator('#player-container button')).toHaveText('Try again');
+});
+
+test('embed startup deadline replaces a stalled load with an error state', async ({ page }) => {
+  await page.goto('/auth/login');
+  await page.setContent([
+    '<main id="embed-player" data-video-id="PLAYERTEST1" data-stream-token="token" data-token-url="/token">',
+    '<video id="player"></video>',
+    '<div class="embed-state"><span class="embed-spinner"></span>',
+    '<span class="embed-error" hidden>Unable to play this video</span></div>',
+    '</main>',
+  ].join(''));
+  await page.addScriptTag({ content: `
+    window.__embedPlayerTimeoutMs = 1000;
+    window.__embedDestroyed = false;
+    window.PlayerEngine = function() {
+      this.getPlayer = function() { return {}; };
+      this.init = function() { return Promise.resolve(); };
+      this.load = function() { return new Promise(function() {}); };
+      this.destroy = function() { window.__embedDestroyed = true; };
+    };
+  ` });
+  await page.addScriptTag({ path: 'public/embed-player.js' });
+
+  await expect(page.locator('#embed-player')).toHaveAttribute('data-error', 'true', { timeout: 3_000 });
+  await expect(page.locator('.embed-error')).toBeVisible();
+  expect(await page.evaluate(() => window.__embedDestroyed)).toBe(true);
+});
+
+test('empty Today refresh deadline replaces pending copy with a retry state', async ({ page }) => {
+  await page.goto('/auth/login');
+  await page.setContent([
+    '<nav><span class="nav-status"></span></nav><main>',
+    '<span data-page-refresh-events="/events" data-page-refresh-status="today-refresh-status" hidden></span>',
+    '<div id="today-refresh-status" role="status"><p>Refreshing your subscriptions…</p></div>',
+    '</main>',
+  ].join(''));
+  await page.addScriptTag({ content: `
+    window.__pageRefreshMaxAgeMs = 50;
+    window.EventSource = function() {
+      this.addEventListener = function() {};
+      this.close = function() { window.__refreshSourceClosed = true; };
+    };
+  ` });
+  await page.addScriptTag({ path: 'public/app.js' });
+
+  await expect(page.locator('#today-refresh-status')).toHaveAttribute('role', 'alert');
+  await expect(page.locator('#today-refresh-status')).toContainText('took too long');
+  await expect(page.locator('#today-refresh-status button')).toHaveText('Try again');
+  expect(await page.evaluate(() => window.__refreshSourceClosed)).toBe(true);
 });
 
 test('native engine keeps unsupported DASH terminal without lazy-loading Shaka', async ({ page }) => {
@@ -2945,6 +4047,22 @@ test('watch settings menus pin controls and dismiss without pausing playback', a
   ` });
   await page.addScriptTag({ path: 'public/native-player-engine.js' });
   await page.addScriptTag({ path: 'public/player-page.js' });
+  await page.evaluate(() => {
+    const testPlayer = window._playerEngine.getPlayer();
+    const tracks = [
+      { id: '360', height: 360, width: 640, bandwidth: 800_000, selectable: true, active: true },
+      { id: '720', height: 720, width: 1280, bandwidth: 2_000_000, selectable: true, active: false },
+    ];
+    testPlayer.getVariantTracks = () => tracks;
+    testPlayer.getActiveVariantTrack = () => tracks.find(track => track.active);
+    testPlayer.getPresentedVariantTrack = () => tracks.find(track => track.active);
+    testPlayer.isAbrSupported = () => true;
+    testPlayer.isLive = () => false;
+    testPlayer.selectVariantTrack = (track, clearBuffer) => {
+      window.__selectedQualityClearBuffer = clearBuffer;
+      for (const candidate of tracks) candidate.active = candidate.id === track.id;
+    };
+  });
   await page.locator('#player-container').evaluate(element => element.classList.add('player-ready'));
 
   await page.locator('.player-settings-btn').click();
@@ -2978,6 +4096,15 @@ test('watch settings menus pin controls and dismiss without pausing playback', a
   await expect(page.locator('.player-controls-container')).not.toHaveAttribute('shown', '');
   await expect(page.locator('#player-container')).not.toHaveClass(/controls-visible/);
   await expect.poll(() => page.locator('.custom-caption-container').evaluate(element => getComputedStyle(element).bottom)).toBe('0px');
+
+  // A VOD quality choice replaces stale rendition bytes around the playhead.
+  // It must not bubble into the video surface and toggle playback.
+  await page.locator('.player-settings-btn').evaluate(button => button.click());
+  await page.locator('.player-overflow-menu button').filter({ hasText: 'Quality' }).evaluate(button => button.click());
+  await page.locator('.player-quality-menu button').filter({ hasText: '720p' }).evaluate(button => button.click());
+  expect(await page.evaluate(() => window.__selectedQualityClearBuffer)).toBe(true);
+  expect(await page.evaluate(() => window.__menuPauseCalls)).toBe(0);
+  expect(await page.evaluate(() => window.__menuPaused)).toBe(false);
 });
 
 test('watch seek preview falls back from storyboards to native I-frame metadata', async ({ request }) => {
@@ -3084,7 +4211,9 @@ test('watch page renders centralized non-blocking metadata and playlist startup'
 
   expect(route).toContain('const [initialVideo, fetchedPlaylist, bootstrap, downloadedFormats] = await Promise.all([');
   expect(route).toContain('resolveWithin(videoP, INITIAL_PLAYER_DETAILS_WAIT_MS),');
-  expect(route).toContain('resolveThisTurn(playlistP),');
+  expect(route).toContain('resolveWithin(playlistP, PLAYER_OPTIONAL_DATA_WAIT_MS),');
+  expect(route).toContain('resolveWithin(bootstrapP, PLAYER_OPTIONAL_DATA_WAIT_MS),');
+  expect(route).toContain('resolveWithin(downloadedFormatsP, PLAYER_OPTIONAL_DATA_WAIT_MS),');
   expect(route).toContain('let video = initialVideo;');
   expect(route).toContain("router.get('/playlist-context'");
   expect(route).not.toContain('video = await videoP;');
@@ -3226,12 +4355,15 @@ test('native engine destroy removes owned listeners and is idempotent', async ({
     try {
       const engine = new window.PlayerEngine(video, { videoId: 'TESTVIDEO01', streamToken: 'test-token' });
       await engine.init();
+      video.setAttribute('src', '/fixture-media.mp4');
       engine.destroy();
       engine.destroy();
       return {
         destroyed: engine.destroyed,
         recovering: engine.isRecovering(),
         state: engine._state,
+        sourceCleared: !video.hasAttribute('src'),
+        paused: video.paused,
         counts,
       };
     } finally {
@@ -3245,6 +4377,8 @@ test('native engine destroy removes owned listeners and is idempotent', async ({
   expect(state.destroyed).toBe(true);
   expect(state.recovering).toBe(false);
   expect(state.state).toBe('destroyed');
+  expect(state.sourceCleared).toBe(true);
+  expect(state.paused).toBe(true);
   expect(state.counts.videoRemove.timeupdate).toBe(state.counts.videoAdd.timeupdate);
   expect(state.counts.videoRemove.error).toBe(state.counts.videoAdd.error);
   expect(state.counts.videoRemove.loadeddata).toBe(state.counts.videoAdd.loadeddata);
@@ -3423,8 +4557,8 @@ test('native adapter unload clears provider state and stays reusable', async ({ 
       activeTrackId: engine._textController.activeTrackId,
     };
     let loadedUrl = '';
-    engine._loadNative = function (url) {
-      loadedUrl = url;
+    engine._loadNative = function (source) {
+      loadedUrl = source.url;
       return Promise.resolve();
     };
     await player.load('/next.mpd');
@@ -3453,8 +4587,8 @@ test('native adapter unload clears stale overlapping loads', async ({ page }) =>
     });
     const player = engine.getPlayer();
     const pending = {};
-    engine._loadNative = function (url) {
-      return new Promise(resolve => { pending[url] = resolve; });
+    engine._loadNative = function (source) {
+      return new Promise(resolve => { pending[source.url] = resolve; });
     };
 
     const first = player.load('/slow.mpd').then(
@@ -3496,15 +4630,15 @@ test('native startup readiness ignores stale load generations and resolves only 
     const providers = {};
     const startupEvents = [];
     engine.on('startup-ready', detail => startupEvents.push(detail));
-    engine._loadNative = function (url) {
+    engine._loadNative = function (source) {
       const provider = {
-        url,
+        source,
         _usesStartupReadiness: true,
         destroyed: false,
         destroy() { this.destroyed = true; },
         quiesce() { this.destroyed = true; },
       };
-      providers[url] = provider;
+      providers[source.url] = provider;
       this._provider = provider;
       this._providerName = 'startup-fixture';
       this._markStartupAttached(provider);
@@ -4122,7 +5256,7 @@ test('native startup chooses a non-fuzzy initial representation within bandwidth
   expect(shakaRequests).toHaveLength(0);
 });
 
-test('native DASH startup uses default ABR without a minimum-height floor', async ({ page }) => {
+test('native DASH startup keeps a conservative fallback when no connection estimate is allowed', async ({ page }) => {
   await page.goto('/auth/login');
   await page.setContent('<div id="players"></div>');
   await page.addScriptTag({ path: 'public/native-player-engine.js' });
@@ -4144,6 +5278,7 @@ test('native DASH startup uses default ABR without a minimum-height floor', asyn
 
       const engine = new window.PlayerEngine(nativeVideo, { videoId: 'PLAYERTEST1', streamToken: '' });
       await engine.init();
+      engine.getPlayer().configure('abr.useNetworkInformation', false);
       await engine.load(url);
       const nativeTrack = engine.getPlayer().getActiveVariantTrack();
       results.push({
@@ -4163,11 +5298,40 @@ test('native DASH startup uses default ABR without a minimum-height floor', asyn
     expect(item.nativeRestrictions).toEqual({});
     expect(item.nativeProvider).toBe('native-dash');
     expect(item.nativeFallbackReason).toBe('');
-    // Default startup deliberately uses a conservative bandwidth factor and
-    // has no hidden minimum-height floor. Quality can promote after the first
-    // measured media request.
+    // Without a usable connection estimate, startup retains the conservative
+    // fallback and can promote after the first measured media request.
     expect(item.nativeHeight).toBe(240);
   }
+});
+
+test('native DASH starts in HD when Network Information reports enough bandwidth', async ({ page }) => {
+  await page.goto('/auth/login');
+  await page.setContent('<video id="player" muted playsinline style="width:1280px;height:720px"></video>');
+  await page.addScriptTag({ path: 'public/native-player-engine.js' });
+
+  const state = await page.evaluate(async () => {
+    const original = Object.getOwnPropertyDescriptor(Navigator.prototype, 'connection');
+    Object.defineProperty(Navigator.prototype, 'connection', {
+      configurable: true,
+      get() { return { downlink: 10, effectiveType: '4g' }; },
+    });
+    try {
+      const video = document.getElementById('player');
+      const engine = new window.PlayerEngine(video, { videoId: 'PLAYERTEST1', streamToken: '' });
+      await engine.init();
+      await engine.load('/api/stream/PLAYERTEST1/dash.mpd');
+      return {
+        useNetworkInformation: engine.getPlayer().getConfiguration().abr.useNetworkInformation,
+        track: engine.getPlayer().getActiveVariantTrack(),
+      };
+    } finally {
+      if (original) Object.defineProperty(Navigator.prototype, 'connection', original);
+      else delete Navigator.prototype.connection;
+    }
+  });
+
+  expect(state.useNetworkInformation).toBe(true);
+  expect(state.track.height).toBeGreaterThanOrEqual(720);
 });
 
 test('native DASH startup honors explicit minimum height before viewport fallback', async ({ page }) => {
@@ -4281,9 +5445,9 @@ test('native DASH applies bandwidth restrictions and exposes restricted tracks',
   });
 
   expect(state.chosen.id).toBe('360');
-  expect(state.tracks.find(track => track.id === '240')).toMatchObject({ restricted: true, selectable: false, supported: true });
-  expect(state.tracks.find(track => track.id === '360')).toMatchObject({ restricted: false, selectable: true, active: true });
-  expect(state.tracks.find(track => track.id === '720')).toMatchObject({ restricted: true, selectable: false, supported: true });
+  expect(state.tracks.find(track => track.id === '240')).toMatchObject({ restricted: true, selectable: true, autoSelectable: false, supported: true });
+  expect(state.tracks.find(track => track.id === '360')).toMatchObject({ restricted: false, selectable: true, autoSelectable: true, active: true });
+  expect(state.tracks.find(track => track.id === '720')).toMatchObject({ restricted: true, selectable: true, autoSelectable: false, supported: true });
   expect(state.stats.abrEnabled).toBe(true);
   expect(state.stats.provider).toBe('native-dash');
   expect(state.stats.fallbackReason).toBe('');
@@ -4511,6 +5675,54 @@ test('native quality provenance distinguishes preserved startup bytes from the a
   ]);
 });
 
+test('native presented quality follows buffered bytes under the playhead', async ({ page }) => {
+  await page.goto('/auth/login');
+  await setPlayerContent(page, '<video id="player"></video>');
+
+  const state = await page.evaluate(() => {
+    const video = document.getElementById('player');
+    const buffered = { length: 1, start() { return 0; }, end() { return 8; } };
+    const tracks = [
+      { id: '240', width: 426, height: 240, bandwidth: 350_000, active: false },
+      { id: '720', width: 1280, height: 720, bandwidth: 1_800_000, active: true },
+    ];
+    const makeProvider = name => ({
+      name,
+      video,
+      videoSb: name === 'native-dash' ? { buffered } : null,
+      sb: name === 'native-hls' ? { buffered } : null,
+      videoBufferQualities: [
+        { start: 0, end: 4, quality: { id: '240', height: 240, bandwidth: 350_000, codecs: '' } },
+        { start: 4, end: 8, quality: { id: '720', height: 720, bandwidth: 1_800_000, codecs: '' } },
+      ],
+      getVariantTracks() { return tracks; },
+    });
+    const dash = makeProvider('native-dash');
+    const hls = makeProvider('native-hls');
+    video.currentTime = 1;
+    const low = [
+      window.NativeDashProviderForTest.getPresentedVariantTrack.call(dash),
+      window.NativeHlsProviderForTest.getPresentedVariantTrack.call(hls),
+    ];
+    video.currentTime = 5;
+    const high = [
+      window.NativeDashProviderForTest.getPresentedVariantTrack.call(dash),
+      window.NativeHlsProviderForTest.getPresentedVariantTrack.call(hls),
+    ];
+    video.currentTime = 9;
+    const absent = [
+      window.NativeDashProviderForTest.getPresentedVariantTrack.call(dash),
+      window.NativeHlsProviderForTest.getPresentedVariantTrack.call(hls),
+    ];
+    return { low, high, absent };
+  });
+
+  expect(state.low.map(track => track.height)).toEqual([240, 240]);
+  expect(state.low.every(track => track.selected === false && track.presented === true)).toBe(true);
+  expect(state.high.map(track => track.height)).toEqual([720, 720]);
+  expect(state.absent).toEqual([null, null]);
+});
+
 test('native quality replacement evicts only inferior video segments and preserves separate audio', async ({ page }) => {
   await page.goto('/auth/login');
   await setPlayerContent(page, '<video id="player"></video>');
@@ -4706,7 +5918,46 @@ test('native ABR upgrades safely with dual bandwidth estimates and drops decode-
   expect(state.frameDropRatio).toBeCloseTo(0.25, 4);
 });
 
-test('native capability probing filters non-smooth variants and records counts', async ({ page }) => {
+test('native Auto quality transitions preserve the terminal VOD generation', async ({ page }) => {
+  await page.goto('/auth/login');
+  await setPlayerContent(page, '<video id="player"></video>');
+
+  const state = await page.evaluate(() => {
+    const video = document.getElementById('player');
+    Object.defineProperties(video, {
+      currentTime: { configurable: true, value: 53, writable: true },
+      duration: { configurable: true, value: 60 },
+    });
+    const terminalSegments = [
+      { start: 48, end: 52, duration: 4 },
+      { start: 52, end: 56, duration: 4 },
+      { start: 56, end: 60, duration: 4 },
+    ];
+    const provider = {
+      live: false,
+      video,
+      duration: 60,
+      activeVideo: { segments: terminalSegments },
+    };
+    const nearEnd = window.NativeDashProviderForTest.automaticAbrSwitchHasRunway(provider);
+    video.currentTime = 20;
+    const normalPlayback = window.NativeDashProviderForTest.automaticAbrSwitchHasRunway(provider);
+    provider.vodEndOfStreamPending = true;
+    const finalizing = window.NativeHlsProviderForTest.automaticAbrSwitchHasRunway(provider);
+    provider.live = true;
+    const live = window.NativeHlsProviderForTest.automaticAbrSwitchHasRunway(provider);
+    return { nearEnd, normalPlayback, finalizing, live };
+  });
+
+  expect(state).toEqual({
+    nearEnd: false,
+    normalPlayback: true,
+    finalizing: false,
+    live: true,
+  });
+});
+
+test('native capability probing keeps non-smooth variants manual while excluding them from Auto', async ({ page }) => {
   const shakaRequests = [];
   await page.route('**/vendor/shaka/shaka-player.compiled.js', route => {
     shakaRequests.push(route.request().url());
@@ -4734,6 +5985,9 @@ test('native capability probing filters non-smooth variants and records counts',
     const engine = new window.PlayerEngine(video, { videoId: 'TESTVIDEO01', streamToken: 'test-token' });
     const provider = {
       engine,
+      video,
+      name: 'native-dash',
+      blacklisted: {},
       capabilityProbeCount: 0,
       _probeCapabilities: window.NativeDashProviderForTest._probeCapabilities,
       _isCapabilityAllowed: window.NativeDashProviderForTest._isCapabilityAllowed,
@@ -4744,16 +5998,25 @@ test('native capability probing filters non-smooth variants and records counts',
       { id: 'aac', kind: 'audio', mimeType: 'audio/mp4', codecs: 'mp4a.40.2', bandwidth: 64000, asr: 44100 },
     ];
     await provider._probeCapabilities(reps);
+    provider.videoReps = reps.filter(rep => rep.kind === 'video');
+    provider.activeVideo = provider.videoReps[0];
     return {
       probeCount: provider.capabilityProbeCount,
       allowed: reps.filter(rep => provider._isCapabilityAllowed(rep)).map(rep => rep.id),
       statuses: reps.map(rep => ({ id: rep.id, capability: rep.capability })),
+      tracks: window.NativeDashProviderForTest.getVariantTracks.call(provider),
     };
   });
 
   expect(state.probeCount).toBe(3);
   expect(state.allowed).toEqual(['avc', 'aac']);
   expect(state.statuses.find(rep => rep.id === 'av1').capability.smooth).toBe(false);
+  expect(state.tracks.find(track => track.id === 'av1')).toMatchObject({
+    supported: true,
+    selectable: true,
+    autoSelectable: false,
+    smooth: false,
+  });
   expect(shakaRequests).toHaveLength(0);
 });
 
@@ -6343,6 +7606,11 @@ test('watch page renders centralized startup playback and event-driven autoplay-
   const controls = readFileSync('views/player/controls-setup.ejs', 'utf8');
   const captions = readFileSync('views/player/captions.ejs', 'utf8');
   const runtime = readFileSync('public/player-page.js', 'utf8');
+  const dashRoutes = readFileSync('routes/stream/dash-routes.ts', 'utf8');
+  const mpd = readFileSync('routes/stream/mpd.ts', 'utf8');
+  const queueMarkup = readFileSync('views/player/video-container.ejs', 'utf8');
+  const playerRoutes = readFileSync('routes/player.ts', 'utf8');
+  const styles = readFileSync('public/style.css', 'utf8');
 
   expect(player).toContain("var blocked = err && err.name === 'NotAllowedError';");
   expect(controls).toContain("ccSvg.style.opacity = (ccActive || textTracks.length > 0) ? '1' : '0.3';");
@@ -6357,6 +7625,11 @@ test('watch page renders centralized startup playback and event-driven autoplay-
   expect(player).toContain('startupPlaybackRetryTimer = setPlayerTimeout(retry, 250);');
   expect(player).toContain('function requestStartupPlayback(reason)');
   expect(player).toContain("requestStartupPlayback('reveal');");
+  expect(player).toContain('video.autoplay = false;');
+  expect(player).toContain("video.removeAttribute('autoplay');");
+  expect(player).not.toContain('video.autoplay = true;');
+  expect(player.indexOf("container.classList.add('player-ready');"))
+    .toBeLessThan(player.indexOf("requestStartupPlayback('reveal');"));
   expect(player).not.toContain('video.muted = true;');
   expect(player).toContain("var stored = localStorage.getItem('autoplay-next');");
   expect(player).toContain("localStorage.getItem('player-audio-only') === '1'");
@@ -6368,7 +7641,18 @@ test('watch page renders centralized startup playback and event-driven autoplay-
   expect(runtime).not.toContain("audioOnly: 'M12 3v10.55");
   expect(controls).toContain('Promise.resolve(player.setAudioOnly(audioOnlyEnabled))');
   expect(controls).toContain("container.classList.toggle('player-audio-only', !!state.active)");
-  expect(player).toContain('return playlistNextUrl || (hasTodayFeedContext ? todayNextUrl : recommendedNextUrl);');
+  expect(player).toContain('return queueNextUrl || playlistNextUrl || (hasTodayFeedContext ? todayNextUrl : recommendedNextUrl);');
+  expect(player).toContain("fetch('/watch/queue'");
+  expect(player).toContain("syncPlaybackQueue('set-next', { item: candidate })");
+  expect(queueMarkup).toContain('id="player-queue"');
+  expect(queueMarkup).toContain('player-queue is-collapsed');
+  expect(queueMarkup).toContain('id="player-queue-add"');
+  expect(queueMarkup).toContain('id="player-queue-list"');
+  expect(player).toContain("syncPlaybackQueue('reorder'");
+  expect(player).toContain("syncPlaybackQueue('add', { videoId: videoId })");
+  expect(playerRoutes).toContain("router.post('/queue', ensureAuth");
+  expect(playerRoutes).toContain("router.get('/queue', ensureAuth");
+  expect(styles).toMatch(/\.player-queue\s*\{[\s\S]*?position:\s*fixed;[\s\S]*?right:\s*18px;[\s\S]*?bottom:\s*18px;/);
   expect(player).toContain("var candidateVideoId = candidate && String(candidate.videoId || '');");
   expect(runtime).toContain("candidateVideoId !== '' + videoId + ''");
   expect(player).toContain('function requestAutoplayAdvance()');
@@ -6385,13 +7669,24 @@ test('watch page renders centralized startup playback and event-driven autoplay-
   expect(player).toContain('var providerFinalDuration = Number(stats.vodFinalDuration) || 0;');
   expect(player).toContain('var playerLoadStartTime = startupResumeTime > 0 ? startupResumeTime : undefined;');
   expect(player).not.toContain('var playerLoadStartTime = isServerLive ? undefined : startupResumeTime;');
-  expect(player).toContain("return player.load(data.progressive, playerLoadStartTime, 'video/mp4')");
-  expect(player).toContain("return player.load(data.hls, playerLoadStartTime, 'application/x-mpegurl')");
+  expect(player).toContain('function playbackSourceFromResponse(data)');
+  expect(player).toContain('if (player.loadSource) return player.loadSource(source, startTime);');
+  expect(player).toContain('return loadPlaybackSource(source, playerLoadStartTime)');
+  expect(player).not.toContain('setProgressiveVariants');
   expect(player).toContain('var loadPromise = player.load(loadUrl, playerLoadStartTime)');
   expect(player).not.toContain('video.currentTime = resumeTime;');
   expect(player).not.toContain('video.src = data.progressive');
   expect(player).toContain("player.addEventListener('error', onPlayerTerminalError)");
   expect(player).toContain("if (detail.phase === 'load') return;");
+  expect(player).toContain('function recoverRuntimeSource(detail, terminalError)');
+  expect(player).toContain('engine.requestSourceRecovery(detail)');
+  expect(player).toContain('engine.completeSourceRecovery(recoveryTicket, true)');
+  expect(player).toContain("recoveryTicket.avoidSources.join(',')");
+  expect(player).not.toContain('runtimeSourceFailoverAttempted');
+  expect(player).not.toContain("detail.provider === 'native-url'");
+  expect(dashRoutes).toContain("const avoidedSources = new Set(String(req.query.avoid || '')");
+  expect(dashRoutes).toContain("const avoidDash = avoidedSources.has('dash');");
+  expect(mpd).toContain('const hlsFmt = avoidHls ? null : selectBestHlsFormat');
   expect(player).toContain('.catch(handlePlayerFailure);');
   expect(player).toContain("engine._state === 'error'");
   expect(player).toContain('handledPlayerFailureGeneration === successfulLoadGeneration');
@@ -6399,7 +7694,8 @@ test('watch page renders centralized startup playback and event-driven autoplay-
   expect(player).toContain('activatedLoadGeneration === successfulLoadGeneration');
   expect(player).toContain('function beginPlayerLoadTransaction()');
   expect(player).toContain('function boundPlayerLoadTransaction(promise, transaction)');
-  expect(player).toContain('Number(window.__playerLoadTransactionTimeoutMs) || 90000');
+  expect(player).toContain('Number(window.__playerLoadTransactionTimeoutMs) || 75000');
+  expect(player).toContain('return recoverStartupSource(error);');
   expect(player).toContain('fetchWithPlayerTimeout(manifestBaseUrl, 15000, transaction.signal)');
   expect(player).toContain('waitForExtractionCompletion(transaction)');
   expect(player).toContain('function setMediaSessionAction(action, handler)');
@@ -6418,6 +7714,199 @@ test('watch page renders centralized startup playback and event-driven autoplay-
   expect(controls).toContain("localStorage.setItem('player-muted-v2', video.muted ? '1' : '0')");
   expect(controls).toContain('autoplayNextEnabled = !autoplayNextEnabled;');
   expect(controls).not.toContain("localStorage.setItem('autoplay',");
+});
+
+test('Up next starts collapsed, resets after navigation, and supports adding and reordering released videos', async ({ page }) => {
+  const actions = [];
+  let queue = {
+    source: 'recommended',
+    currentIndex: 0,
+    updatedAt: Date.now(),
+    items: [
+      { videoId: 'PLAYERTEST1', title: 'Current video', channelTitle: 'Fixture' },
+      { videoId: 'QUEUEITEM02', title: 'Second video', channelTitle: 'Fixture' },
+      { videoId: 'UPCOMING001', title: 'Not released', channelTitle: 'Fixture', liveStatus: 'is_upcoming' },
+      { videoId: 'QUEUEITEM03', title: 'Third video', channelTitle: 'Fixture' },
+    ],
+  };
+  await page.route('**/watch/queue', async route => {
+    const payload = route.request().postDataJSON();
+    actions.push(payload);
+    if (payload.action === 'reorder') {
+      const byId = new Map(queue.items.map(item => [item.videoId, item]));
+      queue = { ...queue, items: [queue.items[0], ...payload.videoIds.map(id => byId.get(id)).filter(Boolean)] };
+    } else if (payload.action === 'add') {
+      queue = {
+        ...queue,
+        items: queue.items.concat({
+          videoId: payload.videoId,
+          title: 'Added video',
+          channelTitle: 'Added channel',
+        }),
+      };
+    }
+    queue.updatedAt = Date.now();
+    await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(queue) });
+  });
+
+  await page.goto('/auth/login');
+  await page.setContent([
+    '<nav><span id="stream-via"></span><span id="load-timer"></span></nav>',
+    '<main><div class="player-embed" id="player-container">',
+    '<div class="player-loading"><div class="player-spinner"></div></div>',
+    '<video id="player" class="player-video" muted playsinline></video></div>',
+    '<aside class="player-queue is-collapsed" id="player-queue" aria-label="Playback queue">',
+    '<div class="player-queue-header"><div><strong>Up next</strong><span id="player-queue-count"></span></div>',
+    '<div class="player-queue-actions"><button type="button" id="player-queue-collapse" aria-expanded="false">+</button>',
+    '<button type="button" id="player-queue-clear">Clear</button></div></div>',
+    '<div class="player-queue-body"><form id="player-queue-add"><input id="player-queue-input"><button type="submit">Add</button></form>',
+    '<div id="player-queue-status"></div><div id="player-queue-list"></div></div></aside>',
+    '<h1 class="player-title">Queue fixture</h1><span class="player-channel">Fixture channel</span>',
+    '<div id="player-stats"></div><pre id="player-desc-text"></pre></main>',
+  ].join(''));
+  await page.addScriptTag({ content: `
+    localStorage.setItem('autoplay-next', '0');
+    window.__playerBootstrap = {
+      videoId: 'PLAYERTEST1', streamToken: '', playerDrmServers: {}, playbackQueue: ${JSON.stringify(queue)},
+      liveStatus: '', title: 'Queue fixture', channelTitle: 'Fixture channel',
+      duration: 10, startTime: 0, savedPosition: 0, nativePlayerUrl: '/native-player-engine.js'
+    };
+  ` });
+  await page.addScriptTag({ path: 'public/native-player-engine.js' });
+  await page.addScriptTag({ path: 'public/player-page.js' });
+  await expect(page.locator('#player-container')).toHaveClass(/player-ready/, { timeout: 15_000 });
+
+  const surface = page.locator('#player-queue');
+  await expect(surface).toHaveClass(/is-collapsed/);
+  await expect(page.locator('#player-queue-collapse')).toHaveAttribute('aria-expanded', 'false');
+  await page.locator('#player-queue-collapse').click();
+  await expect(surface).not.toHaveClass(/is-collapsed/);
+  await expect(page.locator('.player-queue-item')).toHaveCount(2);
+  await expect(page.locator('#player-queue-list')).not.toContainText('Not released');
+
+  await page.locator('.player-queue-item').first().locator('button[title="Move later"]').click();
+  await expect.poll(() => actions.some(action => action.action === 'reorder')).toBe(true);
+  await expect(page.locator('.player-queue-text strong').first()).toHaveText('Third video');
+
+  await page.locator('#player-queue-input').fill('https://youtu.be/QUEUEITEM04');
+  await page.locator('#player-queue-add button[type="submit"]').click();
+  await expect.poll(() => actions.some(action => action.action === 'add' && action.videoId === 'QUEUEITEM04')).toBe(true);
+  await expect(page.locator('.player-queue-item')).toHaveCount(3);
+  await expect(page.locator('#player-queue-status')).toHaveText('Added to queue.');
+
+  await page.evaluate(() => {
+    window.dispatchEvent(new PageTransitionEvent('pagehide', { persisted: true }));
+  });
+  await expect(surface).toHaveClass(/is-collapsed/);
+  await expect(page.locator('#player-queue-collapse')).toHaveAttribute('aria-expanded', 'false');
+  await expect(page.locator('#player-queue-collapse')).toHaveText('+');
+});
+
+test('SponsorBlock uses a dedicated player control with extension-compatible defaults', async ({ page }) => {
+  await page.route('**/api/sponsorblock/PLAYERTEST1', route => route.fulfill({
+    status: 200,
+    contentType: 'application/json',
+    body: JSON.stringify({ segments: [
+      { segment: [2, 4], category: 'sponsor', actionType: 'skip', UUID: 'sponsor' },
+      { segment: [5, 6], category: 'intro', actionType: 'skip', UUID: 'intro' },
+      { segment: [0, 7], category: 'poi_highlight', actionType: 'poi', UUID: 'highlight' },
+      { segment: [7, 9], category: 'chapter', actionType: 'chapter', UUID: 'chapter', description: 'Demo' },
+    ] }),
+  }));
+
+  await page.goto('/auth/login');
+  await page.setContent([
+    '<nav><span id="stream-via"></span><span id="load-timer"></span></nav>',
+    '<main><div class="player-embed" id="player-container">',
+    '<div class="player-loading"><div class="player-spinner"></div></div>',
+    '<video id="player" class="player-video" muted playsinline></video></div>',
+    '<h1 class="player-title">SponsorBlock fixture</h1><span class="player-channel">Fixture channel</span>',
+    '<div id="player-stats"></div><pre id="player-desc-text"></pre></main>',
+  ].join(''));
+  await page.addStyleTag({ path: 'public/style.css' });
+  await page.addScriptTag({ content: `
+    localStorage.removeItem('sponsorblock-preferences-v2');
+    localStorage.removeItem('sponsorblock-mode');
+    localStorage.setItem('autoplay-next', '0');
+    window.__playerBootstrap = {
+      videoId: 'PLAYERTEST1', streamToken: '', playerDrmServers: {}, playbackQueue: null,
+      liveStatus: '', title: 'SponsorBlock fixture', channelTitle: 'Fixture channel',
+      duration: 10, startTime: 0, savedPosition: 0, nativePlayerUrl: '/native-player-engine.js'
+    };
+  ` });
+  await page.addScriptTag({ path: 'public/native-player-engine.js' });
+  await page.addScriptTag({ path: 'public/player-page.js' });
+  await expect(page.locator('#player-container')).toHaveClass(/player-ready/, { timeout: 15_000 });
+
+  const control = page.locator('.right-pill > #sponsorblock-control');
+  await expect(control).toBeVisible();
+  await expect(page.locator('.player-overflow-menu')).not.toContainText('SponsorBlock');
+  await control.click();
+  await expect(control).toHaveAttribute('aria-expanded', 'true');
+  await expect(page.locator('#sponsorblock-panel')).toBeVisible();
+
+  await expect(page.locator('select[aria-label="Sponsor behavior"]')).toHaveValue('auto');
+  await expect(page.locator('select[aria-label="Highlight behavior"]')).toHaveValue('manual');
+  await expect(page.locator('select[aria-label="Chapter behavior"]')).toHaveValue('show');
+  await expect(page.locator('select[aria-label="Intro behavior"]')).toHaveValue('disabled');
+  await expect(page.locator('.sponsorblock-marker')).toHaveCount(3);
+
+  await page.locator('.sponsorblock-category-details summary').click();
+  await page.locator('select[aria-label="Intro behavior"]').selectOption('manual');
+  await expect(page.locator('.sponsorblock-marker')).toHaveCount(4);
+  await expect.poll(() => page.evaluate(() => (
+    JSON.parse(localStorage.getItem('sponsorblock-preferences-v2')).categories.intro
+  ))).toBe('manual');
+
+  await control.click();
+  await expect(control).toHaveAttribute('aria-expanded', 'false');
+  await expect(page.locator('#sponsorblock-panel')).toBeHidden();
+});
+
+test('watch startup keeps native autoplay disabled until the final load is ready', async ({ page }) => {
+  await page.route('**/api/sponsorblock/PLAYERTEST1', route => route.fulfill({
+    status: 200,
+    contentType: 'application/json',
+    body: JSON.stringify({ segments: [] }),
+  }));
+  await page.goto('/auth/login');
+  await page.setContent([
+    '<nav><span id="stream-via"></span><span id="load-timer"></span></nav>',
+    '<main><div class="player-embed" id="player-container">',
+    '<div class="player-loading"><div class="player-spinner"></div></div>',
+    '<video id="player" class="player-video" muted playsinline></video></div>',
+    '<h1 class="player-title">Startup fixture</h1><span class="player-channel">Fixture channel</span>',
+    '<div id="player-stats"></div><pre id="player-desc-text"></pre></main>',
+  ].join(''));
+  await page.evaluate(() => {
+    window.__startupPlayEvents = [];
+    const video = document.getElementById('player');
+    video.addEventListener('play', () => {
+      window.__startupPlayEvents.push({
+        ready: document.getElementById('player-container').classList.contains('player-ready'),
+        nativeAutoplay: video.autoplay,
+      });
+    });
+  });
+  await page.addScriptTag({ content: `
+    localStorage.setItem('autoplay-next', '0');
+    window.__playerBootstrap = {
+      videoId: 'PLAYERTEST1', streamToken: '', playerDrmServers: {}, playbackQueue: null,
+      liveStatus: '', title: 'Startup fixture', channelTitle: 'Fixture channel',
+      duration: 10, startTime: 0, savedPosition: 0, nativePlayerUrl: '/native-player-engine.js'
+    };
+  ` });
+  await page.addScriptTag({ path: 'public/native-player-engine.js' });
+  await page.addScriptTag({ path: 'public/player-page.js' });
+  await expect(page.locator('#player-container')).toHaveClass(/player-ready/, { timeout: 15_000 });
+  await expect.poll(() => page.evaluate(() => window.__startupPlayEvents.length)).toBeGreaterThan(0);
+
+  const startup = await page.evaluate(() => ({
+    autoplay: document.getElementById('player').autoplay,
+    events: window.__startupPlayEvents,
+  }));
+  expect(startup.autoplay).toBe(false);
+  expect(startup.events.every(event => event.ready && !event.nativeAutoplay)).toBe(true);
 });
 
 test('watch transcript lazily reuses caption tracks, copies agent Markdown, and seeks without polling', async ({ page, context }) => {
@@ -6609,6 +8098,197 @@ test('watch captions restore their enabled language after a page refresh', async
   await expect(page.locator('.yt-cc-toggle')).toHaveClass(/yt-cc-active/);
   await expect(page.locator('.custom-caption-container')).toContainText('English captions');
   expect(captionRequests.filter(path => path.endsWith('/en.vtt'))).toHaveLength(2);
+});
+
+test('watch captions recover when fast startup metadata initially has no tracks', async ({ page }) => {
+  const listRequests = [];
+  await page.route('**/api/stream/PLAYERTEST1/subtitles**', route => {
+    const url = new URL(route.request().url());
+    if (url.pathname.endsWith('/subtitles')) {
+      listRequests.push({ refresh: url.searchParams.get('refresh') });
+      return route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify(listRequests.length === 1
+          ? []
+          : [{ lang: 'en', name: 'English', auto: false }]),
+      });
+    }
+    return route.fulfill({
+      status: 200,
+      contentType: 'text/vtt',
+      body: 'WEBVTT\n\n00:00:00.000 --> 00:00:10.000\nLate-discovered captions\n',
+    });
+  });
+  await page.route('**/watch/details?v=PLAYERTEST1', route => route.fulfill({
+    status: 200,
+    contentType: 'application/json',
+    body: '{}',
+  }));
+  await page.goto('/auth/login');
+  await page.setContent([
+    '<nav><span id="stream-via"></span><span id="load-timer"></span></nav>',
+    '<main><div class="player-embed" id="player-container">',
+    '<div class="player-loading"><div class="player-spinner"></div></div>',
+    '<video id="player" class="player-video" muted playsinline></video></div>',
+    '<h1 class="player-title">Late caption fixture</h1>',
+    '<span class="player-channel">Fixture channel</span>',
+    '<div id="player-stats"></div><pre id="player-desc-text"></pre></main>',
+  ].join(''));
+  await page.addScriptTag({ content: `
+    localStorage.removeItem('player-captions-v1');
+    localStorage.setItem('autoplay-next', '0');
+    window.__playerBootstrap = {
+      videoId: 'PLAYERTEST1', streamToken: '', playerDrmServers: {},
+      liveStatus: '', title: 'Late caption fixture', channelTitle: 'Fixture channel',
+      duration: 10, startTime: 0, savedPosition: 0,
+      nativePlayerUrl: '/native-player-engine.js'
+    };
+  ` });
+  await page.addScriptTag({ path: 'public/native-player-engine.js' });
+  await page.addScriptTag({ path: 'public/player-page.js' });
+
+  await expect.poll(() => listRequests.length).toBe(1);
+  await page.locator('.yt-cc-toggle').click();
+  await expect(page.locator('.custom-caption-container')).toContainText('Late-discovered captions');
+  await expect(page.locator('.yt-cc-toggle')).toHaveClass(/yt-cc-active/);
+  expect(listRequests).toEqual([{ refresh: null }, { refresh: '1' }]);
+});
+
+test('watch captions retry a transient cue failure with a refreshed source', async ({ page }) => {
+  const cueRequests = [];
+  await page.route('**/api/stream/PLAYERTEST1/subtitles**', route => {
+    const url = new URL(route.request().url());
+    if (url.pathname.endsWith('/subtitles')) {
+      return route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify([{ lang: 'en', name: 'English', auto: false }]),
+      });
+    }
+    cueRequests.push({ url: url.toString(), refresh: url.searchParams.get('refresh') });
+    if (cueRequests.length === 1) return route.fulfill({ status: 502, body: 'temporary caption failure' });
+    return route.fulfill({
+      status: 200,
+      contentType: 'text/vtt',
+      body: 'WEBVTT\n\n00:00:00.000 --> 00:00:10.000\nRecovered captions\n',
+    });
+  });
+  await page.route('**/watch/details?v=PLAYERTEST1', route => route.fulfill({
+    status: 200,
+    contentType: 'application/json',
+    body: '{}',
+  }));
+  await page.goto('/auth/login');
+  await page.setContent([
+    '<nav><span id="stream-via"></span><span id="load-timer"></span></nav>',
+    '<main><div class="player-embed" id="player-container">',
+    '<div class="player-loading"><div class="player-spinner"></div></div>',
+    '<video id="player" class="player-video" muted playsinline></video></div>',
+    '<h1 class="player-title">Caption retry fixture</h1>',
+    '<span class="player-channel">Fixture channel</span>',
+    '<div id="player-stats"></div><pre id="player-desc-text"></pre></main>',
+  ].join(''));
+  await page.addScriptTag({ content: `
+    localStorage.removeItem('player-captions-v1');
+    localStorage.setItem('autoplay-next', '0');
+    window.__playerBootstrap = {
+      videoId: 'PLAYERTEST1', streamToken: '', playerDrmServers: {},
+      liveStatus: '', title: 'Caption retry fixture', channelTitle: 'Fixture channel',
+      duration: 10, startTime: 0, savedPosition: 0,
+      nativePlayerUrl: '/native-player-engine.js'
+    };
+  ` });
+  await page.addScriptTag({ path: 'public/native-player-engine.js' });
+  await page.addScriptTag({ path: 'public/player-page.js' });
+
+  await expect(page.locator('#player-container')).toHaveClass(/player-ready/, { timeout: 15_000 });
+  await page.locator('.yt-cc-toggle').click();
+  await expect(page.locator('.custom-caption-container')).toContainText('Recovered captions');
+  await expect(page.locator('.yt-cc-toggle')).toHaveClass(/yt-cc-active/);
+  expect(cueRequests).toHaveLength(2);
+  expect(cueRequests[1].refresh).toBe('1');
+});
+
+test('watch caption controller owns native HLS rendering without duplicate provider fetches', async ({ page }) => {
+  let nativeCaptionRequests = 0;
+  await page.route('**/captions/native-owner.vtt**', route => {
+    nativeCaptionRequests++;
+    route.fulfill({
+      status: 200,
+      contentType: 'text/vtt',
+      body: 'WEBVTT\n\n00:00:00.000 --> 00:00:04.000\nNative HLS captions\n',
+    });
+  });
+  await page.route('**/api/stream/PLAYERTEST1/dash.mpd**', route => route.fulfill({
+    status: 200,
+    contentType: 'application/json',
+    body: JSON.stringify({
+      source: {
+        type: 'hls',
+        url: '/api/stream/PLAYERTEST1/hls.m3u8?fixtureHls=groups',
+        mimeType: 'application/x-mpegurl',
+        via: 'caption-owner-fixture',
+      },
+    }),
+  }));
+  await page.route('**/api/stream/PLAYERTEST1/subtitles**', route => route.fulfill({
+    status: 200,
+    contentType: 'application/json',
+    body: '[]',
+  }));
+  await page.route('**/watch/details?v=PLAYERTEST1', route => route.fulfill({
+    status: 200,
+    contentType: 'application/json',
+    body: '{}',
+  }));
+  await page.goto('/auth/login');
+  await page.setContent([
+    '<nav><span id="stream-via"></span><span id="load-timer"></span></nav>',
+    '<main><div class="player-embed" id="player-container">',
+    '<div class="player-loading"><div class="player-spinner"></div></div>',
+    '<video id="player" class="player-video" muted playsinline></video></div>',
+    '<h1 class="player-title">Native caption owner fixture</h1>',
+    '<span class="player-channel">Fixture channel</span>',
+    '<div id="player-stats"></div><pre id="player-desc-text"></pre></main>',
+  ].join(''));
+  await page.addScriptTag({ content: `
+    localStorage.removeItem('player-captions-v1');
+    localStorage.setItem('autoplay-next', '0');
+    window.__playerBootstrap = {
+      videoId: 'PLAYERTEST1', streamToken: '', playerDrmServers: {},
+      liveStatus: '', title: 'Native caption owner fixture', channelTitle: 'Fixture channel',
+      duration: 10, startTime: 0, savedPosition: 0,
+      nativePlayerUrl: '/native-player-engine.js'
+    };
+  ` });
+  await page.addScriptTag({ path: 'public/native-player-engine.js' });
+  await page.addScriptTag({ path: 'public/player-page.js' });
+
+  await expect(page.locator('#player-container')).toHaveClass(/player-ready/, { timeout: 15_000 });
+  await expect.poll(() => page.evaluate(() => window._playerProvider)).toBe('native-hls');
+  await page.evaluate(() => {
+    window._playerEngine._provider.subtitleRenditions[0].url = '/captions/native-owner.vtt';
+    window._playerEngine.getPlayer().emit('trackschanged');
+  });
+  await expect.poll(() => page.evaluate(() => window._playerEngine.getPlayer().getTextTracks().length)).toBe(1);
+  await page.evaluate(() => {
+    const video = document.getElementById('player');
+    video.pause();
+    video.currentTime = 1;
+  });
+  await page.locator('.yt-cc-toggle').click();
+  await expect(page.locator('.custom-caption-container')).toContainText('Native HLS captions');
+
+  const state = await page.evaluate(() => ({
+    activeTextTrackId: window._playerEngine._provider.activeTextTrackId,
+    providerCueCacheKeys: Object.keys(window._playerEngine._provider.textCueCache || {}),
+    tracks: window._playerEngine.getPlayer().getTextTracks(),
+  }));
+  expect(state.activeTextTrackId).toBeTruthy();
+  expect(state.providerCueCacheKeys).toEqual([]);
+  expect(state.tracks).toHaveLength(1);
+  expect(nativeCaptionRequests).toBe(1);
 });
 
 test('watch page renders centralized scheduled live reconnect without detaching player DOM', async ({ page }) => {
@@ -6809,7 +8489,12 @@ test('service-worker caches versioned player runtime without per-navigation reva
   const head = readFileSync('views/partials/head.ejs', 'utf8');
 
   expect(worker).toContain("var STATIC_CACHE = 'my-youtube-static-' + RUNTIME_ASSET_URLS.revision;");
+  expect(worker).toContain("var RUNTIME_CACHE = 'my-youtube-runtime-' + RUNTIME_ASSET_URLS.revision;");
   expect(worker).toContain("var SEGMENT_CACHE = 'my-youtube-segments-v7';");
+  expect(worker).toContain('cacheValidStreamManifest(cache, mpdCacheKey, response)');
+  expect(worker).toContain('validatedCachedStreamManifest(offlineCache, mpdCacheKey)');
+  expect(worker).toContain('cacheValidHlsPlaylist(cache, hlsPlaylistCacheKey, response)');
+  expect(worker).toContain('validatedCachedHlsPlaylist(cache, hlsPlaylistCacheKey)');
   expect(worker).not.toContain("'/native-player-engine.js?v=18'");
   expect(worker).toContain("VERSIONED_RUNTIME_ASSETS.indexOf(url.pathname + url.search) !== -1");
   expect(worker).toContain("url.searchParams.get('kind') === 'playlist'");
@@ -6817,12 +8502,162 @@ test('service-worker caches versioned player runtime without per-navigation reva
   expect(worker).toContain('requestRequiresRevalidation(event.request)');
   expect(worker).toContain("request.headers.get('Cache-Control')");
   expect(worker).toContain('RUNTIME_ASSET_URLS.playerPage');
+  expect(worker).toContain("var EXPLICIT_OFFLINE_PARAM = '_offline';");
+  expect(worker).toContain('function serviceWorkerIsDefinitelyOffline()');
+  expect(worker).toContain('function serverRestartRecoveryResponse(url)');
+  expect(worker).toContain("'X-SW-Recovery': 'server-restart'");
+  expect(worker).toContain('if (serviceWorkerIsDefinitelyOffline()) return cachedNavigationResponse(url);');
+  expect(worker).toContain('return serverRestartRecoveryResponse(url);');
+  expect(worker).toContain('headers:{Accept:"application/x-my-youtube-recovery-probe"}');
+  expect(worker).not.toMatch(/\.catch\(function \(\) \{\s*return caches\.open\(OFFLINE_CACHE\)/);
   expect(worker).not.toContain('NETWORK_FIRST_STATIC');
   expect(route).toContain("runtimeAssetUrl('native-player-engine.min.js')");
   expect(route).toContain("runtimeAssetUrl('player-page.min.js')");
   expect(head).not.toContain('/native-player-engine.js?v=18');
   expect(head).toContain("<script src=\"<%= runtimeAssetUrl('app.js') %>\" defer></script>");
   expect(head).toContain("<script src=\"<%= runtimeAssetUrl('idb-helpers.js') %>\" defer></script>");
+});
+
+test('service-worker reconnects an online navigation instead of booting stale cached HTML', async ({ page }) => {
+  await page.goto('/offline');
+  await page.evaluate(() => navigator.serviceWorker.ready);
+  await page.waitForFunction(() => !!navigator.serviceWorker.controller);
+
+  const target = new URL('/offline?sw-restart-fixture=1', page.url()).href;
+  await page.evaluate(async targetUrl => {
+    const cacheNames = await caches.keys();
+    const runtimeName = cacheNames.find(name => name.startsWith('my-youtube-runtime-'));
+    if (!runtimeName) throw new Error('Revisioned runtime cache was not installed');
+    const runtime = await caches.open(runtimeName);
+    await runtime.put(targetUrl, new Response(
+      '<!doctype html><title>stale cached application</title><h1 id="stale-shell">Old shell</h1>',
+      { headers: { 'Content-Type': 'text/html; charset=utf-8' } },
+    ));
+  }, target);
+
+  const worker = page.context().serviceWorkers()[0];
+  expect(worker).toBeTruthy();
+  await worker.evaluate(targetUrl => {
+    self.__nativeFetchForRestartTest = self.fetch;
+    self.fetch = function (input, init) {
+      const requestUrl = typeof input === 'string' ? input : input.url;
+      if (requestUrl === targetUrl) return Promise.reject(new TypeError('fixture server unavailable'));
+      return self.__nativeFetchForRestartTest.call(self, input, init);
+    };
+  }, target);
+  try {
+    const response = await page.goto(target, { waitUntil: 'domcontentloaded' });
+    expect(response?.status()).toBe(503);
+    expect((await response?.allHeaders())?.['x-sw-recovery']).toBe('server-restart');
+    await expect(page.getByRole('heading', { name: 'Reconnecting to the server' })).toBeVisible();
+    await expect(page.locator('#stale-shell')).toHaveCount(0);
+
+    await worker.evaluate(() => {
+      self.fetch = self.__nativeFetchForRestartTest;
+      delete self.__nativeFetchForRestartTest;
+    });
+    await expect(page.locator('.offline-message')).toContainText('You are offline', { timeout: 10_000 });
+    expect(page.url()).toBe(target);
+  } finally {
+    await worker.evaluate(() => {
+      if (!self.__nativeFetchForRestartTest) return;
+      self.fetch = self.__nativeFetchForRestartTest;
+      delete self.__nativeFetchForRestartTest;
+    }).catch(() => {});
+  }
+});
+
+test('service-worker still serves a saved navigation when the browser is genuinely offline', async ({ page, context }) => {
+  await page.goto('/offline');
+  await page.evaluate(() => navigator.serviceWorker.ready);
+  await page.waitForFunction(() => !!navigator.serviceWorker.controller);
+
+  const target = new URL('/offline?sw-offline-fixture=1', page.url()).href;
+  await page.evaluate(async targetUrl => {
+    const cacheNames = await caches.keys();
+    const runtimeName = cacheNames.find(name => name.startsWith('my-youtube-runtime-'));
+    if (!runtimeName) throw new Error('Revisioned runtime cache was not installed');
+    const runtime = await caches.open(runtimeName);
+    await runtime.put(targetUrl, new Response(
+      '<!doctype html><title>Saved offline page</title><h1 id="saved-offline-shell">Saved offline page</h1>',
+      { headers: { 'Content-Type': 'text/html; charset=utf-8' } },
+    ));
+  }, target);
+
+  await context.setOffline(true);
+  try {
+    const response = await page.goto(target, { waitUntil: 'domcontentloaded' });
+    expect(response?.status()).toBe(200);
+    expect((await response?.allHeaders())?.['x-sw-offline']).toBe('1');
+    expect((await response?.allHeaders())?.['x-sw-source']).toBe('runtime-navigation');
+    await expect(page.locator('#saved-offline-shell')).toHaveText('Saved offline page');
+    await expect(page.getByRole('heading', { name: 'Reconnecting to the server' })).toHaveCount(0);
+  } finally {
+    await context.setOffline(false);
+  }
+});
+
+test('service-worker evicts malformed cached manifests and preserves a valid offline bundle', async ({ page, context }) => {
+  await page.goto('/offline');
+  await page.evaluate(() => navigator.serviceWorker.ready);
+  await page.waitForFunction(() => !!navigator.serviceWorker.controller);
+
+  const cacheState = await page.evaluate(async () => {
+    const manifestUrl = location.origin + '/api/stream/POISONED01/dash.mpd';
+    const cacheNames = await caches.keys();
+    const runtimeName = cacheNames.find(name => name.startsWith('my-youtube-runtime-'));
+    if (!runtimeName) throw new Error('Revisioned runtime cache was not installed');
+    const runtime = await caches.open(runtimeName);
+    const offline = await caches.open('my-youtube-offline-v1');
+    const poison = new Response('<?xml version="1.0"?><MPD><Period>', {
+      status: 200,
+      headers: { 'Content-Type': 'application/dash+xml' },
+    });
+    await runtime.put(manifestUrl, poison.clone());
+    await offline.put(manifestUrl, poison);
+    return { manifestUrl, runtimeName };
+  });
+
+  await context.setOffline(true);
+  const poisonedResult = await page.evaluate(async manifestUrl => {
+    const response = await fetch(manifestUrl + '?token=stale');
+    return {
+      status: response.status,
+      source: response.headers.get('X-SW-Source'),
+      body: await response.text(),
+    };
+  }, cacheState.manifestUrl);
+  expect(poisonedResult).toEqual({ status: 503, source: 'miss', body: '' });
+
+  const evicted = await page.evaluate(async ({ manifestUrl, runtimeName }) => {
+    const runtime = await caches.open(runtimeName);
+    const offline = await caches.open('my-youtube-offline-v1');
+    return {
+      runtime: !!(await runtime.match(manifestUrl)),
+      offline: !!(await offline.match(manifestUrl)),
+    };
+  }, cacheState);
+  expect(evicted).toEqual({ runtime: false, offline: false });
+
+  await page.evaluate(async manifestUrl => {
+    const offline = await caches.open('my-youtube-offline-v1');
+    await offline.put(manifestUrl, new Response(
+      '<?xml version="1.0"?><MPD type="static"><Period></Period></MPD>',
+      { status: 200, headers: { 'Content-Type': 'application/dash+xml' } },
+    ));
+  }, cacheState.manifestUrl);
+  const validResult = await page.evaluate(async manifestUrl => {
+    const response = await fetch(manifestUrl + '?token=current');
+    return {
+      status: response.status,
+      source: response.headers.get('X-SW-Source'),
+      body: await response.text(),
+    };
+  }, cacheState.manifestUrl);
+  expect(validResult.status).toBe(200);
+  expect(validResult.source).toBe('offline-bundle');
+  expect(validResult.body).toContain('</MPD>');
+  await context.setOffline(false);
 });
 
 test('offline format writer drains full chunks without locking the tab', async ({ page }) => {
@@ -6928,6 +8763,13 @@ test('offline download catalog is record-based and only exposes prepared videos'
 test('offline watch fallback renders the complete persisted metadata envelope', async ({ page }) => {
   await page.goto('/auth/login');
   await page.addScriptTag({ path: 'public/app.js' });
+  await page.evaluate(() => {
+    window.PlayerEngine = class OfflineMetadataPlayerEngine {
+      getPlayer() { return {}; }
+      init() { return Promise.resolve(); }
+      load() { return Promise.resolve(); }
+    };
+  });
   const state = await page.evaluate(async () => {
     var main = document.querySelector('main') || document.body.appendChild(document.createElement('main'));
     await window.renderOfflineWatch(main, 'OFFLINE0001', {
@@ -7285,7 +9127,7 @@ test('service-worker segment cache leaves the first streamed Today page intact d
   expect(head).toContain("navigator.serviceWorker.register('/sw.js')");
   expect(head).not.toContain('controllerchange');
   expect(head).not.toContain('location.reload');
-  expect(worker).not.toContain('skipWaiting');
+  expect(worker).toContain('self.skipWaiting()');
   expect(worker).toContain('self.clients.claim()');
   expect(shell).toContain('id="today-loading"');
   expect(shell).toContain('Checking your subscriptions for new videos');
@@ -7875,7 +9717,7 @@ test('native startup chooses concurrent initialization for independent audio and
   });
 
   expect(state.hlsRequestsBeforeFirstResolution).toEqual(['fetch-video-init', 'fetch-audio-init']);
-  expect(state.dashAppendOrder.slice(0, 2)).toEqual(['append-video', 'append-audio']);
+  expect(state.dashAppendOrder.slice(0, 2).sort()).toEqual(['append-audio', 'append-video']);
 });
 
 test('native HLS low-latency playlist honors advertised live-edge startup and bounded buffers', async ({ page }) => {
@@ -8913,6 +10755,147 @@ test('native networking holds transient raw fetch failures while the browser is 
   expect(state.stats.networkHeldRequestCount).toBe(0);
 });
 
+test('native networking holds same-origin stream fetch failures while the browser stays online', async ({ page }) => {
+  await page.goto('/auth/login');
+  await setPlayerContent(page, '<video id="player"></video>');
+
+  const state = await page.evaluate(async () => {
+    Object.defineProperty(navigator, 'onLine', { configurable: true, get: () => true });
+    const video = document.getElementById('player');
+    const engine = new window.PlayerEngine(video, { videoId: 'SERVERSTOP1', streamToken: 'test-token' });
+    await engine.init();
+    engine._setState('ready');
+    engine._startServerProbe = function () {};
+    const networking = engine.getPlayer().getNetworkingEngine();
+    const originalFetch = window.fetch;
+    let serverAvailable = false;
+    let attempts = 0;
+    window.fetch = function (url, options) {
+      if (String(url).includes('/api/stream/SERVERSTOP1/reload.m3u8')) {
+        attempts++;
+        if (!serverAvailable) return Promise.reject(new TypeError('Failed to fetch'));
+        return Promise.resolve(new Response('#EXTM3U', {
+          status: 200,
+          headers: { 'Content-Type': 'application/x-mpegURL' },
+        }));
+      }
+      return originalFetch(url, options);
+    };
+    try {
+      const events = [];
+      engine.on('server-down', reason => events.push({ type: 'down', reason }));
+      engine.on('server-up', () => events.push({ type: 'up' }));
+      const pending = networking.request(networking.RequestType.MANIFEST, {
+        uris: ['/api/stream/SERVERSTOP1/reload.m3u8'],
+      });
+      while (!engine._serverDown) await new Promise(resolve => setTimeout(resolve, 0));
+      const heldState = {
+        recovering: engine.isRecovering(),
+        heldRequests: engine._heldRequests.length,
+        terminalErrorCount: engine._terminalErrorCount,
+      };
+      serverAvailable = true;
+      engine._exitServerDown();
+      const response = await pending;
+      return {
+        heldState,
+        status: response.status,
+        body: new TextDecoder().decode(response.data),
+        attempts,
+        events,
+        recovering: engine.isRecovering(),
+        stats: engine.getPlayer().getStats(),
+      };
+    } finally {
+      window.fetch = originalFetch;
+      engine.destroy();
+    }
+  });
+
+  expect(state.heldState).toEqual({ recovering: true, heldRequests: 1, terminalErrorCount: 0 });
+  expect(state.status).toBe(200);
+  expect(state.body).toBe('#EXTM3U');
+  expect(state.attempts).toBe(2);
+  expect(state.events).toEqual([
+    { type: 'down', reason: 'network-error' },
+    { type: 'up' },
+  ]);
+  expect(state.recovering).toBe(false);
+  expect(state.stats.networkHoldCount).toBe(1);
+  expect(state.stats.networkResumeCount).toBe(1);
+  expect(state.stats.terminalErrorCount).toBe(0);
+});
+
+test('native manifest loading holds an incomplete JSON body until the server returns', async ({ page }) => {
+  let serverAvailable = true;
+  let truncateResponse = true;
+  await page.route('**/api/stream/PLAYERTEST1/truncated-manifest**', route => {
+    if (route.request().method() === 'HEAD') {
+      if (!serverAvailable) return route.abort('connectionrefused');
+      return route.fulfill({ status: 200, contentType: 'application/json', body: '' });
+    }
+    if (truncateResponse) {
+      truncateResponse = false;
+      serverAvailable = false;
+      return route.fulfill({ status: 200, contentType: 'application/json', body: '' });
+    }
+    if (!serverAvailable) return route.abort('connectionrefused');
+    return route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({
+        source: {
+          type: 'progressive',
+          url: '/api/stream/PLAYERTEST1/progressive.mp4',
+          mimeType: 'video/mp4',
+          variants: [{ id: 'fixture', url: '/api/stream/PLAYERTEST1/progressive.mp4', height: 360, mimeType: 'video/mp4' }],
+          selectedVariantId: 'fixture',
+          via: 'fixture-restart',
+        },
+      }),
+    });
+  });
+  await page.goto('/auth/login');
+  await setPlayerContent(page, '<video id="player" muted playsinline></video>');
+
+  await page.evaluate(() => {
+    const video = document.getElementById('player');
+    const engine = new window.PlayerEngine(video, {
+      videoId: 'PLAYERTEST1',
+      streamToken: '',
+      serverProbeTimeoutMs: 250,
+    });
+    const manifestUrl = '/api/stream/PLAYERTEST1/truncated-manifest';
+    engine.manifestUrl = manifestUrl;
+    window.__truncatedManifestEngine = engine;
+    window.__truncatedManifestLoad = engine.init().then(() => engine.load(manifestUrl));
+  });
+
+  await expect.poll(() => page.evaluate(() => window.__truncatedManifestEngine.isRecovering())).toBe(true);
+  const held = await page.evaluate(() => ({
+    terminalErrors: window.__truncatedManifestEngine._terminalErrorCount,
+    state: window.__truncatedManifestEngine._state,
+    heldRequests: window.__truncatedManifestEngine._heldRequests.length,
+  }));
+  expect(held).toEqual({ terminalErrors: 0, state: 'loading', heldRequests: 1 });
+
+  serverAvailable = true;
+  await page.evaluate(() => window.__truncatedManifestLoad);
+  const recovered = await page.evaluate(() => ({
+    provider: window.__truncatedManifestEngine._providerName,
+    recovering: window.__truncatedManifestEngine.isRecovering(),
+    terminalErrors: window.__truncatedManifestEngine._terminalErrorCount,
+    state: window.__truncatedManifestEngine._state,
+  }));
+  expect(recovered).toEqual({
+    provider: 'native-url',
+    recovering: false,
+    terminalErrors: 0,
+    state: 'ready',
+  });
+  await page.evaluate(() => window.__truncatedManifestEngine.destroy());
+});
+
 test('native networking holds transient hung server probes with bounded timeouts', async ({ page }) => {
   await page.goto('/auth/login');
   await setPlayerContent(page, '<video id="player"></video>');
@@ -9715,11 +11698,14 @@ test('native DASH append failure rebuilds native buffers before fallback', async
       _abortRequests: window.NativeDashProviderForTest._abortRequests,
       _changeVideoTypeIfNeeded: window.NativeDashProviderForTest._changeVideoTypeIfNeeded,
       _changeAudioTypeIfNeeded: window.NativeDashProviderForTest._changeAudioTypeIfNeeded,
-      _tryNativeRecovery: window.NativeDashProviderForTest._tryNativeRecovery,
+      _tryNativeRecovery(reason) {
+        this.recoveryPromise = window.NativeDashProviderForTest._tryNativeRecovery.call(this, reason);
+        return this.recoveryPromise;
+      },
       _recordRangeError(err) { this.lastError = err.message; },
     };
     window.NativeDashProviderForTest._handleAppendFailure.call(provider, { kind: 'video', id: '720' }, new Error('append failed'));
-    return new Promise(resolve => setTimeout(() => resolve({
+    return provider.recoveryPromise.then(() => ({
       attempts: provider.nativeRecoveryAttemptCount,
       successes: provider.nativeRecoverySuccessCount,
       reason: provider.lastNativeRecoveryReason,
@@ -9736,7 +11722,7 @@ test('native DASH append failure rebuilds native buffers before fallback', async
       videoAppendCalls: provider.videoSb.appendCalls,
       audioAppendCalls: provider.audioSb.appendCalls,
       ticked: provider.ticked === true,
-    }), 30));
+    }));
   });
 
   expect(state).toMatchObject({
@@ -11036,6 +13022,89 @@ test('native HLS stall recovery force-fills before downgrading', async ({ page }
   expect(shakaRequests).toHaveLength(0);
 });
 
+test('watchdog-confirmed adaptive stalls recover despite a nominal buffered range', async ({ page }) => {
+  const shakaRequests = await blockShakaScript(page);
+  await page.goto('/auth/login');
+  await setPlayerContent(page, '<video id="player"></video>');
+
+  const state = await page.evaluate(() => {
+    const video = document.getElementById('player');
+    Object.defineProperty(video, 'currentTime', { configurable: true, writable: true, value: 8 });
+    Object.defineProperty(video, 'buffered', {
+      configurable: true,
+      get() {
+        return { length: 1, start() { return 0; }, end() { return 20; } };
+      },
+    });
+    const engine = new window.PlayerEngine(video, { videoId: 'TESTVIDEO01', streamToken: 'test-token' });
+    engine._telemetry.record = function () {};
+
+    function makeHlsProvider() {
+      return {
+        engine,
+        video,
+        stallReports: 0,
+        stallRecoveryStage: 0,
+        lastError: '',
+        blacklisted: {},
+        activeVariant: { id: '720', height: 720 },
+        variants: [{ id: '720', height: 720 }],
+        segments: [{ start: 8, end: 10, state: 'failed' }],
+        _bufferAheadGoal() { return 8; },
+        _tick() {},
+        _jumpSmallGap: window.NativeHlsProviderForTest._jumpSmallGap,
+      };
+    }
+
+    function makeDashProvider() {
+      return {
+        engine,
+        video,
+        stallReports: 0,
+        stallRecoveryStage: 0,
+        lastError: '',
+        blacklisted: {},
+        activeVideo: { id: '720', height: 720, segments: [{ start: 8, end: 10, state: 'failed' }] },
+        audio: null,
+        _bufferAheadGoal() { return 8; },
+        _tick() {},
+        _jumpSmallGap() { return false; },
+      };
+    }
+
+    const hls = makeHlsProvider();
+    window.NativeHlsProviderForTest.reportStall.call(hls);
+    const hlsTransientStage = hls.stallRecoveryStage;
+    window.NativeHlsProviderForTest.reportStall.call(hls, { confirmedNoProgress: true });
+    clearTimeout(hls.stallRecoveryVerificationTimer);
+
+    const dash = makeDashProvider();
+    window.NativeDashProviderForTest.reportStall.call(dash);
+    const dashTransientStage = dash.stallRecoveryStage;
+    window.NativeDashProviderForTest.reportStall.call(dash, { confirmedNoProgress: true });
+    clearTimeout(dash.stallRecoveryVerificationTimer);
+
+    return {
+      hls: {
+        transientStage: hlsTransientStage,
+        confirmedStage: hls.stallRecoveryStage,
+        segmentState: hls.segments[0].state,
+      },
+      dash: {
+        transientStage: dashTransientStage,
+        confirmedStage: dash.stallRecoveryStage,
+        segmentState: dash.activeVideo.segments[0].state,
+      },
+    };
+  });
+
+  expect(state).toEqual({
+    hls: { transientStage: 0, confirmedStage: 1, segmentState: 'pending' },
+    dash: { transientStage: 0, confirmedStage: 1, segmentState: 'pending' },
+  });
+  expect(shakaRequests).toHaveLength(0);
+});
+
 test('native HLS stall recovery starts before the first playing event', async ({ page }) => {
   const shakaRequests = await blockShakaScript(page);
   await page.goto('/auth/login');
@@ -11115,7 +13184,7 @@ test('native HLS append failure rebuilds native buffers before fallback', async 
   await page.setContent('<video id="player"></video>');
   await page.addScriptTag({ path: 'public/native-player-engine.js' });
 
-  const state = await page.evaluate(() => {
+  const state = await page.evaluate(async () => {
     function makeSourceBuffer() {
       const listeners = {};
       let appendCalls = 0;
@@ -11176,8 +13245,8 @@ test('native HLS append failure rebuilds native buffers before fallback', async 
       _fetchRange(url) { return Promise.resolve(url === '/video-init' ? new ArrayBuffer(2) : new ArrayBuffer(1)); },
       _tryNativeRecovery: window.NativeHlsProviderForTest._tryNativeRecovery,
     };
-    window.NativeHlsProviderForTest._handleAppendFailure.call(provider, { kind: 'video', id: 'video', sb: provider.sb }, new Error('append failed'));
-    return new Promise(resolve => setTimeout(() => resolve({
+    await window.NativeHlsProviderForTest._handleAppendFailure.call(provider, { kind: 'video', id: 'video', sb: provider.sb }, new Error('append failed'));
+    return {
       attempts: provider.nativeRecoveryAttemptCount,
       successes: provider.nativeRecoverySuccessCount,
       reason: provider.lastNativeRecoveryReason,
@@ -11194,7 +13263,7 @@ test('native HLS append failure rebuilds native buffers before fallback', async 
       videoAppendCalls: provider.sb.appendCalls,
       audioAppendCalls: provider.audioSb.appendCalls,
       ticked: provider.ticked === true,
-    }), 30));
+    };
   });
 
   expect(state).toMatchObject({
@@ -11605,6 +13674,53 @@ test('native HLS append recovery stays native with explicit video terminal reaso
   expect(state.stats.nativeUnsupportedReason).toBe('hls-video-append-exhausted');
 });
 
+test('native HLS preserves a fully buffered VOD tail when a duplicate final append fails', async ({ page }) => {
+  await page.goto('/auth/login');
+  await page.setContent('<video id="player"></video>');
+  await page.addScriptTag({ path: 'public/native-player-engine.js' });
+
+  const state = await page.evaluate(() => {
+    const buffered = {
+      length: 1,
+      start() { return 90; },
+      end() { return 100; },
+    };
+    const provider = {
+      name: 'native-hls',
+      live: false,
+      duration: 100,
+      video: { currentTime: 95, buffered },
+      segments: [{ start: 90, end: 100 }],
+      audioSegments: [],
+    };
+    return {
+      finalCovered: window.NativeHlsProviderForTest.bufferedVodTailCoversSegment(
+        provider,
+        { start: 96, end: 100 },
+      ),
+      middleSegment: window.NativeHlsProviderForTest.bufferedVodTailCoversSegment(
+        provider,
+        { start: 40, end: 50 },
+      ),
+      incompleteTail: window.NativeHlsProviderForTest.bufferedVodTailCoversSegment(
+        { ...provider, video: { currentTime: 95, buffered: { ...buffered, end() { return 98; } } } },
+        { start: 96, end: 100 },
+      ),
+      liveTail: window.NativeHlsProviderForTest.bufferedVodTailCoversSegment(
+        { ...provider, live: true },
+        { start: 96, end: 100 },
+      ),
+    };
+  });
+
+  expect(state).toEqual({
+    finalCovered: true,
+    middleSegment: false,
+    incompleteTail: false,
+    liveTail: false,
+  });
+});
+
 test('native HLS audio append exhaustion stays native with explicit terminal reason', async ({ page }) => {
   await page.goto('/auth/login');
   await page.setContent('<video id="player"></video>');
@@ -11876,9 +13992,9 @@ test('native HLS capability-aware selection skips unsupported variants', async (
       _viewportMaxHeight() { return 720; },
       _chooseForBudget: window.NativeHlsProviderForTest._chooseForBudget,
     };
-    const chosen = window.NativeHlsProviderForTest.chooseVariant.call(provider);
+    provider.activeVariant = window.NativeHlsProviderForTest.chooseVariant.call(provider);
     return {
-      chosen,
+      chosen: provider.activeVariant,
       tracks: window.NativeHlsProviderForTest.getVariantTracks.call(provider),
     };
   });
@@ -11928,7 +14044,7 @@ test('native HLS manual quality selection ignores unsupported tracks', async ({ 
   expect(shakaRequests).toHaveLength(0);
 });
 
-test('native HLS manual quality selection ignores restricted tracks', async ({ page }) => {
+test('native HLS keeps ABR-restricted tracks available for manual selection', async ({ page }) => {
   const shakaRequests = await blockShakaScript(page);
   await page.goto('/auth/login');
   await page.setContent('<video id="player"></video>');
@@ -11963,10 +14079,15 @@ test('native HLS manual quality selection ignores restricted tracks', async ({ p
     };
   });
 
-  expect(state.tracks.find(track => track.id === '720')).toMatchObject({ restricted: true, selectable: false, supported: true });
-  expect(state.switchedTo).toBe('');
-  expect(state.manualTrackId).toBe('');
-  expect(state.abrEnabled).toBe(true);
+  expect(state.tracks.find(track => track.id === '720')).toMatchObject({
+    restricted: true,
+    selectable: true,
+    autoSelectable: false,
+    supported: true,
+  });
+  expect(state.switchedTo).toBe('720');
+  expect(state.manualTrackId).toBe('720');
+  expect(state.abrEnabled).toBe(false);
   expect(shakaRequests).toHaveLength(0);
 });
 
@@ -12170,6 +14291,7 @@ test('native ABR upgrades DASH and serializes the switch before scheduling new m
     window.__engine = engine;
     window.__player = engine.getPlayer();
     window.__player.configure({
+      abr: { useNetworkInformation: false },
       streaming: {
         bufferingGoal: 4,
         startupBufferGoal: 1,
@@ -12223,6 +14345,7 @@ test('native DASH and HLS replace preserved startup quality when playback revisi
       window.__engine = engine;
       window.__player = engine.getPlayer();
       window.__player.configure({
+        abr: { useNetworkInformation: false },
         streaming: {
           bufferingGoal: 4,
           startupBufferGoal: 1,
@@ -12232,7 +14355,14 @@ test('native DASH and HLS replace preserved startup quality when playback revisi
       });
       await engine.init();
       await engine.load(url);
+      const provider = engine._provider;
+      provider.bandwidthSamples = Math.max(1, provider.bandwidthSamples || 0);
+      provider.bandwidth = 10_000_000;
+      provider.bandwidthFast = 10_000_000;
+      provider.bandwidthSlow = 10_000_000;
+      provider.lastSwitchAt = 0;
       await video.play();
+      provider._maybeSwitchAuto();
     }, source);
 
     await page.waitForFunction(() => {
@@ -12306,6 +14436,7 @@ test('native loop preparation upgrades the opening segments without interrupting
     window.__engine = engine;
     window.__player = engine.getPlayer();
     window.__player.configure({
+      abr: { useNetworkInformation: false },
       streaming: {
         bufferingGoal: 4,
         startupBufferGoal: 1,
@@ -12363,6 +14494,7 @@ test('native quality replacement yields immediately to a newer seek', async ({ p
     window.__engine = engine;
     window.__player = engine.getPlayer();
     window.__player.configure({
+      abr: { useNetworkInformation: false },
       streaming: { bufferingGoal: 4, startupBufferGoal: 1, seekBufferGoal: 1, maxConcurrentRequests: 3 },
     });
     await engine.init();
@@ -14393,6 +16525,8 @@ test('native text track fetch failures are non-fatal and do not fall back', asyn
       overlayText: document.querySelector('.custom-caption-container').textContent,
       fallbackReason: engine._fallbackReason || '',
       lastTextTrackError: provider.lastTextTrackError,
+      textTrackRetryCount: provider.textTrackRetryCount || 0,
+      cueCacheKeys: Object.keys(provider.textCueCache),
       stats: player.getStats(),
     };
   });
@@ -14402,11 +16536,14 @@ test('native text track fetch failures are non-fatal and do not fall back', asyn
   expect(shakaRequests).toHaveLength(0);
   expect(state.fallbackReason).toBe('');
   expect(state.lastTextTrackError).toBe('http-404');
+  expect(state.textTrackRetryCount).toBe(1);
+  expect(state.cueCacheKeys).toEqual([]);
   expect(state.stats.provider).toBe('native-dash');
   expect(state.stats.fallbackReason).toBe('');
   expect(state.stats.textTrackCount).toBe(1);
   expect(state.stats.nativeTextTrackCount).toBe(1);
   expect(state.stats.lastTextTrackError).toBe('http-404');
+  expect(state.stats.textTrackRetryCount).toBe(1);
 });
 
 test('native DASH template fixture plays and seeks without Shaka fallback', async ({ page }) => {
@@ -16345,6 +18482,7 @@ test('native DASH retries a failed media range without Shaka fallback or reset',
     const engine = new window.PlayerEngine(video, { videoId: 'PLAYERTEST1', streamToken: '' });
     window.__engine = engine;
     window.__player = engine.getPlayer();
+    window.__player.configure('abr.useNetworkInformation', false);
     return engine.init().then(() => engine.load('/api/stream/PLAYERTEST1/dash.mpd?fixtureFailStatus=500&fixtureFailCount=1&fixtureFailFormat=v240&fixtureFailPhase=media'));
   });
 
@@ -16420,6 +18558,60 @@ test('native DASH media retry count honors streaming retry parameters', async ({
   expect(shakaRequests).toHaveLength(0);
 });
 
+test('native DASH does not retry a server-confirmed exhausted generation', async ({ page }) => {
+  let attempts = 0;
+  await page.route('**/exhausted-generation.m4s', route => {
+    attempts++;
+    route.fulfill({
+      status: 410,
+      headers: { 'X-Stream-Source-Exhausted': 'dash-generation' },
+      contentType: 'application/json',
+      body: '{"error":"generation unavailable"}',
+    });
+  });
+  await page.goto('/auth/login');
+  await setPlayerContent(page, '<video id="player"></video>');
+
+  const state = await page.evaluate(async () => {
+    const video = document.getElementById('player');
+    const engine = new window.PlayerEngine(video, { videoId: 'TESTVIDEO01', streamToken: 'test-token' });
+    engine.getPlayer().configure({
+      streaming: { retryParameters: { maxAttempts: 4, baseDelay: 1, backoffFactor: 1 } },
+    });
+    const provider = {
+      engine,
+      requestGeneration: 0,
+      controllers: [],
+      segmentCacheHitCount: 0,
+      segmentCacheMissCount: 0,
+      mediaFetchRetryCount: 0,
+      recoveryCount: 0,
+      _recordRangeRecovery: window.NativeDashProviderForTest._recordRangeRecovery,
+      _recordRangeError: window.NativeDashProviderForTest._recordRangeError,
+      _recordBandwidthSample: window.NativeDashProviderForTest._recordBandwidthSample,
+      _fetchRange: window.NativeDashProviderForTest._fetchRange,
+    };
+    let error;
+    try {
+      await provider._fetchRange('/exhausted-generation.m4s', null, { phase: 'media' });
+    } catch (caught) {
+      error = caught;
+    }
+    return {
+      message: error?.message,
+      sourceExhausted: error?.sourceExhausted,
+      retries: provider.mediaFetchRetryCount,
+    };
+  });
+
+  expect(attempts).toBe(1);
+  expect(state).toEqual({
+    message: 'range-http-410',
+    sourceExhausted: 'dash-generation',
+    retries: 0,
+  });
+});
+
 test('native DASH refreshes media URLs after exhausted CDN expiry errors', async ({ page }) => {
   const shakaRequests = [];
   await page.route('**/vendor/shaka/shaka-player.compiled.js', route => {
@@ -16438,6 +18630,7 @@ test('native DASH refreshes media URLs after exhausted CDN expiry errors', async
     const engine = new window.PlayerEngine(video, { videoId: 'PLAYERTEST1', streamToken: '' });
     window.__engine = engine;
     window.__player = engine.getPlayer();
+    window.__player.configure('abr.useNetworkInformation', false);
     return engine.init().then(() => engine.load('/api/stream/PLAYERTEST1/dash.mpd?fixtureFailStatus=410&fixtureFailCount=3&fixtureFailFormat=v240&fixtureFailPhase=media'));
   });
 
@@ -16469,6 +18662,49 @@ test('native DASH refreshes media URLs after exhausted CDN expiry errors', async
   expect(logs.some(line => line.includes('falling back to shaka'))).toBe(false);
 });
 
+test('native DASH classifies a JSON manifest refresh as a provider migration', async ({ page }) => {
+  const shakaRequests = await blockShakaScript(page);
+  await page.route('**/dash-protocol-change', route => route.fulfill({
+    status: 200,
+    contentType: 'application/json',
+    body: JSON.stringify({ progressive: '/api/stream/PLAYERTEST1/progressive.mp4', via: 'fixture-refresh' }),
+  }));
+  await page.goto('/auth/login');
+  await setPlayerContent(page, '<video id="player" muted playsinline></video>');
+
+  const state = await page.evaluate(async () => {
+    const video = document.getElementById('player');
+    const engine = new window.PlayerEngine(video, { videoId: 'PLAYERTEST1', streamToken: '' });
+    await engine.init();
+    await engine.load('/api/stream/PLAYERTEST1/dash.mpd');
+    const provider = engine._provider;
+    const previousManifest = provider.manifestText;
+    provider.manifestUrl = '/dash-protocol-change';
+    let error = null;
+    try {
+      await provider._refreshPlaybackManifest('media-error');
+    } catch (err) {
+      error = err;
+    }
+    const result = {
+      message: error && error.message,
+      nativeTerminal: !!(error && error.nativeTerminal),
+      manifestPreserved: provider.manifestText === previousManifest,
+      provider: engine._providerName,
+    };
+    engine.destroy();
+    return result;
+  });
+
+  expect(state).toEqual({
+    message: 'dash-manifest-source-changed',
+    nativeTerminal: true,
+    manifestPreserved: true,
+    provider: 'native-dash',
+  });
+  expect(shakaRequests).toHaveLength(0);
+});
+
 test('native DASH refreshes manifest state after stale media range errors', async ({ page }) => {
   const shakaRequests = [];
   await page.route('**/vendor/shaka/shaka-player.compiled.js', route => {
@@ -16485,6 +18721,7 @@ test('native DASH refreshes manifest state after stale media range errors', asyn
     const engine = new window.PlayerEngine(video, { videoId: 'PLAYERTEST1', streamToken: '' });
     window.__engine = engine;
     window.__player = engine.getPlayer();
+    window.__player.configure('abr.useNetworkInformation', false);
     return engine.init().then(() => engine.load('/api/stream/PLAYERTEST1/dash.mpd?fixtureFailStatus=416&fixtureFailCount=3&fixtureFailFormat=v240&fixtureFailPhase=media'));
   });
 
@@ -16522,6 +18759,7 @@ test('native DASH treats token expiry on media as recoverable retry', async ({ p
     const engine = new window.PlayerEngine(video, { videoId: 'PLAYERTEST1', streamToken: '' });
     window.__engine = engine;
     window.__player = engine.getPlayer();
+    window.__player.configure('abr.useNetworkInformation', false);
     return engine.init().then(() => engine.load('/api/stream/PLAYERTEST1/dash.mpd?fixtureFailStatus=401&fixtureFailCount=1&fixtureFailFormat=v240&fixtureFailPhase=media'));
   });
 
@@ -16606,6 +18844,149 @@ test('native progressive fixture plays without Shaka fallback and exposes URL st
   expect(stats.mode).toBe('progressive');
   expect(stats.assetUri).toContain('/api/stream/PLAYERTEST1/progressive.mp4');
   expect(stats.isLive).toBe(false);
+  expect(shakaRequests).toHaveLength(0);
+});
+
+test('progressive provider exposes its full quality ladder and switches transactionally', async ({ page }) => {
+  await page.route('**/api/stream/PLAYERTEST1/dash.mpd?progressiveLadder=1', route => {
+    route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({
+        source: {
+          type: 'progressive',
+          url: '/api/stream/PLAYERTEST1/progressive.mp4?quality=360',
+          mimeType: 'video/mp4',
+          selectedVariantId: '360',
+          variants: [
+            { id: '720', url: '/api/stream/PLAYERTEST1/progressive.mp4?quality=720', height: 720, width: 1280, mimeType: 'video/mp4' },
+            { id: '360', url: '/api/stream/PLAYERTEST1/progressive.mp4?quality=360', height: 360, width: 640, mimeType: 'video/mp4' },
+            { id: '240', url: '/api/stream/PLAYERTEST1/progressive.mp4?quality=240', height: 240, width: 426, mimeType: 'video/mp4' },
+          ],
+          via: 'yt-dlp',
+        },
+      }),
+    });
+  });
+  await page.goto('/auth/login');
+  await page.setContent('<video id="player" muted playsinline style="width:640px;height:360px"></video>');
+  await page.addScriptTag({ path: 'public/native-player-engine.js' });
+
+  await page.evaluate(() => {
+    const video = document.getElementById('player');
+    video.muted = true;
+    const engine = new window.PlayerEngine(video, { videoId: 'PLAYERTEST1', streamToken: '' });
+    window.__engine = engine;
+    window.__player = engine.getPlayer();
+    return engine.init().then(() => engine.load('/api/stream/PLAYERTEST1/dash.mpd?progressiveLadder=1'));
+  });
+
+  await page.evaluate(() => document.getElementById('player').play());
+  await page.waitForFunction(() => document.getElementById('player').currentTime > 0.25, null, { timeout: 10_000 });
+  const beforeSwitch = await page.evaluate(() => document.getElementById('player').currentTime);
+  expect(await page.evaluate(() => window.__player.getVariantTracks().map(track => track.height))).toEqual([720, 360, 240]);
+
+  await page.evaluate(() => {
+    const track = window.__player.getVariantTracks().find(item => item.height === 240);
+    window.__player.selectVariantTrack(track, false);
+  });
+  await expect.poll(() => page.evaluate(() => window.__player.getActiveVariantTrack()?.height)).toBe(240);
+  expect(await page.evaluate(() => document.getElementById('player').currentTime)).toBeGreaterThan(beforeSwitch - 0.25);
+  expect(await page.evaluate(() => window.__player.getConfiguration().abr.enabled)).toBe(false);
+
+  await page.evaluate(() => window.__player.configure({ abr: { enabled: true } }));
+  await expect.poll(() => page.evaluate(() => window.__player.getActiveVariantTrack()?.height)).toBe(240);
+  expect(await page.evaluate(() => window.__player.isAbrSupported())).toBe(false);
+  expect(await page.evaluate(() => window.__player.getStats())).toMatchObject({
+    provider: 'native-url',
+    mode: 'progressive',
+    variantCount: 3,
+    abrEnabled: false,
+    abrSupported: false,
+  });
+});
+
+test('watch quality menu renders every progressive provider quality', async ({ page }) => {
+  await page.route('**/api/stream/PLAYERTEST1/dash.mpd**', route => {
+    route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({
+        source: {
+          type: 'progressive',
+          url: '/api/stream/PLAYERTEST1/progressive.mp4?quality=360',
+          mimeType: 'video/mp4',
+          selectedVariantId: '360',
+          variants: [
+            { id: '720', url: '/api/stream/PLAYERTEST1/progressive.mp4?quality=720', height: 720, width: 1280, mimeType: 'video/mp4' },
+            { id: '360', url: '/api/stream/PLAYERTEST1/progressive.mp4?quality=360', height: 360, width: 640, mimeType: 'video/mp4' },
+            { id: '240', url: '/api/stream/PLAYERTEST1/progressive.mp4?quality=240', height: 240, width: 426, mimeType: 'video/mp4' },
+          ],
+          via: 'yt-dlp',
+        },
+      }),
+    });
+  });
+  await page.goto('/auth/login');
+  await page.setContent([
+    '<nav><span id="stream-via"></span><span id="load-timer"></span></nav>',
+    '<main><div class="player-embed" id="player-container" style="width:640px;height:360px">',
+    '<div class="player-loading"><div class="player-spinner"></div></div>',
+    '<video id="player" class="player-video" muted playsinline></video></div>',
+    '<h1 class="player-title">Progressive ladder fixture</h1>',
+    '<span class="player-channel">Fixture channel</span>',
+    '<div id="player-stats"></div><pre id="player-desc-text"></pre></main>',
+  ].join(''));
+  await page.addStyleTag({ path: 'public/style.css' });
+  await page.addScriptTag({ content: `
+    localStorage.removeItem('player-quality');
+    localStorage.setItem('autoplay-next', '0');
+    window.__playerBootstrap = {
+      videoId: 'PLAYERTEST1', streamToken: '', playerDrmServers: {},
+      liveStatus: '', title: 'Progressive ladder fixture', channelTitle: 'Fixture channel',
+      duration: 10, startTime: 0, savedPosition: 0,
+      nativePlayerUrl: '/native-player-engine.js'
+    };
+  ` });
+  await page.addScriptTag({ path: 'public/native-player-engine.js' });
+  await page.addScriptTag({ path: 'public/player-page.js' });
+  await expect(page.locator('#player-container')).toHaveClass(/player-ready/, { timeout: 15_000 });
+
+  await page.locator('.player-settings-btn').click();
+  await page.locator('.player-overflow-menu button').filter({ hasText: 'Quality' }).evaluate(button => button.click());
+  const labels = await page.locator('.player-quality-menu button:not(.player-back-btn) span').allTextContents();
+  expect(labels).toEqual(['720p', '360p', '240p']);
+});
+
+test('native recovery honors a progressive MIME type for an extensionless proxy URL', async ({ page }) => {
+  const shakaRequests = [];
+  await page.route('**/vendor/shaka/shaka-player.compiled.js', route => {
+    shakaRequests.push(route.request().url());
+    route.abort();
+  });
+  await page.route('**/api/stream/PLAYERTEST1/progressive', route => {
+    route.continue({ url: route.request().url().replace('/progressive', '/progressive.mp4') });
+  });
+
+  await page.goto('/auth/login');
+  await page.setContent('<video id="player" muted playsinline style="width:640px;height:360px"></video>');
+  await page.addScriptTag({ path: 'public/native-player-engine.js' });
+
+  await page.evaluate(() => {
+    const video = document.getElementById('player');
+    video.muted = true;
+    const engine = new window.PlayerEngine(video, { videoId: 'PLAYERTEST1', streamToken: '' });
+    window.__engine = engine;
+    window.__player = engine.getPlayer();
+    return engine.init().then(() => engine.load('/api/stream/PLAYERTEST1/progressive', 0, 'video/mp4'));
+  });
+
+  await expect.poll(() => page.evaluate(() => window._playerProvider)).toBe('native-url');
+  const stats = await page.evaluate(() => window.__player.getStats());
+  expect(stats.provider).toBe('native-url');
+  expect(stats.mode).toBe('progressive');
+  expect(stats.assetUri).toContain('/api/stream/PLAYERTEST1/progressive');
+  expect(stats.fatalError).toBe('');
   expect(shakaRequests).toHaveLength(0);
 });
 
@@ -18444,6 +20825,7 @@ test('native HLS low-latency playlist fetches and appends partial segments witho
   await page.evaluate(() => document.getElementById('player').play());
   await page.waitForFunction(() => document.getElementById('player').currentTime > 0, null, { timeout: 10_000 });
   await expect.poll(() => page.evaluate(() => window.__player.getStats().blockingReloadRequestCount)).toBeGreaterThan(0);
+  await expect.poll(() => page.evaluate(() => window.__player.getStats().blockingReloadResponseCount)).toBeGreaterThan(0);
 
   const state = await page.evaluate(() => ({
     stats: window.__player.getStats(),
@@ -18803,11 +21185,15 @@ test('native HLS live fixture starts near live edge without Shaka fallback', asy
 test('native HLS live fixture starts without rewinding playback or refetching an aborted ABR segment', async ({ page }) => {
   const shakaRequests = await blockShakaScript(page);
   const videoRanges = [];
-  await page.route('**/api/stream/PLAYERTEST1/fmt/v720', async route => {
+  await page.route('**/api/stream/PLAYERTEST1/fmt/v*', async route => {
     const range = route.request().headers().range || '';
-    if (range && range !== 'bytes=0-790') videoRanges.push(range);
+    const mediaRange = range && !/^bytes=0-\d+$/.test(range);
+    if (mediaRange) {
+      const format = new URL(route.request().url()).pathname.split('/').at(-1);
+      videoRanges.push(`${format}:${range}`);
+    }
     const response = await route.fetch();
-    const delayMs = range === 'bytes=386407-466274' ? 650 : (range ? 350 : 0);
+    const delayMs = mediaRange ? (videoRanges.length === 1 ? 650 : 350) : 0;
     if (delayMs) await new Promise(resolve => setTimeout(resolve, delayMs));
     await route.fulfill({ response });
   });
@@ -18863,7 +21249,6 @@ test('native HLS live fixture starts without rewinding playback or refetching an
     largestFrameRewind: window.__largestFrameRewind,
     stats: window.__player.getStats(),
   }));
-
   expect(state.currentTime).toBeGreaterThanOrEqual(4.4);
   expect(state.postStartWaitingCount).toBe(0);
   expect(state.largestFrameRewind).toBeGreaterThanOrEqual(-0.1);
@@ -19836,7 +22221,7 @@ test('native HLS unavailable MPEG-TS transmuxer stays native with explicit termi
   expect(stats.providerTerminalQuiesced).toBe(true);
 });
 
-test('native HLS MPEG-TS remux failure stays native with explicit terminal reason', async ({ page }) => {
+test('native HLS MPEG-TS segment parse failure enters recovery instead of terminating playback', async ({ page }) => {
   const shakaRequests = [];
   await page.route('**/vendor/shaka/shaka-player.compiled.js', route => {
     shakaRequests.push(route.request().url());
@@ -19875,6 +22260,11 @@ test('native HLS MPEG-TS remux failure stays native with explicit terminal reaso
       _appendTransmuxedOutput() { return Promise.resolve(); },
       _transmuxTsSegment: window.NativeHlsProviderForTest._transmuxTsSegment,
       _appendSegmentData: window.NativeHlsProviderForTest._appendSegmentData,
+      _handleAppendFailure(_track, err) {
+        this.appendFailures++;
+        this.lastError = err.message;
+        this.recoveryReason = 'hls-video-append';
+      },
       _completeNativeRuntimeTerminal: window.NativeHlsProviderForTest._completeNativeRuntimeTerminal,
       _drainAppendQueue: window.NativeHlsProviderForTest._drainAppendQueue,
       _bufferAheadGoal() { return 30; },
@@ -19896,19 +22286,21 @@ test('native HLS MPEG-TS remux failure stays native with explicit terminal reaso
       lastError: provider.lastError,
       fatalError: provider.fatalError,
       nativeUnsupportedReason: provider.nativeUnsupportedReason,
+      recoveryReason: provider.recoveryReason,
     };
   });
 
   expect(shakaRequests).toHaveLength(0);
   expect(state.segmentState).toBe('failed');
   expect(state.lastError).toBe('hls-first-party-ts-no-video');
-  expect(state.fatalError).toBe('hls-first-party-ts-no-video');
-  expect(state.nativeUnsupportedReason).toBe('hls-first-party-ts-no-video');
+  expect(state.fatalError).toBeUndefined();
+  expect(state.nativeUnsupportedReason).toBeUndefined();
+  expect(state.recoveryReason).toBe('hls-video-append');
   expect(state.stats.provider).toBe('native-hls');
   expect(state.stats.fallbackReason).toBe('');
   expect(state.stats.lastError).toBe('hls-first-party-ts-no-video');
-  expect(state.stats.fatalError).toBe('hls-first-party-ts-no-video');
-  expect(state.stats.nativeUnsupportedReason).toBe('hls-first-party-ts-no-video');
+  expect(state.stats.fatalError).toBe('');
+  expect(state.stats.nativeUnsupportedReason).toBe('');
 });
 
 test('native HLS MPEG-TS fixture uses first-party transmuxer without Shaka fallback', async ({ page }) => {
@@ -20300,6 +22692,7 @@ test('native ABR upgrades HLS seek playback to 720p without a decode error', asy
     window.__engine = engine;
     window.__player = engine.getPlayer();
     window.__player.configure({
+      abr: { useNetworkInformation: false },
       streaming: {
         bufferingGoal: 4,
         startupBufferGoal: 1,
@@ -20316,7 +22709,8 @@ test('native ABR upgrades HLS seek playback to 720p without a decode error', asy
   await page.evaluate(() => window.__player.commitSeek(4.5));
   await page.waitForFunction(() => {
     const video = document.getElementById('player');
-    return video.currentTime >= 4.4 && video.videoHeight >= 720;
+    const stats = window.__player.getStats();
+    return video.currentTime >= 4.4 && video.videoHeight >= 720 && !stats.seekBufferPending;
   }, null, { timeout: 10_000 });
 
   const state = await page.evaluate(() => {

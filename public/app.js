@@ -1,6 +1,39 @@
 // Offline detection — badge only, no navigation blocking
 var _isOffline = !navigator.onLine;
 
+// User-visible requests must always have a terminal path. This helper keeps
+// the deadline armed while callers consume the response body (the callback's
+// complete promise), not merely until fetch() receives headers.
+function withUiRequestDeadline(run, timeoutMs, message) {
+  timeoutMs = Math.max(250, Number(timeoutMs) || 15000);
+  var controller = window.AbortController ? new AbortController() : null;
+  var timer = 0;
+  var timedOut = false;
+  var deadline = new Promise(function (_resolve, reject) {
+    timer = setTimeout(function () {
+      timedOut = true;
+      if (controller) controller.abort();
+      var error = new Error(message || 'The request took too long. Please try again.');
+      error.name = 'TimeoutError';
+      reject(error);
+    }, timeoutMs);
+  });
+  var request = Promise.resolve().then(function () {
+    return run(controller ? controller.signal : undefined);
+  });
+  return Promise.race([request, deadline]).catch(function (error) {
+    if (timedOut && error && error.name === 'AbortError') {
+      var timeoutError = new Error(message || 'The request took too long. Please try again.');
+      timeoutError.name = 'TimeoutError';
+      throw timeoutError;
+    }
+    throw error;
+  }).finally(function () {
+    if (timer) clearTimeout(timer);
+  });
+}
+window._withUiRequestDeadline = withUiRequestDeadline;
+
 function showOfflineBadge() {
   _isOffline = true;
   var status = document.querySelector('.nav-status');
@@ -164,7 +197,9 @@ function renderOfflineDownloadPage(main, page, append) {
   more.onclick = function () {
     more.disabled = true;
     more.textContent = 'Loading...';
-    preparedOfflineDownloadPage(page.nextCursor).then(function (nextPage) {
+    withUiRequestDeadline(function () {
+      return preparedOfflineDownloadPage(page.nextCursor);
+    }, 10000, 'Offline downloads took too long to load.').then(function (nextPage) {
       renderOfflineDownloadPage(main, nextPage, true);
     }).catch(function () {
       more.disabled = false;
@@ -235,22 +270,47 @@ function renderOfflineWatch(main, videoId, input) {
     + '<div class="player-toolbar"><span class="player-stats" id="player-stats">' + viewsHtml
     + '<span class="stat-item player-date" id="player-date" data-published="'
     + escapeHtml(publishedAt) + '">' + escapeHtml(dateText) + '</span></span></div></div>';
+  if (window._armVisiblePlayerDeadline) window._armVisiblePlayerDeadline();
+  var container = document.getElementById('player-container');
+  function showOfflinePlayerError(message) {
+    if (window._clearVisiblePlayerDeadline) window._clearVisiblePlayerDeadline();
+    setNavStreamVia('');
+    finishShellLoad();
+    if (!container) return;
+    container.classList.remove('player-ready', 'player-buffering');
+    container.classList.add('player-fallback');
+    var error = document.createElement('div');
+    error.className = 'player-error';
+    error.textContent = message || 'This video is not available offline.';
+    var retry = document.createElement('button');
+    retry.type = 'button';
+    retry.textContent = 'Try again';
+    retry.addEventListener('click', function () { window.location.reload(); });
+    error.appendChild(document.createElement('br'));
+    error.appendChild(retry);
+    container.replaceChildren(error);
+  }
   if (window.PlayerEngine) {
     var video = document.getElementById('player');
     var engine = new PlayerEngine(video, { videoId: videoId, streamToken: '' });
     window._player = engine.getPlayer();
     window._playerEngine = engine;
-    return engine.init().then(function () { return engine.load(); }).then(function () {
+    return withUiRequestDeadline(function () {
+      return engine.init().then(function () { return engine.load(); });
+    }, Number(window.__offlinePlayerTimeoutMs) || 45000, 'Offline playback took too long to start.').then(function () {
+      if (window._clearVisiblePlayerDeadline) window._clearVisiblePlayerDeadline();
+      if (container) container.classList.add('player-ready');
       setNavStreamVia('offline');
       finishShellLoad();
     }).catch(function (err) {
       console.error('[player-engine] offline fallback load failed:', err);
-      setNavStreamVia('');
-      finishShellLoad();
+      try { engine.destroy(); } catch (e) {}
+      showOfflinePlayerError(err && err.name === 'TimeoutError'
+        ? 'Offline playback took too long to start.'
+        : 'This video is not available offline.');
     });
   }
-  setNavStreamVia('');
-  finishShellLoad();
+  showOfflinePlayerError('The offline video player could not be loaded.');
   return Promise.resolve();
 }
 
@@ -268,7 +328,9 @@ function handleFallback(html) {
   // available when the server is reachable.
   if (window.location.pathname === '/downloads') {
     resetShellLoadState();
-    return preparedOfflineDownloadPage(null).then(function (page) {
+    return withUiRequestDeadline(function () {
+      return preparedOfflineDownloadPage(null);
+    }, 10000, 'Offline downloads took too long to load.').then(function (page) {
       renderOfflineDownloadPage(main, page, false);
     }).catch(function () { renderDefaultFallback(main, html); });
   }
@@ -279,7 +341,9 @@ function handleFallback(html) {
     var recordPromise = typeof IDBHelpers !== 'undefined' && IDBHelpers.getDownloadRecord
       ? migrateLegacyOfflineCatalog().then(function () { return IDBHelpers.getDownloadRecord(videoId); })
       : Promise.resolve(null);
-    return recordPromise.then(function (record) {
+    return withUiRequestDeadline(function () {
+      return recordPromise;
+    }, 10000, 'Offline video metadata took too long to load.').then(function (record) {
       return renderOfflineWatch(main, videoId, record || {});
     }).catch(function () { return renderOfflineWatch(main, videoId, {}); });
   }
@@ -293,7 +357,9 @@ function downloadFormatToIDB(videoId, formatId, token) {
   var key = videoId + ':' + formatId;
   var CHUNK_SIZE = IDBHelpers.CHUNK_SIZE; // 2MB
 
-  return IDBHelpers.getMeta(key).then(function (meta) {
+  return withUiRequestDeadline(function () {
+    return IDBHelpers.getMeta(key);
+  }, 10000, 'Offline storage did not respond.').then(function (meta) {
     if (meta && meta.done && meta.chunkSize) return; // already downloaded with chunk format
 
     var downloadedChunks = (meta && meta.downloadedChunks) || 0;
@@ -303,7 +369,12 @@ function downloadFormatToIDB(videoId, formatId, token) {
       headers['Range'] = 'bytes=' + resumeOffset + '-';
     }
 
-    return fetch('/api/stream/' + videoId + '/fmt/' + formatId + '?token=' + token + '&offline=1', { headers: headers })
+    return withUiRequestDeadline(function (signal) {
+      return fetch('/api/stream/' + videoId + '/fmt/' + formatId + '?token=' + token + '&offline=1', {
+        headers: headers,
+        signal: signal
+      });
+    }, 20000, 'Offline download did not start.')
       .then(function (resp) {
         if (!resp.ok && resp.status !== 206) throw new Error('Offline format request failed: HTTP ' + resp.status);
         // A server/CDN that ignores Range cannot be appended to a partial
@@ -311,7 +382,9 @@ function downloadFormatToIDB(videoId, formatId, token) {
         // this format from zero while preserving the other format's progress.
         if (resumeOffset > 0 && resp.status !== 206) {
           if (resp.body) resp.body.cancel().catch(function () {});
-          return IDBHelpers.deleteFormat(key).then(function () {
+          return withUiRequestDeadline(function () {
+            return IDBHelpers.deleteFormat(key);
+          }, 30000, 'Offline storage cleanup timed out.').then(function () {
             return downloadFormatToIDB(videoId, formatId, token);
           });
         }
@@ -351,29 +424,38 @@ function downloadFormatToIDB(videoId, formatId, token) {
           chunkIndex++;
           chunksSinceMetaUpdate++;
 
-          var p = IDBHelpers.putChunk(key, idx, blob);
+          var p = withUiRequestDeadline(function () {
+            return IDBHelpers.putChunk(key, idx, blob);
+          }, 30000, 'Writing the offline video timed out.');
 
           // Update meta periodically
           if (chunksSinceMetaUpdate >= META_INTERVAL) {
             chunksSinceMetaUpdate = 0;
             p = p.then(function () {
-              return IDBHelpers.putMeta(key, {
-                videoId: videoId,
-                formatId: formatId,
-                chunkSize: CHUNK_SIZE,
-                totalSize: totalSize,
-                contentType: contentType,
-                downloadedChunks: chunkIndex,
-                totalChunks: totalChunks,
-                done: false
-              });
+              return withUiRequestDeadline(function () {
+                return IDBHelpers.putMeta(key, {
+                  videoId: videoId,
+                  formatId: formatId,
+                  chunkSize: CHUNK_SIZE,
+                  totalSize: totalSize,
+                  contentType: contentType,
+                  downloadedChunks: chunkIndex,
+                  totalChunks: totalChunks,
+                  done: false
+                });
+              }, 10000, 'Saving offline progress timed out.');
             });
           }
           return p;
         }
 
         function pump() {
-          return reader.read().then(function (result) {
+          return withUiRequestDeadline(function () {
+            return reader.read();
+          }, 30000, 'Offline download stopped making progress.').catch(function (error) {
+            try { reader.cancel(error).catch(function () {}); } catch (e) {}
+            throw error;
+          }).then(function (result) {
             if (result.done) {
               // Content-Length is not guaranteed on streamed/ranged responses.
               // The observed byte count is authoritative for the final range.
@@ -384,16 +466,18 @@ function downloadFormatToIDB(videoId, formatId, token) {
                 finalPromise = flushChunk(bufferBytes);
               }
               return finalPromise.then(function () {
-                return IDBHelpers.putMeta(key, {
-                  videoId: videoId,
-                  formatId: formatId,
-                  chunkSize: CHUNK_SIZE,
-                  totalSize: totalSize,
-                  contentType: contentType,
-                  downloadedChunks: chunkIndex,
-                  totalChunks: chunkIndex, // actual final count
-                  done: true
-                });
+                return withUiRequestDeadline(function () {
+                  return IDBHelpers.putMeta(key, {
+                    videoId: videoId,
+                    formatId: formatId,
+                    chunkSize: CHUNK_SIZE,
+                    totalSize: totalSize,
+                    contentType: contentType,
+                    downloadedChunks: chunkIndex,
+                    totalChunks: chunkIndex, // actual final count
+                    done: true
+                  });
+                }, 10000, 'Finishing the offline copy timed out.');
               });
             }
 
@@ -414,16 +498,18 @@ function downloadFormatToIDB(videoId, formatId, token) {
 
         // Write initial meta if starting fresh
         var initPromise = downloadedChunks === 0
-          ? IDBHelpers.putMeta(key, {
-              videoId: videoId,
-              formatId: formatId,
-              chunkSize: CHUNK_SIZE,
-              totalSize: totalSize,
-              contentType: contentType,
-              downloadedChunks: 0,
-              totalChunks: totalChunks,
-              done: false
-            })
+          ? withUiRequestDeadline(function () {
+              return IDBHelpers.putMeta(key, {
+                videoId: videoId,
+                formatId: formatId,
+                chunkSize: CHUNK_SIZE,
+                totalSize: totalSize,
+                contentType: contentType,
+                downloadedChunks: 0,
+                totalChunks: totalChunks,
+                done: false
+              });
+            }, 10000, 'Starting offline storage timed out.')
           : Promise.resolve();
 
         return initPromise.then(pump);
@@ -460,7 +546,13 @@ function enqueueOfflinePreparation(run) {
 function withOfflinePreparationLock(run) {
   // Keep separate tabs from copying the same large files at the same time.
   if (navigator.locks && navigator.locks.request) {
-    return navigator.locks.request('my-youtube-offline-preparation', { mode: 'exclusive' }, run);
+    return navigator.locks.request('my-youtube-offline-preparation', {
+      mode: 'exclusive',
+      ifAvailable: true
+    }, function (lock) {
+      if (!lock) throw new Error('Another tab is preparing an offline video');
+      return run();
+    });
   }
   return run();
 }
@@ -482,7 +574,9 @@ function downloadOfflineFormats(videoId, formats, token) {
 
 function cacheOfflineBundleInWorker(bundle) {
   if (!navigator.serviceWorker) return Promise.reject(new Error('Service worker unavailable'));
-  return navigator.serviceWorker.ready.then(function (registration) {
+  return withUiRequestDeadline(function () {
+    return navigator.serviceWorker.ready;
+  }, 10000, 'Service worker startup timed out.').then(function (registration) {
     var worker = navigator.serviceWorker.controller || registration.active;
     if (!worker) throw new Error('Service worker is not active');
     return new Promise(function (resolve, reject) {
@@ -499,8 +593,11 @@ function cacheOfflineBundleInWorker(bundle) {
 }
 
 function runOfflinePreparation(videoId, token) {
-  return fetch('/api/stream/' + videoId + '/offline-bundle?token=' + encodeURIComponent(token))
-    .then(function (r) { return r.ok ? r.json() : null; })
+  return withUiRequestDeadline(function (signal) {
+    return fetch('/api/stream/' + videoId + '/offline-bundle?token=' + encodeURIComponent(token), {
+      signal: signal
+    }).then(function (r) { return r.ok ? r.json() : null; });
+  }, 30000, 'Offline preparation took too long to start.')
     .then(function (bundle) {
       if (!bundle || !bundle.mpd || !bundle.formats || !bundle.formats.length) {
         throw new Error('Offline bundle is incomplete');
@@ -518,7 +615,9 @@ function runOfflinePreparation(videoId, token) {
         if (typeof IDBHelpers === 'undefined') throw new Error('IndexedDB helpers unavailable');
         var metadataRecord = normalizeOfflineVideoMetadata(bundle, videoId);
         metadataRecord.updated_at = Date.now();
-        return IDBHelpers.upsertDownloadRecords([metadataRecord])
+        return withUiRequestDeadline(function () {
+          return IDBHelpers.upsertDownloadRecords([metadataRecord]);
+        }, 10000, 'Offline catalog update timed out.')
           .then(function () { return downloadOfflineFormats(videoId, bundle.formats, bundle.streamToken); })
           .then(function () { return cacheOfflineBundleInWorker(bundle); });
       };
@@ -526,7 +625,9 @@ function runOfflinePreparation(videoId, token) {
       // Refuse partial writes under quota pressure. A failed preparation remains
       // retryable and is never marked as prefetched below.
       if (totalFormatSize > 0 && navigator.storage && navigator.storage.estimate) {
-        return navigator.storage.estimate().then(function (est) {
+        return withUiRequestDeadline(function () {
+          return navigator.storage.estimate();
+        }, 10000, 'Browser storage check timed out.').then(function (est) {
           var available = (est.quota || 0) - (est.usage || 0);
           if (est.quota && available < totalFormatSize * 1.2) {
             throw new Error('Not enough browser storage for this offline video');
@@ -593,7 +694,9 @@ function bindOfflinePreparationButtons(preparedRecords) {
         if (typeof IDBHelpers === 'undefined' || !IDBHelpers.setDownloadPrepared) {
           throw new Error('IndexedDB catalog unavailable');
         }
-        return IDBHelpers.setDownloadPrepared(videoId, true);
+        return withUiRequestDeadline(function () {
+          return IDBHelpers.setDownloadPrepared(videoId, true);
+        }, 10000, 'Finishing the offline catalog timed out.');
       }).then(function () {
         updateOfflinePreparationButton(button, 'ready');
       }).catch(function (error) {
@@ -1075,11 +1178,31 @@ function loadWatchProgress(root) {
 function initPageRefresh() {
   if (window._pageRefreshCleanup) window._pageRefreshCleanup();
   var marker = document.querySelector('[data-page-refresh-events]');
-  if (!marker || !window.EventSource) return;
+  if (!marker) return;
+  function showRefreshFailure() {
+    var statusId = marker.dataset.pageRefreshStatus;
+    var status = statusId ? document.getElementById(statusId) : null;
+    if (!status) return;
+    status.setAttribute('role', 'alert');
+    status.replaceChildren();
+    var message = document.createElement('p');
+    message.className = 'error';
+    message.textContent = 'Subscription refresh took too long.';
+    var retry = document.createElement('button');
+    retry.type = 'button';
+    retry.textContent = 'Try again';
+    retry.addEventListener('click', function () { window.location.reload(); });
+    status.appendChild(message);
+    status.appendChild(retry);
+  }
+  if (!window.EventSource) {
+    showRefreshFailure();
+    return;
+  }
   var source = new EventSource(marker.dataset.pageRefreshEvents);
   var settled = false;
   var maxAgeMs = Number(window.__pageRefreshMaxAgeMs) || 11 * 60 * 1000;
-  var deadline = setTimeout(cleanup, maxAgeMs);
+  var deadline = setTimeout(failRefresh, maxAgeMs);
   window._pageRefreshSource = source;
   function cleanup() {
     if (settled) return;
@@ -1096,6 +1219,10 @@ function initPageRefresh() {
     if (window._refreshCurrentPage) window._refreshCurrentPage();
     else window.location.reload();
   }
+  function failRefresh() {
+    cleanup();
+    if (marker.isConnected) showRefreshFailure();
+  }
   window._pageRefreshCleanup = cleanup;
   source.addEventListener('changed', function () {
     // Today uses the first partial batch to replace its cold empty state. Once
@@ -1106,8 +1233,8 @@ function initPageRefresh() {
     refreshPage();
   });
   source.addEventListener('ready', refreshPage);
-  source.addEventListener('failed', cleanup);
-  source.addEventListener('expired', cleanup);
+  source.addEventListener('failed', failRefresh);
+  source.addEventListener('expired', failRefresh);
   // Let EventSource recover a transient disconnect and resume the same
   // one-shot task stream. Terminal events and the deadline still close it.
   source.onerror = function () {};
@@ -1362,6 +1489,17 @@ function initPageRefresh() {
       || url.pathname.startsWith('/live/');
   }
 
+  function authenticationRedirectUrl(response) {
+    if (!response || !response.redirected || !response.url) return '';
+    try {
+      var finalUrl = new URL(response.url, window.location.origin);
+      if (finalUrl.origin !== window.location.origin) return '';
+      return finalUrl.pathname === '/auth/login' ? finalUrl.href : '';
+    } catch (e) {
+      return '';
+    }
+  }
+
   function swapContent(html, seq) {
     if (seq && seq !== navigationSeq) return Promise.resolve(false);
     destroyPlayer();
@@ -1432,6 +1570,13 @@ function initPageRefresh() {
       if (controller) fetchOpts.signal = controller.signal;
       var res = await fetch(href, fetchOpts);
       if (seq !== navigationSeq) return;
+      var authRedirect = authenticationRedirectUrl(res);
+      if (authRedirect) {
+        clearNavigationRequest(controller, navigationTimeout);
+        finishShellLoad();
+        window.location.assign(authRedirect);
+        return;
+      }
       if (!res.ok) {
         clearNavigationRequest(controller, navigationTimeout);
         finishShellLoad();
@@ -1535,6 +1680,8 @@ function initPageRefresh() {
     fetch(window.location.href, fetchOpts)
       .then(function (r) {
         if (seq !== navigationSeq) return null;
+        var authRedirect = authenticationRedirectUrl(r);
+        if (authRedirect) return { authRedirect: authRedirect };
         var fallback = r.headers.get('X-SW-Fallback') === '1';
         return r.ok ? r.text().then(function (t) { return { html: t, fallback: fallback }; }) : null;
       })
@@ -1542,6 +1689,11 @@ function initPageRefresh() {
         clearNavigationRequest(controller, navigationTimeout);
         navigationTimeout = 0;
         if (seq !== navigationSeq) return;
+        if (result && result.authRedirect) {
+          finishShellLoad();
+          window.location.assign(result.authRedirect);
+          return;
+        }
         if (!result) {
           finishShellLoad();
           window.location.reload();
@@ -2395,6 +2547,11 @@ function initLiveChat() {
     if (continuation) params.set('continuation', continuation);
     if (mode === 'replay' && video) params.set('offsetMs', String(Math.max(0, Math.floor(video.currentTime * 1000))));
     var requestController = new AbortController();
+    var requestTimedOut = false;
+    var requestTimeout = setTimeout(function () {
+      requestTimedOut = true;
+      requestController.abort();
+    }, Math.max(1000, Number(window.__liveChatRequestTimeoutMs) || 15000));
     controller = requestController;
     fetch('/api/live-chat/' + videoId + '?' + params.toString(), { signal: requestController.signal })
       .then(function (response) {
@@ -2410,12 +2567,14 @@ function initLiveChat() {
         applyPage(data, false);
       })
       .catch(function (error) {
-        if (disposed || error.name === 'AbortError' || requestGeneration !== generation) return;
+        if (disposed || requestGeneration !== generation) return;
+        if (error.name === 'AbortError' && !requestTimedOut) return;
         failureCount++;
         setStatus('Reconnecting…');
         schedule(Math.min(10_000, 1_000 * Math.pow(2, Math.min(3, failureCount))));
       })
       .finally(function () {
+        clearTimeout(requestTimeout);
         if (controller === requestController) controller = null;
       });
   }
@@ -2633,6 +2792,7 @@ function _initCommentsInner(section) {
   var btn = section.querySelector('.load-more-btn');
   var status = section.querySelector('.comments-status');
   var nextPageToken = null;
+  var commentsLoading = false;
 
   // Clear previous content and listeners by replacing button
   list.innerHTML = '';
@@ -2645,26 +2805,41 @@ function _initCommentsInner(section) {
     status.textContent = temporary
       ? 'Comments are temporarily unavailable.'
       : 'Comments are unavailable.';
-    btn.style.display = 'none';
+    btn.style.display = temporary ? 'block' : 'none';
+    btn.disabled = false;
+    btn.textContent = 'Try again';
   }
 
   async function loadComments(pageToken) {
+    if (commentsLoading) return;
+    commentsLoading = true;
+    btn.disabled = true;
+    btn.textContent = 'Loading…';
+    status.textContent = pageToken ? '' : 'Loading comments…';
     var url = '/api/comments/' + videoId + (pageToken ? '?pageToken=' + pageToken : '');
-    var res = await fetch(url);
-    var data = await res.json();
+    try {
+      var result = await withUiRequestDeadline(function (signal) {
+        return fetch(url, { signal: signal }).then(function (res) {
+          return res.json().then(function (data) { return { res: res, data: data }; });
+        });
+      }, Number(window.__commentsRequestTimeoutMs) || 15000, 'Comments took too long to load.');
+      var res = result.res;
+      var data = result.data;
+      if (!res.ok && !data.error) throw new Error('Comments request failed');
 
-    if (data.disabled) {
-      status.textContent = 'Comments are disabled for this video.';
-      btn.style.display = 'none';
-      return;
-    }
-    if (data.error) {
-      showCommentLoadFailure(data.error === 'temporarily_unavailable');
-      return;
-    }
+      if (data.disabled) {
+        status.textContent = 'Comments are disabled for this video.';
+        btn.style.display = 'none';
+        return;
+      }
+      if (data.error) {
+        showCommentLoadFailure(data.error === 'temporarily_unavailable');
+        return;
+      }
 
-    for (var i = 0; i < data.comments.length; i++) {
-      var c = data.comments[i];
+      var comments = Array.isArray(data.comments) ? data.comments : [];
+      for (var i = 0; i < comments.length; i++) {
+      var c = comments[i];
       var div = document.createElement('div');
       div.className = 'comment';
       div.innerHTML =
@@ -2712,9 +2887,15 @@ function _initCommentsInner(section) {
           function loadReplies() {
             replyBtn.textContent = 'Loading...';
             replyBtn.disabled = true;
-            fetch('/api/comments/replies?token=' + encodeURIComponent(currentToken))
-              .then(function (r) { return r.json(); })
+            withUiRequestDeadline(function (signal) {
+              return fetch('/api/comments/replies?token=' + encodeURIComponent(currentToken), { signal: signal })
+                .then(function (r) {
+                  if (!r.ok) throw new Error('Replies request failed');
+                  return r.json();
+                });
+            }, Number(window.__commentsRequestTimeoutMs) || 15000, 'Replies took too long to load.')
               .then(function (d) {
+                if (!d || !Array.isArray(d.replies)) throw new Error('Invalid replies response');
                 appendReplies(d);
                 loaded = true;
                 if (currentToken) {
@@ -2740,12 +2921,19 @@ function _initCommentsInner(section) {
           });
         })(c.replyContinuation, div);
       }
-    }
+      }
 
-    if (data.totalCount) heading.textContent = data.totalCount;
-    nextPageToken = data.nextPageToken;
-    status.textContent = '';
-    btn.style.display = nextPageToken ? 'block' : 'none';
+      if (data.totalCount) heading.textContent = data.totalCount;
+      nextPageToken = data.nextPageToken;
+      status.textContent = '';
+      btn.style.display = nextPageToken ? 'block' : 'none';
+    } finally {
+      commentsLoading = false;
+      if (btn.style.display !== 'none' && btn.textContent !== 'Try again') {
+        btn.disabled = false;
+        btn.textContent = 'Load More';
+      }
+    }
   }
 
   btn.addEventListener('click', function () {
@@ -2827,16 +3015,19 @@ function initWatchLater() {
       var isAdded = btn.classList.contains('added');
       var matchingButtons = document.querySelectorAll('.watch-later-btn[data-watch-later-id="' + videoId + '"]');
       matchingButtons.forEach(function (b) { b.disabled = true; });
-      fetch('/playlists/local_watch_later/items', {
-        method: isAdded ? 'DELETE' : 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          videoId: videoId,
-          title: btn.dataset.watchLaterTitle || '',
-          channelTitle: btn.dataset.watchLaterChannel || '',
-          channelId: btn.dataset.watchLaterChannelId || ''
-        })
-      }).then(function (response) {
+      withUiRequestDeadline(function (signal) {
+        return fetch('/playlists/local_watch_later/items', {
+          method: isAdded ? 'DELETE' : 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          signal: signal,
+          body: JSON.stringify({
+            videoId: videoId,
+            title: btn.dataset.watchLaterTitle || '',
+            channelTitle: btn.dataset.watchLaterChannel || '',
+            channelId: btn.dataset.watchLaterChannelId || ''
+          })
+        });
+      }, 15000, 'Watch later update timed out.').then(function (response) {
         if (!response.ok) throw new Error('Watch later update failed');
         matchingButtons.forEach(function (b) {
           b.classList.toggle('added', !isAdded);
@@ -3226,6 +3417,44 @@ function escapeHtml(str) {
   }
 })();
 
+// Last-resort guard for the whole watch runtime. It also covers failures where
+// player-page.js itself never executes, so no bundle-local error handler exists.
+var visiblePlayerDeadline = 0;
+function clearVisiblePlayerDeadline() {
+  if (visiblePlayerDeadline) clearTimeout(visiblePlayerDeadline);
+  visiblePlayerDeadline = 0;
+}
+function armVisiblePlayerDeadline() {
+  clearVisiblePlayerDeadline();
+  var container = document.getElementById('player-container');
+  var video = document.getElementById('player');
+  if (!container || !video) return;
+  visiblePlayerDeadline = setTimeout(function () {
+    visiblePlayerDeadline = 0;
+    if (!container.isConnected
+      || container.classList.contains('player-ready')
+      || container.classList.contains('player-fallback')) return;
+    try {
+      if (window._playerEngine && window._playerEngine.destroy) window._playerEngine.destroy();
+    } catch (e) {}
+    container.classList.remove('player-buffering');
+    container.classList.add('player-fallback');
+    var error = document.createElement('div');
+    error.className = 'player-error';
+    error.textContent = 'The video took too long to start. ';
+    var retry = document.createElement('button');
+    retry.type = 'button';
+    retry.textContent = 'Try again';
+    retry.addEventListener('click', function () { window.location.reload(); });
+    error.appendChild(retry);
+    container.replaceChildren(error);
+    setNavStreamVia('');
+    finishShellLoad();
+  }, Math.max(1000, Number(window.__visiblePlayerTimeoutMs) || 95000));
+}
+window._armVisiblePlayerDeadline = armVisiblePlayerDeadline;
+window._clearVisiblePlayerDeadline = clearVisiblePlayerDeadline;
+
 // On full page load, if URL is a watch page but the SW served /offline
 // (no player element), build a minimal player from IDB chunks.
 function tryOfflineWatchRecovery() {
@@ -3243,6 +3472,7 @@ if (document.readyState === 'loading') {
   document.addEventListener('DOMContentLoaded', function () {
     if (_isOffline) showOfflineBadge();
     tryOfflineWatchRecovery();
+    armVisiblePlayerDeadline();
     initComments();
     initLiveChat();
     initTags();
@@ -3264,6 +3494,7 @@ if (document.readyState === 'loading') {
 } else {
   if (_isOffline) showOfflineBadge();
   tryOfflineWatchRecovery();
+  armVisiblePlayerDeadline();
   initComments();
   initLiveChat();
   initTags();

@@ -240,6 +240,8 @@ async function enqueueExtraction(videoId, timeoutMs) {
           videoId,
           priority: priorityName,
           forceRefresh: options.forceRefresh === true,
+          preferRich: options.preferRich === true,
+          preferCaptions: options.preferCaptions === true,
         }, {
           jobId, // dedup by videoId
           priority,
@@ -270,6 +272,8 @@ async function enqueueExtraction(videoId, timeoutMs) {
           ...job.data,
           priority: 'playback',
           forceRefresh: job.data.forceRefresh === true || options.forceRefresh === true,
+          preferRich: job.data.preferRich === true || options.preferRich === true,
+          preferCaptions: job.data.preferCaptions === true || options.preferCaptions === true,
         }).catch(() => {}),
       ]), QUEUE_OPERATION_TIMEOUT_MS, 'BullMQ promote');
       const keys = queueAdmissionKeys('extraction');

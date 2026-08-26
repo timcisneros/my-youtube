@@ -91,12 +91,7 @@ function parseRelativeActivityTime(value: unknown, now = Date.now()): string {
   return new Date(now - amount * unitMs[match[2]]).toISOString();
 }
 
-function isPlayableSubscriptionActivity(kind: SubscriptionActivityKind): boolean {
-  return kind === 'video' || kind === 'short' || kind === 'stream' || kind === 'premiere';
-}
-
 export {
-  isPlayableSubscriptionActivity,
   normalizeSubscriptionActivity,
   parseRelativeActivityTime,
   subscriptionActivityContentHash,

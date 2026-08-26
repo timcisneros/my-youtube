@@ -66,4 +66,3 @@ function getStatusConnectionState() {
 updateStatusConnectionMetrics();
 
 export { acquireStatusConnection, getStatusConnectionState };
-export type { StatusTransport };

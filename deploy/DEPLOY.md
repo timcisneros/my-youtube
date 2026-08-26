@@ -12,12 +12,89 @@ reaching your users.
 
 ## Table of Contents
 
-1. [Single Machine (1-10K users)](#single-machine-1-10k-users)
-2. [Docker Deployment (10K-100K users)](#docker-deployment-10k-100k-users)
-3. [Multi-Region (100K-1M+ users)](#multi-region-100k-1m-users)
-4. [Monitoring & Alerting](#monitoring--alerting)
-5. [Security Hardening](#security-hardening)
-6. [Maintenance](#maintenance)
+1. [Production Releases](#production-releases)
+2. [Single Machine (1-10K users)](#single-machine-1-10k-users)
+3. [Docker Deployment (10K-100K users)](#docker-deployment-10k-100k-users)
+4. [Multi-Region (100K-1M+ users)](#multi-region-100k-1m-users)
+5. [Monitoring & Alerting](#monitoring--alerting)
+6. [Security Hardening](#security-hardening)
+7. [Maintenance](#maintenance)
+
+---
+
+## Production Releases
+
+Use `.github/workflows/production-release.yml` for releases to the small-host
+production profile. A release is an exact commit, built once in CI and published
+as separate application and edge images. The production host never runs
+`git pull`, `pnpm install`, or `docker compose build`.
+
+The release controller performs these steps under an exclusive host lock:
+
+1. Pull the new commit-tagged images and verify the Compose configuration.
+2. Stop the single application instance and make a timestamped data-volume backup.
+3. Run the database migration as a one-shot container.
+4. Start the application, require `/health/ready`, then start and validate Nginx.
+5. Check the public readiness URL when configured and record the release as current.
+6. Restore the previous image tag automatically if startup or validation fails.
+
+Database migrations must remain backward-compatible with the immediately previous
+application release because rollback changes images, not database contents. The
+small-host profile has a brief maintenance interruption during backup and
+migration; it does not claim zero downtime.
+
+### One-time production host setup
+
+Install Docker Engine with the Compose plugin and `flock` (from `util-linux`).
+Create a deployment directory, then copy and edit the production environment:
+
+```bash
+sudo install -d -o "$USER" -g "$USER" -m 750 /opt/myyoutube-production/deploy
+cp deploy/production.env.example /opt/myyoutube-production/.env.production
+chmod 600 /opt/myyoutube-production/.env.production
+```
+
+Set `APP_DATA_VOLUME` to the existing volume name before the first managed
+release. An incorrect name creates a fresh empty database. For private GHCR
+packages, authenticate the host once using a narrowly scoped token with
+`read:packages`:
+
+```bash
+docker login ghcr.io
+```
+
+Keep TLS at the host reverse proxy or tunnel and forward it to
+`127.0.0.1:8080` (or `PRODUCTION_PORT`). The app port itself is never published.
+
+### GitHub production environment
+
+Create a protected GitHub environment named `production`, require a reviewer,
+and configure:
+
+| Name | Kind | Purpose |
+| --- | --- | --- |
+| `PRODUCTION_HOST` | Variable | SSH hostname or IP |
+| `PRODUCTION_USER` | Variable | Unprivileged user allowed to operate Docker |
+| `PRODUCTION_DEPLOY_PATH` | Variable | Absolute path, e.g. `/opt/myyoutube-production` |
+| `PRODUCTION_HEALTH_URL` | Variable | Public HTTPS origin used for the final readiness check |
+| `PRODUCTION_SSH_PRIVATE_KEY` | Secret | Dedicated deployment key |
+| `PRODUCTION_SSH_KNOWN_HOSTS` | Secret | Pinned `known_hosts` entry; never use `StrictHostKeyChecking=no` |
+
+Run **Production release** from GitHub Actions and provide the commit, tag, or
+branch. CI resolves it to a full commit SHA, repeats the release test gate,
+publishes non-overwritable SHA tags with provenance attestations, and deploys only
+after the production environment approval.
+
+For an operator-initiated rollback on the host:
+
+```bash
+cd /opt/myyoutube-production
+deploy/production-release.sh rollback
+```
+
+Backups are stored under `backups/` and retained for 30 days. Copy them to a
+separate machine or object store; a backup on the same host is not disaster
+recovery.
 
 ---
 
@@ -38,9 +115,12 @@ sudo apt install -y nodejs
 # ffmpeg (required for yt-dlp post-processing)
 sudo apt install -y ffmpeg
 
-# yt-dlp (latest release)
-sudo curl -L https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp \
+# yt-dlp (reviewed, checksum-pinned release)
+sudo curl --fail --location \
+  https://github.com/yt-dlp/yt-dlp/releases/download/2026.08.19/yt-dlp \
   -o /usr/local/bin/yt-dlp
+echo '1fa6733c37ea6fb51c99ad8fe785e7b7e5f3246c9b980230329d4fb72ed8d4d6  /usr/local/bin/yt-dlp' \
+  | sha256sum --check -
 sudo chmod +x /usr/local/bin/yt-dlp
 
 # nginx + certbot
@@ -369,18 +449,12 @@ docker compose exec postgres pg_dump -U myyoutube myyoutube | gzip > backup.sql.
 
 ### 9. Updates
 
-```bash
-# Pull latest code
-git pull
-
-# Rebuild and restart with zero downtime
-docker compose build
-docker compose up -d --remove-orphans
-
-# Update yt-dlp inside running containers
-docker compose exec web yt-dlp -U
-docker compose exec extraction-worker yt-dlp -U
-```
+Do not update production from a mutable checkout. Use the [Production
+Releases](#production-releases) workflow above. The full-stack Compose file is
+still useful for staging and capacity testing, but `up --build` is not the
+production release mechanism. yt-dlp is pinned and checksum-verified in the
+Dockerfile; update that pin through a reviewed source change and release it as a
+new image.
 
 ---
 
@@ -446,11 +520,11 @@ Using Cloudflare (example):
 # Cloudflare Load Balancer config (via dashboard or API)
 Pool: eu-pool
   Origins: eu-web-1.example.com, eu-web-2.example.com
-  Health check: GET /favicon.ico -> expect 204
+  Health check: GET /health/ready -> expect 200
 
 Pool: us-pool
   Origins: us-web-1.example.com, us-web-2.example.com
-  Health check: GET /favicon.ico -> expect 204
+  Health check: GET /health/ready -> expect 200
 
 Steering: Geographic
   EU traffic -> eu-pool (fallback: us-pool)
@@ -977,23 +1051,14 @@ Update `REDIS_URL` to include the password:
 REDIS_URL=redis://:YOUR_STRONG_REDIS_PASSWORD@localhost:6379
 ```
 
-### Regular yt-dlp Updates
+### Reviewed yt-dlp Updates
 
-yt-dlp must be updated frequently as YouTube changes their API. Set up a cron job:
-
-```bash
-# Update yt-dlp daily at 4am and restart workers to pick up changes
-cat > /etc/cron.d/myyoutube-ytdlp-update << 'EOF'
-0 4 * * * root /usr/local/bin/yt-dlp -U && systemctl restart myyoutube-worker 2>/dev/null; true
-EOF
-```
-
-For Docker deployments:
-
-```bash
-# Add to crontab on the Docker host:
-0 4 * * * docker compose -f /opt/myyoutube/app/docker-compose.yml exec -T web yt-dlp -U && docker compose -f /opt/myyoutube/app/docker-compose.yml exec -T extraction-worker yt-dlp -U && docker compose -f /opt/myyoutube/app/docker-compose.yml restart extraction-worker
-```
+yt-dlp needs frequent updates as YouTube changes its API, but mutating a running
+container or host binary bypasses CI and makes rollback nondeterministic. Update
+`YT_DLP_VERSION` and `YT_DLP_SHA256` in the Dockerfile (and the matching Ansible
+variables for systemd installations), verify the checksum from the upstream
+release, and publish a normal reviewed release. Do not run `yt-dlp -U` from cron
+in production.
 
 ### Additional Hardening
 
@@ -1009,16 +1074,14 @@ For Docker deployments:
 
 ## Maintenance
 
-### Rolling Restarts (Zero Downtime)
+### Restarts
 
 ```bash
-# Single machine: dist/cluster.js handles worker rotation
+# A single machine/process has a brief interruption during restart.
 sudo systemctl restart myyoutube
 
-# Docker: rolling update
-docker compose up -d --no-deps --build web
-docker compose up -d --no-deps --build extraction-worker
-docker compose up -d --no-deps edge
+# Production Docker releases are health-gated by the release controller.
+deploy/production-release.sh deploy
 ```
 
 ### Database Migrations

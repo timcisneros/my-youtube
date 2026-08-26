@@ -1,9 +1,13 @@
 {
-  "ignore": ["public/**"],
-  "ignoreBinaries": ["ffmpeg"],
+  "$schema": "https://unpkg.com/knip@6/schema.json",
+  "ignore": [
+    "tests/fixtures/*.mjs",
+    "public/live-chat-worker.js",
+    "public/native-player-engine.min.js",
+    "public/player-page.js",
+    "public/player-telemetry.js",
+    "public/player-telemetry.min.js"
+  ],
   "ignoreDependencies": ["ejs"],
-  "ignoreExportsUsedInFile": {
-    "interface": true,
-    "type": true
-  }
+  "ignoreBinaries": ["ffmpeg", "ffprobe"]
 }

@@ -57,6 +57,9 @@ pnpm run dev
 
 The optional PostgreSQL, Redis, S3, and worker settings are documented in
 [`deploy/DEPLOY.md`](deploy/DEPLOY.md) and the compose files.
+Production releases use commit-tagged container images, an explicit migration
+step, readiness gates, and automatic image rollback; see the Production Releases
+section before deploying a public instance.
 
 ### Public link previews
 
@@ -66,6 +69,19 @@ Shared watch pages advertise a range-capable H.264/AAC MP4 served entirely
 through this proxy; a scoped, expiring capability authorizes only that media
 resource. Videos without a compatible progressive MP4, including some live
 streams, retain the poster/link fallback.
+
+### SponsorBlock
+
+SponsorBlock support is built into the custom player; installing the browser
+extension is not required. The server requests community segments through
+SponsorBlock's k-anonymous hash-prefix API, filters the response to the exact
+video locally, and gives the browser only the matching segments. Player
+settings can skip paid sponsors, skip all marked categories, or disable the
+feature. Timeline markers and an Undo action remain inside the first-party
+player UI.
+
+Segment data is provided by [SponsorBlock](https://sponsor.ajay.app/) under its
+[database/API license](https://github.com/ajayyy/SponsorBlock/wiki/Database-and-API-License).
 
 ## Verification
 

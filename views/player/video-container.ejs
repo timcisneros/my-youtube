@@ -15,6 +15,27 @@
         <div class="player-live-chat-list" role="log" aria-label="<%= renderedChatMode === 'live' ? 'Live chat messages' : 'Live chat replay messages' %>"></div>
       </section>
     </div>
+    <aside class="player-queue is-collapsed" id="player-queue" aria-label="Playback queue">
+      <div class="player-queue-header">
+        <div>
+          <strong>Up next</strong>
+          <span id="player-queue-count"></span>
+        </div>
+        <div class="player-queue-actions">
+          <button type="button" id="player-queue-collapse" aria-expanded="false" title="Expand queue">+</button>
+          <button type="button" id="player-queue-clear" title="Clear queue">Clear</button>
+        </div>
+      </div>
+      <div class="player-queue-body">
+        <form class="player-queue-add" id="player-queue-add">
+          <label class="sr-only" for="player-queue-input">Video link or ID</label>
+          <input id="player-queue-input" type="text" inputmode="url" autocomplete="off" placeholder="Paste video link or ID">
+          <button type="submit">Add</button>
+        </form>
+        <div class="player-queue-status" id="player-queue-status" role="status" aria-live="polite"></div>
+        <div class="player-queue-list" id="player-queue-list"></div>
+      </div>
+    </aside>
     <div class="player-primary">
       <h1 class="player-title"><%= video.title || '' %></h1>
       <% const renderedSubscriberCount = formatStatCount(video.subscriberCount); %>
@@ -77,7 +98,7 @@
         <div class="player-playlist-items">
           <% for (const item of playlist.items) { %>
             <% if (item.available && item.videoId) { %>
-              <a href="/watch?v=<%= item.videoId %>&list=<%= playlist.playlistId %>&index=<%= item.index %>" class="player-playlist-item<%= item.videoId === video.videoId ? ' active' : '' %>">
+              <a href="/watch?v=<%= item.videoId %>" class="player-playlist-item<%= item.videoId === video.videoId ? ' active' : '' %>">
                 <span class="player-playlist-index"><%= item.index %></span>
                 <img data-src="/api/stream/<%= item.videoId %>/thumb" alt="" class="player-playlist-thumb lazy-thumb" width="96" height="54">
                 <span class="player-playlist-title"><%= item.title %></span>

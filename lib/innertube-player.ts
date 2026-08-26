@@ -43,6 +43,14 @@ function liveTimestamp(value: unknown) {
   return Number.isFinite(ms) ? Math.floor(ms / 1000) : undefined;
 }
 
+function byteRange(value: unknown) {
+  const range = value as { start?: unknown; end?: unknown } | undefined;
+  const start = Number(range?.start);
+  const end = Number(range?.end);
+  if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start < 0 || end < start) return '';
+  return `${start}-${end}`;
+}
+
 /**
  * Convert an Innertube player response into the subset of yt-dlp's result
  * consumed by the stream and metadata pipelines.
@@ -69,6 +77,11 @@ function normalizeInnertubePlayerResponse(data, isAllowedMediaUrl: MediaUrlValid
     const mediaType = mimeMatch[1];
     const container = mimeMatch[2];
     const codec = mimeMatch[3];
+    // Innertube already tells us where the MP4 initialization and segment
+    // index boxes live. Retaining those ranges avoids probing every selected
+    // rendition before the first DASH manifest can be returned.
+    const initRange = byteRange(format.initRange);
+    const indexRange = byteRange(format.indexRange);
     const normalized = {
       format_id: String(format.itag),
       url: format.url,
@@ -82,6 +95,10 @@ function normalizeInnertubePlayerResponse(data, isAllowedMediaUrl: MediaUrlValid
       target_duration: Number(format.targetDurationSec) || undefined,
       protocol: 'https',
       http_headers: {},
+      ...(initRange && indexRange ? {
+        init_range: initRange,
+        index_range: indexRange,
+      } : {}),
     };
 
     if (mediaType === 'video' && format.audioQuality) {

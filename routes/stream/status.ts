@@ -41,5 +41,4 @@ export {
   notifyExtractionStep,
   notifyExtractionDone,
   mountStatusRoutes,
-  extractionProgressTopic,
 };

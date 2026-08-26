@@ -40,6 +40,52 @@
           }
         }
 
+        function uniqueQualityTracks(tracks) {
+          var byHeight = {};
+          for (var i = 0; i < tracks.length; i++) {
+            var track = tracks[i];
+            var height = Number(track.height) || 0;
+            if (!height) continue;
+            var current = byHeight[height];
+            var score = (track.active ? 1000000 : 0)
+              + (track.selectable !== false ? 100000 : 0)
+              + (track.autoSelectable !== false ? 10000 : 0)
+              + (Number(track.bandwidth) || 0) / 1000000;
+            var currentScore = current
+              ? (current.active ? 1000000 : 0)
+                + (current.selectable !== false ? 100000 : 0)
+                + (current.autoSelectable !== false ? 10000 : 0)
+                + (Number(current.bandwidth) || 0) / 1000000
+              : -1;
+            if (!current || score > currentScore) byHeight[height] = track;
+          }
+          return Object.keys(byHeight).map(function (height) { return byHeight[height]; })
+            .sort(function (a, b) { return b.height - a.height; });
+        }
+
+        function displayedQualityTrack() {
+          try {
+            if (player.getPresentedVariantTrack) return player.getPresentedVariantTrack();
+            return player.getActiveVariantTrack ? player.getActiveVariantTrack() : null;
+          } catch (e) {
+            return null;
+          }
+        }
+
+        function clearBufferForManualQualitySwitch() {
+          try {
+            // VOD needs the old rendition removed around the playhead before
+            // the new initialization segment is installed. Keeping those
+            // bytes can strand the decoder on the old representation and
+            // leave playback waiting after a manual quality change. Live
+            // streams keep their short playable window to avoid a needless
+            // rebuffer at the live edge.
+            return !(player.isLive && player.isLive());
+          } catch (e) {
+            return true;
+          }
+        }
+
         function rebuildQualityMenu() {
           // Remove all children except back button
           var children = qualityMenu.querySelectorAll('button:not(.player-back-btn)');
@@ -58,12 +104,7 @@
 
           var tracks = [];
           try { tracks = player.getVariantTracks(); } catch (e) {}
-          var assetUri = '';
-          try { assetUri = player.getAssetUri && player.getAssetUri(); } catch (e) {}
-          var isProgressive = !tracks.length && !assetUri;
-
-          if (isProgressive) {
-            // Progressive mode — show current resolution only
+          if (!tracks.length) {
             var h = video.videoHeight || 0;
             if (h) {
               var btn = document.createElement('button');
@@ -77,55 +118,58 @@
             return;
           }
 
-          // Dedupe by height
-          var seen = {};
-          var unique = [];
-          for (var i = 0; i < tracks.length; i++) {
-            var h = tracks[i].height;
-            if (h && !seen[h]) {
-              seen[h] = true;
-              unique.push(tracks[i]);
-            }
-          }
-          unique.sort(function (a, b) { return b.height - a.height; });
+          // Multiple codec renditions may share a resolution. Prefer the
+          // active/playable rendition instead of hiding the usable one just
+          // because an unsupported codec appeared first.
+          var unique = uniqueQualityTracks(tracks);
+          var presentedTrack = displayedQualityTrack();
+          var supportsAuto = false;
+          try { supportsAuto = !!(player.isAbrSupported && player.isAbrSupported()); } catch (e) {}
 
           // Auto option
-          var autoBtn = document.createElement('button');
-          var autoSpan = document.createElement('span');
-          autoSpan.textContent = 'Auto';
-          if (abrEnabled) {
-            autoSpan.classList.add('player-chosen-item');
-            autoBtn.appendChild(makeCheckmark());
+          if (supportsAuto && unique.length > 1) {
+            var autoBtn = document.createElement('button');
+            var autoSpan = document.createElement('span');
+            autoSpan.textContent = 'Auto';
+            if (abrEnabled) {
+              autoSpan.classList.add('player-chosen-item');
+              autoBtn.appendChild(makeCheckmark());
+            }
+            autoBtn.appendChild(autoSpan);
+            autoBtn.addEventListener('click', function () {
+              abrEnabled = true;
+              localStorage.setItem('player-quality', 'auto');
+              safePlayerCall(function () { player.configure({ abr: { enabled: true } }); });
+              rebuildQualityMenu();
+              updateQualityState();
+            });
+            qualityMenu.appendChild(autoBtn);
           }
-          autoBtn.appendChild(autoSpan);
-          autoBtn.addEventListener('click', function () {
-            abrEnabled = true;
-            localStorage.setItem('player-quality', 'auto');
-            safePlayerCall(function () { player.configure({ abr: { enabled: true } }); });
-            rebuildQualityMenu();
-            updateQualityState();
-          });
-          qualityMenu.appendChild(autoBtn);
 
           for (var j = 0; j < unique.length; j++) {
             (function (track) {
               var btn = document.createElement('button');
               var span = document.createElement('span');
               span.textContent = track.height + 'p';
-              if (!abrEnabled && track.active) {
+              var isPresented = presentedTrack
+                ? String(track.id) === String(presentedTrack.id)
+                : (!player.getPresentedVariantTrack && track.active);
+              if ((!supportsAuto || unique.length === 1 || !abrEnabled) && isPresented) {
                 span.classList.add('player-chosen-item');
                 btn.appendChild(makeCheckmark());
               }
+              if (track.selectable === false) {
+                btn.disabled = true;
+                btn.title = 'This quality is not supported by this browser';
+              }
               btn.appendChild(span);
               btn.addEventListener('click', function () {
+                if (track.selectable === false) return;
                 abrEnabled = false;
                 localStorage.setItem('player-quality', String(track.height));
                 safePlayerCall(function () {
                   player.configure({ abr: { enabled: false } });
-                  // Preserve already-playable media and switch at the next
-                  // segment boundary. Clearing a live SourceBuffer here turns
-                  // an ordinary quality choice into an avoidable rebuffer.
-                  player.selectVariantTrack(track, false);
+                  player.selectVariantTrack(track, clearBufferForManualQualitySwitch());
                 });
                 rebuildQualityMenu();
                 updateQualityState();
@@ -137,27 +181,33 @@
 
         window._updateQualityState = updateQualityState;
         function updateQualityState() {
-          if (engine.recovering || engine.networkTrouble) return;
+          // A server-outage hold freezes provider state; re-reading it
+          // mid-hold would only churn the label. Recovery-driven rendition
+          // switches must still land here: a storm downswitch completing
+          // while `recovering` otherwise leaves the gear badge stuck on a
+          // resolution the player is no longer presenting.
+          if (engine.networkTrouble) return;
           if (isAudioOnlyActive()) {
             qualityRow.stateSpan.textContent = 'Audio only';
             settingsBtn.classList.remove('yt-hd-active');
             return;
           }
-          var isProgressive = false;
+          var tracks = [];
           safePlayerCall(function () {
-            var tracks = [];
             try { tracks = player.getVariantTracks(); } catch (e) {}
-            isProgressive = !tracks.length && !player.getAssetUri();
           });
-          if (isProgressive) {
+          var unique = uniqueQualityTracks(tracks);
+          var supportsAuto = false;
+          try { supportsAuto = !!(player.isAbrSupported && player.isAbrSupported()); } catch (e) {}
+          if (!unique.length) {
             var h = video.videoHeight || 0;
             qualityRow.stateSpan.textContent = h ? h + 'p' : '';
-          } else if (abrEnabled) {
+          } else if (supportsAuto && abrEnabled && unique.length > 1) {
             qualityRow.stateSpan.textContent = 'Auto';
           } else {
             var activeTrack = null;
-            safePlayerCall(function () { activeTrack = player.getActiveVariantTrack && player.getActiveVariantTrack(); });
-            if (!activeTrack) {
+            safePlayerCall(function () { activeTrack = displayedQualityTrack(); });
+            if (!activeTrack && !player.getPresentedVariantTrack) {
               var tracks = [];
               try { tracks = player.getVariantTracks(); } catch (e) {}
               for (var i = 0; i < tracks.length; i++) {
@@ -172,17 +222,22 @@
         function syncHdBadge() {
           var isHd = false;
           try {
-            var activeTrack = player.getActiveVariantTrack && player.getActiveVariantTrack();
-            if (activeTrack) {
-              isHd = activeTrack.height >= 720;
-            } else {
+            var activeTrack = displayedQualityTrack();
+            if (!activeTrack && !player.getPresentedVariantTrack) {
               var tracks = player.getVariantTracks();
               for (var i = 0; i < tracks.length; i++) {
-                if (tracks[i].active) {
-                  isHd = tracks[i].height >= 720;
-                  break;
-                }
+                if (tracks[i].active) { activeTrack = tracks[i]; break; }
               }
+            }
+            if (activeTrack) {
+              // Perceived sharpness follows the shorter edge. A portrait
+              // upload must not earn the HD badge off its long-edge height
+              // alone: 480x854 presents like 480p, not HD.
+              var shortEdge = Math.min(
+                activeTrack.width > 0 ? activeTrack.width : Infinity,
+                activeTrack.height > 0 ? activeTrack.height : Infinity
+              );
+              isHd = shortEdge >= 720;
             }
           } catch (e) {}
           settingsBtn.classList.toggle('yt-hd-active', isHd);
@@ -197,12 +252,14 @@
           try { tracks = player.getVariantTracks(); } catch (e) {}
           if (!tracks.length) return;
           var targetHeight = parseInt(savedQuality, 10);
-          var match = tracks.find(function (t) { return t.height === targetHeight; });
+          var match = uniqueQualityTracks(tracks).find(function (t) {
+            return t.height === targetHeight && t.selectable !== false;
+          });
           if (match) {
             abrEnabled = false;
             safePlayerCall(function () {
               player.configure({ abr: { enabled: false } });
-              player.selectVariantTrack(match, false);
+              player.selectVariantTrack(match, clearBufferForManualQualitySwitch());
             });
             _qualityRestored = true;
           }
@@ -228,6 +285,10 @@
           scheduleQualityRebuild();
         });
         video.addEventListener('loadedmetadata', scheduleQualityRebuild);
+        video.addEventListener('timeupdate', updateQualityState);
+        addPlayerCleanup(function () {
+          video.removeEventListener('timeupdate', updateQualityState);
+        });
         qualityRow.button.addEventListener('click', function () {
           restoreSavedQuality();
           rebuildQualityMenu();
