@@ -1,13 +1,10 @@
 <%- include('player/video-container') %>
 
-<script>
-<% if (typeof inlineMPD !== 'undefined' && inlineMPD) { %>
-window.__inlineMPD = <%- JSON.stringify(inlineMPD).replace(/</g, '\\u003c') %>;
-window.__inlineMPDConsumedAt = 0;
-<% } %>
-window.__playerBootstrap = <%- JSON.stringify({
+<template id="player-bootstrap"><%- JSON.stringify({
   videoId: video.videoId,
   streamToken,
+  playbackAttemptId: typeof playbackAttemptId !== 'undefined' ? playbackAttemptId : '',
+  inlineMPD: typeof inlineMPD !== 'undefined' ? inlineMPD : '',
   playerDrmServers: typeof playerDrmServers !== 'undefined' ? playerDrmServers : {},
   downloadedHeight: typeof downloadedHeight !== 'undefined' ? downloadedHeight : 0,
   liveStatus: video.liveStatus || '',
@@ -15,6 +12,9 @@ window.__playerBootstrap = <%- JSON.stringify({
   playlistNextUrl: typeof playlist !== 'undefined' && playlist ? playlist.nextUrl : '',
   requestedPlaylistId: typeof requestedPlaylistId !== 'undefined' ? requestedPlaylistId : '',
   requestedPlaylistIndex: typeof requestedPlaylistIndex !== 'undefined' ? requestedPlaylistIndex : 0,
+  playlistWatchUrls: typeof playlist !== 'undefined' && playlist && Array.isArray(playlist.items)
+    ? Object.fromEntries(playlist.items.filter(item => item.watchUrl).map(item => [item.videoId, item.watchUrl]))
+    : {},
   playbackQueue: typeof playbackQueue !== 'undefined' ? playbackQueue : null,
   title: video.title || '',
   channelTitle: video.channelTitle || '',
@@ -24,55 +24,5 @@ window.__playerBootstrap = <%- JSON.stringify({
   savedPosition: typeof savedPosition !== 'undefined' ? savedPosition : 0,
   nativePlayerUrl: runtimeAssetUrl('native-player-engine.min.js'),
   liveChatWorkerUrl: runtimeAssetUrl('live-chat-worker.js'),
-}).replace(/</g, '\\u003c') %>;
-(function resolveInitialPlayerIdentity(bootstrap) {
-  function applyIdentity(identity) {
-    if (!identity) return;
-    var title = String(identity.title || '').trim();
-    if (title && title !== bootstrap.videoId) {
-      bootstrap.title = title;
-      var titleEl = document.querySelector('.player-title');
-      if (titleEl) titleEl.textContent = title;
-    }
-    var channelTitle = String(identity.channelTitle || '').trim();
-    if (channelTitle) {
-      bootstrap.channelTitle = channelTitle;
-      var channelEl = document.querySelector('.player-channel');
-      if (channelEl && !channelEl.textContent.trim()) channelEl.textContent = channelTitle;
-    }
-  }
-  window.__applyPlayerIdentity = applyIdentity;
-  if (bootstrap.title) return;
-  fetch('/watch/identity?v=' + encodeURIComponent(bootstrap.videoId), {
-    headers: { Accept: 'application/json' }
-  })
-    .then(function (response) {
-      if (!response.ok) throw new Error('Identity unavailable');
-      return response.json();
-    })
-    .then(applyIdentity)
-    .catch(function (err) {
-      console.warn('[player-identity]', err.message || err);
-    });
-})(window.__playerBootstrap);
-</script>
-<script>
-(function guardPlayerRuntime() {
-  setTimeout(function () {
-    var container = document.getElementById('player-container');
-    if (!container
-      || container.classList.contains('player-ready')
-      || container.classList.contains('player-fallback')) return;
-    try {
-      if (window._playerEngine && window._playerEngine.destroy) window._playerEngine.destroy();
-    } catch (e) {}
-    container.classList.remove('player-buffering');
-    container.classList.add('player-fallback');
-    container.innerHTML = '<div class="player-error">The video took too long to start. '
-      + '<button type="button" onclick="window.location.reload()">Try again</button></div>';
-    if (window._stopLoadTimer) window._stopLoadTimer();
-    if (window._finishLoadingBar) window._finishLoadingBar();
-  }, Math.max(1000, Number(window.__visiblePlayerTimeoutMs) || 95000));
-})();
-</script>
+}).replace(/</g, '\\u003c') %></template>
 </main>

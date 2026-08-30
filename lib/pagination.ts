@@ -1,9 +1,10 @@
+import { operationalEnvironment } from './runtime-config.js';
 interface OffsetPageResult<T> {
   items: T[];
   totalResults: number;
 }
 
-const PAGINATION_MAX_PAGE = Math.max(100, Number(process.env.PAGINATION_MAX_PAGE) || 2_500);
+const PAGINATION_MAX_PAGE = Math.max(100, Number(operationalEnvironment.PAGINATION_MAX_PAGE) || 2_500);
 
 async function loadOffsetPage<T>(
   requestedPage: unknown,

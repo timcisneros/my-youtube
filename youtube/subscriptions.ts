@@ -1,7 +1,7 @@
 /**
  * Subscription management — fetching and caching user subscriptions.
  */
-import db from '../db.js';
+import { subscriptionDatabase as db } from '../lib/database-repositories.js';
 import {
   buildCursorNavigation,
   decodeSubscriptionCursor,

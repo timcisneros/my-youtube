@@ -83,8 +83,8 @@ telemetry expectations stable.
 
 ## Consumer audit (verified)
 
-- `getActiveVariantTrack()`: 4 external call sites — `views/player/quality-menu.ejs`
-  (×2, mirrored into `public/player-page.js`) — badge + label only. All want
+- `getActiveVariantTrack()`: external call sites live only in
+  `public/player-page.js` — badge + label only. All want
   presented.
 - `embed-player.js`: zero usages.
 - Internal engine reads of `this.activeVariant` / `this.activeVideo`: 61 sites —
@@ -104,7 +104,7 @@ full browser suite green twice consecutively, no new single-test flakes on
   verification gap acknowledged after the storage unification).
 - Characterization tests pinning current `getActiveVariantTrack()` flip points
   for all three providers (these will be updated, not deleted, in phase 2).
-- Add the consumer-audit note to `views/player/quality-menu.ejs` so future UI
+- Add the consumer-audit note to `public/player-page.js` so future UI
   code knows which accessor to use.
 - **Done ahead of this plan**: the `fixtureSameHeight=1` fixture ladder tier
   (v360hi, 640x360 @ 1.4Mbps beside v360's 800k) now covers edge case 3 with

@@ -1,6 +1,8 @@
+import { operationalEnvironment } from './runtime-config.js';
 import { getLatestTaskEvent, publishTaskEvent } from './task-events.js';
 import { refreshVideoDetails } from '../youtube/video-details.js';
 import { publishVideoDetails, videoDetailsTopic } from './video-details-topic.js';
+import { acquireLock, releaseLock, renewLock } from './cache.js';
 
 type LiveDetailsEntry = {
   watchers: number;
@@ -10,11 +12,12 @@ type LiveDetailsEntry = {
 };
 
 const VIDEO_DETAILS_INTERVAL_MS = Math.max(30_000,
-  Number(process.env.VIDEO_DETAILS_INTERVAL_MS)
-  || Number(process.env.LIVE_DETAILS_INTERVAL_MS)
+  Number(operationalEnvironment.VIDEO_DETAILS_INTERVAL_MS)
+  || Number(operationalEnvironment.LIVE_DETAILS_INTERVAL_MS)
   || 60_000);
 const INCOMPLETE_DETAILS_MAX_RETRIES = Math.max(1,
-  Number(process.env.INCOMPLETE_DETAILS_MAX_RETRIES) || 3);
+  Number(operationalEnvironment.INCOMPLETE_DETAILS_MAX_RETRIES) || 3);
+const VIDEO_DETAILS_LEASE_MS = Math.max(30_000, VIDEO_DETAILS_INTERVAL_MS);
 const entries = new Map<string, LiveDetailsEntry>();
 
 function schedule(videoId: string, entry: LiveDetailsEntry, delayMs: number) {
@@ -39,18 +42,47 @@ async function refresh(videoId: string, entry: LiveDetailsEntry) {
       schedule(videoId, entry, VIDEO_DETAILS_INTERVAL_MS - age);
       return;
     }
-    const details = await refreshVideoDetails(videoId);
-    const stillLive = details.liveStatus === 'is_live' || details.liveStatus === 'is_upcoming';
-    const complete = details.detailsComplete === true;
-    await publishVideoDetails(details, !stillLive && complete ? 'complete' : 'details');
-    if (stillLive) {
-      entry.retries = 0;
-      schedule(videoId, entry, VIDEO_DETAILS_INTERVAL_MS);
-    } else if (!complete && entry.retries < INCOMPLETE_DETAILS_MAX_RETRIES) {
-      const delay = Math.min(15_000, 1_500 * Math.pow(2, entry.retries++));
-      schedule(videoId, entry, delay);
-    } else if (!complete) {
-      await publishTaskEvent(videoDetailsTopic(videoId), 'failed');
+    const lockKey = `video-details-refresh:${videoId}`;
+    const token = await acquireLock(lockKey, VIDEO_DETAILS_LEASE_MS, 'best-effort');
+    if (!token) {
+      // A different web worker owns this refresh. Its retained task event is
+      // the shared result; retry briefly only if that producer disappears.
+      schedule(videoId, entry, Math.min(5_000, VIDEO_DETAILS_INTERVAL_MS));
+      return;
+    }
+    const renewTimer = setInterval(() => {
+      void renewLock(lockKey, token, VIDEO_DETAILS_LEASE_MS);
+    }, Math.max(10_000, Math.floor(VIDEO_DETAILS_LEASE_MS / 3)));
+    renewTimer.unref?.();
+    try {
+      // Re-check after taking ownership: a previous producer may have
+      // published between the first retained-event read and lock acquisition.
+      const ownedLatest = await getLatestTaskEvent(videoDetailsTopic(videoId));
+      const ownedAge = ownedLatest ? Date.now() - ownedLatest.occurredAt : Infinity;
+      const ownedDetails = ownedLatest?.data?.details as { detailsComplete?: boolean; liveStatus?: string } | undefined;
+      const ownedLive = ownedDetails?.liveStatus === 'is_live' || ownedDetails?.liveStatus === 'is_upcoming';
+      if (ownedLatest?.status === 'details' && ownedLive
+        && ownedDetails?.detailsComplete === true && ownedAge < VIDEO_DETAILS_INTERVAL_MS) {
+        schedule(videoId, entry, VIDEO_DETAILS_INTERVAL_MS - ownedAge);
+        return;
+      }
+
+      const details = await refreshVideoDetails(videoId);
+      const stillLive = details.liveStatus === 'is_live' || details.liveStatus === 'is_upcoming';
+      const complete = details.detailsComplete === true;
+      await publishVideoDetails(details, !stillLive && complete ? 'complete' : 'details');
+      if (stillLive) {
+        entry.retries = 0;
+        schedule(videoId, entry, VIDEO_DETAILS_INTERVAL_MS);
+      } else if (!complete && entry.retries < INCOMPLETE_DETAILS_MAX_RETRIES) {
+        const delay = Math.min(15_000, 1_500 * Math.pow(2, entry.retries++));
+        schedule(videoId, entry, delay);
+      } else if (!complete) {
+        await publishTaskEvent(videoDetailsTopic(videoId), 'failed');
+      }
+    } finally {
+      clearInterval(renewTimer);
+      await releaseLock(lockKey, token);
     }
   } catch {
     // Retries exist only while a watch page holds this demand-driven stream.

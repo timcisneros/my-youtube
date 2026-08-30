@@ -14,14 +14,16 @@
     "start:single:source": "tsx server.ts",
     "migrate": "node dist/migrate.js",
     "migrate:source": "tsx migrate.ts",
+    "backup:data": "node dist/scripts/backup-data.js",
     "dev": "tsx watch --include \"public/*.js\" server.ts",
     "worker": "node dist/extraction-worker.js",
     "worker:source": "tsx extraction-worker.ts",
     "download-worker": "node dist/download-worker.js",
     "download-worker:source": "tsx download-worker.ts",
     "worker:dev": "tsx watch extraction-worker.ts",
-    "test": "tsx --test tests/integration.test.mjs",
+    "test": "SQLITE_DATABASE_WORKER=0 tsx --test tests/integration.test.mjs",
     "test:pg": "tsx --test tests/pg.test.mjs",
+    "test:database-contract": "tsx --test tests/database-contract.test.mjs",
     "test:e2e": "tsx --test tests/e2e.test.mjs",
     "test:player": "playwright test",
     "benchmark:player": "playwright test --config=playwright.performance.config.mjs --workers=1",
@@ -39,19 +41,20 @@
     "test:resilience": "tsx --test tests/resilience.test.mjs",
     "test:playlists": "tsx --test tests/playlists.test.mjs",
     "test:redis-cache": "tsx --test tests/cache-redis.test.mjs",
-    "test:all": "tsx --test --test-concurrency=1 tests/integration.test.mjs tests/resilience.test.mjs tests/explore.test.mjs tests/playlists.test.mjs tests/extraction-richness.test.mjs tests/production-release.test.mjs",
+    "test:subscriptions": "tsx --test tests/subscriptions-api.test.mjs",
+    "test:all": "SQLITE_DATABASE_WORKER=0 tsx --test --test-concurrency=1 tests/integration.test.mjs tests/resilience.test.mjs tests/explore.test.mjs tests/playlists.test.mjs tests/extraction-richness.test.mjs tests/database-migrations.test.mjs tests/database-schema-plan.test.mjs tests/runtime-config.test.mjs tests/coordination-lock.test.mjs tests/playlist-refresh-queue.test.mjs tests/player-abr-controller.test.mjs tests/worker-heartbeat.test.mjs tests/cluster-lifecycle.test.mjs tests/production-release.test.mjs tests/backup-data.test.mjs tests/sqlite-database-worker.test.mjs tests/sqlite-session-store.test.mjs tests/sw-media-policy.test.mjs tests/playback-trace.test.mjs",
     "eval:explore": "tsx scripts/explore-eval.ts",
     "optimize:explore": "tsx scripts/explore-optimize.ts",
     "typecheck": "tsc --noEmit",
     "lint": "eslint .",
     "lint:dead": "knip",
+    "verify:static": "pnpm run check:player-page && pnpm run typecheck && pnpm run lint && pnpm run lint:dead && pnpm run test:player:guard",
     "build:player-page": "node scripts/build-player-page.mjs",
     "check:player-page": "node scripts/build-player-page.mjs --check",
     "build": "pnpm run build:player-page && tsc"
   },
   "dependencies": {
     "better-sqlite3": "^12.11.1",
-    "better-sqlite3-session-store": "^0.1.0",
     "bullmq": "^5.25.0",
     "compression": "^1.8.1",
     "connect-redis": "^9.0.0",
@@ -85,6 +88,6 @@
     "knip": "^6.27.0",
     "tsx": "^4.21.0",
     "typescript": "^5.9.3",
-    "youtube-dl-exec": "^3.1.9"
+    "youtube-dl-exec": "^3.1.13"
   }
 }

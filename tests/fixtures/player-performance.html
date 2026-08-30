@@ -400,19 +400,32 @@
           restoreOptionalMuxCast = null;
         };
       }
-      var script = document.createElement('script');
-      script.src = implementation === 'mux'
-        ? '/__player-benchmark/mux-player.js'
-        : '/native-player-engine.js?v=18';
-      script.onload = function () {
-        result.scriptReadyMs = performance.now();
-        resolve();
+      function appendImplementationScript() {
+        var script = document.createElement('script');
+        script.src = implementation === 'mux'
+          ? '/__player-benchmark/mux-player.js'
+          : '/native-player-engine.js?v=18';
+        script.onload = function () {
+          result.scriptReadyMs = performance.now();
+          resolve();
+        };
+        script.onerror = function () {
+          if (restoreOptionalMuxCast) restoreOptionalMuxCast();
+          reject(new Error('implementation-script-load-failed'));
+        };
+        document.head.appendChild(script);
+      }
+      if (implementation === 'mux') {
+        appendImplementationScript();
+        return;
+      }
+      var abrScript = document.createElement('script');
+      abrScript.src = '/player-abr-controller.js?v=1';
+      abrScript.onload = appendImplementationScript;
+      abrScript.onerror = function () {
+        reject(new Error('abr-controller-script-load-failed'));
       };
-      script.onerror = function () {
-        if (restoreOptionalMuxCast) restoreOptionalMuxCast();
-        reject(new Error('implementation-script-load-failed'));
-      };
-      document.head.appendChild(script);
+      document.head.appendChild(abrScript);
     });
   }
 

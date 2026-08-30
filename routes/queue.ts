@@ -1,6 +1,6 @@
 import { Router } from 'express';
 import { ensureAuth } from '../auth.js';
-import db from '../db.js';
+import { systemPlaylistDatabase as db } from '../lib/database-repositories.js';
 import { cache } from '../youtube/shared.js';
 import {
   WATCH_LATER_PLAYLIST_ID,

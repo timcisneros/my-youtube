@@ -16,11 +16,12 @@ import {
   VTT_CACHE_TTL,
   dedup,
 } from './shared.js';
-import { getCached, extractFormats } from './extraction.js';
+import { getCachedCaptions, extractFormats } from './extraction.js';
 import { hasCaptionTracks } from '../../lib/extraction-richness.js';
+import { runtimeConfig } from '../../lib/runtime-config.js';
 
 const execFileAsync = promisify(execFile);
-const MAX_VTT_BYTES = Math.max(256 * 1024, Number(process.env.MAX_VTT_BYTES) || 5 * 1024 * 1024);
+const MAX_VTT_BYTES = runtimeConfig.streaming.captionMaximumBytes;
 const vttInflight = new Map<string, Promise<string | null>>();
 
 function selectVttTrack(info, lang, isAuto) {
@@ -202,7 +203,7 @@ function mountSubtitleRoutes(router) {
       // Check the completed-content cache first.
       // Prefer the compact extraction result's direct VTT URL; use yt-dlp only
       // when that URL is missing, invalid, or expired.
-      const info = getCached(videoId, { staleOk: true }) || await extractFormats(videoId, {
+      const info = getCachedCaptions(videoId) || await extractFormats(videoId, {
         priority: 'playback',
         preferCaptions: true,
       });
@@ -241,14 +242,14 @@ function mountSubtitleRoutes(router) {
         return res.status(400).json({ error: 'Invalid video ID' });
       }
       const forceRefresh = req.query.refresh === '1';
-      const cachedInfo = getCached(videoId, { staleOk: true });
-      const info = forceRefresh && !hasCaptionTracks(cachedInfo)
+      const cachedInfo = getCachedCaptions(videoId);
+      const info = !hasCaptionTracks(cachedInfo)
         ? await extractFormats(videoId, {
           priority: 'playback',
-          forceRefresh: true,
+          forceRefresh,
           preferCaptions: true,
         })
-        : cachedInfo || await extractFormats(videoId);
+        : cachedInfo;
       res.json(listAvailableSubtitleTracks(info));
     } catch (err) {
       if (!res.headersSent) res.status(502).json({ error: 'Failed to list subtitles' });

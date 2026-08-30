@@ -26,23 +26,35 @@ function hasCaptionTracks(info) {
   )));
 }
 
+function hasAdaptiveMedia(info) {
+  const formats = Array.isArray(info?.formats) ? info.formats : [];
+  const isDirectSource = f => !!f.url && (!f.protocol || f.protocol === 'https' || f.protocol === 'http');
+  return (
+    formats.some(f => isDirectSource(f) && f.vcodec && f.vcodec !== 'none' && (!f.acodec || f.acodec === 'none'))
+    && formats.some(f => isDirectSource(f) && f.acodec && f.acodec !== 'none' && (!f.vcodec || f.vcodec === 'none'))
+  );
+}
+
+function mediaExtractionRichness(info) {
+  if (!usableExtraction(info)) return 0;
+  if (info._permanent) return RICH_EXTRACTION;
+  return hasAdaptiveMedia(info) ? RICH_EXTRACTION : BASIC_EXTRACTION;
+}
+
 function extractionRichness(info) {
   if (!usableExtraction(info)) return 0;
   if (info._permanent) return RICH_EXTRACTION;
-  const formats = Array.isArray(info.formats) ? info.formats : [];
-  if (!formats.length) return 0;
-  const isDirectSource = f => !!f.url && (!f.protocol || f.protocol === 'https' || f.protocol === 'http');
-  const hasSeparateMedia =
-    formats.some(f => isDirectSource(f) && f.vcodec && f.vcodec !== 'none' && (!f.acodec || f.acodec === 'none')) &&
-    formats.some(f => isDirectSource(f) && f.acodec && f.acodec !== 'none' && (!f.vcodec || f.vcodec === 'none'));
+  if (!Array.isArray(info.formats) || !info.formats.length) return 0;
   const hasCaptions = hasCaptionTracks(info);
-  return hasSeparateMedia || hasCaptions ? RICH_EXTRACTION : BASIC_EXTRACTION;
+  return hasAdaptiveMedia(info) || hasCaptions ? RICH_EXTRACTION : BASIC_EXTRACTION;
 }
 
 export {
   BASIC_EXTRACTION,
   RICH_EXTRACTION,
   extractionRichness,
+  mediaExtractionRichness,
+  hasAdaptiveMedia,
   hasCaptionTracks,
   usableExtraction,
 };

@@ -1,8 +1,10 @@
+import { operationalEnvironment } from '../lib/runtime-config.js';
 import { Router, Request, Response } from 'express';
+import { randomBytes } from 'node:crypto';
 import { ensureAuth, createStreamToken } from '../auth.js';
 import {
   enrichFromNext,
-  getPlaylistDetails,
+  getPlaylistDetailsAtItem,
   getSubscriptionFeedRefreshStatus,
   getTodayAutoplayNextVideo,
   getVideoDetails,
@@ -13,9 +15,10 @@ import {
 } from '../youtube/index.js';
 import { buildMPD } from './stream/index.js';
 import { mpdCache } from './stream/shared.js';
-import db from '../db.js';
+import { playbackDatabase as db } from '../lib/database-repositories.js';
 import { listDownloadedFormats } from '../lib/download-files.js';
 import { runtimeAssetUrl } from '../lib/runtime-assets.js';
+import { runWithPlaybackTrace } from '../lib/playback-trace.js';
 import { subscribeTaskEvents } from '../lib/task-events.js';
 import {
   VIDEO_ID_PATTERN,
@@ -29,14 +32,15 @@ import {
   reorderPlaybackQueueItems,
   setRecommendedQueueNext,
 } from '../lib/playback-queue.js';
+import { buildPlaylistContext } from '../lib/playlist-context.js';
 
 const router = Router();
 const TODAY_AUTOPLAY_EVENT_WAIT_MS = Math.max(1_000,
-  Number(process.env.TODAY_AUTOPLAY_EVENT_WAIT_MS) || 5_000);
+  Number(operationalEnvironment.TODAY_AUTOPLAY_EVENT_WAIT_MS) || 5_000);
 const INITIAL_PLAYER_DETAILS_WAIT_MS = Math.max(250,
-  Number(process.env.INITIAL_PLAYER_DETAILS_WAIT_MS) || 750);
+  Number(operationalEnvironment.INITIAL_PLAYER_DETAILS_WAIT_MS) || 750);
 const PLAYER_OPTIONAL_DATA_WAIT_MS = Math.max(250,
-  Number(process.env.PLAYER_OPTIONAL_DATA_WAIT_MS) || 1_000);
+  Number(operationalEnvironment.PLAYER_OPTIONAL_DATA_WAIT_MS) || 1_000);
 
 type AutoplayNextCandidate = {
   videoId: string;
@@ -87,8 +91,8 @@ async function resolveRecommendedNextVideo(
 
 function playerDrmServers(): Record<string, string> {
   const servers: Record<string, string> = {};
-  if (process.env.WIDEVINE_LICENSE_URL) {
-    servers['com.widevine.alpha'] = process.env.WIDEVINE_LICENSE_URL;
+  if (operationalEnvironment.WIDEVINE_LICENSE_URL) {
+    servers['com.widevine.alpha'] = operationalEnvironment.WIDEVINE_LICENSE_URL;
   }
   return servers;
 }
@@ -200,31 +204,6 @@ async function getLocalPlaylistDetails(userId: string, playlistId: string, reque
   };
 }
 
-type PlaylistSource =
-  | Awaited<ReturnType<typeof getPlaylistDetails>>
-  | NonNullable<Awaited<ReturnType<typeof getLocalPlaylistDetails>>>;
-
-function buildPlaylistContext(fetchedPlaylist: PlaylistSource | null, videoId: string, requestedPlaylistIndex: number) {
-  if (!fetchedPlaylist || fetchedPlaylist.items.length === 0) return null;
-  const foundArrayIndex = fetchedPlaylist.items.findIndex((item) => item.videoId === videoId);
-  const currentIndex = foundArrayIndex >= 0 ? fetchedPlaylist.items[foundArrayIndex].index : requestedPlaylistIndex;
-  const prev = currentIndex > 1
-    ? fetchedPlaylist.items.slice(0, foundArrayIndex >= 0 ? foundArrayIndex : 0).reverse().find((item) => item.available && item.videoId) || null
-    : null;
-  const next = currentIndex > 0 && foundArrayIndex >= 0
-    ? fetchedPlaylist.items.slice(foundArrayIndex + 1).find((item) => item.available && item.videoId) || null
-    : null;
-  const buildPlaylistWatchUrl = (item: { videoId: string; index: number } | null) => item
-    ? `/watch?v=${item.videoId}`
-    : '';
-  return {
-    ...fetchedPlaylist,
-    currentIndex,
-    prevUrl: buildPlaylistWatchUrl(prev),
-    nextUrl: buildPlaylistWatchUrl(next),
-  };
-}
-
 // The shell and its media preloads are flushed first. While the browser starts
 // those downloads, give the lightweight identity lookup a bounded opportunity
 // to provide the title for the initial server-rendered body.
@@ -270,6 +249,7 @@ router.get('/', ensureAuth, async (req, res) => {
 
   // Generate stream token early so preload links can include it
   const streamToken = createStreamToken(videoId);
+  const playbackAttemptId = randomBytes(12).toString('hex');
 
   // Check L1 cache for a valid DASH MPD to inline into the HTML (skip manifest fetch).
   // BaseURL paths stay fully qualified so native and fallback parsers resolve
@@ -282,7 +262,7 @@ router.get('/', ensureAuth, async (req, res) => {
 
   // Kick off MPD build immediately — yt-dlp starts now instead of waiting
   // for the browser to receive HTML and fire a prefetch request
-  buildMPD(videoId).catch(() => {});
+  runWithPlaybackTrace(playbackAttemptId, () => buildMPD(videoId)).catch(() => {});
 
   const videoP = getInitialPlayerDetails(videoId).catch(() => null);
 
@@ -295,9 +275,13 @@ router.get('/', ensureAuth, async (req, res) => {
     activeTab: null,
     mainClass: 'player-page',
     extraHead: `<link rel="preload" href="/api/stream/${videoId}/poster" as="image" fetchpriority="high">\n` +
-      (inlineMPD ? '' : `  <link rel="preload" href="/api/stream/${videoId}/dash.mpd?token=${streamToken}" as="fetch" crossorigin fetchpriority="high">\n`) +
-      `  <script src="${runtimeAssetUrl('native-player-engine.min.js')}" defer fetchpriority="high"><\/script>\n` +
+      (inlineMPD ? '' : `  <link rel="preload" href="/api/stream/${videoId}/dash.mpd?token=${streamToken}&attempt=${playbackAttemptId}" as="fetch" crossorigin fetchpriority="high">\n`) +
       `  <script src="${runtimeAssetUrl('player-telemetry.min.js')}" defer fetchpriority="low"><\/script>\n` +
+      `  <script src="${runtimeAssetUrl('playback-session.js')}" defer fetchpriority="high"><\/script>\n` +
+      `  <script src="${runtimeAssetUrl('player-recovery-coordinator.js')}" defer fetchpriority="high"><\/script>\n` +
+      `  <script src="${runtimeAssetUrl('player-abr-controller.js')}" defer fetchpriority="high"><\/script>\n` +
+      `  <script src="${runtimeAssetUrl('native-player-engine.min.js')}" defer fetchpriority="high"><\/script>\n` +
+      `  <script src="${runtimeAssetUrl('player-runtime.js')}" defer fetchpriority="high"><\/script>\n` +
       `  <script src="${runtimeAssetUrl('player-page.min.js')}" defer fetchpriority="low"><\/script>`
   });
 
@@ -415,6 +399,7 @@ router.get('/', ensureAuth, async (req, res) => {
       tags: safeBootstrap.tags,
       startTime,
       streamToken,
+      playbackAttemptId,
       currentRating: safeBootstrap.rating,
       savedPosition,
       inlineMPD,
@@ -545,7 +530,9 @@ router.get('/playlist-context', ensureAuth, async (req, res) => {
     }
     const fetchedPlaylist = await getLocalPlaylistDetails(
       req.session.userId, playlistId, requestedPlaylistIndex,
-    ) || await getPlaylistDetails(playlistId);
+    ) || await getPlaylistDetailsAtItem(
+      playlistId, videoId, requestedPlaylistIndex, { priority: 'background' },
+    );
     const playlist = buildPlaylistContext(fetchedPlaylist, videoId, requestedPlaylistIndex);
     if (!playlist) return res.status(404).json({ error: 'Playlist not found' });
     return res.json(playlist);
@@ -673,7 +660,15 @@ export function redirectPathVideoId(req: Request<{ videoId: string }>, res: Resp
   const videoId = req.params.videoId;
   if (!/^[A-Za-z0-9_-]{11}$/.test(videoId)) return res.status(400).end();
   const t = parseInt(req.query.t as string, 10) || 0;
-  res.redirect('/watch?v=' + videoId + (t ? '&t=' + t : ''));
+  const playlistId = sanitizePlaylistId(req.query.list);
+  const playlistIndex = Math.max(1, parseInt(String(req.query.index || '0'), 10) || 0);
+  const params = new URLSearchParams({ v: videoId });
+  if (playlistId) {
+    params.set('list', playlistId);
+    params.set('index', String(playlistIndex));
+  }
+  if (t) params.set('t', String(t));
+  res.redirect('/watch?' + params.toString());
 }
 
 // Legacy path-based URLs: /watch/:videoId → /watch?v=videoId

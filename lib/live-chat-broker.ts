@@ -1,5 +1,6 @@
+import { operationalEnvironment } from './runtime-config.js';
 import { randomUUID } from 'node:crypto';
-import { acquireLock, getRedisClient, releaseLock, renewLock } from './cache.js';
+import { acquireLock, getRedisClient, releaseLock, renewLock, type LockHandle } from './cache.js';
 import { incrementMetric, setMetricGauge } from './performance-metrics.js';
 import { getLatestTaskEvent, publishTaskEvent, subscribeTaskEvents } from './task-events.js';
 import { getLiveChatPage } from '../youtube/live-chat.js';
@@ -16,16 +17,16 @@ type ProducerEntry = {
   renewTimer: ReturnType<typeof setInterval> | null;
   running: boolean;
   leadershipPending: boolean;
-  lockToken: string | null;
+  lockToken: LockHandle | null;
   failures: number;
   lastSequence: number;
 };
 
-const LIVE_CHAT_LEASE_MS = Math.max(15_000, Number(process.env.LIVE_CHAT_LEASE_MS) || 30_000);
-const LIVE_CHAT_DEMAND_TTL_MS = Math.max(15_000, Number(process.env.LIVE_CHAT_DEMAND_TTL_MS) || 30_000);
-const LIVE_CHAT_MAX_PRODUCERS = Math.max(10, Number(process.env.LIVE_CHAT_MAX_PRODUCERS) || 200);
+const LIVE_CHAT_LEASE_MS = Math.max(15_000, Number(operationalEnvironment.LIVE_CHAT_LEASE_MS) || 30_000);
+const LIVE_CHAT_DEMAND_TTL_MS = Math.max(15_000, Number(operationalEnvironment.LIVE_CHAT_DEMAND_TTL_MS) || 30_000);
+const LIVE_CHAT_MAX_PRODUCERS = Math.max(10, Number(operationalEnvironment.LIVE_CHAT_MAX_PRODUCERS) || 200);
 const LIVE_CHAT_RETAINED_MAX_AGE_MS = Math.max(10_000,
-  Number(process.env.LIVE_CHAT_RETAINED_MAX_AGE_MS) || 30_000);
+  Number(operationalEnvironment.LIVE_CHAT_RETAINED_MAX_AGE_MS) || 30_000);
 const sourceId = `${process.pid}:${randomUUID()}`;
 const entries = new Map<string, ProducerEntry>();
 let pageLoader = getLiveChatPage;
@@ -166,7 +167,7 @@ async function ensureProducer(entry: ProducerEntry) {
       removeIdleEntry(entry);
       return;
     }
-    const token = await acquireLock(lockKey(entry.videoId), LIVE_CHAT_LEASE_MS);
+    const token = await acquireLock(lockKey(entry.videoId), LIVE_CHAT_LEASE_MS, 'best-effort');
     if (!token) {
       schedule(entry, 2_000);
       return;

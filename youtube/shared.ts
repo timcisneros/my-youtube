@@ -1,3 +1,4 @@
+import { operationalEnvironment } from '../lib/runtime-config.js';
 /**
  * Shared cache instances, TTL constants, and YouTube request semaphore.
  * Used by all youtube/ sub-modules.
@@ -7,6 +8,7 @@ import { randomUUID } from 'node:crypto';
 import { SharedLRUMap, getRedisClient } from '../lib/cache.js';
 import { incrementMetric, observeMetric, setMetricGauge } from '../lib/performance-metrics.js';
 import { insertPriorityItem } from '../lib/ordered-priority-queue.js';
+import { runtimeConfig } from '../lib/runtime-config.js';
 
 // In-memory cache (LRU-bounded to prevent OOM)
 // Shared caches use SharedLRUMap for Redis write-through across workers
@@ -54,13 +56,13 @@ const RSS_TTL = 15 * 60 * 1000;          // 15 minutes
 
 // Two-level semaphore — a worker-aware local cap prevents overload without
 // Redis, while a renewable Redis lease enforces the aggregate cluster budget.
-const MAX_CONCURRENT_YT_REQUESTS = Math.max(1, Number(process.env.YT_REQUEST_GLOBAL_CONCURRENCY) || 30);
-const ytWorkerCount = Math.max(1, Number(process.env.CLUSTER_WORKER_COUNT) || 1);
-const LOCAL_YT_REQUEST_LIMIT = Math.max(1, Number(process.env.YT_REQUEST_CONCURRENCY)
+const MAX_CONCURRENT_YT_REQUESTS = Math.max(1, Number(operationalEnvironment.YT_REQUEST_GLOBAL_CONCURRENCY) || 30);
+const ytWorkerCount = runtimeConfig.cluster.workerCount;
+const LOCAL_YT_REQUEST_LIMIT = Math.max(1, Number(operationalEnvironment.YT_REQUEST_CONCURRENCY)
   || Math.floor(MAX_CONCURRENT_YT_REQUESTS / ytWorkerCount));
-const YT_REQUEST_MAX_QUEUE = Math.max(10, Number(process.env.YT_REQUEST_MAX_QUEUE) || 1000);
-const YT_REQUEST_QUEUE_TIMEOUT_MS = Math.max(500, Number(process.env.YT_REQUEST_QUEUE_TIMEOUT_MS) || 10_000);
-const YT_REQUEST_LEASE_MS = Math.max(5_000, Number(process.env.YT_REQUEST_LEASE_MS) || 20_000);
+const YT_REQUEST_MAX_QUEUE = Math.max(10, Number(operationalEnvironment.YT_REQUEST_MAX_QUEUE) || 1000);
+const YT_REQUEST_QUEUE_TIMEOUT_MS = Math.max(500, Number(operationalEnvironment.YT_REQUEST_QUEUE_TIMEOUT_MS) || 10_000);
+const YT_REQUEST_LEASE_MS = Math.max(5_000, Number(operationalEnvironment.YT_REQUEST_LEASE_MS) || 20_000);
 let _activeYtRequests = 0;
 const _ytRequestQueue: Array<{
   resolve: () => void;

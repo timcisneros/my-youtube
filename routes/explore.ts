@@ -1,6 +1,6 @@
 import { Router } from 'express';
 import { ensureAuth } from '../auth.js';
-import db from '../db.js';
+import { exploreDatabase as db } from '../lib/database-repositories.js';
 import { cache } from '../youtube/shared.js';
 import { formatDuration, getExploreVideos, getThumbnailMetadata } from '../youtube/index.js';
 import { startSubscriptionFeedRefreshIfDue } from '../youtube/feed-refresh.js';

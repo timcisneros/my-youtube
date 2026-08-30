@@ -1,5 +1,7 @@
+import { runtimeConfig } from './runtime-config.js';
+
 function trustedProxyHops() {
-  return Math.max(0, Math.floor(Number(process.env.TRUST_PROXY_HOPS) || 0));
+  return runtimeConfig.http.trustProxyHops;
 }
 
 function normalizeAddress(value: unknown) {

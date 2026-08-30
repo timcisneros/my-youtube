@@ -7,19 +7,19 @@ import { incrementMetric, observeMetric, setMetricGauge } from '../../lib/perfor
 import { insertPriorityItem } from '../../lib/ordered-priority-queue.js';
 import { DOWNLOADS_DIR } from '../../lib/download-files.js';
 import { runBoundedSingleFlight } from '../../lib/bounded-singleflight.js';
+import { runtimeConfig } from '../../lib/runtime-config.js';
 
 // Undici's `connections` option is per origin, not process-wide. Googlevideo
 // signed URLs span many origins, so a separate application semaphore below is
 // what enforces the aggregate cluster budget for response-body lifetimes.
-const dispatcherWorkerCount = Math.max(1, Number(process.env.CLUSTER_WORKER_COUNT) || 1);
-const dispatcherGlobalConnections = Math.max(16, Number(process.env.UNDICI_GLOBAL_CONNECTIONS) || 128);
+const dispatcherWorkerCount = runtimeConfig.cluster.workerCount;
 const outboundMediaLimit = Math.max(1, Math.floor(
-  Math.max(dispatcherWorkerCount, Number(process.env.OUTBOUND_MEDIA_GLOBAL_CONCURRENCY) || dispatcherGlobalConnections)
+  Math.max(dispatcherWorkerCount, runtimeConfig.streaming.outboundGlobalConcurrency)
     / dispatcherWorkerCount,
 ));
 const dispatcherConnections = Math.max(1, Math.min(
   outboundMediaLimit,
-  Number(process.env.UNDICI_CONNECTIONS) || 16,
+  runtimeConfig.streaming.originConnections,
 ));
 const mediaDispatcher = new UndiciAgent({
   keepAliveTimeout: 60_000,
@@ -47,8 +47,8 @@ type OutboundWaiter = {
   queuedAt: number;
 };
 
-const OUTBOUND_MEDIA_MAX_QUEUE = Math.max(16, Number(process.env.OUTBOUND_MEDIA_MAX_QUEUE) || 512);
-const OUTBOUND_MEDIA_QUEUE_TIMEOUT_MS = Math.max(1_000, Number(process.env.OUTBOUND_MEDIA_QUEUE_TIMEOUT_MS) || 10_000);
+const OUTBOUND_MEDIA_MAX_QUEUE = runtimeConfig.streaming.outboundMaximumQueue;
+const OUTBOUND_MEDIA_QUEUE_TIMEOUT_MS = runtimeConfig.streaming.outboundQueueTimeoutMs;
 const outboundMediaQueue: OutboundWaiter[] = [];
 const streamRequestControllers = new WeakMap<object, AbortController>();
 const outboundMediaActiveByPriority: Record<OutboundMediaPriority, number> = {
@@ -230,9 +230,9 @@ updateOutboundMediaMetrics();
 // yt-dlp concurrency semaphore — caps parallel processes across all videos.
 // Admission and task execution are deliberately separate: a task failure must
 // never be mistaken for a Redis coordination failure and replayed locally.
-const MAX_CONCURRENT_YTDLP = Math.max(1, parseInt(process.env.MAX_CONCURRENT_YTDLP, 10) || 4);
-const YTDLP_MAX_QUEUE = Math.max(8, Number(process.env.YTDLP_MAX_QUEUE) || 128);
-const YTDLP_QUEUE_TIMEOUT_MS = Math.max(500, Number(process.env.YTDLP_QUEUE_TIMEOUT_MS) || 75_000);
+const MAX_CONCURRENT_YTDLP = runtimeConfig.streaming.extractionConcurrency;
+const YTDLP_MAX_QUEUE = runtimeConfig.streaming.extractionMaximumQueue;
+const YTDLP_QUEUE_TIMEOUT_MS = runtimeConfig.streaming.extractionQueueTimeoutMs;
 const YTDLP_LEASE_MS = 45_000;
 const YTDLP_LEASE_RENEW_MS = 15_000;
 let activeLocalYtdlp = 0;
@@ -575,9 +575,17 @@ function isClientGone(err) {
 
 // Cache yt-dlp output per videoId (TTL 4 hours)
 const formatCache = new SharedLRUMap(200, 'fmt', {
-  maxRedisBytes: Math.max(128 * 1024, Number(process.env.EXTRACTION_CACHE_MAX_BYTES) || 1024 * 1024),
-  maxL1Bytes: Math.max(4 * 1024 * 1024, Number(process.env.FORMAT_CACHE_L1_BYTES) || 64 * 1024 * 1024),
-  maxL1ValueBytes: Math.max(1024 * 1024, Number(process.env.FORMAT_CACHE_L1_MAX_VALUE_BYTES) || 4 * 1024 * 1024),
+  maxRedisBytes: runtimeConfig.streaming.extractionCacheMaximumBytes,
+  maxL1Bytes: runtimeConfig.streaming.formatCacheMaximumBytes,
+  maxL1ValueBytes: runtimeConfig.streaming.formatCacheMaximumValueBytes,
+});
+// Caption discovery is a separate capability generation from signed playback
+// formats. Keeping its metadata independently prevents a fast playback-only
+// extraction from satisfying (or overwriting) a caption request.
+const captionInfoCache = new SharedLRUMap(200, 'caption-info-v1', {
+  maxRedisBytes: runtimeConfig.streaming.extractionCacheMaximumBytes,
+  maxL1Bytes: 16 * 1024 * 1024,
+  maxL1ValueBytes: runtimeConfig.streaming.formatCacheMaximumValueBytes,
 });
 // Cache generated MPD per videoId
 const mpdCache = new SharedLRUMap(500, 'mpd', { maxL1Bytes: 32 * 1024 * 1024, maxL1ValueBytes: 2 * 1024 * 1024 });
@@ -585,12 +593,19 @@ const mpdCache = new SharedLRUMap(500, 'mpd', { maxL1Bytes: 32 * 1024 * 1024, ma
 const urlLookup = new SharedLRUMap(2000, 'url', { maxL1Bytes: 16 * 1024 * 1024, maxL1ValueBytes: 64 * 1024 });
 // Cache MP4 probe results to avoid redundant Range requests for same format
 const mp4ProbeCache = new LRUMap(500);
+// Provider-derived earliest sequence and retention capacity for active live
+// representations. This is shared across workers so one manifest generation
+// owns boundary discovery instead of every worker probing the same CDN edge.
+const liveSequenceWindowCache = new SharedLRUMap(500, 'live-sequence-window-v1', {
+  maxL1Bytes: 2 * 1024 * 1024,
+  maxL1ValueBytes: 16 * 1024,
+});
 // HLS manifest URL cache
 const hlsCache = new SharedLRUMap(300, 'hls', { maxL1Bytes: 16 * 1024 * 1024, maxL1ValueBytes: 2 * 1024 * 1024 });
 // In-memory VTT cache: "videoId:lang" -> { vtt: string, expires: number }
 const vttCache = new SharedLRUMap(100, 'vtt', {
-  maxL1Bytes: Math.max(8 * 1024 * 1024, Number(process.env.VTT_CACHE_L1_BYTES) || 32 * 1024 * 1024),
-  maxL1ValueBytes: Math.max(256 * 1024, Number(process.env.MAX_VTT_BYTES) || 5 * 1024 * 1024),
+  maxL1Bytes: runtimeConfig.streaming.captionCacheMaximumBytes,
+  maxL1ValueBytes: runtimeConfig.streaming.captionMaximumBytes,
 });
 // Storyboard sheet cache: videoId -> array of YouTube URLs
 const storyboardUrlCache = new LRUMap(500);
@@ -634,6 +649,15 @@ function selectBestHlsFormat(formats, language) {
   return candidates.find(f => isOrig(f)) || candidates[0] || null;
 }
 
+async function closeStreamInfrastructure() {
+  for (const waiter of outboundMediaQueue.splice(0)) {
+    cleanupOutboundWaiter(waiter);
+    waiter.reject(new Error('stream-infrastructure-closing'));
+  }
+  updateOutboundMediaMetrics();
+  await mediaDispatcher.close();
+}
+
 export {
   DOWNLOADS_DIR,
   withYtdlpSlot,
@@ -646,9 +670,11 @@ export {
   sanitizeHeaders,
   isClientGone,
   formatCache,
+  captionInfoCache,
   mpdCache,
   urlLookup,
   mp4ProbeCache,
+  liveSequenceWindowCache,
   hlsCache,
   vttCache,
   storyboardUrlCache,
@@ -662,4 +688,5 @@ export {
   MAX_BG_DOWNLOADS,
   BG_MAX_AGE,
   selectBestHlsFormat,
+  closeStreamInfrastructure,
 };

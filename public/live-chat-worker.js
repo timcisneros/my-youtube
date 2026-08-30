@@ -35,7 +35,11 @@ function normalizeBadge(badge) {
 function normalizeRun(run) {
   if (!run || typeof run !== 'object') return null;
   var text = clean(run.text, 5000);
-  if (run.type !== 'emoji') return text ? { type: 'text', text: text } : null;
+  if (run.type !== 'emoji') {
+    var url = clean(run.url, 2000);
+    if (url && !/^https?:\/\//i.test(url)) url = '';
+    return text ? { type: 'text', text: text, url: url } : null;
+  }
   var imageUrl = clean(run.imageUrl, 2000);
   if (!text && !imageUrl) return null;
   return {

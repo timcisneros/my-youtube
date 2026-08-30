@@ -56,7 +56,7 @@ router.post('/refresh', async (req, res) => {
   let tempPath: string | undefined;
   let atomicPath: string | undefined;
   const lockKey = 'cookie-file-refresh';
-  const lockToken = await acquireLock(lockKey, 45_000);
+  const lockToken = await acquireLock(lockKey, 45_000, 'required');
   if (!lockToken) return res.status(409).json({ error: 'Cookie refresh already in progress' });
   const renewTimer = setInterval(() => {
     void renewLock(lockKey, lockToken, 45_000);

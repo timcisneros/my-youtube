@@ -1,8 +1,9 @@
+import { operationalEnvironment } from '../lib/runtime-config.js';
 /**
  * Shared subscription-feed refresh coordination for every derived view.
  */
 import { randomUUID } from 'node:crypto';
-import db from '../db.js';
+import { feedDatabase as db } from '../lib/database-repositories.js';
 import { acquireLock, releaseLock, renewLock } from '../lib/cache.js';
 import { enqueueRssRefreshBatch } from '../lib/rss-refresh-queue.js';
 import { publishTaskEvent } from '../lib/task-events.js';
@@ -13,34 +14,34 @@ import { reconcileChannelSubscriptionActivity } from './channel-activity.js';
 
 const FEED_REFRESH_LEASE_MS = 60_000;
 const FEED_REFRESH_CHANNELS_PER_BATCH = Math.max(1,
-  Number(process.env.FEED_REFRESH_CHANNELS_PER_BATCH)
-  || Number(process.env.TODAY_REFRESH_CHANNELS_PER_RUN)
+  Number(operationalEnvironment.FEED_REFRESH_CHANNELS_PER_BATCH)
+  || Number(operationalEnvironment.TODAY_REFRESH_CHANNELS_PER_RUN)
   || 40);
 const FEED_REFRESH_NOTIFY_CHANNELS = Math.max(FEED_REFRESH_CHANNELS_PER_BATCH,
-  Number(process.env.FEED_REFRESH_NOTIFY_CHANNELS)
+  Number(operationalEnvironment.FEED_REFRESH_NOTIFY_CHANNELS)
   || 160);
 const FEED_REFRESH_CHANNELS_PER_SWEEP = Math.min(10_000, Math.max(
   FEED_REFRESH_CHANNELS_PER_BATCH,
-  Number(process.env.FEED_REFRESH_CHANNELS_PER_SWEEP)
-  || Number(process.env.TODAY_REFRESH_CHANNELS_PER_SWEEP)
+  Number(operationalEnvironment.FEED_REFRESH_CHANNELS_PER_SWEEP)
+  || Number(operationalEnvironment.TODAY_REFRESH_CHANNELS_PER_SWEEP)
   || 2_000,
 ));
 const FEED_REFRESH_FRESH_TTL_MS = Math.min(TODAY_TTL, Math.max(60_000,
-  Number(process.env.FEED_REFRESH_FRESH_TTL_MS)
-  || Number(process.env.TODAY_INCREMENTAL_TTL_MS)
+  Number(operationalEnvironment.FEED_REFRESH_FRESH_TTL_MS)
+  || Number(operationalEnvironment.TODAY_INCREMENTAL_TTL_MS)
   || 5 * 60_000));
 const FEED_REFRESH_PENDING_TTL_MS = Math.max(FEED_REFRESH_FRESH_TTL_MS, 10 * 60_000);
 const FEED_REFRESH_LOCAL_CONCURRENCY = Math.max(1,
-  Number(process.env.FEED_REFRESH_LOCAL_CONCURRENCY)
-  || Number(process.env.TODAY_LOCAL_REFRESH_CONCURRENCY)
+  Number(operationalEnvironment.FEED_REFRESH_LOCAL_CONCURRENCY)
+  || Number(operationalEnvironment.TODAY_LOCAL_REFRESH_CONCURRENCY)
   || 8);
 const FEED_VERSION_TTL_MS = Math.max(TODAY_TTL, 24 * 60 * 60_000);
 const ACTIVITY_RECONCILIATION_TTL_MS = Math.max(60 * 60_000,
-  Number(process.env.ACTIVITY_RECONCILIATION_TTL_MS) || 6 * 60 * 60_000);
+  Number(operationalEnvironment.ACTIVITY_RECONCILIATION_TTL_MS) || 6 * 60 * 60_000);
 const ACTIVITY_RECONCILIATION_CHANNELS_PER_SWEEP = Math.min(100, Math.max(1,
-  Number(process.env.ACTIVITY_RECONCILIATION_CHANNELS_PER_SWEEP) || 8));
+  Number(operationalEnvironment.ACTIVITY_RECONCILIATION_CHANNELS_PER_SWEEP) || 8));
 const ACTIVITY_RECONCILIATION_CONCURRENCY = Math.min(8, Math.max(1,
-  Number(process.env.ACTIVITY_RECONCILIATION_CONCURRENCY) || 2));
+  Number(operationalEnvironment.ACTIVITY_RECONCILIATION_CONCURRENCY) || 2));
 
 type FeedRefreshStatus = 'idle' | 'pending' | 'refreshed';
 type FeedRefreshStart = {
@@ -137,7 +138,7 @@ async function refreshSubscriptionFeed(userId: string) {
 
 async function refreshSubscriptionFeedOwned(userId: string) {
   const lockKey = `subscription-feed-refresh:${userId}`;
-  const token = await acquireLock(lockKey, FEED_REFRESH_LEASE_MS);
+  const token = await acquireLock(lockKey, FEED_REFRESH_LEASE_MS, 'best-effort');
   if (!token) return { owned: false, refreshed: false, pending: true };
   const renewTimer = setInterval(() => {
     void renewLock(lockKey, token, FEED_REFRESH_LEASE_MS);

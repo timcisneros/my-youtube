@@ -49,7 +49,7 @@
         <% if (nextCursor) { %><a href="/downloads?cursor=<%= encodeURIComponent(nextCursor) %>">Next &rarr;</a><% } %>
       </nav>
     <% } %>
-    <script>
+    <script nonce="<%= cspNonce %>">
     (function() {
       document.querySelectorAll('.download-delete').forEach(function(btn) {
       btn.addEventListener('click', function(e) {

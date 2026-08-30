@@ -1,3 +1,4 @@
+import { operationalEnvironment } from './runtime-config.js';
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { promisify } from 'node:util';
@@ -9,11 +10,11 @@ const execFileAsync = promisify(execFile);
 const MAX_IMPORTED_PLAYLISTS = 200;
 const MAX_IMPORTED_PLAYLIST_ITEMS = 5_000;
 const PLAYLIST_IMPORT_CONCURRENCY = Math.min(4, Math.max(1,
-  Number(process.env.PLAYLIST_IMPORT_CONCURRENCY) || 3));
+  Number(operationalEnvironment.PLAYLIST_IMPORT_CONCURRENCY) || 3));
 const PLAYLIST_IMPORT_FRESH_MS = Math.max(60_000,
-  Number(process.env.PLAYLIST_IMPORT_FRESH_MS) || 6 * 60 * 60_000);
+  Number(operationalEnvironment.PLAYLIST_IMPORT_FRESH_MS) || 6 * 60 * 60_000);
 const SYSTEM_PLAYLIST_IMPORT_FRESH_MS = Math.max(60_000,
-  Number(process.env.SYSTEM_PLAYLIST_IMPORT_FRESH_MS) || 5 * 60_000);
+  Number(operationalEnvironment.SYSTEM_PLAYLIST_IMPORT_FRESH_MS) || 5 * 60_000);
 const WATCH_LATER_SOURCE_ID = 'WL';
 const LIKED_SOURCE_ID = 'LL';
 const IMPORTED_LIKED_PLAYLIST_ID = 'local_liked_videos';
@@ -153,7 +154,18 @@ async function fetchPlaylistSnapshot(cookiePath: string, reference: PlaylistRefe
   return parseFlatPlaylist(await parseJsonBuffer(stdout), reference);
 }
 
-async function importYouTubePlaylists(database: DatabaseAPI, userId: string, cookiePath: string) {
+type AccountImportDatabase = Pick<DatabaseAPI,
+  | 'getSavedPlaylists'
+  | 'replaceLocalPlaylistItems'
+  | 'savePlaylist'
+  | 'unsavePlaylist'
+>;
+
+async function importYouTubePlaylists(
+  database: AccountImportDatabase,
+  userId: string,
+  cookiePath: string,
+) {
   const discovered = await fetchPlaylistReferences(cookiePath);
   const references = [...new Map([
     { playlistId: WATCH_LATER_SOURCE_ID, title: 'Watch later' },

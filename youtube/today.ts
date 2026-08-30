@@ -1,7 +1,8 @@
+import { operationalEnvironment } from '../lib/runtime-config.js';
 /**
  * Today's videos — aggregates recent videos from all subscribed channels.
  */
-import db from '../db.js';
+import { feedDatabase as db } from '../lib/database-repositories.js';
 import { cache, TODAY_TTL } from './shared.js';
 import {
   getSubscriptionFeedRefreshStatus,
@@ -12,8 +13,8 @@ import {
 import type { CursorDirection, TodayPageCursor } from '../types.js';
 
 const TODAY_COLD_START_BUDGET_MS = 1500;
-const TODAY_INCREMENTAL_TTL_MS = Math.min(TODAY_TTL, Math.max(60_000, Number(process.env.TODAY_INCREMENTAL_TTL_MS) || 5 * 60_000));
-const TODAY_PAGE_SIZE = Math.min(200, Math.max(20, Number(process.env.TODAY_PAGE_SIZE) || 60));
+const TODAY_INCREMENTAL_TTL_MS = Math.min(TODAY_TTL, Math.max(60_000, Number(operationalEnvironment.TODAY_INCREMENTAL_TTL_MS) || 5 * 60_000));
+const TODAY_PAGE_SIZE = Math.min(200, Math.max(20, Number(operationalEnvironment.TODAY_PAGE_SIZE) || 60));
 const TODAY_AUTOPLAY_SCAN_PAGE_SIZE = 200;
 const TODAY_AUTOPLAY_MAX_SCAN = 2_000;
 

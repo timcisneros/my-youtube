@@ -1,6 +1,6 @@
 import { Router } from 'express';
 import { ensureAuth } from '../auth.js';
-import db from '../db.js';
+import { exploreDatabase as db } from '../lib/database-repositories.js';
 
 const router = Router();
 

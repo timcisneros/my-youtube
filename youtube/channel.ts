@@ -1,7 +1,7 @@
 /**
  * Channel identity and metadata.
  */
-import db from '../db.js';
+import { mediaMetadataDatabase as db } from '../lib/database-repositories.js';
 import { cache, withYtSlot, CHANNEL_TTL, CHANNEL_HANDLE_TTL } from './shared.js';
 import { fetchChannelRSS } from './rss.js';
 import { getClientVersion } from '../extractors.js';

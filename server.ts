@@ -5,7 +5,8 @@ import compression from 'compression';
 import session from 'express-session';
 import path from 'path';
 import fs from 'fs';
-import { projectPath } from './lib/project-paths.js';
+import { createHash, randomBytes } from 'node:crypto';
+import { projectPath, sourcePath } from './lib/project-paths.js';
 import { brotliDecompressSync, gunzipSync } from 'node:zlib';
 import {
   initRedis,
@@ -14,21 +15,29 @@ import {
   getCacheRedisClient,
   hasCacheRedis,
   collectRedisMetrics,
+  closeRedis,
 } from './lib/cache.js';
-import LRUMap from './lib/lru-map.js';
 import { collectPerformanceMetrics, incrementMetric, observeMetric, performanceMetricsMiddleware, setMetricGauge } from './lib/performance-metrics.js';
 import { isMetricsRequestAuthorized } from './lib/metrics-access.js';
 import { trustedProxyHops } from './lib/client-ip.js';
-import { insertPriorityItem } from './lib/ordered-priority-queue.js';
-import { startDatabaseMaintenance } from './lib/database-maintenance.js';
+import { startDatabaseMaintenance, stopDatabaseMaintenance } from './lib/database-maintenance.js';
 import {
   scheduleStaleDownloadPartCleanup,
   scheduleDownloadStorageReconciliation,
+  stopDownloadStorageMaintenance,
 } from './lib/download-storage.js';
-import { runtimeAssetUrl } from './lib/runtime-assets.js';
+import { runtimeAssetUrl, runtimeAssetVersion } from './lib/runtime-assets.js';
 import { formatStatCount } from './lib/stat-count.js';
 import { formatRelativeTime } from './lib/relative-time.js';
 import { createStreamingHtmlMiddleware } from './lib/streaming-html.js';
+import { runtimeConfig } from './lib/runtime-config.js';
+import { runWithPlaybackTrace, sanitizePlaybackAttemptId } from './lib/playback-trace.js';
+import { requestAdmission } from './lib/request-admission.js';
+import { closeWorkerHeartbeatClient, readWorkerHeartbeat } from './lib/worker-heartbeat.js';
+import { ensureDownloadStorageIdentity } from './lib/download-files.js';
+import { applicationDatabase as db } from './lib/database-repositories.js';
+import { persistWatchTime } from './lib/watch-time-service.js';
+import { currentServingSchemaVersion } from './lib/database-schema-plan.js';
 import {
   bindCloudflareAccessSession,
   createCloudflareAccessBoundary,
@@ -41,21 +50,13 @@ const app = express();
 const cloudflareTunnelProfile = isCloudflareTunnelProfile();
 const proxyHops = trustedProxyHops();
 if (proxyHops > 0) app.set('trust proxy', proxyHops);
-const fixtureMode = process.env.PLAYER_FIXTURES === '1';
+const fixtureMode = runtimeConfig.environment.fixtureMode;
 app.use(performanceMetricsMiddleware);
 // Cloudflare Access is verified before every route, including early-mounted
 // media and static routes. Only the signed sharing surface is public.
 app.use(createCloudflareAccessBoundary());
 
 // --- Rate limiting (token bucket per IP) ---
-const rateBuckets = new LRUMap(20_000);
-const specializedRateBuckets = new LRUMap<string, { tokens: number; last: number }>(40_000);
-const RATE_BURST = 60;
-const RATE_PER_SEC = 8;
-const EXTRACT_BURST = 5;
-const EXTRACT_WINDOW = 60 * 1000; // 1 minute
-const extractBuckets = new LRUMap(10_000);
-
 // Stream responses carrying media bytes bypass the ordinary request bucket;
 // manifests, status channels, metadata, and other control-plane routes do not.
 // This keeps segment throughput independent from API abuse protection without
@@ -65,106 +66,88 @@ function isStreamDataPlanePath(requestPath: string) {
     || /^\/share\/[A-Za-z0-9_-]{11}\/video\.mp4$/.test(requestPath);
 }
 
-function getRateBucket(ip) {
-  let b = rateBuckets.get(ip);
-  if (!b) { b = { tokens: RATE_BURST, last: Date.now() }; rateBuckets.set(ip, b); }
-  const now = Date.now();
-  b.tokens = Math.min(RATE_BURST, b.tokens + ((now - b.last) / 1000) * RATE_PER_SEC);
-  b.last = now;
-  return b;
-}
-
 function specializedRatePolicy(requestPath: string) {
   // These high-frequency surfaces are independently bounded so a busy chat
   // cannot consume the control-plane budget used by details, manifests, and
   // player actions. Image traffic gets a larger burst for the initial visible
   // chat window; its upstream fan-out is separately cached and single-flighted.
   if (requestPath.startsWith('/api/comments/avatar/')) {
-    return { name: 'chat_image', burst: 160, perSecond: 30 };
+    return {
+      name: 'chat_image',
+      burst: runtimeConfig.admission.chatImageBurst,
+      perSecond: runtimeConfig.admission.chatImagePerSecond,
+    };
   }
   if (requestPath.startsWith('/api/live-chat/')) {
-    return { name: 'live_chat', burst: 12, perSecond: 2 };
+    return {
+      name: 'live_chat',
+      burst: runtimeConfig.admission.liveChatBurst,
+      perSecond: runtimeConfig.admission.liveChatPerSecond,
+    };
   }
   if (requestPath === '/api/player-events') {
-    return { name: 'player_telemetry', burst: 30, perSecond: 5 };
+    return {
+      name: 'player_telemetry',
+      burst: runtimeConfig.admission.playerTelemetryBurst,
+      perSecond: runtimeConfig.admission.playerTelemetryPerSecond,
+    };
   }
   return null;
 }
 
-function consumeSpecializedRateToken(ip: string, policy: NonNullable<ReturnType<typeof specializedRatePolicy>>) {
-  const key = `${policy.name}:${ip}`;
-  const now = Date.now();
-  let bucket = specializedRateBuckets.get(key);
-  if (!bucket) bucket = { tokens: policy.burst, last: now };
-  bucket.tokens = Math.min(policy.burst, bucket.tokens + ((now - bucket.last) / 1000) * policy.perSecond);
-  bucket.last = now;
-  specializedRateBuckets.set(key, bucket);
-  if (bucket.tokens < 1) return false;
-  bucket.tokens--;
-  return true;
-}
-
-function getExtractBucket(ip) {
-  let b = extractBuckets.get(ip);
-  const now = Date.now();
-  if (!b || now - b.start > EXTRACT_WINDOW) { b = { count: 0, start: now }; extractBuckets.set(ip, b); }
-  return b;
-}
-
-// Sweep stale buckets every 5 minutes
-setInterval(() => {
-  const cutoff = Date.now() - 5 * 60 * 1000;
-  for (const [ip, b] of rateBuckets) { if (b.last < cutoff) rateBuckets.delete(ip); }
-  for (const [ip, b] of extractBuckets) { if (b.start < cutoff) extractBuckets.delete(ip); }
-  for (const [key, b] of specializedRateBuckets) {
-    if (b.last < cutoff) specializedRateBuckets.delete(key);
-  }
-}, 5 * 60 * 1000);
-
-app.use((req, res, next) => {
+app.use(async (req, res, next) => {
   // Skip static assets and high-volume media bodies. Stream control-plane
   // requests continue through the ordinary bounded token bucket.
-  if (req.path.startsWith('/public/') || req.path.startsWith('/vendor/')) return next();
+  if (req.path.startsWith('/public/') || req.path.startsWith('/vendor/') || req.path.startsWith('/assets/')) return next();
   if (isStreamDataPlanePath(req.path)) return next();
   if (req.path === '/health' || req.path.startsWith('/health/')) return next();
   if (fixtureMode && (
     req.path.startsWith('/__player-benchmark')
+    || req.path === '/player-abr-controller.js'
     || req.path === '/native-player-engine.js'
     || req.path === '/native-player-engine.min.js'
   )) return next();
   const ip = req.ip || 'unknown';
   const specializedPolicy = specializedRatePolicy(req.path);
   if (specializedPolicy) {
-    if (consumeSpecializedRateToken(ip, specializedPolicy)) return next();
+    if (await requestAdmission.consume(
+      specializedPolicy.name,
+      ip,
+      specializedPolicy.burst,
+      specializedPolicy.perSecond,
+    )) return next();
     incrementMetric('http_rate_limit_rejections_total', { policy: specializedPolicy.name });
     res.set('Retry-After', '1');
     return res.status(429).end('Too Many Requests');
   }
-  const bucket = getRateBucket(ip);
-  if (bucket.tokens < 1) {
+  if (!await requestAdmission.consume(
+    'control',
+    ip,
+    runtimeConfig.admission.controlBurst,
+    runtimeConfig.admission.controlPerSecond,
+  )) {
     incrementMetric('http_rate_limit_rejections_total', { policy: 'control' });
     res.set('Retry-After', '1');
     return res.status(429).end('Too Many Requests');
   }
-  bucket.tokens--;
   next();
 });
 
 // Extraction-specific rate limit — applied within stream routes via middleware export
 // Tracks videoIds with in-flight extractions to avoid double-counting when
 // prefetch + dash.mpd fire for the same video
-const extractionInProgress = new LRUMap<string, true>(10_000);
 app.extractionRateCheck = function(ip, videoId) {
-  if (videoId && extractionInProgress.has(videoId)) return true; // already extracting, don't count
-  const b = getExtractBucket(ip);
-  if (b.count >= EXTRACT_BURST) return false;
-  b.count++;
-  if (videoId) {
-    extractionInProgress.set(videoId, true);
-    setTimeout(() => extractionInProgress.delete(videoId), 120000);
-  }
-  return true;
+  return requestAdmission.consumeExtraction(ip || 'unknown', videoId || 'unknown');
 };
+
+// Bind control-plane work to the browser playback attempt. AsyncLocalStorage
+// carries this through manifest construction and in-process extraction without
+// adding high-cardinality identifiers to metrics.
+app.use((req, _res, next) => {
+  const attemptId = sanitizePlaybackAttemptId(req.query.attempt);
+  if (!attemptId) return next();
+  return runWithPlaybackTrace(attemptId, next);
+});
 
 // Request logging (structured in production)
 import logger from './lib/logger.js';
@@ -181,6 +164,8 @@ app.use((req, res, next) => {
       status: res.statusCode,
       duration: duration + 'ms',
       ip: req.ip,
+      playbackAttemptId: /^[A-Za-z0-9_-]{1,64}$/.test(String(req.query.attempt || ''))
+        ? String(req.query.attempt) : undefined,
     };
     if (res.statusCode >= 500) {
       logger.error('request failed', meta);
@@ -190,7 +175,7 @@ app.use((req, res, next) => {
       logger.warn('slow request', meta);
     }
     // Don't log normal 200s in production (too noisy) — only in dev
-    else if (process.env.NODE_ENV !== 'production') {
+    else if (!runtimeConfig.environment.production) {
       logger.debug('request', meta);
     }
   });
@@ -199,8 +184,10 @@ app.use((req, res, next) => {
 
 // Privacy & security headers — block all external resource loading
 app.use((_req, res, next) => {
+  const cspNonce = randomBytes(18).toString('base64');
+  res.locals.cspNonce = cspNonce;
   res.set({
-    'Content-Security-Policy': "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self'; font-src 'self'; frame-src 'none'; object-src 'none'",
+    'Content-Security-Policy': `default-src 'self'; script-src 'self' 'nonce-${cspNonce}'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self'; font-src 'self'; frame-src 'none'; object-src 'none'`,
     'Referrer-Policy': 'no-referrer',
     'X-Content-Type-Options': 'nosniff',
     'X-DNS-Prefetch-Control': 'off',
@@ -210,7 +197,7 @@ app.use((_req, res, next) => {
 });
 
 app.set('view engine', 'ejs');
-app.set('views', projectPath('views'));
+app.set('views', sourcePath('views'));
 app.locals.runtimeAssetUrl = runtimeAssetUrl;
 app.locals.formatStatCount = formatStatCount;
 app.locals.formatRelativeTime = formatRelativeTime;
@@ -224,21 +211,25 @@ app.get('/metrics', async (req, res) => {
   res.type('text/plain; version=0.0.4; charset=utf-8').send(await collectPerformanceMetrics());
 });
 
-// Stream routes mounted early — skip compression, session, JSON parsing for max throughput
-if (fixtureMode) {
-  app.use('/api/stream', await createFixtureStreamRouter());
-} else {
-  const { default: streamRouter } = await import('./routes/stream/index.js');
-  app.use('/api/stream', streamRouter);
-}
+// Stream routes mounted early — skip compression, session, JSON parsing for max throughput.
+// Fixture media is selected inside this same router so tests exercise the
+// production authorization, routing, range, and response-header boundaries.
+const { default: streamRouter } = await import('./routes/stream/index.js');
+app.use('/api/stream', streamRouter);
 const { default: shareMediaRouter } = await import('./routes/share-media.js');
 app.use('/share', shareMediaRouter);
 
-const publicDirectory = projectPath('public');
+const publicDirectory = sourcePath('public');
 const precompressedPublicAssets = new Set([
   'app.js',
   'live-chat-worker.js',
   'idb-helpers.js',
+  'player-runtime-registry.js',
+  'playback-session.js',
+  'player-runtime.js',
+  'player-recovery-coordinator.js',
+  'player-abr-controller.js',
+  'sw-media-policy.js',
   'native-player-engine.js',
   'native-player-engine.min.js',
   'player-telemetry.js',
@@ -273,8 +264,25 @@ for (const runtimeAsset of precompressedPublicAssets) {
   if (variants.size > 0) availablePrecompressedAssets.set(runtimeAsset, variants);
 }
 
+const verifiedAddressedAssets = new Map<string, boolean>();
+function verifyAddressedAsset(assetPath: string, requestedVersion: string) {
+  const cacheKey = `${assetPath}:${requestedVersion}`;
+  const cached = verifiedAddressedAssets.get(cacheKey);
+  if (cached !== undefined) return cached;
+  let verified = false;
+  try {
+    const contents = fs.readFileSync(assetPath);
+    verified = createHash('sha256').update(contents).digest('hex').slice(0, 16) === requestedVersion;
+  } catch {
+    verified = false;
+  }
+  verifiedAddressedAssets.set(cacheKey, verified);
+  return verified;
+}
+
 function setPublicAssetCacheHeaders(res: express.Response, runtimeAsset: string, requestUrl: string) {
-  if (/[?&]v=[A-Za-z0-9_-]+(?:&|$)/.test(requestUrl)) {
+  if (/^\/assets\/[a-f0-9]{16}\//.test(requestUrl)
+    || /[?&]v=[A-Za-z0-9_-]+(?:&|$)/.test(requestUrl)) {
     // Versioned runtime URLs are deployment-atomic and safe to reuse across
     // full watch navigations without an extra validation round trip.
     res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
@@ -284,6 +292,60 @@ function setPublicAssetCacheHeaders(res: express.Response, runtimeAsset: string,
     res.setHeader('Cache-Control', 'no-cache');
   }
 }
+
+// Runtime documents reference immutable, content-addressed paths. Retained
+// revisions live under public/assets so a browser that loaded the previous
+// document can finish loading its matching runtime during a rolling release.
+// Validate the base bytes once per process before trusting the build-produced
+// compressed siblings.
+app.use((req, res, next) => {
+  if (req.method !== 'GET' && req.method !== 'HEAD') return next();
+  const match = req.path.match(/^\/assets\/([a-f0-9]{16})\/([A-Za-z0-9][A-Za-z0-9._-]*)$/);
+  if (!match) return next();
+  const [, requestedVersion, runtimeAsset] = match;
+  const addressedPath = path.join(publicDirectory, 'assets', requestedVersion, runtimeAsset);
+  if (!fs.existsSync(addressedPath) || !fs.statSync(addressedPath).isFile()
+    || !verifyAddressedAsset(addressedPath, requestedVersion)) {
+    res.setHeader('Cache-Control', 'no-store');
+    res.setHeader('X-Runtime-Asset-Generation', 'unavailable');
+    return res.status(404).end('Runtime asset generation unavailable');
+  }
+  const acceptedEncoding = String(req.headers['accept-encoding'] || '');
+  const variants = new Map<string, string>();
+  if (fs.existsSync(`${addressedPath}.br`)) variants.set('br', `${addressedPath}.br`);
+  if (fs.existsSync(`${addressedPath}.gz`)) variants.set('gzip', `${addressedPath}.gz`);
+  const encoding = acceptedEncoding.includes('br') && variants.has('br')
+    ? 'br'
+    : acceptedEncoding.includes('gzip') && variants.has('gzip') ? 'gzip' : '';
+  res.type(runtimeAsset);
+  res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+  res.setHeader('X-Runtime-Asset-Generation', requestedVersion);
+  if (encoding) {
+    res.setHeader('Content-Encoding', encoding);
+    res.vary('Accept-Encoding');
+  }
+  return res.sendFile(encoding ? variants.get(encoding)! : addressedPath, (err) => {
+    if (err && !res.headersSent) next(err);
+  });
+});
+
+// A content-addressed URL must never return bytes from a different generation.
+// Besides poisoning an immutable browser cache, doing so can combine an older
+// watch document with a newer page adapter or media engine. Redirect stale
+// generation URLs to the canonical current asset before either the compressed
+// or ordinary static-file path handles the request.
+app.use((req, res, next) => {
+  if (req.method !== 'GET' && req.method !== 'HEAD') return next();
+  const runtimeAsset = path.posix.basename(req.path);
+  if (req.path !== `/${runtimeAsset}` || !precompressedPublicAssets.has(runtimeAsset)) return next();
+  const requestedVersion = typeof req.query.v === 'string' ? req.query.v : '';
+  if (!requestedVersion) return next();
+  const currentVersion = runtimeAssetVersion(runtimeAsset);
+  if (requestedVersion === currentVersion) return next();
+  res.setHeader('Cache-Control', 'no-store');
+  res.setHeader('X-Runtime-Asset-Generation', 'stale');
+  return res.redirect(307, runtimeAssetUrl(runtimeAsset));
+});
 
 // Serve build-time Brotli/gzip files without spending event-loop time
 // recompressing large player bundles on each worker.
@@ -359,6 +421,12 @@ app.use(express.static(publicDirectory, {
       || runtimeAsset === 'embed-player.js'
       || runtimeAsset === 'embed-player.css'
       || runtimeAsset === 'idb-helpers.js'
+      || runtimeAsset === 'player-runtime-registry.js'
+      || runtimeAsset === 'playback-session.js'
+      || runtimeAsset === 'player-runtime.js'
+      || runtimeAsset === 'player-recovery-coordinator.js'
+      || runtimeAsset === 'player-abr-controller.js'
+      || runtimeAsset === 'sw-register.js'
       || runtimeAsset === 'style.css') {
       setPublicAssetCacheHeaders(res, runtimeAsset, res.req?.originalUrl || '');
     }
@@ -368,9 +436,11 @@ const dataDir = projectPath('data');
 if (!fs.existsSync(dataDir)) fs.mkdirSync(dataDir);
 
 // Session store — Redis when REDIS_URL is set, SQLite otherwise. Player fixture
-// mode uses the default in-memory store so media tests do not require native DB bindings.
+// mode uses the default in-memory session store so tests remain process-isolated.
 let sessionStore;
-const sharedRedisReady = !fixtureMode && (process.env.REDIS_URL || process.env.CACHE_REDIS_URL)
+let sqliteSessionDatabase: { close(): Promise<void> } | null = null;
+let sessionBackend: 'memory' | 'redis' | 'sqlite' = 'memory';
+const sharedRedisReady = !fixtureMode && (runtimeConfig.redis.coordinationUrl || runtimeConfig.redis.cacheUrl)
   ? await initRedis()
   : false;
 if (sharedRedisReady && hasRedis()) {
@@ -378,6 +448,7 @@ if (sharedRedisReady && hasRedis()) {
     const { RedisStore } = await import('connect-redis');
     const redisClient = getRedisClient();
     sessionStore = new RedisStore({ client: redisClient, prefix: 'sess:' });
+    sessionBackend = 'redis';
     setMetricGauge('session_store_ready', 1, { backend: 'redis' });
     console.log('[session] Using Redis store');
   } catch (err: unknown) {
@@ -386,27 +457,26 @@ if (sharedRedisReady && hasRedis()) {
   }
 }
 if (!fixtureMode && !sessionStore) {
-  const clusteredWorkers = Math.max(1, Number(process.env.CLUSTER_WORKER_COUNT) || 1);
-  if (clusteredWorkers > 1 && process.env.ALLOW_CLUSTERED_SQLITE_SESSIONS !== '1') {
+  const clusteredWorkers = runtimeConfig.cluster.workerCount;
+  if (clusteredWorkers > 1 && !runtimeConfig.session.allowClusteredSqlite) {
     throw new Error(
       'Redis session storage is required when CLUSTER_WORKER_COUNT > 1. ' +
       'Restore REDIS_URL or explicitly set ALLOW_CLUSTERED_SQLITE_SESSIONS=1 for a non-production override.',
     );
   }
-  const [{ default: createSqliteStore }, { default: Database }] = await Promise.all([
-    import('better-sqlite3-session-store'),
-    import('better-sqlite3'),
-  ]);
-  const BetterSqlite3Store = createSqliteStore(session);
-  const sessionDb = new Database(path.join(dataDir, 'sessions.db'));
-  sessionStore = new BetterSqlite3Store({ client: sessionDb, expired: { clear: true, intervalMs: 60 * 60 * 1000 } });
+  const { SQLiteWorkerSessionStore } = await import('./lib/sqlite-session-store.js');
+  const sessionDb = new SQLiteWorkerSessionStore(path.join(dataDir, 'sessions.db'));
+  await sessionDb.ready;
+  sqliteSessionDatabase = sessionDb;
+  sessionStore = sessionDb;
+  sessionBackend = 'sqlite';
   setMetricGauge('session_store_ready', 1, { backend: 'sqlite' });
 }
 
 app.use(session({
   ...(sessionStore ? { store: sessionStore } : {}),
   ...(cloudflareTunnelProfile ? { name: '__Host-my-youtube-session', proxy: true } : {}),
-  secret: process.env.SESSION_SECRET || 'dev-secret',
+  secret: runtimeConfig.session.secret,
   resave: false,
   saveUninitialized: false,
   cookie: {
@@ -418,6 +488,18 @@ app.use(session({
   }
 }));
 app.use(bindCloudflareAccessSession());
+
+// Authenticated documents embed user-owned state. Browser and intermediary
+// caches must not retain those responses across an identity transition; the
+// service worker separately persists only sanitized, device-local offline
+// documents.
+app.use((req, res, next) => {
+  const acceptsHtml = String(req.headers.accept || '').includes('text/html');
+  if (req.session.userId && (req.method === 'GET' || req.method === 'HEAD') && acceptsHtml) {
+    res.set('Cache-Control', 'private, no-store');
+  }
+  next();
+});
 
 
 // Streaming HTML helpers — flush shell (head+nav) before data is ready. Once
@@ -432,237 +514,41 @@ app.get('/offline', (_req, res) => {
   });
 });
 
-const db = fixtureMode ? null : (await import('./db.js')).default;
-if (db?._ready !== undefined) await db._ready;
-if (db) startDatabaseMaintenance(db);
-if (!fixtureMode && (!process.env.CLUSTER_WORKER_COUNT || process.env.CLUSTER_WORKER_SLOT === '0')) {
+if (db._ready !== undefined) await db._ready;
+if (runtimeConfig.environment.production
+  && runtimeConfig.database.skipMigrations
+  && !await db.hasSchemaMigration(currentServingSchemaVersion)) {
+  throw new Error(`Database schema is not ready for this release: ${currentServingSchemaVersion}`);
+}
+startDatabaseMaintenance(db);
+if (!fixtureMode && (runtimeConfig.cluster.workerCount === 1 || runtimeConfig.cluster.workerSlot === 0)) {
   scheduleStaleDownloadPartCleanup();
   scheduleDownloadStorageReconciliation();
 }
 
-// Coalesce high-frequency progress updates by user/video. Reads consult the
-// bounded visible-value cache, so callers retain read-after-write behavior
-// while the database sees at most one write per coalescing window.
-const WATCH_TIME_WRITE_DELAY_MS = Math.max(1_000, Number(process.env.WATCH_TIME_WRITE_DELAY_MS) || 5_000);
-const WATCH_TIME_MAX_PENDING = Math.max(100, Number(process.env.WATCH_TIME_MAX_PENDING) || 10_000);
-const WATCH_TIME_WRITE_CONCURRENCY = Math.max(
-  1,
-  Number(process.env.WATCH_TIME_WRITE_CONCURRENCY) || (process.env.DATABASE_URL ? 4 : 1),
-);
-const WATCH_TIME_VISIBLE_TTL_MS = Math.max(WATCH_TIME_WRITE_DELAY_MS * 2, 60_000);
-type WatchTimeWaiter = { resolve: () => void; reject: (error: unknown) => void };
-type PendingWatchTime = {
-  key: string;
-  userId: string;
-  videoId: string;
-  position: number;
-  duration: number;
-  timer: ReturnType<typeof setTimeout> | null;
-  priority: number;
-  order: number;
-  ready: boolean;
-  waiters: WatchTimeWaiter[];
-};
-const pendingWatchTimes = new Map<string, PendingWatchTime>();
-const visibleWatchTimes = new LRUMap(WATCH_TIME_MAX_PENDING * 2);
-const readyWatchTimeWrites: PendingWatchTime[] = [];
-const activeWatchTimeKeys = new Set<string>();
-const activeWatchTimeWrites = new Set<Promise<void>>();
-const watchTimeIdleWaiters: Array<() => void> = [];
-let watchTimeWriteOrder = 0;
-
-class WatchTimeQueueFullError extends Error {
-  constructor() {
-    super('Watch-time write queue is full');
-    this.name = 'WatchTimeQueueFullError';
-  }
-}
-
-function watchTimeKey(userId: string, videoId: string) {
-  return `${userId}\u0000${videoId}`;
-}
-
-function visibleWatchTime(userId: string, videoId: string) {
-  const key = watchTimeKey(userId, videoId);
-  const entry = visibleWatchTimes.get(key);
-  if (!entry || entry.expires <= Date.now()) {
-    if (entry) visibleWatchTimes.delete(key);
-    return null;
-  }
-  return entry;
-}
-
-function updateWatchTimeWriteMetrics() {
-  setMetricGauge('watch_time_writes_pending', pendingWatchTimes.size);
-  setMetricGauge('watch_time_writes_ready', readyWatchTimeWrites.length);
-  setMetricGauge('watch_time_writes_active', activeWatchTimeWrites.size);
-  setMetricGauge('watch_time_write_concurrency_limit', WATCH_TIME_WRITE_CONCURRENCY);
-}
-
-function notifyWatchTimeIdle() {
-  if (pendingWatchTimes.size > 0 || activeWatchTimeWrites.size > 0) return;
-  for (const resolve of watchTimeIdleWaiters.splice(0)) resolve();
-}
-
-function takeReadyWatchTimeWrite() {
-  for (let index = 0; index < readyWatchTimeWrites.length;) {
-    const entry = readyWatchTimeWrites[index];
-    if (pendingWatchTimes.get(entry.key) !== entry) {
-      readyWatchTimeWrites.splice(index, 1);
-      continue;
-    }
-    if (activeWatchTimeKeys.has(entry.key)) {
-      index++;
-      continue;
-    }
-    readyWatchTimeWrites.splice(index, 1);
-    entry.ready = false;
-    return entry;
-  }
-  return null;
-}
-
-function drainWatchTimeWrites() {
-  while (activeWatchTimeWrites.size < WATCH_TIME_WRITE_CONCURRENCY) {
-    const entry = takeReadyWatchTimeWrite();
-    if (!entry) break;
-    pendingWatchTimes.delete(entry.key);
-    activeWatchTimeKeys.add(entry.key);
-    const startedAt = performance.now();
-    let trackedWrite: Promise<void>;
-    trackedWrite = Promise.resolve()
-      .then(() => db ? db.setWatchTime(entry.userId, entry.videoId, entry.position, entry.duration) : undefined)
-      .then(
-        () => {
-          incrementMetric('watch_time_writes_total', { result: 'stored' });
-          observeMetric('watch_time_write_duration_ms', performance.now() - startedAt, { result: 'stored' });
-          for (const waiter of entry.waiters) waiter.resolve();
-        },
-        (error) => {
-          incrementMetric('watch_time_writes_total', { result: 'error' });
-          observeMetric('watch_time_write_duration_ms', performance.now() - startedAt, { result: 'error' });
-          for (const waiter of entry.waiters) waiter.reject(error);
-          logger.warn('watch time write failed', { error: (error as Error).message });
-        },
-      )
-      .finally(() => {
-        activeWatchTimeKeys.delete(entry.key);
-        activeWatchTimeWrites.delete(trackedWrite);
-        updateWatchTimeWriteMetrics();
-        drainWatchTimeWrites();
-        notifyWatchTimeIdle();
-      });
-    activeWatchTimeWrites.add(trackedWrite);
-  }
-  updateWatchTimeWriteMetrics();
-}
-
-function enqueueReadyWatchTimeWrite(entry: PendingWatchTime, refreshOrder = false) {
-  if (pendingWatchTimes.get(entry.key) !== entry) return;
-  if (entry.timer) clearTimeout(entry.timer);
-  entry.timer = null;
-  if (entry.ready) {
-    const index = readyWatchTimeWrites.indexOf(entry);
-    if (index >= 0) readyWatchTimeWrites.splice(index, 1);
-  }
-  if (refreshOrder || !entry.ready) entry.order = watchTimeWriteOrder++;
-  entry.ready = true;
-  insertPriorityItem(readyWatchTimeWrites, entry);
-  drainWatchTimeWrites();
-}
-
-function scheduleWatchTimeWrite(entry: PendingWatchTime) {
-  if (entry.timer) clearTimeout(entry.timer);
-  entry.timer = setTimeout(() => enqueueReadyWatchTimeWrite(entry), WATCH_TIME_WRITE_DELAY_MS);
-  entry.timer.unref?.();
-}
-
-function evictOldestBackgroundWatchTimeWrite() {
-  for (const [key, entry] of pendingWatchTimes) {
-    if (entry.priority === 0 || entry.waiters.length > 0) continue;
-    pendingWatchTimes.delete(key);
-    if (entry.timer) clearTimeout(entry.timer);
-    if (entry.ready) {
-      const readyIndex = readyWatchTimeWrites.indexOf(entry);
-      if (readyIndex >= 0) readyWatchTimeWrites.splice(readyIndex, 1);
-    }
-    incrementMetric('watch_time_updates_total', { result: 'dropped_capacity' });
-    updateWatchTimeWriteMetrics();
-    return true;
-  }
-  return false;
-}
-
-function queueWatchTimeWrite(userId: string, videoId: string, position: number, duration: number, immediate = false) {
-  const key = watchTimeKey(userId, videoId);
-  visibleWatchTimes.set(key, { last_position: position, duration, expires: Date.now() + WATCH_TIME_VISIBLE_TTL_MS });
-  let entry = pendingWatchTimes.get(key);
-  if (!entry && pendingWatchTimes.size >= WATCH_TIME_MAX_PENDING && !evictOldestBackgroundWatchTimeWrite()) {
-    incrementMetric('watch_time_updates_total', { result: immediate ? 'rejected_capacity' : 'dropped_capacity' });
-    return immediate ? Promise.reject(new WatchTimeQueueFullError()) : Promise.resolve();
-  }
-
-  if (entry) {
-    entry.userId = userId;
-    entry.videoId = videoId;
-    entry.position = position;
-    entry.duration = duration;
-    pendingWatchTimes.delete(key);
-    pendingWatchTimes.set(key, entry);
-    incrementMetric('watch_time_updates_total', { result: 'coalesced' });
-  } else {
-    entry = {
-      key,
-      userId,
-      videoId,
-      position,
-      duration,
-      timer: null,
-      priority: immediate ? 0 : 1,
-      order: watchTimeWriteOrder++,
-      ready: false,
-      waiters: [],
-    };
-    pendingWatchTimes.set(key, entry);
-    incrementMetric('watch_time_updates_total', { result: 'queued' });
-  }
-
-  let completion = Promise.resolve();
-  if (immediate) {
-    entry.priority = 0;
-    completion = new Promise<void>((resolve, reject) => entry!.waiters.push({ resolve, reject }));
-    enqueueReadyWatchTimeWrite(entry, true);
-  } else if (entry.ready) {
-    enqueueReadyWatchTimeWrite(entry, true);
-  } else {
-    scheduleWatchTimeWrite(entry);
-    updateWatchTimeWriteMetrics();
-  }
-  return completion;
-}
-
-async function flushAllPendingWatchTimes() {
-  for (const entry of [...pendingWatchTimes.values()]) {
-    entry.priority = 0;
-    enqueueReadyWatchTimeWrite(entry);
-  }
-  if (pendingWatchTimes.size === 0 && activeWatchTimeWrites.size === 0) return;
-  await new Promise<void>(resolve => watchTimeIdleWaiters.push(resolve));
-}
-
-updateWatchTimeWriteMetrics();
-
 if (fixtureMode) {
+  let playerPerformanceFixture: string | undefined;
+  const getPlayerPerformanceFixture = () => {
+    playerPerformanceFixture ??= fs.readFileSync(
+      sourcePath('tests/fixtures/player-performance.html'),
+      'utf8',
+    );
+    return playerPerformanceFixture;
+  };
   app.get('/__player-benchmark/mux-player.js', (_req, res) => {
     res.set({
       'Cache-Control': 'no-store',
       'Content-Type': 'text/javascript; charset=utf-8',
     });
-    res.sendFile(projectPath('node_modules/@mux/mux-player/dist/mux-player.js'));
+    res.sendFile(sourcePath('node_modules/@mux/mux-player/dist/mux-player.js'));
   });
   app.get('/__player-benchmark', (_req, res) => {
     res.set('Cache-Control', 'no-store');
-    res.sendFile(projectPath('tests/fixtures/player-performance.html'));
+    const nonce = String(res.locals.cspNonce || '');
+    res.type('html').send(getPlayerPerformanceFixture().replace(
+      /<script(?![^>]*\bsrc=)/gi,
+      `<script nonce="${nonce}"`,
+    ));
   });
   app.get('/auth/login', (_req, res) => res.status(200).send('<!doctype html><title>Fixture Login</title><form method="post" action="/auth/free"></form>'));
   app.post('/auth/free', (req, res) => {
@@ -741,6 +627,7 @@ if (fixtureMode) {
 </section>
 </div>
 </main>
+<script src="/player-abr-controller.js?v=1"></script>
 <script src="/native-player-engine.min.js?v=21"></script>
 <script src="/player-telemetry.min.js?v=21"></script>
 <script src="/app.js?v=21"></script>
@@ -770,7 +657,7 @@ if (player.setPlaybackRate) player.setPlaybackRate(savedSpeed);
 player.getPlaybackRate ? player.getPlaybackRate() : video.playbackRate;
 localStorage.getItem('player-speed');
 var previewSource = 'none';
-window._seekPreviewSource = previewSource;
+setPlayerGlobal('_seekPreviewSource', previewSource);
 tooltip.dataset.previewSource = previewSource;
 function requestIFramePreview(time) {
   return fetch('/api/stream/' + videoId + '/iframe').then(function () {
@@ -891,10 +778,20 @@ engine.init()
 // Initialize optional infrastructure before accepting traffic. Each initializer
 // has a short readiness deadline and falls back locally, so cold requests never
 // inherit a half-connected Redis/BullMQ client.
-import { initQueue } from './lib/extraction-queue.js';
-import { initRssRefreshQueue } from './lib/rss-refresh-queue.js';
-import { initDownloadQueue } from './lib/download-queue.js';
-await Promise.all([initQueue(), initRssRefreshQueue(), initDownloadQueue()]);
+import { closeQueue, hasQueue, initQueue } from './lib/extraction-queue.js';
+import { closeRssRefreshQueue, hasRssRefreshQueue, initRssRefreshQueue } from './lib/rss-refresh-queue.js';
+import { closeDownloadQueue, hasDownloadQueue, initDownloadQueue } from './lib/download-queue.js';
+import {
+  closePlaylistRefreshQueue,
+  hasPlaylistRefreshQueue,
+  initPlaylistRefreshQueue,
+} from './lib/playlist-refresh-queue.js';
+await Promise.all([
+  initQueue(),
+  initRssRefreshQueue(),
+  initDownloadQueue(),
+  initPlaylistRefreshQueue(),
+]);
 
 // Watch time — save/restore position for continue watching
 app.post('/api/watch-time/:videoId', async (req, res) => {
@@ -902,26 +799,26 @@ app.post('/api/watch-time/:videoId', async (req, res) => {
   if (!db) return res.json({ ok: true });
   const { videoId } = req.params;
   if (!/^[A-Za-z0-9_-]{11}$/.test(videoId)) return res.status(400).json({ error: 'Invalid video ID' });
-  const { position, duration } = req.body;
+  const { position, duration, revision } = req.body;
   if (typeof position !== 'number' || typeof duration !== 'number'
     || !Number.isFinite(position) || !Number.isFinite(duration)
     || position < 0 || duration < 0) return res.status(400).json({ error: 'Invalid data' });
-  // Don't save if near the end (within 10% or 30s) — treat as "watched"
-  if (duration > 0 && (position / duration > 0.9 || duration - position < 30)) {
-    // Completion changes recommendation eligibility, so persist it immediately.
-    try {
-      await queueWatchTimeWrite(req.session.userId, videoId, 0, duration, true);
-    } catch (error) {
-      if (error instanceof WatchTimeQueueFullError) {
-        res.set('Retry-After', '1');
-        return res.status(503).json({ error: 'Watch-time persistence is busy' });
-      }
-      throw error;
-    }
-  } else {
-    await queueWatchTimeWrite(req.session.userId, videoId, position, duration);
-  }
-  res.json({ ok: true });
+  // Completion changes recommendation eligibility. Every update is committed
+  // before acknowledging it; the revision compare in the database prevents a
+  // delayed request on another worker from replacing newer state.
+  const storedPosition = duration > 0 && (position / duration > 0.9 || duration - position < 30)
+    ? 0
+    : position;
+  const storedRevision = await persistWatchTime(
+    db,
+    req.session.userId,
+    videoId,
+    storedPosition,
+    duration,
+    revision,
+  );
+  incrementMetric('watch_time_writes_total', { result: 'stored' });
+  res.json({ ok: true, revision: storedRevision });
 });
 
 app.post('/api/watch-times', async (req, res) => {
@@ -932,10 +829,6 @@ app.post('/api/watch-times', async (req, res) => {
   const videoIds = ids.slice(0, 50).filter(id => /^[A-Za-z0-9_-]{11}$/.test(id));
   if (!videoIds.length) return res.json({});
   const result = await db.getWatchTimes(req.session.userId, videoIds);
-  for (const videoId of videoIds) {
-    const visible = visibleWatchTime(req.session.userId, videoId);
-    if (visible) result[videoId] = { last_position: visible.last_position, duration: visible.duration };
-  }
   res.json(result);
 });
 
@@ -944,63 +837,9 @@ app.get('/api/watch-time/:videoId', async (req, res) => {
   if (!db) return res.json({ position: 0 });
   const { videoId } = req.params;
   if (!/^[A-Za-z0-9_-]{11}$/.test(videoId)) return res.json({ position: 0 });
-  const visible = visibleWatchTime(req.session.userId, videoId);
-  if (visible) return res.json({ position: visible.last_position, duration: visible.duration });
   const wt = await db.getWatchTime(req.session.userId, videoId);
   res.json({ position: wt ? wt.last_position : 0, duration: wt ? wt.duration : 0 });
 });
-
-async function createFixtureStreamRouter() {
-  const router = express.Router();
-  const {
-    buildFixtureHlsMaster,
-    buildFixtureHlsMedia,
-    buildFixtureMPD,
-    serveFixtureEncryptedHlsSegment,
-    serveFixtureFormat,
-    serveFixtureHlsKey,
-    serveFixtureProgressive,
-    serveFixtureTemplatePart,
-    serveFixtureTsSegment,
-  } = await import('./routes/stream/player-fixture.js');
-
-  router.get('/:videoId/dash.mpd', (req, res) => {
-    res.type('application/dash+xml').send(buildFixtureMPD(req.params.videoId, req.query));
-  });
-  router.get('/:videoId/hls.m3u8', (req, res) => {
-    res.type('application/vnd.apple.mpegurl').send(buildFixtureHlsMaster(req.params.videoId, req.query));
-  });
-  router.get('/:videoId/hls/:formatId.m3u8', (req, res) => {
-    res.type('application/vnd.apple.mpegurl').send(buildFixtureHlsMedia(req.params.videoId, req.params.formatId, req.query));
-  });
-  router.get('/:videoId/fmt/:formatId', (req, res) => {
-    if (!serveFixtureFormat(req.params.videoId, req.params.formatId, req, res)) res.status(404).end();
-  });
-  const serveTemplateFixture = (req: express.Request, res: express.Response) => {
-    const params = req.params as { videoId: string; formatId: string; part?: string };
-    const part = params.part || 'init';
-    if (part && serveFixtureTemplatePart(params.videoId, params.formatId, part, req, res)) return;
-    res.status(404).json({ error: 'Template fixture part not found' });
-  };
-  router.get('/:videoId/tmpl/:formatId/init', serveTemplateFixture);
-  router.get('/:videoId/tmpl/:formatId/:kind/:part', serveTemplateFixture);
-  router.get('/:videoId/hls-ts/:formatId.ts', (req, res) => {
-    if (!serveFixtureTsSegment(req.params.videoId, req.params.formatId, req, res)) res.status(404).end();
-  });
-  router.get('/:videoId/hls-ts-raw/:formatId', (req, res) => {
-    if (!serveFixtureTsSegment(req.params.videoId, req.params.formatId, req, res)) res.status(404).end();
-  });
-  router.get('/:videoId/hls-key/:keyId.key', (req, res) => {
-    if (!serveFixtureHlsKey(req.params.videoId, req.params.keyId, req, res)) res.status(404).end();
-  });
-  router.get('/:videoId/hls-aes/:formatId/:segmentId.:ext', (req, res) => {
-    if (!serveFixtureEncryptedHlsSegment(req.params.videoId, req.params.formatId, req.params.segmentId, req, res)) res.status(404).end();
-  });
-  router.get('/:videoId/progressive.mp4', (req, res) => {
-    if (!serveFixtureProgressive(req.params.videoId, req, res)) res.status(404).end();
-  });
-  return router;
-}
 
 const PLAYER_EVENT_TYPES = new Set([
   'audio-switch', 'capability-skip', 'caption-switch', 'drm-ready', 'fatal-error',
@@ -1015,10 +854,11 @@ const PLAYER_EVENT_TYPES = new Set([
 ]);
 const PLAYER_DIAGNOSTIC_EVENT_TYPES = new Set([
   'fatal-error', 'native-unsupported', 'recovery', 'recovery-exhausted',
-  'server-down', 'source-failover', 'video-error',
+  'server-down', 'source-failover', 'startup-buffer-timeout',
+  'startup-load-timeout', 'video-error',
 ]);
 const PLAYER_METRIC_PROVIDERS = new Set(['', 'native-dash', 'native-hls', 'native-url']);
-const PLAYER_EVENT_LOG_SAMPLE_RATE = Math.max(0, Math.min(1, Number(process.env.PLAYER_EVENT_LOG_SAMPLE_RATE) || 0.01));
+const PLAYER_EVENT_LOG_SAMPLE_RATE = runtimeConfig.telemetry.playerEventLogSampleRate;
 
 function sanitizePlayerEvent(event: unknown) {
   if (!event || typeof event !== 'object') return null;
@@ -1030,6 +870,11 @@ function sanitizePlayerEvent(event: unknown) {
   return {
     type,
     videoId,
+    attemptId: typeof src.attemptId === 'string' && /^[A-Za-z0-9_-]{1,64}$/.test(src.attemptId)
+      ? src.attemptId : '',
+    phase: clampText(src.phase, 40),
+    loadGeneration: clampNumber(src.loadGeneration, 0, 10_000),
+    sourceGeneration: clampNumber(src.sourceGeneration, 0, 100),
     provider: clampText(src.provider, 40),
     mode: clampText(src.mode, 30),
     fallbackReason: clampText(src.fallbackReason, 120),
@@ -1083,10 +928,9 @@ app.get('/health', async (_req, res) => {
   // eslint-disable-next-line @typescript-eslint/no-explicit-any -- health check aggregates heterogeneous data
   const checks: Record<string, any> = {};
 
-  // Database
   try {
     await db.getDuration('__healthcheck__');
-    checks.database = { status: 'ok', backend: process.env.DATABASE_URL ? 'postgresql' : 'sqlite' };
+    checks.database = { status: 'ok', backend: runtimeConfig.database.url ? 'postgresql' : 'sqlite' };
   // eslint-disable-next-line @typescript-eslint/no-explicit-any -- health check aggregates heterogeneous data
   } catch (err: any) {
     checks.database = { status: 'error', error: err.message };
@@ -1101,6 +945,11 @@ app.get('/health', async (_req, res) => {
     } catch (err: any) {
       checks.redis = { status: 'error', error: err.message };
     }
+  } else if (runtimeConfig.redis.coordinationUrl) {
+    checks.redis = {
+      status: sessionBackend === 'redis' ? 'error' : 'degraded',
+      requiredFor: sessionBackend === 'redis' ? ['sessions'] : [],
+    };
   } else {
     checks.redis = { status: 'not_configured' };
   }
@@ -1113,17 +962,60 @@ app.get('/health', async (_req, res) => {
     } catch (err: any) {
       checks.cacheRedis = { status: 'error', error: err.message };
     }
+  } else if (runtimeConfig.redis.cacheUrl) {
+    checks.cacheRedis = { status: 'degraded' };
   } else {
     checks.cacheRedis = { status: 'not_configured' };
   }
 
   // Extraction queue
-  const { hasQueue } = await import('./lib/extraction-queue.js');
-  checks.extractionQueue = { status: hasQueue() ? 'ok' : 'not_configured' };
-  const { hasRssRefreshQueue } = await import('./lib/rss-refresh-queue.js');
-  checks.rssRefreshQueue = { status: hasRssRefreshQueue() ? 'ok' : 'not_configured' };
-  const { hasDownloadQueue } = await import('./lib/download-queue.js');
-  checks.downloadQueue = { status: hasDownloadQueue() ? 'ok' : 'not_configured' };
+  const queueConfigured = Boolean(runtimeConfig.redis.queueUrl);
+  const [extractionWorkers, downloadWorkers, rssWorkers, playlistWorkers] = queueConfigured
+    ? await Promise.all([
+      readWorkerHeartbeat('extraction').catch(() => ({ reachable: false, workers: 0, identities: [] })),
+      readWorkerHeartbeat('downloads').catch(() => ({ reachable: false, workers: 0, identities: [] })),
+      runtimeConfig.workers.rssRefreshEnabled
+        ? readWorkerHeartbeat('rss-refresh').catch(() => ({ reachable: false, workers: 0, identities: [] }))
+        : Promise.resolve({ reachable: true, workers: 0, identities: [] }),
+      runtimeConfig.workers.playlistRefreshEnabled
+        ? readWorkerHeartbeat('playlist-refresh').catch(() => ({ reachable: false, workers: 0, identities: [] }))
+        : Promise.resolve({ reachable: true, workers: 0, identities: [] }),
+    ])
+    : [null, null, null, null];
+  const webStorageIdentity = await ensureDownloadStorageIdentity().catch(() => '');
+  const downloadStorageMatches = Boolean(
+    webStorageIdentity
+    && downloadWorkers?.identities.includes(webStorageIdentity),
+  );
+  checks.extractionQueue = {
+    status: !queueConfigured ? 'not_configured'
+      : hasQueue() && extractionWorkers?.workers ? 'ok' : 'degraded',
+    producersReady: hasQueue(),
+    consumers: extractionWorkers?.workers || 0,
+  };
+  checks.rssRefreshQueue = {
+    status: !queueConfigured || !runtimeConfig.workers.rssRefreshEnabled ? 'not_configured'
+      : hasRssRefreshQueue() && rssWorkers?.workers ? 'ok' : 'degraded',
+    producersReady: hasRssRefreshQueue(),
+    consumers: rssWorkers?.workers || 0,
+  };
+  checks.playlistRefreshQueue = {
+    status: !queueConfigured || !runtimeConfig.workers.playlistRefreshEnabled ? 'not_configured'
+      : hasPlaylistRefreshQueue() && playlistWorkers?.workers ? 'ok' : 'degraded',
+    producersReady: hasPlaylistRefreshQueue(),
+    consumers: playlistWorkers?.workers || 0,
+  };
+  checks.downloadQueue = {
+    status: !queueConfigured ? 'not_configured'
+      : hasDownloadQueue() && downloadWorkers?.workers && downloadStorageMatches ? 'ok' : 'degraded',
+    producersReady: hasDownloadQueue(),
+    consumers: downloadWorkers?.workers || 0,
+    sharedStorage: downloadStorageMatches,
+  };
+  checks.session = {
+    status: sessionBackend !== 'redis' || hasRedis() ? 'ok' : 'error',
+    backend: sessionBackend,
+  };
 
   // Memory
   const mem = process.memoryUsage();
@@ -1144,18 +1036,63 @@ app.get('/health', async (_req, res) => {
 // Liveness probe (for Kubernetes/Docker) — just confirms process is alive
 app.get('/health/live', (_req, res) => res.status(200).end('ok'));
 
-// Readiness probe — confirms DB is accessible
+// Readiness probe — confirms every dependency required by the selected
+// topology. Optional queue/cache failures remain visible as degraded in
+// /health without unnecessarily removing a useful single-process instance.
 app.get('/health/ready', async (_req, res) => {
+  const readiness: Record<string, {
+    status: string;
+    backend?: string;
+    consumers?: number;
+    sharedStorage?: boolean;
+  }> = {};
   try {
     await db.getDuration('__healthcheck__');
-    res.status(200).end('ok');
+    readiness.database = {
+      status: 'ok',
+      backend: runtimeConfig.database.url ? 'postgresql' : 'sqlite',
+    };
   } catch {
-    res.status(503).end('not ready');
+    readiness.database = { status: 'error' };
   }
+  readiness.session = {
+    status: sessionBackend !== 'redis' || hasRedis() ? 'ok' : 'error',
+    backend: sessionBackend,
+  };
+  const requiredCapabilities = runtimeConfig.workers.requiredCapabilities;
+  if (requiredCapabilities.length > 0) {
+    const requiredWorkers = await Promise.all(requiredCapabilities.map(async capability => {
+      const heartbeat = await readWorkerHeartbeat(capability).catch(() => ({
+        reachable: false,
+        workers: 0,
+        identities: [] as string[],
+      }));
+      const producerReady = capability === 'extraction' ? hasQueue()
+        : capability === 'downloads' ? hasDownloadQueue()
+          : capability === 'rss-refresh' ? hasRssRefreshQueue()
+            : hasPlaylistRefreshQueue();
+      let sharedStorage = true;
+      if (capability === 'downloads') {
+        const identity = await ensureDownloadStorageIdentity().catch(() => '');
+        sharedStorage = Boolean(identity && heartbeat.identities.includes(identity));
+      }
+      return {
+        capability,
+        status: producerReady && heartbeat.reachable && heartbeat.workers > 0 && sharedStorage
+          ? 'ok'
+          : 'error',
+        consumers: heartbeat.workers,
+        sharedStorage,
+      };
+    }));
+    for (const worker of requiredWorkers) readiness[`worker:${worker.capability}`] = worker;
+  }
+  const ready = Object.values(readiness).every(check => check.status === 'ok');
+  res.status(ready ? 200 : 503).json({ status: ready ? 'ready' : 'not_ready', checks: readiness });
 });
 
-const PORT = Math.max(1, Math.min(65_535, Math.floor(Number(process.env.PORT) || 3000)));
-const BIND_ADDRESS = process.env.BIND_ADDRESS
+const PORT = runtimeConfig.http.port;
+const BIND_ADDRESS = runtimeConfig.http.bindAddress
   || (cloudflareTunnelProfile ? '127.0.0.1' : '0.0.0.0');
 const server = app.listen(PORT, BIND_ADDRESS, () => logger.info('my-youtube running', {
   port: PORT,
@@ -1169,25 +1106,70 @@ import { closeVideoDetailsUpdates } from './lib/video-details-events.js';
 import { closeVideoStatusUpdates } from './lib/video-status-events.js';
 await attach(server);
 
-// Graceful shutdown — finish in-flight requests before exiting
-function gracefulShutdown(signal) {
+// Graceful shutdown — stop admission, finish in-flight requests, flush durable
+// user state, and close every infrastructure owner exactly once.
+let shutdownPromise: Promise<void> | null = null;
+function gracefulShutdown(signal: string) {
+  if (shutdownPromise !== null) return shutdownPromise;
   logger.info('Shutting down gracefully', { signal });
-  // Close WebSocket connections so they don't hold the server open
-  closeAllWebSockets();
-  closeVideoDetailsUpdates();
-  closeVideoStatusUpdates();
-  void closeLiveChatBrokers();
-  closeTaskEvents();
-  server.close(() => {
-    void flushAllPendingWatchTimes().finally(() => {
-      logger.info('All connections closed, exiting');
-      process.exit(0);
+  shutdownPromise = (async () => {
+    stopDatabaseMaintenance();
+    stopDownloadStorageMaintenance();
+    closeAllWebSockets();
+    closeVideoDetailsUpdates();
+    closeVideoStatusUpdates();
+    closeTaskEvents();
+    const serverClosed = new Promise<void>((resolve, reject) => {
+      // Calling close synchronously stops new admission before any dependency
+      // teardown can yield and race with a newly accepted request.
+      server.close(error => error ? reject(error) : resolve());
     });
+    server.closeIdleConnections?.();
+    await Promise.all([
+      closeLiveChatBrokers(),
+      closeWorkerHeartbeatClient(),
+      serverClosed,
+    ]);
+    const { closeStreamInfrastructure } = await import('./routes/stream/shared.js');
+    await Promise.allSettled([
+      closeQueue(),
+      closeRssRefreshQueue(),
+      closeDownloadQueue(),
+      closePlaylistRefreshQueue(),
+      closeStreamInfrastructure(),
+    ]);
+    await Promise.allSettled([
+      db.close?.(),
+      closeRedis(),
+    ]);
+    await sqliteSessionDatabase?.close();
+    sqliteSessionDatabase = null;
+    logger.info('All connections closed, exiting');
+  })();
+  const timeout = setTimeout(() => {
+    logger.error('Graceful shutdown deadline exceeded', { signal });
+    server.closeAllConnections?.();
+    process.exitCode = 1;
+    process.exit();
+  }, runtimeConfig.lifecycle.shutdownGraceMs);
+  timeout.unref();
+  void shutdownPromise.then(() => {
+    clearTimeout(timeout);
+    process.exitCode = 0;
+    process.exit();
+  }, error => {
+    clearTimeout(timeout);
+    logger.error('Graceful shutdown failed', {
+      signal,
+      error: error instanceof Error ? error.message : String(error),
+    });
+    process.exitCode = 1;
+    process.exit();
   });
-  // Force exit after 5s safety timeout
-  setTimeout(() => {
-    process.exit(1);
-  }, 5000).unref();
+  return shutdownPromise;
 }
-process.on('SIGTERM', () => gracefulShutdown('SIGTERM'));
-process.on('SIGINT', () => gracefulShutdown('SIGINT'));
+process.on('SIGTERM', () => { void gracefulShutdown('SIGTERM'); });
+process.on('SIGINT', () => { void gracefulShutdown('SIGINT'); });
+process.on('message', message => {
+  if ((message as { type?: string })?.type === 'shutdown') void gracefulShutdown('cluster-shutdown');
+});

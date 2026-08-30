@@ -1,9 +1,10 @@
+import { operationalEnvironment } from './runtime-config.js';
 import { Worker } from 'node:worker_threads';
 import type { Subscription } from '../types.js';
 
 const MAX_SUBSCRIPTION_HTML_BYTES = 10 * 1024 * 1024;
 const SUBSCRIPTION_PARSE_TIMEOUT_MS = Math.max(500,
-  Number(process.env.SUBSCRIPTION_PARSE_TIMEOUT_MS) || 5_000);
+  Number(operationalEnvironment.SUBSCRIPTION_PARSE_TIMEOUT_MS) || 5_000);
 
 function textFromRuns(value: unknown): string {
   if (!value || typeof value !== 'object') return '';

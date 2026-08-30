@@ -4,7 +4,9 @@ import {
   BASIC_EXTRACTION,
   RICH_EXTRACTION,
   extractionRichness,
+  hasAdaptiveMedia,
   hasCaptionTracks,
+  mediaExtractionRichness,
 } from '../lib/extraction-richness.ts';
 import { firstUsable } from '../lib/extraction-strategy.ts';
 
@@ -67,6 +69,8 @@ describe('extraction richness tiers', () => {
       },
     };
     assert.equal(extractionRichness(info), RICH_EXTRACTION);
+    assert.equal(hasAdaptiveMedia(info), false);
+    assert.equal(mediaExtractionRichness(info), BASIC_EXTRACTION);
     assert.equal(extractionRichness({
       formats: [format()],
       subtitles: { en: [{ ext: 'vtt', url: 'https://www.youtube.com/api/timedtext?v=x' }] },
@@ -123,6 +127,24 @@ describe('interactive extraction quality grace', () => {
       } },
     ], new AbortController().signal, 100);
     assert.strictEqual(result, rich);
+  });
+
+  test('does not let captions on HLS terminate the adaptive-media race', async () => {
+    const captionedHls = {
+      formats: [format({ protocol: 'm3u8_native', manifest_url: 'https://manifest.example/live.m3u8' })],
+      automatic_captions: { en: [{ ext: 'vtt', url: 'https://example.test/captions.vtt' }] },
+    };
+    const adaptive = {
+      formats: [
+        format(),
+        format({ format_id: '140', ext: 'm4a', vcodec: 'none', acodec: 'mp4a.40.2' }),
+      ],
+    };
+    const result = await firstUsable([
+      { delayMs: 0, run: async () => captionedHls },
+      { delayMs: 0, run: async () => adaptive },
+    ], new AbortController().signal, 100);
+    assert.strictEqual(result, adaptive);
   });
 
   test('returns a playable basic result without waiting for a hung rich backend', async () => {

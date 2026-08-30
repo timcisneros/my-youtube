@@ -8,11 +8,17 @@ env_file=${PRODUCTION_ENV_FILE:-$deploy_dir/.env.production}
 state_dir=${RELEASE_STATE_DIR:-$deploy_dir/.release-state}
 current_file=$state_dir/current
 previous_file=$state_dir/previous
+active_slot_file=$state_dir/active-slot
+blue_release_file=$state_dir/blue-release
+green_release_file=$state_dir/green-release
+edge_release_file=$state_dir/edge-release
+nginx_state_dir=$state_dir/nginx
 app_image_file=$state_dir/app-image
 edge_image_file=$state_dir/edge-image
 public_health_file=$state_dir/public-health-url
 lock_file=$state_dir/deploy.lock
 deploying=0
+handoff_complete=0
 
 fail() {
   printf '%s\n' "production release: $*" >&2
@@ -34,7 +40,7 @@ require_command docker
 require_command flock
 [ -f "$compose_file" ] || fail "missing Compose file: $compose_file"
 [ -f "$env_file" ] || fail "missing production environment: $env_file"
-mkdir -p "$state_dir" "$deploy_dir/backups"
+mkdir -p "$state_dir" "$nginx_state_dir" "$deploy_dir/backups"
 [ -n "${APP_IMAGE:-}" ] || [ ! -s "$app_image_file" ] || APP_IMAGE=$(cat "$app_image_file")
 [ -n "${EDGE_IMAGE:-}" ] || [ ! -s "$edge_image_file" ] || EDGE_IMAGE=$(cat "$edge_image_file")
 [ -n "${PUBLIC_HEALTH_URL:-}" ] || [ ! -s "$public_health_file" ] || PUBLIC_HEALTH_URL=$(cat "$public_health_file")
@@ -50,11 +56,28 @@ flock -n 9 || fail "another production release is running"
 
 current_release=''
 previous_release=''
+active_slot=''
+blue_release=''
+green_release=''
+edge_release=''
 [ ! -s "$current_file" ] || current_release=$(cat "$current_file")
 [ ! -s "$previous_file" ] || previous_release=$(cat "$previous_file")
+[ ! -s "$active_slot_file" ] || active_slot=$(cat "$active_slot_file")
+[ ! -s "$blue_release_file" ] || blue_release=$(cat "$blue_release_file")
+[ ! -s "$green_release_file" ] || green_release=$(cat "$green_release_file")
+[ ! -s "$edge_release_file" ] || edge_release=$(cat "$edge_release_file")
+case "$active_slot" in ''|blue|green) ;; *) fail "invalid active slot state: $active_slot" ;; esac
+
+# Existing single-slot installations have release state but no slot state. The
+# first deployment through this controller seeds both variables from the last
+# known healthy release and performs the one-time gateway topology transition.
+[ -n "$blue_release" ] || blue_release=${current_release:-${RELEASE_SHA:-}}
+[ -n "$green_release" ] || green_release=${current_release:-${RELEASE_SHA:-}}
+[ -n "$edge_release" ] || edge_release=${current_release:-${RELEASE_SHA:-}}
 
 compose() {
-  RELEASE_SHA=$RELEASE_SHA APP_IMAGE=$APP_IMAGE EDGE_IMAGE=$EDGE_IMAGE \
+  RELEASE_SHA=${RELEASE_SHA:-$current_release} APP_IMAGE=$APP_IMAGE EDGE_IMAGE=$EDGE_IMAGE \
+    WEB_BLUE_RELEASE=$blue_release WEB_GREEN_RELEASE=$green_release EDGE_RELEASE=$edge_release \
     docker compose --env-file "$env_file" -f "$compose_file" "$@"
 }
 
@@ -86,34 +109,67 @@ wait_for_edge() {
   return 1
 }
 
-start_release() {
-  compose up -d --no-deps web
-  wait_for_service web || return 1
+inactive_slot() {
+  [ "$active_slot" = blue ] && printf '%s\n' green || printf '%s\n' blue
+}
+
+write_active_upstream() {
+  slot=$1
+  case "$slot" in blue|green) ;; *) fail "invalid upstream slot: $slot" ;; esac
+  upstream_tmp=$nginx_state_dir/active-upstream.conf.tmp
+  {
+    printf '%s\n' 'upstream app_web {'
+    printf '    server web_%s:3000;\n' "$slot"
+    printf '%s\n' '    keepalive 64;' '}'
+  } >"$upstream_tmp"
+  mv "$upstream_tmp" "$nginx_state_dir/active-upstream.conf"
+}
+
+ensure_gateway() {
+  slot=$1
+  write_active_upstream "$slot"
   compose up -d --no-deps edge
-  wait_for_edge || return 1
+  wait_for_edge
+}
+
+switch_gateway() {
+  slot=$1
+  write_active_upstream "$slot"
+  compose exec -T edge nginx -t >/dev/null
+  compose exec -T edge nginx -s reload
+}
+
+verify_public_health() {
   if [ -n "${PUBLIC_HEALTH_URL:-}" ]; then
     require_command curl
     curl --fail --silent --show-error --max-time 15 \
-      "${PUBLIC_HEALTH_URL%/}/health/ready" >/dev/null || return 1
+      "${PUBLIC_HEALTH_URL%/}/health/ready" >/dev/null
   fi
+}
+
+start_slot() {
+  slot=$1
+  compose up -d --no-deps "web_$slot"
+  wait_for_service "web_$slot"
 }
 
 rollback_after_failure() {
   status=$?
   trap - EXIT INT TERM
   [ "$deploying" -eq 1 ] || exit "$status"
-  if [ -z "$current_release" ]; then
+  if [ -z "$current_release" ] || [ -z "$active_slot" ]; then
     printf '%s\n' "release failed and no previous release is recorded" >&2
     exit "$status"
   fi
-  printf '%s\n' "release failed; restoring $current_release" >&2
-  RELEASE_SHA=$current_release
-  export RELEASE_SHA
-  if start_release; then
-    printf '%s\n' "$current_release" >"$current_file"
-    printf '%s\n' "rollback completed" >&2
+  if [ "$handoff_complete" -eq 1 ]; then
+    printf '%s\n' "release failed after handoff; restoring slot $active_slot ($current_release)" >&2
+    if wait_for_service "web_$active_slot" && switch_gateway "$active_slot" && verify_public_health; then
+      printf '%s\n' "rollback completed" >&2
+    else
+      printf '%s\n' "automatic gateway rollback failed; inspect Compose logs" >&2
+    fi
   else
-    printf '%s\n' "automatic rollback also failed; inspect Compose logs" >&2
+    printf '%s\n' "release failed before handoff; slot $active_slot remains active" >&2
   fi
   exit "$status"
 }
@@ -126,62 +182,103 @@ deploy_release() {
     exit 0
   }
 
-  compose config --quiet
-  compose pull migrate web edge backup
+  target_slot=$(inactive_slot)
+  [ -n "$active_slot" ] || target_slot=blue
+  if [ "$target_slot" = blue ]; then blue_release=$RELEASE_SHA; else green_release=$RELEASE_SHA; fi
+  [ -n "$edge_release" ] || edge_release=$RELEASE_SHA
 
-  # Make rollback possible before interrupting the current containers.
-  if [ -n "$current_release" ]; then
-    target_release=$RELEASE_SHA
-    RELEASE_SHA=$current_release
-    export RELEASE_SHA
-    compose pull web edge
-    RELEASE_SHA=$target_release
-    export RELEASE_SHA
-  fi
+  compose config --quiet
+  compose pull migrate "web_$target_slot" edge backup
 
   deploying=1
   trap rollback_after_failure EXIT INT TERM
-  compose stop edge web >/dev/null 2>&1 || true
 
   backup_name="app-data-$(date -u +%Y%m%dT%H%M%SZ)-before-${RELEASE_SHA}.tar.gz"
-  compose --profile maintenance run --rm --no-deps --user 0 --entrypoint tar backup \
-    -czf "/backup/$backup_name" -C /data .
+  # The backup helper uses SQLite's online backup API, so taking a consistent
+  # rollback point does not require stopping the currently healthy release.
+  compose --profile maintenance run --rm --no-deps --user 0 backup \
+    dist/scripts/backup-data.js /data "/backup/$backup_name"
   find "$deploy_dir/backups" -type f -name 'app-data-*.tar.gz' -mtime +30 -delete
 
   compose run --rm --no-deps migrate
-  start_release
+  start_slot "$target_slot"
+
+  if [ -z "$active_slot" ]; then
+    ensure_gateway "$target_slot"
+  else
+    # Both application generations are healthy at this point. Nginx reloads
+    # atomically: existing workers drain connections to the prior slot while
+    # new connections use the candidate slot.
+    ensure_gateway "$active_slot"
+    switch_gateway "$target_slot"
+  fi
+  handoff_complete=1
+  verify_public_health
 
   if [ -n "$current_release" ]; then
     printf '%s\n' "$current_release" >"$previous_file"
   fi
   printf '%s\n' "$RELEASE_SHA" >"$current_file"
+  printf '%s\n' "$target_slot" >"$active_slot_file"
+  printf '%s\n' "$blue_release" >"$blue_release_file"
+  printf '%s\n' "$green_release" >"$green_release_file"
+  printf '%s\n' "$edge_release" >"$edge_release_file"
   printf '%s\n' "$APP_IMAGE" >"$app_image_file"
   printf '%s\n' "$EDGE_IMAGE" >"$edge_image_file"
   [ -z "${PUBLIC_HEALTH_URL:-}" ] || printf '%s\n' "$PUBLIC_HEALTH_URL" >"$public_health_file"
   deploying=0
+  active_slot=$target_slot
+  handoff_complete=0
   trap - EXIT INT TERM
   printf '%s\n' "release $RELEASE_SHA is healthy; backup: $backup_name"
 }
 
 manual_rollback() {
   [ -n "$previous_release" ] || fail "no previous release is recorded"
-  RELEASE_SHA=$previous_release
-  export RELEASE_SHA
-  validate_release "$RELEASE_SHA"
+  [ -n "$active_slot" ] || fail "no active blue/green slot is recorded"
+  rollback_slot=$(inactive_slot)
+  rollback_release=$([ "$rollback_slot" = blue ] && printf '%s' "$blue_release" || printf '%s' "$green_release")
+  [ "$rollback_release" = "$previous_release" ] || fail "previous release is no longer present in the inactive slot"
+  RELEASE_SHA=$previous_release; export RELEASE_SHA
+  validate_release "$previous_release"
   compose config --quiet
-  compose pull web edge
   deploying=1
   trap rollback_after_failure EXIT INT TERM
-  start_release
+  wait_for_service "web_$rollback_slot"
+  switch_gateway "$rollback_slot"
+  handoff_complete=1
+  verify_public_health
   [ -z "$current_release" ] || printf '%s\n' "$current_release" >"$previous_file"
-  printf '%s\n' "$RELEASE_SHA" >"$current_file"
+  printf '%s\n' "$previous_release" >"$current_file"
+  printf '%s\n' "$rollback_slot" >"$active_slot_file"
   deploying=0
+  handoff_complete=0
   trap - EXIT INT TERM
-  printf '%s\n' "rolled back to $RELEASE_SHA"
+  printf '%s\n' "rolled back to $previous_release on slot $rollback_slot"
+}
+
+finalize_schema() {
+  [ -n "$current_release" ] || fail "no healthy release is recorded"
+  [ -n "$active_slot" ] || fail "no active blue/green slot is recorded"
+  inactive=$(inactive_slot)
+  wait_for_service "web_$active_slot" || fail "active slot is not healthy"
+
+  # Contract migrations may remove compatibility structures. Retire the old
+  # generation first, then reseed the inactive slot from the current image so
+  # every process that can receive traffic implements the contracted schema.
+  compose stop "web_$inactive"
+  DATABASE_MIGRATION_PHASE=contract compose run --rm --no-deps migrate
+  if [ "$inactive" = blue ]; then blue_release=$current_release; else green_release=$current_release; fi
+  start_slot "$inactive"
+  printf '%s\n' "$blue_release" >"$blue_release_file"
+  printf '%s\n' "$green_release" >"$green_release_file"
+  wait_for_service "web_$active_slot" || fail "active slot failed after schema finalization"
+  printf '%s\n' "schema contracts finalized; both slots run $current_release"
 }
 
 case "$command_name" in
   deploy) deploy_release ;;
   rollback) manual_rollback ;;
-  *) fail "usage: $0 [deploy|rollback]" ;;
+  finalize-schema) finalize_schema ;;
+  *) fail "usage: $0 [deploy|rollback|finalize-schema]" ;;
 esac

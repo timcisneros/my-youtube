@@ -18,7 +18,7 @@ WebSub, API keys, or a linked Google account.
 
 - Keep the browser-side privacy boundary explicit.
 - Make every dependency beyond Node optional and swappable.
-- Degrade to a useful single-process application when queue or object-storage
+- Degrade to a useful single-process application when queue
   infrastructure is unavailable.
 - Test ingestion, playback, resilience, and deployment behavior independently.
 
@@ -39,9 +39,9 @@ update without manual refreshes or recurring discovery polling.
 The same codebase supports:
 
 - SQLite or PostgreSQL.
-- Local disk or S3-compatible object storage.
+- Bounded local or shared-POSIX download storage.
 - In-process extraction or Redis/BullMQ workers.
-- A single process or clustered web and worker replicas.
+- A single process, or clustered web/extraction workers on one storage domain.
 - Direct serving or Docker/Nginx/Varnish deployment.
 
 ## Run locally
@@ -55,11 +55,12 @@ pnpm install --frozen-lockfile
 pnpm run dev
 ```
 
-The optional PostgreSQL, Redis, S3, and worker settings are documented in
+The optional PostgreSQL, Redis, and worker settings are documented in
 [`deploy/DEPLOY.md`](deploy/DEPLOY.md) and the compose files.
-Production releases use commit-tagged container images, an explicit migration
-step, readiness gates, and automatic image rollback; see the Production Releases
-section before deploying a public instance.
+Production releases use commit-tagged blue/green application slots, expand/contract
+migration gates, candidate readiness checks, and atomic gateway rollback. Runtime
+assets come from the active application slot, so a document cannot receive a
+different player generation from the edge.
 
 ### Public link previews
 
@@ -101,7 +102,7 @@ available.
 ## Stack
 
 TypeScript · Express · EJS · Shaka Player · SQLite/PostgreSQL · Redis/BullMQ ·
-S3 · Playwright · Docker · Nginx · Varnish
+POSIX storage · Playwright · Docker · Nginx · Varnish
 
 ## Scope
 

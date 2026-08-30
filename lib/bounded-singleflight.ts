@@ -1,3 +1,4 @@
+import { operationalEnvironment } from './runtime-config.js';
 import { incrementMetric, setMetricGauge } from './performance-metrics.js';
 
 interface SingleFlightOptions {
@@ -5,7 +6,7 @@ interface SingleFlightOptions {
   maxEntries?: number;
 }
 
-const DEFAULT_MAX_ENTRIES = Math.max(16, Number(process.env.SINGLEFLIGHT_MAX_KEYS) || 500);
+const DEFAULT_MAX_ENTRIES = Math.max(16, Number(operationalEnvironment.SINGLEFLIGHT_MAX_KEYS) || 500);
 
 class SingleFlightCapacityError extends Error {
   readonly registry: string;

@@ -98,6 +98,17 @@ if (extraHeadStart === -1 || extraHeadEnd === -1) {
   if (!extraHead.includes("runtimeAssetUrl('player-telemetry.min.js')")) {
     fail('Watch shell extraHead must load telemetry as a separate feature chunk');
   }
+  if (!extraHead.includes("runtimeAssetUrl('playback-session.js')")) {
+    fail('Watch shell extraHead must load the playback-session coordinator');
+  }
+  if (extraHead.indexOf("runtimeAssetUrl('player-telemetry.min.js')")
+    > extraHead.indexOf("runtimeAssetUrl('native-player-engine.min.js')")) {
+    fail('Watch shell must declare the telemetry dependency before the native engine');
+  }
+  if (extraHead.indexOf("runtimeAssetUrl('playback-session.js')")
+    > extraHead.indexOf("runtimeAssetUrl('native-player-engine.min.js')")) {
+    fail('Watch shell must declare the playback-session dependency before the native engine');
+  }
   if (!extraHead.includes("runtimeAssetUrl('player-page.min.js')")) {
     fail('Watch shell extraHead must load the minified cacheable player-page runtime');
   }
@@ -122,9 +133,9 @@ if (sharedHead.includes('/player-engine.js')) {
 
 [
   'public/app.js',
+  'public/player-page.js',
   'public/sw.js',
   'routes/player.ts',
-  'views/player.ejs',
   'views/partials/head.ejs',
   'views/partials/shell-start.ejs',
 ].forEach((path) => {
@@ -145,6 +156,7 @@ listSourceFiles('.').forEach((path) => {
 });
 
 const nativeEngine = readText('public/native-player-engine.js');
+const abrController = readText('public/player-abr-controller.js');
 [
   'PlayerEngine.prototype._fallbackToShaka',
   'ShakaFallbackProvider',
@@ -179,8 +191,8 @@ const nativeEngine = readText('public/native-player-engine.js');
   ['NativeHlsProvider.prototype._defaultLiveStartTime = function ()', 'first-party HLS must compute a stable default live start time'],
   ['return this.live ? Math.max(goal, LIVE_BUFFER_AHEAD) : goal;', 'first-party HLS live streams must use the live buffer target'],
   ['Math.min(0.7, abr.bandwidthUpgradeTarget || 0.85)', 'first-party HLS live upgrades must retain a conservative bandwidth reserve'],
-  ['function bandwidthSampleDuration(provider, elapsedMs, timeToFirstByteMs)', 'native ABR must separate request latency from transfer throughput'],
-  ['function abrUpgradeIsSafe(provider, candidate, bufferAhead)', 'native ABR upgrades must fit within the current starvation budget'],
+  ['AbrController.recordBandwidthSample(this, byteLength, elapsedMs, timeToFirstByteMs);', 'native providers must delegate bandwidth state to the shared ABR controller'],
+  ['var abrUpgradeIsSafe = AbrController.upgradeIsSafe;', 'native providers must share one upgrade safety policy'],
   ['this.variantSwitchInFlight = false;', 'first-party HLS must serialize rendition metadata transitions'],
   ['self._appendedVideoInitKey = videoInitKey;', 'first-party HLS must append the selected rendition initialization segment'],
   ['NativeHlsProvider.prototype._maybeRefreshLiveLowBuffer = function (ahead)', 'first-party HLS must refresh live playlists immediately when live-edge buffer is low'],
@@ -316,6 +328,12 @@ const nativeEngine = readText('public/native-player-engine.js');
   ["new NativeUrlProvider(this, url, 'progressive', variants)", 'progressive URL provider must receive its atomic descriptor variants'],
 ].forEach(([needle, message]) => assertIncludes('public/native-player-engine.js', nativeEngine, needle, message));
 
+[
+  ['function sampleDuration(state, elapsedMs, timeToFirstByteMs)', 'shared ABR must separate request latency from transfer throughput'],
+  ['function upgradeIsSafe(state, candidate, bufferAhead)', 'shared ABR upgrades must fit within the current starvation budget'],
+  ['function automaticSwitchHasRunway(state)', 'shared ABR must prevent terminal rendition churn'],
+].forEach(([needle, message]) => assertIncludes('public/player-abr-controller.js', abrController, needle, message));
+
 assertNoAssetReference(
   'public/native-player-engine.js',
   nativeEngine,
@@ -342,7 +360,7 @@ if ((hlsRoutes.match(/upstream\.status === 403 \|\| upstream\.status === 404 \|\
   fail('routes/stream/hls.ts: stale HLS master and media playlist 404s must invalidate cached YouTube HLS URLs');
 }
 
-const qualityMenu = readText('views/player/quality-menu.ejs');
+const qualityMenu = readText('public/player-page.js');
 [
   ['qualityRow.button.addEventListener(\'click\', function ()', 'quality menu must rebuild from current variant tracks when opened'],
   ['rebuildQualityMenu();', 'quality menu open path must rebuild visible quality options'],
@@ -352,7 +370,7 @@ const qualityMenu = readText('views/player/quality-menu.ejs');
   ['return !(player.isLive && player.isLive());', 'manual quality changes must replace stale VOD bytes while preserving the live window'],
   ['player.selectVariantTrack(track, clearBufferForManualQualitySwitch());', 'manual quality changes must apply the VOD/live buffer policy'],
   ['player.selectVariantTrack(match, clearBufferForManualQualitySwitch());', 'saved quality restoration must apply the VOD/live buffer policy'],
-].forEach(([needle, message]) => assertIncludes('views/player/quality-menu.ejs', qualityMenu, needle, message));
+].forEach(([needle, message]) => assertIncludes('public/player-page.js', qualityMenu, needle, message));
 
 const tsAdapterStart = nativeEngine.indexOf('function createTsTransmuxerAdapter');
 const tsAdapterEnd = tsAdapterStart === -1 ? -1 : nativeEngine.indexOf('function FirstPartyTsTransmuxer', tsAdapterStart);
@@ -390,7 +408,7 @@ const appJs = readText('public/app.js');
   ["document.getElementById('stream-via')", 'non-watch navigation must clear the stream notification badge'],
 ].forEach(([needle, message]) => assertIncludes('public/app.js', appJs, needle, message));
 
-const playerView = readText('views/player.ejs');
+const playerView = readText('public/player-page.js');
 [
   ['var statusSource = null;', 'player must track SSE status source'],
   ['var statusWs = null;', 'player must track WebSocket status source'],
@@ -422,8 +440,11 @@ const playerView = readText('views/player.ejs');
   ['var providerFinalDuration = Number(stats.vodFinalDuration) || 0;', 'player ended handling must honor the native provider terminal contract'],
   ['if (video.currentTime < realDur - 5) {\n          if (!engine.isRecovering()) engine.reportStall();\n          return;', 'player ended handling must treat unverified premature ended as a stall before playlist advance'],
   ['requestAutoplayAdvance();', 'autoplay-next must advance only after a validated end'],
-].forEach(([needle, message]) => assertIncludes('views/player.ejs', playerView, needle, message));
-assertNoAssetReference('views/player.ejs', playerView, 'video.muted = true;',
+].forEach(([needle, message]) => assertIncludes('public/player-page.js', playerView, needle, message));
+const startupPlaybackStart = playerView.indexOf('function requestStartupPlayback(reason)');
+const startupPlaybackEnd = playerView.indexOf('\n      function ', startupPlaybackStart + 1);
+const startupPlaybackSource = playerView.slice(startupPlaybackStart, startupPlaybackEnd);
+assertNoAssetReference('public/player-page.js', startupPlaybackSource, 'video.muted = true;',
   'startup playback must not force a muted browser-policy fallback');
 
 const wsStatus = readText('lib/ws-status.ts');

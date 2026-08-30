@@ -1,3 +1,4 @@
+import { operationalEnvironment } from '../lib/runtime-config.js';
 import { Router } from 'express';
 import { createHash } from 'crypto';
 import { getClientVersion, isYouTubeCdnUrl } from '../extractors.js';
@@ -62,16 +63,16 @@ function escapeHtml(s) {
 const INNERTUBE_URL = 'https://www.youtube.com/youtubei/v1/next';
 const COMMENT_CACHE_TTL_MS = 60_000;
 const COMMENT_STALE_TTL_MS = Math.max(COMMENT_CACHE_TTL_MS,
-  Number(process.env.COMMENT_STALE_TTL_MS) || 10 * 60_000);
+  Number(operationalEnvironment.COMMENT_STALE_TTL_MS) || 10 * 60_000);
 const COMMENT_UPSTREAM_TIMEOUT_MS = Math.max(6_000,
-  Number(process.env.COMMENT_UPSTREAM_TIMEOUT_MS) || 10_000);
+  Number(operationalEnvironment.COMMENT_UPSTREAM_TIMEOUT_MS) || 10_000);
 const commentInflight = new Map<string, Promise<unknown>>();
 const commentSingleFlight = { name: 'comments', maxEntries: 300 } as const;
 const CHAT_IMAGE_CACHE_TTL_MS = 24 * 60 * 60_000;
 const CHAT_IMAGE_CACHE_MAX_BYTES = Math.max(8 * 1024 * 1024,
-  Number(process.env.CHAT_IMAGE_CACHE_MAX_BYTES) || 48 * 1024 * 1024);
+  Number(operationalEnvironment.CHAT_IMAGE_CACHE_MAX_BYTES) || 48 * 1024 * 1024);
 const CHAT_IMAGE_MAX_BYTES = Math.max(128 * 1024,
-  Number(process.env.CHAT_IMAGE_MAX_BYTES) || 1536 * 1024);
+  Number(operationalEnvironment.CHAT_IMAGE_MAX_BYTES) || 1536 * 1024);
 const chatImageCache = new Map<string, {
   body: Buffer;
   contentType: string;
@@ -211,7 +212,7 @@ async function loadChatImage(key: string, url: string) {
   let shared = await getSharedChatImage(key);
   if (shared) return { status: 200, ...shared };
 
-  const token = await acquireLock(`chat-image:${key}`, 12_000);
+  const token = await acquireLock(`chat-image:${key}`, 12_000, 'best-effort');
   if (!token) {
     // Another worker owns the cold fetch. Give its L2 publication a bounded
     // head start before falling back locally so an unhealthy owner cannot

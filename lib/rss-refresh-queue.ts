@@ -8,6 +8,8 @@
 import { Queue, QueueEvents, type Job } from 'bullmq';
 import { incrementMetric, observeMetric, setMetricGauge } from './performance-metrics.js';
 import LRUMap from './lru-map.js';
+import { runtimeConfig } from './runtime-config.js';
+import { observeWorkerAvailability, type HeartbeatRedis } from './worker-heartbeat.js';
 
 type RssRefreshPriority = 'interactive' | 'background';
 type RssRefreshEnqueueResult = 'completed' | 'queued' | 'failed' | null;
@@ -29,19 +31,18 @@ let queueMetricsInflight: Promise<void> | null = null;
 const jobWaiters = new Map<string, Set<(status: JobCompletionStatus) => void>>();
 const recentJobResults = new LRUMap<string, { status: JobCompletionStatus; expiresAt: number }>(5000);
 
-const QUEUE_CONNECT_TIMEOUT_MS = Math.max(500, Number(process.env.REDIS_CONNECT_TIMEOUT_MS) || 2_500);
-const QUEUE_OPERATION_TIMEOUT_MS = Math.max(250, Number(process.env.REDIS_OPERATION_TIMEOUT_MS) || 2_000);
-const RSS_QUEUE_WAIT_TIMEOUT_MS = Math.max(5_000, Number(process.env.RSS_QUEUE_WAIT_TIMEOUT_MS) || 25_000);
+const QUEUE_CONNECT_TIMEOUT_MS = runtimeConfig.redis.connectTimeoutMs;
+const QUEUE_OPERATION_TIMEOUT_MS = runtimeConfig.redis.commandTimeoutMs;
+const RSS_QUEUE_WAIT_TIMEOUT_MS = runtimeConfig.queues.rssRefresh.waitTimeoutMs;
 const RSS_QUEUE_BATCH_WAIT_TIMEOUT_MS = Math.max(
   RSS_QUEUE_WAIT_TIMEOUT_MS,
-  Number(process.env.RSS_QUEUE_BATCH_WAIT_TIMEOUT_MS) || 180_000,
+  runtimeConfig.queues.rssRefresh.batchWaitTimeoutMs,
 );
-const RSS_REFRESH_DEDUPE_MS = Math.max(60_000, Number(process.env.RSS_REFRESH_DEDUPE_MS) || 15 * 60_000);
-const RSS_REFRESH_JITTER_MS = Math.max(0, Number(process.env.RSS_REFRESH_JITTER_MS) || 5_000);
+const RSS_REFRESH_DEDUPE_MS = runtimeConfig.queues.rssRefresh.dedupeMs;
+const RSS_REFRESH_JITTER_MS = runtimeConfig.queues.rssRefresh.jitterMs;
 
 function queueEnabled() {
-  const value = String(process.env.RSS_REFRESH_QUEUE_ENABLED || '').toLowerCase();
-  return value === '1' || value === 'true';
+  return runtimeConfig.workers.rssRefreshEnabled;
 }
 
 function queueConnection(urlValue: string) {
@@ -171,7 +172,7 @@ function completedJobStatus(job: Job): JobCompletionStatus | null {
 }
 
 async function initRssRefreshQueue() {
-  const redisUrl = process.env.QUEUE_REDIS_URL || process.env.REDIS_URL;
+  const redisUrl = runtimeConfig.redis.queueUrl;
   if (!queueEnabled() || !redisUrl) {
     setMetricGauge('rss_queue_ready', 0);
     return false;
@@ -248,6 +249,14 @@ async function enqueueRssRefresh(
   options: { priority?: RssRefreshPriority; waitForRefresh?: boolean; freshnessAt?: number } = {},
 ): Promise<RssRefreshEnqueueResult> {
   if (!hasRssRefreshQueue() || !queue || !queueEvents) return null;
+  const coordination = await queue.client.catch(() => null);
+  if (!coordination) return null;
+  const availability = await withDeadline(
+    observeWorkerAvailability(coordination as unknown as HeartbeatRedis, 'rss-refresh'),
+    QUEUE_OPERATION_TIMEOUT_MS,
+    'RSS worker availability',
+  ).catch(() => null);
+  if (!availability?.workers) return null;
   const priorityName = options.priority || 'background';
   const enqueueStartedAt = Date.now();
   const definition = refreshJobDefinition({ channelId, freshnessAt: options.freshnessAt }, priorityName);
@@ -301,6 +310,14 @@ async function enqueueRssRefreshBatch(
 ): Promise<RssRefreshEnqueueResult> {
   if (candidates.length === 0) return 'completed';
   if (!hasRssRefreshQueue() || !queue || !queueEvents) return null;
+  const coordination = await queue.client.catch(() => null);
+  if (!coordination) return null;
+  const availability = await withDeadline(
+    observeWorkerAvailability(coordination as unknown as HeartbeatRedis, 'rss-refresh'),
+    QUEUE_OPERATION_TIMEOUT_MS,
+    'RSS worker availability',
+  ).catch(() => null);
+  if (!availability?.workers) return null;
 
   const priorityName = options.priority || 'background';
   const uniqueCandidates = [...new Map(candidates.map(candidate => [candidate.channelId, candidate])).values()];
@@ -353,7 +370,26 @@ async function enqueueRssRefreshBatch(
   return result;
 }
 
+async function closeRssRefreshQueue() {
+  if (queueMetricsTimer) clearTimeout(queueMetricsTimer);
+  queueMetricsTimer = null;
+  for (const waiters of jobWaiters.values()) {
+    for (const complete of waiters) complete('failed');
+  }
+  jobWaiters.clear();
+  const activeQueue = queue;
+  const activeEvents = queueEvents;
+  queue = null;
+  queueEvents = null;
+  queueReady = false;
+  queueCircuitUntil = 0;
+  setMetricGauge('rss_queue_ready', 0);
+  setMetricGauge('rss_queue_local_waiters', 0);
+  await Promise.allSettled([activeQueue?.close(), activeEvents?.close()]);
+}
+
 export {
+  closeRssRefreshQueue,
   enqueueRssRefresh,
   enqueueRssRefreshBatch,
   hasRssRefreshQueue,

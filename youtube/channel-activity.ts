@@ -6,7 +6,7 @@
  * when an active subscription feed is being reconciled; it stores no Google
  * credentials and has no autonomous polling loop.
  */
-import db from '../db.js';
+import { feedDatabase as db } from '../lib/database-repositories.js';
 import { getClientVersion } from '../extractors.js';
 import { fetchWithBodyTimeout, readJsonBounded } from '../lib/bounded-fetch.js';
 import { runBoundedSingleFlight } from '../lib/bounded-singleflight.js';

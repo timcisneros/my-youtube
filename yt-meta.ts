@@ -153,7 +153,10 @@ function parseVideoMetadataResponse(videoId, response) {
   else if (details.isLiveContent && !broadcast.endTimestamp
     && (hasActiveManifest || (liveRenderer && !offlineSlate))) liveStatus = 'is_live';
   else if (details.isLiveContent) liveStatus = 'was_live';
-  const rawViewCount = liveStatus === 'is_live' && details.concurrentViewCount != null
+  // Lifetime views continuously increase during a broadcast and must never
+  // be presented as the number currently watching. If this client response
+  // omits the concurrent count, leave it unresolved for Watch Next/yt-dlp.
+  const rawViewCount = liveStatus === 'is_live'
     ? details.concurrentViewCount
     : details.viewCount;
   const parsedViewCount = rawViewCount == null ? NaN : Number(rawViewCount);
@@ -178,6 +181,8 @@ function parseVideoMetadataResponse(videoId, response) {
     : typeof microformat.externalChannelId === 'string' ? microformat.externalChannelId : '';
   return {
     id: videoId, duration, liveStatus, viewCount, publishedAt,
+    viewCountKind: liveStatus === 'is_live' ? 'concurrent' as const : 'lifetime' as const,
+    viewCountKnown: viewCount !== null,
     title, channelTitle, channelId,
   };
 }

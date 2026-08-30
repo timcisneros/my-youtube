@@ -1,10 +1,11 @@
-import db from '../db.js';
+import { operationalEnvironment } from '../lib/runtime-config.js';
+import { feedDatabase as db } from '../lib/database-repositories.js';
 import { startSubscriptionFeedRefreshIfDue } from './feed-refresh.js';
 
 const ACTIVITY_LOOKBACK_DAYS = Math.min(90, Math.max(1,
-  Number(process.env.ACTIVITY_LOOKBACK_DAYS) || 14));
+  Number(operationalEnvironment.ACTIVITY_LOOKBACK_DAYS) || 14));
 const ACTIVITY_PAGE_SIZE = Math.min(500, Math.max(20,
-  Number(process.env.ACTIVITY_PAGE_SIZE) || 120));
+  Number(operationalEnvironment.ACTIVITY_PAGE_SIZE) || 120));
 
 async function getSubscriptionActivityPage(userId: string) {
   const publishedAfter = new Date(

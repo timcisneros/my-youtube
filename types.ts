@@ -430,7 +430,7 @@ export interface DatabaseAPI {
     videoIds: string[], excludeUserId: string, limit: number,
     maxAgeDays?: number, maxUsers?: number,
   ): MaybePromise<Array<{ video_id: string; score: number }>>;
-  setWatchTime(userId: string, videoId: string, position: number, duration: number): MaybePromise<void>;
+  setWatchTime(userId: string, videoId: string, position: number, duration: number, writeRevision?: number): MaybePromise<void>;
   getWatchTime(userId: string, videoId: string): MaybePromise<{ last_position: number; duration: number } | null>;
   getWatchTimes(userId: string, videoIds: string[]): MaybePromise<Record<string, { last_position: number; duration: number }>>;
   getAllWatchTimesForUser(userId: string): MaybePromise<Array<{ video_id: string; last_position: number; duration: number; updated_at: string }>>;
@@ -505,9 +505,11 @@ export interface DatabaseAPI {
   resetRecommendations(userId: string): MaybePromise<void>;
   optimizeDatabase?: () => MaybePromise<boolean>;
   claimMaintenanceLease(name: string, leaseSeconds: number): MaybePromise<boolean>;
+  releaseMaintenanceLease(name: string): MaybePromise<void>;
   hasSchemaMigration(name: string): MaybePromise<boolean>;
   recordSchemaMigration(name: string): MaybePromise<void>;
   runInSavepoint<T>(fn: () => T): MaybePromise<T>;
+  close?: () => MaybePromise<void>;
   _ready?: Promise<void>;
 }
 

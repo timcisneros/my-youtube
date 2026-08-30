@@ -23,6 +23,8 @@ const execFileAsync = promisify(execFile);
 
 const BROWSER_AUTH_PREFERENCE_TTL_MS = 10 * 60 * 1000;
 let browserAuthPreferredUntil = 0;
+// `formats=incomplete` exposes sequence-addressed adaptive live URLs without
+// asking yt-dlp to enumerate an active stream's unbounded fragment generator.
 const YOUTUBE_INCOMPLETE_LIVE_FORMAT_ARGS = ['--extractor-args', 'youtube:formats=incomplete'];
 
 interface ExtractionAttemptOptions {

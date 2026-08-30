@@ -1,4 +1,5 @@
 import type { Request } from 'express';
+import { runtimeConfig } from './runtime-config.js';
 
 const VIDEO_ID_RE = /^[A-Za-z0-9_-]{11}$/;
 
@@ -37,7 +38,7 @@ function normalizePublicOrigin(value: string) {
 }
 
 function requestPublicOrigin(req: Request) {
-  const configured = normalizePublicOrigin(String(process.env.PUBLIC_BASE_URL || '').trim());
+  const configured = normalizePublicOrigin(runtimeConfig.http.publicBaseUrl);
   if (configured) return configured;
   return normalizePublicOrigin(`${req.protocol}://${req.get('host') || ''}`);
 }

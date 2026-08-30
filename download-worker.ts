@@ -6,7 +6,7 @@ import { Readable, Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { Worker } from 'bullmq';
 import { Redis } from 'ioredis';
-import db from './db.js';
+import { downloadDatabase as db } from './lib/database-repositories.js';
 import { fetchWithBodyTimeout } from './lib/bounded-fetch.js';
 import {
   DOWNLOAD_CANCELLATION_CHANNEL,
@@ -19,6 +19,7 @@ import { publishTaskEvent } from './lib/task-events.js';
 import {
   DOWNLOADS_DIR,
   downloadedFormatPath,
+  ensureDownloadStorageIdentity,
   invalidateDownloadedVideo,
   recordDownloadedFormats,
   removeDownloadedFormatRecords,
@@ -27,6 +28,7 @@ import { isYouTubeCdnUrl } from './extractors.js';
 import logger from './lib/logger.js';
 import { acquireRedisSemaphore } from './lib/distributed-semaphore.js';
 import { releaseQueueJob } from './lib/queue-admission.js';
+import { runtimeConfig } from './lib/runtime-config.js';
 import {
   DOWNLOAD_MAX_FORMAT_BYTES,
   DOWNLOAD_MAX_VIDEO_BYTES,
@@ -35,10 +37,17 @@ import {
   estimateDownloadBytes,
   reserveDownloadStorage,
 } from './lib/download-storage.js';
+import { startWorkerHeartbeat } from './lib/worker-heartbeat.js';
 
-const queueRedisUrl = process.env.QUEUE_REDIS_URL || process.env.REDIS_URL;
+const queueRedisUrl = runtimeConfig.redis.queueUrl;
 if (!queueRedisUrl) {
   logger.error('download worker configuration missing', { required: 'QUEUE_REDIS_URL or REDIS_URL' });
+  process.exit(1);
+}
+if (!runtimeConfig.storage.sharedFilesystem) {
+  logger.error('download worker requires shared persistent storage', {
+    required: 'DOWNLOAD_STORAGE_SHARED_FILESYSTEM=1',
+  });
   process.exit(1);
 }
 
@@ -54,30 +63,31 @@ const connection = {
 const cancellationRedis = new Redis(queueRedisUrl, {
   maxRetriesPerRequest: 1,
   enableOfflineQueue: false,
-  connectTimeout: Math.max(500, Number(process.env.REDIS_CONNECT_TIMEOUT_MS) || 2500),
+  connectTimeout: Math.max(500, runtimeConfig.redis.connectTimeoutMs),
+});
+const downloadStorageIdentity = await ensureDownloadStorageIdentity();
+const stopDownloadHeartbeat = startWorkerHeartbeat(cancellationRedis, 'downloads', {
+  identity: downloadStorageIdentity,
 });
 const cancellationSubscriber = new Redis(queueRedisUrl, {
   maxRetriesPerRequest: null,
   enableOfflineQueue: false,
-  connectTimeout: Math.max(500, Number(process.env.REDIS_CONNECT_TIMEOUT_MS) || 2500),
+  connectTimeout: Math.max(500, runtimeConfig.redis.connectTimeoutMs),
   retryStrategy(times) {
     return Math.min(times * 200, 2_000);
   },
 });
-const eventRedisUrl = process.env.REDIS_URL || queueRedisUrl;
+const eventRedisUrl = runtimeConfig.redis.coordinationUrl || queueRedisUrl;
 const eventRedis = eventRedisUrl === queueRedisUrl ? cancellationRedis : new Redis(eventRedisUrl, {
   maxRetriesPerRequest: 1,
   enableOfflineQueue: false,
-  connectTimeout: Math.max(500, Number(process.env.REDIS_CONNECT_TIMEOUT_MS) || 2500),
+  connectTimeout: Math.max(500, runtimeConfig.redis.connectTimeoutMs),
 });
-const concurrency = Math.max(1, Number(process.env.DOWNLOAD_JOB_CONCURRENCY) || 2);
-const globalFormatConcurrency = Math.max(1, Number(process.env.DOWNLOAD_FORMAT_GLOBAL_CONCURRENCY) || 4);
-const formatSlotLeaseMs = Math.max(30_000, Number(process.env.DOWNLOAD_FORMAT_SLOT_LEASE_MS) || 120_000);
-const formatSlotWaitMs = Math.max(5_000, Number(process.env.DOWNLOAD_FORMAT_SLOT_WAIT_MS) || 10 * 60_000);
-const downloadJobMaxAgeMs = Math.max(
-  60_000,
-  Number(process.env.DOWNLOAD_QUEUE_JOB_MAX_AGE_MS) || 10 * 60_000,
-);
+const concurrency = runtimeConfig.workers.downloadConcurrency;
+const globalFormatConcurrency = runtimeConfig.workers.downloadFormatGlobalConcurrency;
+const formatSlotLeaseMs = runtimeConfig.workers.downloadFormatLeaseMs;
+const formatSlotWaitMs = runtimeConfig.workers.downloadFormatWaitMs;
+const downloadJobMaxAgeMs = runtimeConfig.workers.downloadJobMaxAgeMs;
 const activeDownloadControllers = new Map<string, Set<AbortController>>();
 
 function abortError() {
@@ -384,10 +394,11 @@ logger.info('download worker listening', {
 async function shutdown() {
   await Promise.allSettled([
     worker.close(),
-    cancellationRedis.quit(),
+    stopDownloadHeartbeat(),
     cancellationSubscriber.quit(),
     ...(eventRedis === cancellationRedis ? [] : [eventRedis.quit()]),
   ]);
+  await cancellationRedis.quit().catch(() => cancellationRedis.disconnect(false));
   process.exit(0);
 }
 process.on('SIGINT', () => void shutdown());

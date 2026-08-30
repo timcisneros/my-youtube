@@ -5,7 +5,12 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title><%= share.title %></title>
   <link rel="stylesheet" href="<%= embedStylesUrl %>">
+  <script src="<%= playerRuntimeRegistryUrl %>" defer></script>
+  <script src="<%= playbackSessionUrl %>" defer></script>
+  <script src="<%= playerRecoveryCoordinatorUrl %>" defer></script>
+  <script src="<%= playerAbrControllerUrl %>" defer></script>
   <script src="<%= nativePlayerUrl %>" defer></script>
+  <script src="<%= playerRuntimeUrl %>" defer></script>
   <script src="<%= embedPlayerUrl %>" defer></script>
 </head>
 <body class="embed-body">
@@ -31,23 +36,5 @@
     </div>
     <a class="embed-brand" href="<%= share.canonicalUrl %>" target="_blank" rel="noopener" aria-label="Open in my-youtube">my-youtube</a>
   </main>
-  <script>
-    (function() {
-      setTimeout(function() {
-        var root = document.getElementById('embed-player');
-        if (!root || root.dataset.ready === 'true' || root.dataset.error === 'true') return;
-        var spinner = root.querySelector('.embed-spinner');
-        var error = root.querySelector('.embed-error');
-        var state = root.querySelector('.embed-state');
-        if (spinner) spinner.hidden = true;
-        if (error) error.hidden = false;
-        if (state) state.hidden = false;
-        root.dataset.error = 'true';
-        try {
-          if (window._playerEngine && window._playerEngine.destroy) window._playerEngine.destroy();
-        } catch (e) {}
-      }, 65000);
-    })();
-  </script>
 </body>
 </html>

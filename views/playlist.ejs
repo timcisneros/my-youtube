@@ -30,7 +30,7 @@
         <% } %>
         <% const firstPlayable = playlist.items.find((item) => item.available && item.videoId); %>
         <% if (firstPlayable) { %>
-          <a class="playlist-play-all" href="/watch?v=<%= firstPlayable.videoId %>">Play all</a>
+          <a class="playlist-play-all" href="/watch?v=<%= firstPlayable.videoId %>&list=<%= playlist.playlistId %>&index=<%= firstPlayable.index %>">Play all</a>
         <% } %>
       </div>
     </div>
@@ -59,7 +59,7 @@
       </form>
     <% } %>
 
-    <script>
+    <script nonce="<%= cspNonce %>">
     (function() {
       function fetchJsonWithDeadline(url, options, timeoutMs) {
         var controller = new AbortController();
@@ -113,7 +113,9 @@
           var row = document.createElement(playable ? 'a' : 'div');
           row.className = 'playlist-row' + (playable ? '' : ' playlist-row-unavailable');
           if (playable) {
-            row.href = '/watch?v=' + encodeURIComponent(item.videoId);
+            row.href = '/watch?v=' + encodeURIComponent(item.videoId)
+              + '&list=' + encodeURIComponent(loadMore.dataset.playlistId)
+              + '&index=' + encodeURIComponent(item.index);
           }
 
           var index = document.createElement('span');
@@ -302,7 +304,7 @@
             var cardChannel = v.channelTitle || metadataChannelTitles[v.videoId] || '';
           %>
           <% if (v.available && v.videoId && !isEditable) { %>
-            <a href="/watch?v=<%= v.videoId %>" class="playlist-row">
+            <a href="/watch?v=<%= v.videoId %>&list=<%= playlist.playlistId %>&index=<%= v.index %>" class="playlist-row">
           <% } else { %>
             <div class="playlist-row<%= v.available ? '' : ' playlist-row-unavailable' %><%= isEditable ? ' playlist-row-local' : '' %>">
           <% } %>
@@ -317,7 +319,7 @@
               <div class="playlist-row-info">
                 <div class="video-title">
                   <% if (isEditable && v.available && v.videoId) { %>
-                    <a href="/watch?v=<%= v.videoId %>"><span class="video-title-name" data-video-id="<%= v.videoId %>" data-metadata-fill="<%= sourceTitle || metadataTitles[v.videoId] ? 'false' : 'true' %>"><%= cardTitle %></span></a>
+                    <a href="/watch?v=<%= v.videoId %>&list=<%= playlist.playlistId %>&index=<%= v.index %>"><span class="video-title-name" data-video-id="<%= v.videoId %>" data-metadata-fill="<%= sourceTitle || metadataTitles[v.videoId] ? 'false' : 'true' %>"><%= cardTitle %></span></a>
                   <% } else { %>
                     <span class="video-title-name" data-video-id="<%= v.videoId %>" data-metadata-fill="<%= sourceTitle || metadataTitles[v.videoId] ? 'false' : 'true' %>"><%= cardTitle %></span>
                   <% } %>

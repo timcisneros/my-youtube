@@ -1,5 +1,5 @@
 import { Router } from 'express';
-import db from '../db.js';
+import { downloadDatabase as db } from '../lib/database-repositories.js';
 import { cleanupVideoDownloads } from './stream/index.js';
 import { getThumbnailMetadata } from '../youtube/index.js';
 import { buildCursorNavigation, decodeTimestampCursor, encodeTimestampCursor } from '../lib/cursor-pagination.js';

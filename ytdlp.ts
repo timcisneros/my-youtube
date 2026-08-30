@@ -1,3 +1,4 @@
+import { operationalEnvironment } from './lib/runtime-config.js';
 import fs from 'fs';
 import path from 'path';
 import os from 'os';
@@ -17,14 +18,14 @@ try {
 }
 
 const COOKIES_FILE = cookieFilePath();
-const BROWSER = process.env.YT_COOKIES_FROM_BROWSER || '';
+const BROWSER = operationalEnvironment.YT_COOKIES_FROM_BROWSER || '';
 // Current yt-dlp releases require an explicitly enabled JavaScript runtime for
 // full YouTube challenge support. Node is already a runtime requirement of the
 // application, so use it by default while allowing operators to select another
 // yt-dlp-supported runtime (for example `deno`) when needed.
-const JS_RUNTIME = process.env.YTDLP_JS_RUNTIME?.trim() || 'node';
+const JS_RUNTIME = operationalEnvironment.YTDLP_JS_RUNTIME?.trim() || 'node';
 function resolveYtdlpBin() {
-  return process.env.YTDLP_BIN
+  return operationalEnvironment.YTDLP_BIN
     || (developmentYtdlpBin && fs.existsSync(developmentYtdlpBin) ? developmentYtdlpBin : 'yt-dlp');
 }
 const YTDLP_BIN = resolveYtdlpBin();
@@ -72,7 +73,7 @@ function ytdlpArgs() {
 }
 
 const BROWSER_DISCOVERY_TTL_MS = Math.max(5_000,
-  Number(process.env.BROWSER_DISCOVERY_TTL_MS) || 60_000);
+  Number(operationalEnvironment.BROWSER_DISCOVERY_TTL_MS) || 60_000);
 let browserDiscoveryCache: { specs: string[]; expiresAt: number } | null = null;
 let browserDiscoveryInflight: Promise<string[]> | null = null;
 

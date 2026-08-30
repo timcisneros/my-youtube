@@ -94,6 +94,7 @@ sub vcl_recv {
     # This allows Varnish to cache regardless of session cookies
     if (req.url ~ "^/api/stream/[^/]+/(poster|thumb)" ||
         req.url ~ "^/api/stream/[^/]+/storyboard/[0-9]+$" ||
+        req.url ~ "^/assets/[0-9a-f]{16}/[A-Za-z0-9][A-Za-z0-9._-]*$" ||
         req.url ~ "^/(app|native-player-engine(?:\\.min)?|player-(?:page|telemetry)(?:\\.min)?|idb-helpers)\\.js(?:\\?|$)" ||
         req.url ~ "^/(style\\.css|manifest\\.json|favicon\\.svg)(?:\\?|$)" ||
         req.url ~ "^/public/" ||
@@ -159,10 +160,11 @@ sub vcl_backend_response {
     }
 
     # --- Static assets: cache 7 days ---
-    if (bereq.url ~ "^/(app|native-player-engine(?:\\.min)?|player-(?:page|telemetry)(?:\\.min)?|idb-helpers)\\.js(?:\\?|$)" ||
+    if (bereq.url ~ "^/assets/[0-9a-f]{16}/[A-Za-z0-9][A-Za-z0-9._-]*$" ||
+        bereq.url ~ "^/(app|native-player-engine(?:\\.min)?|player-(?:page|telemetry)(?:\\.min)?|idb-helpers)\\.js(?:\\?|$)" ||
         bereq.url ~ "^/(style\\.css|manifest\\.json|favicon\\.svg)(?:\\?|$)" ||
         bereq.url ~ "^/public/" || bereq.url ~ "^/vendor/" || bereq.url ~ "^/fonts/") {
-        if (bereq.url ~ "[?&]v=[0-9a-f]{16}(?:&|$)") {
+        if (bereq.url ~ "^/assets/[0-9a-f]{16}/" || bereq.url ~ "[?&]v=[0-9a-f]{16}(?:&|$)") {
             set beresp.ttl = 365d;
             set beresp.http.Cache-Control = "public, max-age=31536000, immutable";
         } else {

@@ -89,7 +89,7 @@
       <div class="player-playlist-panel">
         <div class="player-playlist-header">
           <a href="/playlist?list=<%= playlist.playlistId %>"><%= playlist.title %></a>
-          <span><%= playlist.currentIndex %> / <%= playlist.items.length %></span>
+          <span><%= playlist.currentIndex %> / <%= playlist.totalItems || playlist.items.length %></span>
         </div>
         <div class="player-playlist-actions">
           <% if (playlist.prevUrl) { %><a href="<%= playlist.prevUrl %>">Previous</a><% } %>
@@ -98,7 +98,7 @@
         <div class="player-playlist-items">
           <% for (const item of playlist.items) { %>
             <% if (item.available && item.videoId) { %>
-              <a href="/watch?v=<%= item.videoId %>" class="player-playlist-item<%= item.videoId === video.videoId ? ' active' : '' %>">
+              <a href="<%= item.watchUrl %>" class="player-playlist-item<%= item.videoId === video.videoId ? ' active' : '' %>">
                 <span class="player-playlist-index"><%= item.index %></span>
                 <img data-src="/api/stream/<%= item.videoId %>/thumb" alt="" class="player-playlist-thumb lazy-thumb" width="96" height="54">
                 <span class="player-playlist-title"><%= item.title %></span>

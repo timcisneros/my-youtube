@@ -183,4 +183,8 @@ function trimLiveHlsManifest(body: string, maxSegments: number) {
   return [...header, ...lines.slice(retainedStart)].join('\n');
 }
 
-export { appendHlsReloadParams, rewriteHlsManifest, trimLiveHlsManifest };
+export {
+  appendHlsReloadParams,
+  rewriteHlsManifest,
+  trimLiveHlsManifest,
+};

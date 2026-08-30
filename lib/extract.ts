@@ -9,11 +9,12 @@
 import { extractWithStrategy } from './extraction-strategy.js';
 import { compactExtractionResult } from './extraction-result.js';
 import { insertPriorityItem } from './ordered-priority-queue.js';
+import { runtimeConfig } from './runtime-config.js';
 
 // Simple in-process semaphore for the worker (no Redis)
-const MAX_CONCURRENT_YTDLP = Math.max(1, parseInt(process.env.MAX_CONCURRENT_YTDLP, 10) || 4);
-const YTDLP_MAX_QUEUE = Math.max(8, Number(process.env.YTDLP_MAX_QUEUE) || 128);
-const YTDLP_QUEUE_TIMEOUT_MS = Math.max(500, Number(process.env.YTDLP_QUEUE_TIMEOUT_MS) || 75_000);
+const MAX_CONCURRENT_YTDLP = runtimeConfig.streaming.extractionConcurrency;
+const YTDLP_MAX_QUEUE = runtimeConfig.streaming.extractionMaximumQueue;
+const YTDLP_QUEUE_TIMEOUT_MS = runtimeConfig.streaming.extractionQueueTimeoutMs;
 let activeYtdlp = 0;
 type YtdlpWaiter = {
   resolve: () => void;

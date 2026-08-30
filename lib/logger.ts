@@ -1,3 +1,5 @@
+import { operationalEnvironment, runtimeConfig } from './runtime-config.js';
+
 /**
  * Structured JSON logger — outputs one JSON object per line to stdout.
  * In production (NODE_ENV=production), all output is JSON for log aggregation.
@@ -7,13 +9,13 @@
  * backpressure so a slow container log collector cannot grow heap forever.
  */
 
-const isProduction = process.env.NODE_ENV === 'production';
-const configuredDetailSampleRate = Number(process.env.LOG_DETAIL_SAMPLE_RATE);
+const isProduction = runtimeConfig.environment.production;
+const configuredDetailSampleRate = Number(operationalEnvironment.LOG_DETAIL_SAMPLE_RATE);
 const detailSampleRate = Number.isFinite(configuredDetailSampleRate)
   ? Math.min(1, Math.max(0, configuredDetailSampleRate))
   : 0.05;
-const maxBufferedBytes = Math.max(64 * 1024, Number(process.env.LOG_MAX_BUFFER_BYTES) || 1024 * 1024);
-const maxWriteBytes = Math.max(4 * 1024, Number(process.env.LOG_WRITE_BATCH_BYTES) || 64 * 1024);
+const maxBufferedBytes = Math.max(64 * 1024, Number(operationalEnvironment.LOG_MAX_BUFFER_BYTES) || 1024 * 1024);
+const maxWriteBytes = Math.max(4 * 1024, Number(operationalEnvironment.LOG_WRITE_BATCH_BYTES) || 64 * 1024);
 let stdoutBlocked = false;
 let drainListenerArmed = false;
 let bufferedOutput = '';

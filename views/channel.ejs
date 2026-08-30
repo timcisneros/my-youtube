@@ -40,7 +40,7 @@
       </div>
     </div>
     <% if (channelInfo.displayId && channelInfo.displayId.startsWith('@')) { %>
-      <script>
+      <script nonce="<%= cspNonce %>">
         (function () {
           var canonicalPath = '<%= channelPath %>';
           if (location.pathname !== canonicalPath) {
@@ -128,7 +128,7 @@
       <% } %>
       </nav>
     <% } %>
-    <script>document.querySelectorAll('[data-published]').forEach(function(el) {
+    <script nonce="<%= cspNonce %>">document.querySelectorAll('[data-published]').forEach(function(el) {
       if (!el.dataset.published) return;
       var d = new Date(el.dataset.published);
       el.textContent = isNaN(d.getTime()) ? el.dataset.published : timeAgo(el.dataset.published);

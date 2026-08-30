@@ -1,14 +1,16 @@
+import { operationalEnvironment } from '../../lib/runtime-config.js';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
 import { execFileSync } from 'child_process';
 import crypto from 'crypto';
+import { runtimeConfig } from '../../lib/runtime-config.js';
 
 const FIXTURE_VIDEO_ID = 'PLAYERTEST1';
 const FIXTURE_DIR = path.join(os.tmpdir(), 'my-youtube-player-fixtures');
 const FIXTURE_DURATION = 6;
 const QUALITY_FIXTURE_DURATION = boundedEnvironmentInt(
-  process.env.PLAYER_QUALITY_FIXTURE_DURATION_SECONDS,
+  operationalEnvironment.PLAYER_QUALITY_FIXTURE_DURATION_SECONDS,
   90,
   45,
   900,
@@ -37,6 +39,7 @@ const FIXTURE_HLS_KEYS = [
 ];
 let fixtureH264Encoder: string | null = null;
 let fixtureQualityFormatsCache: Record<string, FixtureFormat> | null = null;
+let fixtureEnabledForTest: boolean | null = null;
 
 type BoxRange = { start: number; end: number };
 type FixtureFormat = {
@@ -53,7 +56,14 @@ type FixtureFormat = {
 };
 
 function isPlayerFixtureEnabled() {
-  return process.env.PLAYER_FIXTURES === '1';
+  return fixtureEnabledForTest ?? runtimeConfig.environment.fixtureMode;
+}
+
+function setPlayerFixtureEnabledForTest(enabled: boolean | null) {
+  if (runtimeConfig.environment.production) {
+    throw new Error('Player fixture overrides are unavailable in production');
+  }
+  fixtureEnabledForTest = enabled;
 }
 
 function isPlayerFixtureVideo(videoId: string) {
@@ -1235,6 +1245,7 @@ export {
   buildFixtureHlsMedia,
   buildFixtureMPD,
   isPlayerFixtureVideo,
+  setPlayerFixtureEnabledForTest,
   serveFixtureFormat,
   serveFixtureProgressive,
   serveFixtureEncryptedHlsSegment,

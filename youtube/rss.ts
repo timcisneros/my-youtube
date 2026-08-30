@@ -1,9 +1,10 @@
+import { operationalEnvironment } from '../lib/runtime-config.js';
 /**
  * RSS feed fetching for YouTube channels.
  */
 import { XMLParser } from 'fast-xml-parser';
 import { randomUUID } from 'node:crypto';
-import db from '../db.js';
+import { feedDatabase as db } from '../lib/database-repositories.js';
 import { cache, LRUMap, withYtSlot, RSS_TTL } from './shared.js';
 import { acquireLock, getRedisClient, renewLock, releaseLock } from '../lib/cache.js';
 import { incrementMetric, observeMetric, setMetricGauge } from '../lib/performance-metrics.js';
@@ -20,12 +21,12 @@ const RSS_REFRESH_LEASE_MS = 15_000;
 // shorter valid response is therefore a complete feed; a full response is a
 // truncated window and cannot say anything about older normalized history.
 const YOUTUBE_RSS_FEED_CAPACITY = 15;
-const RSS_REFRESH_CONCURRENCY = Math.max(1, Number(process.env.RSS_REFRESH_CONCURRENCY) || 6);
-const RSS_REFRESH_MAX_QUEUE = Math.max(100, Number(process.env.RSS_REFRESH_MAX_QUEUE) || 1000);
-const RSS_REFRESH_START_SPACING_MS = Math.max(0, Number(process.env.RSS_REFRESH_START_SPACING_MS) || 100);
-const RSS_REFRESH_JITTER_MS = Math.max(0, Number(process.env.RSS_REFRESH_JITTER_MS) || 5000);
-const RSS_REFRESH_GLOBAL_CONCURRENCY = Math.max(1, Number(process.env.RSS_REFRESH_GLOBAL_CONCURRENCY) || 8);
-const RSS_GLOBAL_SLOT_LEASE_MS = Math.max(10_000, Number(process.env.RSS_GLOBAL_SLOT_LEASE_MS) || 20_000);
+const RSS_REFRESH_CONCURRENCY = Math.max(1, Number(operationalEnvironment.RSS_REFRESH_CONCURRENCY) || 6);
+const RSS_REFRESH_MAX_QUEUE = Math.max(100, Number(operationalEnvironment.RSS_REFRESH_MAX_QUEUE) || 1000);
+const RSS_REFRESH_START_SPACING_MS = Math.max(0, Number(operationalEnvironment.RSS_REFRESH_START_SPACING_MS) || 100);
+const RSS_REFRESH_JITTER_MS = Math.max(0, Number(operationalEnvironment.RSS_REFRESH_JITTER_MS) || 5000);
+const RSS_REFRESH_GLOBAL_CONCURRENCY = Math.max(1, Number(operationalEnvironment.RSS_REFRESH_GLOBAL_CONCURRENCY) || 8);
+const RSS_GLOBAL_SLOT_LEASE_MS = Math.max(10_000, Number(operationalEnvironment.RSS_GLOBAL_SLOT_LEASE_MS) || 20_000);
 const rssRefreshQueue: Array<{
   channelId: string;
   staleData?: { items: unknown[]; channelTitle: string };
@@ -225,7 +226,7 @@ function refreshChannelRSS(channelId, staleData?) {
 
 async function refreshChannelRSSOwned(channelId, staleData?) {
   const lockKey = `rss-refresh:${channelId}`;
-  const token = await acquireLock(lockKey, RSS_REFRESH_LEASE_MS);
+  const token = await acquireLock(lockKey, RSS_REFRESH_LEASE_MS, 'best-effort');
   if (!token) {
     // Another worker owns the fetch. Briefly wait for its shared result, then
     // serve persistent stale data instead of duplicating the YouTube request.

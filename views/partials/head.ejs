@@ -6,5 +6,6 @@
 <link rel="manifest" href="/manifest.json">
 <link rel="stylesheet" href="<%= runtimeAssetUrl('style.css') %>">
 <script src="<%= runtimeAssetUrl('idb-helpers.js') %>" defer></script>
-<script src="<%= runtimeAssetUrl('app.js') %>" defer></script>
-<script>if('serviceWorker' in navigator)navigator.serviceWorker.register('/sw.js').catch(function(){})</script>
+<script src="<%= runtimeAssetUrl('player-runtime-registry.js') %>" defer></script>
+<script src="<%= runtimeAssetUrl('app.js') %>" nonce="<%= cspNonce %>" defer></script>
+<script src="<%= runtimeAssetUrl('sw-register.js') %>" defer></script>

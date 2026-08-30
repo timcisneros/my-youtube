@@ -1,7 +1,12 @@
+import { operationalEnvironment } from '../../lib/runtime-config.js';
 import { Readable } from 'stream';
 import { pipeline } from 'stream/promises';
 import { isYouTubeCdnUrl } from '../../extractors.js';
-import { appendHlsReloadParams, rewriteHlsManifest, trimLiveHlsManifest } from '../../lib/hls-manifest.js';
+import {
+  appendHlsReloadParams,
+  rewriteHlsManifest,
+  trimLiveHlsManifest,
+} from '../../lib/hls-manifest.js';
 import { incrementMetric } from '../../lib/performance-metrics.js';
 import {
   fetchWithConnTimeout,
@@ -24,8 +29,15 @@ import {
   serveFixtureTsSegment,
 } from './player-fixture.js';
 
-const MAX_HLS_MANIFEST_BYTES = Math.max(64 * 1024, Number(process.env.MAX_HLS_MANIFEST_BYTES) || 8 * 1024 * 1024);
-const LIVE_HLS_WINDOW_SEGMENTS = Math.max(12, Number(process.env.LIVE_HLS_WINDOW_SEGMENTS) || 360);
+const MAX_HLS_MANIFEST_BYTES = Math.max(64 * 1024, Number(operationalEnvironment.MAX_HLS_MANIFEST_BYTES) || 8 * 1024 * 1024);
+// HLS is the fast compatibility fallback while the sequence-addressed DASH
+// source owns full-history DVR. Older HLS fragments embed per-segment metadata
+// that cannot safely be synthesized for the entire broadcast, so bound this
+// fallback to the recent range whose signed template remains valid.
+const LIVE_HLS_MAX_DVR_SEGMENTS = Math.max(12, Math.min(
+  360,
+  Number(operationalEnvironment.LIVE_HLS_MAX_DVR_SEGMENTS) || 360,
+));
 
 async function refreshHlsEntryWithOptions(videoId, forceRefresh) {
   const info = await extractFormats(videoId, { priority: 'playback', forceRefresh });
@@ -73,7 +85,7 @@ function mountHlsRoutes(router) {
     try {
       const { videoId } = req.params;
       const requestSignal = streamRequestSignal(req, res);
-      if (isPlayerFixtureVideo(videoId) && req.query.fixtureHls) {
+      if (isPlayerFixtureVideo(videoId)) {
         res.set('Content-Type', 'application/vnd.apple.mpegurl');
         res.set('Cache-Control', 'no-store');
         return res.send(buildFixtureHlsMaster(videoId, req.query));
@@ -126,7 +138,7 @@ function mountHlsRoutes(router) {
 
   router.get('/:videoId/hls/:formatId.m3u8', (req, res) => {
     const { videoId, formatId } = req.params;
-    if (!isPlayerFixtureVideo(videoId) || !req.query.fixtureHls) {
+    if (!isPlayerFixtureVideo(videoId)) {
       return res.status(404).json({ error: 'HLS fixture not found' });
     }
     const body = buildFixtureHlsMedia(videoId, formatId, req.query);
@@ -221,7 +233,12 @@ function mountHlsRoutes(router) {
         const token = typeof req.query.token === 'string' ? req.query.token : '';
         let body = await readBoundedHlsManifest(upstream);
         const live = !body.includes('#EXT-X-ENDLIST');
-        if (live) body = trimLiveHlsManifest(body, LIVE_HLS_WINDOW_SEGMENTS);
+        if (live) {
+          // HLS is a compatibility source. Only publish segment URLs actually
+          // signed by the upstream playlist; full DVR belongs to the probed
+          // sequence-addressed DASH source.
+          body = trimLiveHlsManifest(body, LIVE_HLS_MAX_DVR_SEGMENTS);
+        }
         body = rewriteHlsManifest(body, req.params.videoId, url, token);
         incrementMetric('hls_manifests_total', { kind: 'media', live: String(live) });
         res.set('Content-Type', 'application/vnd.apple.mpegurl');

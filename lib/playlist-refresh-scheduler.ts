@@ -1,51 +1,31 @@
-import db from '../db.js';
-import { randomUUID } from 'node:crypto';
+import { operationalEnvironment } from './runtime-config.js';
+import { systemPlaylistDatabase as db } from './database-repositories.js';
 import { getPlaylistDetails } from '../youtube/playlists.js';
 import { acquireLock, getRedisClient, releaseLock, renewLock } from './cache.js';
 import { acquireRedisSemaphore } from './distributed-semaphore.js';
-import { incrementMetric, observeMetric, setMetricGauge } from './performance-metrics.js';
+import { incrementMetric, observeMetric } from './performance-metrics.js';
 import { publishTaskEvent } from './task-events.js';
+import { enqueuePlaylistRefreshJobs } from './playlist-refresh-queue.js';
+import { runtimeConfig } from './runtime-config.js';
 
-type PlaylistRefreshResult = 'refreshed' | 'deduplicated';
-type QueuedTask = {
-  key: string;
-  userId: string;
-  playlistId: string;
-  resolve: (result: PlaylistRefreshResult) => void;
-  reject: (error: unknown) => void;
-};
+type PlaylistRefreshResult = 'refreshed' | 'deduplicated' | 'queued';
 
-const LOCAL_CONCURRENCY = Math.min(16, Math.max(1,
-  Number(process.env.PLAYLIST_REFRESH_CONCURRENCY) || 2,
-));
+const INLINE_CONCURRENCY = runtimeConfig.workers.playlistRefreshConcurrency;
 const GLOBAL_CONCURRENCY = Math.min(64, Math.max(1,
-  Number(process.env.PLAYLIST_REFRESH_GLOBAL_CONCURRENCY) || 4,
+  Number(operationalEnvironment.PLAYLIST_REFRESH_GLOBAL_CONCURRENCY) || 4,
 ));
-const MAX_QUEUE = Math.max(20, Number(process.env.PLAYLIST_REFRESH_MAX_QUEUE) || 500);
-const LEASE_MS = Math.max(15_000, Number(process.env.PLAYLIST_REFRESH_LEASE_MS) || 60_000);
-const WAIT_MS = Math.max(1_000, Number(process.env.PLAYLIST_REFRESH_WAIT_MS) || 60_000);
-
-const queue: QueuedTask[] = [];
-const inflight = new Map<string, Promise<PlaylistRefreshResult>>();
-let active = 0;
-
-function updateMetrics() {
-  setMetricGauge('playlist_refresh_queue_depth', queue.length);
-  setMetricGauge('playlist_refresh_active', active);
-}
-
-function taskKey(userId: string, playlistId: string) {
-  return `${userId}\u0000${playlistId}`;
-}
+const LEASE_MS = Math.max(15_000, Number(operationalEnvironment.PLAYLIST_REFRESH_LEASE_MS) || 60_000);
+const WAIT_MS = Math.max(1_000, Number(operationalEnvironment.PLAYLIST_REFRESH_WAIT_MS) || 60_000);
 
 function playlistRefreshTopic(userId: string, taskId: string) {
   return `playlist-refresh:${userId}:${taskId}`;
 }
 
-async function runRefresh(userId: string, playlistId: string): Promise<PlaylistRefreshResult> {
+/** Durable queue workers and inline fallback share this exact operation. */
+async function executePlaylistRefresh(userId: string, playlistId: string): Promise<Exclude<PlaylistRefreshResult, 'queued'>> {
   const startedAt = Date.now();
   const lockKey = `playlist-refresh:${userId}:${playlistId}`;
-  const lockToken = await acquireLock(lockKey, LEASE_MS);
+  const lockToken = await acquireLock(lockKey, LEASE_MS, 'required');
   if (!lockToken) {
     incrementMetric('playlist_refresh_jobs_total', { result: 'deduplicated' });
     return 'deduplicated';
@@ -99,66 +79,60 @@ async function runRefresh(userId: string, playlistId: string): Promise<PlaylistR
   }
 }
 
-function drainQueue() {
-  while (active < LOCAL_CONCURRENCY && queue.length > 0) {
-    const task = queue.shift()!;
-    active++;
-    updateMetrics();
-    void runRefresh(task.userId, task.playlistId)
-      .then(task.resolve, task.reject)
-      .finally(() => {
-        active--;
-        inflight.delete(task.key);
-        updateMetrics();
-        drainQueue();
-      });
-  }
-}
-
-function enqueuePlaylistRefresh(userId: string, playlistId: string) {
-  const key = taskKey(userId, playlistId);
-  const existing = inflight.get(key);
-  if (existing !== undefined) {
-    incrementMetric('playlist_refresh_jobs_total', { result: 'local_deduplicated' });
-    return existing;
-  }
-  if (queue.length >= MAX_QUEUE) {
-    incrementMetric('playlist_refresh_jobs_total', { result: 'queue_full' });
-    return Promise.reject(new Error('playlist-refresh-queue-full'));
-  }
-  let resolveTask!: (result: PlaylistRefreshResult) => void;
-  let rejectTask!: (error: unknown) => void;
-  const promise = new Promise<PlaylistRefreshResult>((resolve, reject) => {
-    resolveTask = resolve;
-    rejectTask = reject;
+async function executeInlineBatch(userId: string, playlistIds: string[]) {
+  const remaining = [...playlistIds];
+  const results: PromiseSettledResult<Exclude<PlaylistRefreshResult, 'queued'>>[] = [];
+  const runners = Array.from({ length: Math.min(INLINE_CONCURRENCY, remaining.length) }, async () => {
+    while (remaining.length > 0) {
+      const playlistId = remaining.shift();
+      if (!playlistId) return;
+      try {
+        results.push({ status: 'fulfilled', value: await executePlaylistRefresh(userId, playlistId) });
+      } catch (reason) {
+        results.push({ status: 'rejected', reason });
+      }
+    }
   });
-  inflight.set(key, promise);
-  queue.push({ key, userId, playlistId, resolve: resolveTask, reject: rejectTask });
-  incrementMetric('playlist_refresh_jobs_total', { result: 'queued' });
-  updateMetrics();
-  queueMicrotask(drainQueue);
-  return promise;
+  await Promise.all(runners);
+  return results;
 }
 
-function enqueuePlaylistRefreshBatch(userId: string, playlistIds: string[]) {
+async function enqueuePlaylistRefresh(userId: string, playlistId: string): Promise<PlaylistRefreshResult> {
+  const durable = await enqueuePlaylistRefreshJobs(userId, [playlistId]);
+  if (durable?.taskId) {
+    await publishTaskEvent(playlistRefreshTopic(userId, durable.taskId), 'pending', { queued: 1 });
+    return 'queued';
+  }
+  // Without a durable consumer, finish before acknowledging the operation.
+  return executePlaylistRefresh(userId, playlistId);
+}
+
+async function enqueuePlaylistRefreshBatch(userId: string, playlistIds: string[]) {
   const uniqueIds = [...new Set(playlistIds)].filter(Boolean);
   if (uniqueIds.length === 0) return { queued: 0, taskId: null };
-  const taskId = randomUUID();
-  const topic = playlistRefreshTopic(userId, taskId);
-  void publishTaskEvent(topic, 'pending', { queued: uniqueIds.length });
-  const completions = uniqueIds.map(playlistId => enqueuePlaylistRefresh(userId, playlistId));
-  void Promise.allSettled(completions).then(async results => {
-    const failed = results.filter(result => result.status === 'rejected').length;
-    if (failed > 0) {
-      console.warn('[playlists] metadata refresh batch completed with failures', { failed, total: results.length });
-    }
-    await publishTaskEvent(topic, failed === results.length ? 'failed' : 'complete', {
-      queued: uniqueIds.length,
-      failed,
+  const durable = await enqueuePlaylistRefreshJobs(userId, uniqueIds);
+  if (durable?.taskId) {
+    await publishTaskEvent(playlistRefreshTopic(userId, durable.taskId), 'pending', {
+      queued: durable.queued,
     });
-  });
-  return { queued: uniqueIds.length, taskId };
+    return durable;
+  }
+
+  const results = await executeInlineBatch(userId, uniqueIds);
+  const failed = results.filter(result => result.status === 'rejected').length;
+  if (failed > 0) {
+    console.warn('[playlists] inline metadata refresh completed with failures', {
+      failed,
+      total: results.length,
+    });
+  }
+  return { queued: uniqueIds.length - failed, taskId: null };
 }
 
-export { enqueuePlaylistRefresh, enqueuePlaylistRefreshBatch, playlistRefreshTopic };
+export {
+  enqueuePlaylistRefresh,
+  enqueuePlaylistRefreshBatch,
+  executePlaylistRefresh,
+  playlistRefreshTopic,
+};
 export type { PlaylistRefreshResult };

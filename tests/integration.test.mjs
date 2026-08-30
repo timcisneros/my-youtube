@@ -27,7 +27,11 @@ import { getSegment, putSegment } from '../lib/segment-cache.js';
 import { initQueue, enqueueExtraction, hasQueue } from '../lib/extraction-queue.js';
 import { isAvailable } from '../lib/ws-status.js';
 import { stopChild } from './helpers/child-process.mjs';
-import { appendHlsReloadParams, rewriteHlsManifest, trimLiveHlsManifest } from '../lib/hls-manifest.js';
+import {
+  appendHlsReloadParams,
+  rewriteHlsManifest,
+  trimLiveHlsManifest,
+} from '../lib/hls-manifest.js';
 import {
   downloadedFormatManifestPath,
   downloadedFormatPath,
@@ -54,9 +58,14 @@ import eventsRouter from '../routes/events.js';
 import { publishTaskEvent } from '../lib/task-events.js';
 import { publishVideoStatus } from '../lib/video-status-topic.js';
 import { mountBatchRoutes } from '../routes/stream/assets.js';
-import { generateSequenceLiveMPD, isSequenceAddressedLiveFormat } from '../routes/stream/mpd.js';
+import {
+  findEarliestAvailableSequence,
+  generateSequenceLiveMPD,
+  isSequenceAddressedLiveFormat,
+} from '../routes/stream/mpd.js';
 import shareMediaRouter from '../routes/share-media.js';
 import { selectProgressiveFormat } from '../routes/stream/proxy.js';
+import { setPlayerFixtureEnabledForTest } from '../routes/stream/player-fixture.js';
 import { createStreamingHtmlMiddleware } from '../lib/streaming-html.js';
 import {
   accessUserId,
@@ -72,6 +81,7 @@ import {
   removeFromWatchLater,
 } from '../lib/system-playlists.js';
 import {
+  MAX_PLAYBACK_QUEUE_ITEMS,
   addPlaybackQueueItem,
   activatePlaybackQueue,
   clearPlaybackQueue,
@@ -150,6 +160,22 @@ describe('Playback queue', () => {
       'QUEUEITEM01', 'QUEUEITEM04', 'QUEUEITEM02',
     ]);
     assert.equal(filtered.currentIndex, 0);
+  });
+
+  it('centers a bounded deep-playlist queue around the current item', () => {
+    const deepItems = Array.from({ length: 150 }, (_, index) => ({
+      videoId: `Q${String(index).padStart(10, '0')}`,
+      title: `Item ${index + 1}`,
+      channelTitle: '',
+      channelId: '',
+    }));
+    const currentVideoId = deepItems[119].videoId;
+    const queue = createPlaybackQueue('playlist', deepItems, currentVideoId);
+
+    assert.equal(queue.items.length, MAX_PLAYBACK_QUEUE_ITEMS);
+    assert.equal(queue.items[queue.currentIndex].videoId, currentVideoId);
+    assert.ok(queue.currentIndex > 0);
+    assert.ok(queue.currentIndex < queue.items.length - 1);
   });
 });
 
@@ -465,7 +491,7 @@ function httpGetUntil(port, urlPath, predicate, headers = {}) {
 }
 
 describe('Sequence-addressed live DASH manifests', () => {
-  it('publishes a bounded DVR window with independent audio and video templates', () => {
+  it('publishes a full-history DVR window with independent audio and video templates', () => {
     const formats = [{
       format_id: '134',
       url: 'https://rr1.googlevideo.com/videoplayback?source=yt_live_broadcast&live=1',
@@ -495,7 +521,7 @@ describe('Sequence-addressed live DASH manifests', () => {
     assert.match(mpd, /type="dynamic"/);
     assert.match(mpd, /minimumUpdatePeriod="PT1\.000S"/);
     assert.match(mpd, /suggestedPresentationDelay="PT6\.000S"/);
-    assert.match(mpd, /timeShiftBufferDepth="PT360\.000S"/);
+    assert.doesNotMatch(mpd, /timeShiftBufferDepth=/);
     assert.match(mpd, /availabilityStartTime="2026-08-09T11:43:20\.000Z"/);
     assert.match(mpd, /startNumber="0"/);
     assert.match(mpd, /fmt\/134\?livePart=init&amp;sq=0/);
@@ -535,6 +561,70 @@ describe('Sequence-addressed live DASH manifests', () => {
     assert.strictEqual(refreshSeconds, 2.5);
     assert.strictEqual(cushionSeconds, 15);
     assert.ok(refreshSeconds < cushionSeconds);
+  });
+
+  it('starts older continuous feeds at YouTube\'s earliest retained sequence', () => {
+    const formats = [{
+      format_id: '134',
+      url: 'https://rr1.googlevideo.com/videoplayback?source=yt_live_broadcast&live=1',
+      protocol: 'https',
+      vcodec: 'avc1.4d401e',
+      acodec: 'none',
+      width: 640,
+      height: 360,
+      tbr: 500,
+    }, {
+      format_id: '140',
+      url: 'https://rr1.googlevideo.com/videoplayback?source=yt_live_broadcast&live=1',
+      protocol: 'https',
+      vcodec: 'none',
+      acodec: 'mp4a.40.2',
+      asr: 44100,
+      tbr: 128,
+    }];
+    const probes = new Map([
+      ['134', { headSequence: 490000, headTime: 2450000, firstSequence: 403600 }],
+      ['140', { headSequence: 490000, headTime: 2450000, firstSequence: 403600 }],
+    ]);
+    const generatedAt = Date.parse('2026-08-09T12:00:00Z');
+    const mpd = generateSequenceLiveMPD('PLAYERTEST1', formats, probes, generatedAt);
+
+    assert.match(mpd, /timeShiftBufferDepth="PT432000\.000S"/);
+    assert.match(mpd, /availabilityStartTime="2026-08-04T12:00:00\.000Z"/);
+    assert.match(mpd, /startNumber="403600"/);
+    assert.match(mpd, /livePart=init&amp;sq=403600/);
+  });
+
+  it('discovers the provider sequence boundary and revalidates a learned capacity', async () => {
+    const youngCalls = [];
+    const young = await findEarliestAvailableSequence(1000, async sequence => {
+      youngCalls.push(sequence);
+      return sequence >= 0;
+    });
+    assert.strictEqual(young, 0);
+    assert.deepStrictEqual(youngCalls, [0]);
+
+    const boundary = 403600;
+    const coldCalls = [];
+    const cold = await findEarliestAvailableSequence(490000, async sequence => {
+      coldCalls.push(sequence);
+      return sequence >= boundary;
+    });
+    assert.strictEqual(cold, boundary);
+    assert.ok(coldCalls.length <= 22, `expected a bounded search, made ${coldCalls.length} probes`);
+
+    const warmCalls = [];
+    const advanced = await findEarliestAvailableSequence(490100, async sequence => {
+      warmCalls.push(sequence);
+      return sequence >= boundary + 100;
+    }, { retentionSegments: 86401 });
+    assert.strictEqual(advanced, boundary + 100);
+    assert.deepStrictEqual(warmCalls, [0, boundary + 100, boundary + 99]);
+  });
+
+  it('does not publish a guessed boundary when provider availability is indeterminate', async () => {
+    const boundary = await findEarliestAvailableSequence(1000, async () => null);
+    assert.strictEqual(boundary, null);
   });
 });
 
@@ -2095,8 +2185,7 @@ describe('Public share media', () => {
   });
 
   it('serves authorized MP4 byte ranges without granting broader stream access', async () => {
-    const previousFixtureMode = process.env.PLAYER_FIXTURES;
-    process.env.PLAYER_FIXTURES = '1';
+    setPlayerFixtureEnabledForTest(true);
     const app = express();
     app.use('/share', shareMediaRouter);
     const server = app.listen(0, '127.0.0.1');
@@ -2116,8 +2205,7 @@ describe('Public share media', () => {
       assert.strictEqual(Buffer.byteLength(response.body, 'latin1'), 32);
     } finally {
       await new Promise(resolve => server.close(resolve));
-      if (previousFixtureMode === undefined) delete process.env.PLAYER_FIXTURES;
-      else process.env.PLAYER_FIXTURES = previousFixtureMode;
+      setPlayerFixtureEnabledForTest(null);
     }
   });
 });
@@ -2372,13 +2460,18 @@ describe('HTTP endpoint smoke tests', () => {
   });
 
   it('GET /native-player-engine.min.js should cache the versioned player runtime immutably', async () => {
-    const res = await httpGet(TEST_PORT, '/native-player-engine.min.js?v=contenthash');
+    const stale = await httpGet(TEST_PORT, '/native-player-engine.min.js?v=contenthash');
+    assert.strictEqual(stale.status, 307);
+    assert.match(stale.headers.location || '', /^\/assets\/[0-9a-f]{16}\/native-player-engine\.min\.js$/);
+    const res = await httpGet(TEST_PORT, stale.headers.location);
     assert.strictEqual(res.status, 200);
     assert.match(res.headers['cache-control'] || '', /immutable/);
   });
 
   it('GET /native-player-engine.min.js should serve its precompressed Brotli build', async () => {
-    const res = await httpGet(TEST_PORT, '/native-player-engine.min.js?v=contenthash', {
+    const stale = await httpGet(TEST_PORT, '/native-player-engine.min.js?v=contenthash');
+    assert.strictEqual(stale.status, 307);
+    const res = await httpGet(TEST_PORT, stale.headers.location, {
       'Accept-Encoding': 'br, gzip',
     });
     assert.strictEqual(res.status, 200);
@@ -2387,22 +2480,37 @@ describe('HTTP endpoint smoke tests', () => {
     assert.match(res.headers['cache-control'] || '', /immutable/);
   });
 
+  it('does not serve current runtime bytes under another release digest', async () => {
+    const res = await httpGet(TEST_PORT, '/assets/0000000000000000/native-player-engine.min.js');
+    assert.strictEqual(res.status, 404);
+    assert.strictEqual(res.headers['x-runtime-asset-generation'], 'unavailable');
+    assert.strictEqual(res.headers['cache-control'], 'no-store');
+  });
+
   it('GET /player-page.min.js should cache the versioned page runtime immutably', async () => {
-    const res = await httpGet(TEST_PORT, '/player-page.min.js?v=contenthash');
+    const stale = await httpGet(TEST_PORT, '/player-page.min.js?v=contenthash');
+    assert.strictEqual(stale.status, 307);
+    assert.match(stale.headers.location || '', /^\/assets\/[0-9a-f]{16}\/player-page\.min\.js$/);
+    const res = await httpGet(TEST_PORT, stale.headers.location);
     assert.strictEqual(res.status, 200);
     assert.match(res.headers['cache-control'] || '', /immutable/);
-    assert.match(res.body, /window\.__playerBootstrap/);
+    assert.match(res.body, /player-bootstrap/);
+    assert.match(res.body, /JSON\.parse/);
   });
 
   it('GET /player-telemetry.min.js should serve the optional feature chunk immutably', async () => {
-    const res = await httpGet(TEST_PORT, '/player-telemetry.min.js?v=contenthash');
+    const stale = await httpGet(TEST_PORT, '/player-telemetry.min.js?v=contenthash');
+    assert.strictEqual(stale.status, 307);
+    const res = await httpGet(TEST_PORT, stale.headers.location);
     assert.strictEqual(res.status, 200);
     assert.match(res.headers['cache-control'] || '', /immutable/);
     assert.match(res.body, /PlayerTelemetry/);
   });
 
   it('GET /live-chat-worker.js should serve the parser worker as a versioned compressed asset', async () => {
-    const res = await httpGet(TEST_PORT, '/live-chat-worker.js?v=contenthash', {
+    const stale = await httpGet(TEST_PORT, '/live-chat-worker.js?v=contenthash');
+    assert.strictEqual(stale.status, 307);
+    const res = await httpGet(TEST_PORT, stale.headers.location, {
       'Accept-Encoding': 'br, gzip',
     });
     assert.strictEqual(res.status, 200);
@@ -2634,17 +2742,19 @@ describe('HTTP endpoint smoke tests', () => {
     const res = await httpGetUntil(
       TEST_PORT,
       `/watch?v=${TEST_VIDEO}`,
-      (body) => /\/player-page\.min\.js\?v=[a-f0-9]{16}/.test(body)
+      (body) => /\/assets\/[a-f0-9]{16}\/player-page\.min\.js/.test(body)
         && body.includes('id="player-live-chat"'),
       { Cookie: cookie }
     );
 
     assert.strictEqual(res.status, 200);
     assert.match(res.body, /<main[^>]*class="[^"]*player-page/);
-    assert.match(res.body, /\/native-player-engine\.min\.js\?v=[a-f0-9]{16}/, 'Should load the content-versioned native player engine in the shell');
-    assert.match(res.body, /\/player-telemetry\.min\.js\?v=[a-f0-9]{16}/, 'Should load the content-versioned telemetry chunk');
-    assert.match(res.body, /\/player-page\.min\.js\?v=[a-f0-9]{16}/, 'Should load the content-versioned page runtime in the shell');
-    assert.match(res.body, /"liveChatWorkerUrl":"\/live-chat-worker\.js\?v=[a-f0-9]{16}"/, 'Should bootstrap the content-versioned chat parser worker');
+    assert.match(res.body, /\/assets\/[a-f0-9]{16}\/native-player-engine\.min\.js/, 'Should load the content-versioned native player engine in the shell');
+    assert.match(res.body, /\/assets\/[a-f0-9]{16}\/player-telemetry\.min\.js/, 'Should load the content-versioned telemetry chunk');
+    assert.match(res.body, /\/assets\/[a-f0-9]{16}\/playback-session\.js/, 'Should load the playback-session coordinator in the shell');
+    assert.match(res.body, /\/assets\/[a-f0-9]{16}\/player-page\.min\.js/, 'Should load the content-versioned page runtime in the shell');
+    assert.match(res.body, /"liveChatWorkerUrl":"\/assets\/[a-f0-9]{16}\/live-chat-worker\.js"/, 'Should bootstrap the content-versioned chat parser worker');
+    assert.match(res.body, /"playbackAttemptId":"[a-f0-9]{24}"/, 'Should correlate one playback attempt across browser and server diagnostics');
     assert.match(res.body, /id="player-live-chat"[^>]*data-mode="replay"[^>]*hidden/);
     assert.ok(!res.body.includes('/vendor/shaka/shaka-player.compiled.js'), 'Should not eager-load Shaka in the watch shell');
     assert.ok(!res.body.includes('/player-engine.js'), 'Should not load the legacy Shaka-primary engine in the watch shell');
@@ -2711,30 +2821,42 @@ describe('HTTP endpoint smoke tests', () => {
     assert.match(res.headers.location || '', /\/auth\/login/);
   });
 
-  it('coalesces watch-time updates while preserving immediate reads and completion', async () => {
+  it('commits versioned watch-time updates before acknowledgement and rejects stale writes', async () => {
     const login = await httpRequest(TEST_PORT, 'POST', '/auth/free');
     const cookie = Array.isArray(login.headers['set-cookie'])
       ? login.headers['set-cookie'].map((value) => value.split(';')[0]).join('; ')
       : '';
     assert.ok(cookie, 'Expected auth cookie from /auth/free');
     const headers = { Cookie: cookie };
+    const revision = Date.now() * 1024;
 
     const first = await httpRequest(TEST_PORT, 'POST', `/api/watch-time/${TEST_VIDEO}`, {
       position: 25,
       duration: 300,
+      revision,
     }, headers);
     const second = await httpRequest(TEST_PORT, 'POST', `/api/watch-time/${TEST_VIDEO}`, {
       position: 50,
       duration: 300,
+      revision: revision + 2,
     }, headers);
     assert.strictEqual(first.status, 200);
     assert.strictEqual(second.status, 200);
     const visible = await httpGet(TEST_PORT, `/api/watch-time/${TEST_VIDEO}`, headers);
     assert.deepStrictEqual(JSON.parse(visible.body), { position: 50, duration: 300 });
+    const stale = await httpRequest(TEST_PORT, 'POST', `/api/watch-time/${TEST_VIDEO}`, {
+      position: 10,
+      duration: 300,
+      revision: revision + 1,
+    }, headers);
+    assert.strictEqual(stale.status, 200);
+    const afterStale = await httpGet(TEST_PORT, `/api/watch-time/${TEST_VIDEO}`, headers);
+    assert.deepStrictEqual(JSON.parse(afterStale.body), { position: 50, duration: 300 });
 
     const completed = await httpRequest(TEST_PORT, 'POST', `/api/watch-time/${TEST_VIDEO}`, {
       position: 295,
       duration: 300,
+      revision: revision + 3,
     }, headers);
     assert.strictEqual(completed.status, 200);
     const final = await httpGet(TEST_PORT, `/api/watch-time/${TEST_VIDEO}`, headers);
@@ -2769,7 +2891,9 @@ describe('HTTP endpoint smoke tests', () => {
 
   it('should include security headers', async () => {
     const res = await httpGet(TEST_PORT, '/auth/login');
-    assert.ok(res.headers['content-security-policy'], 'Should have CSP header');
+    const csp = res.headers['content-security-policy'] || '';
+    assert.match(csp, /script-src 'self' 'nonce-[^']+'/);
+    assert.doesNotMatch(csp, /script-src[^;]*'unsafe-inline'/);
     assert.strictEqual(res.headers['referrer-policy'], 'no-referrer');
     assert.strictEqual(res.headers['x-content-type-options'], 'nosniff');
     assert.strictEqual(res.headers['x-frame-options'], 'DENY');

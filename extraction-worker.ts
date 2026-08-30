@@ -12,8 +12,10 @@ import { Redis } from 'ioredis';
 import { extractVideo } from './lib/extract.js';
 import logger from './lib/logger.js';
 import { releaseQueueJob } from './lib/queue-admission.js';
+import { runtimeConfig } from './lib/runtime-config.js';
+import { startWorkerHeartbeat } from './lib/worker-heartbeat.js';
 
-const queueRedisUrl = process.env.QUEUE_REDIS_URL || process.env.REDIS_URL;
+const queueRedisUrl = runtimeConfig.redis.queueUrl;
 if (!queueRedisUrl) {
   logger.error('extraction worker configuration missing', { required: 'QUEUE_REDIS_URL or REDIS_URL' });
   process.exit(1);
@@ -29,16 +31,14 @@ const connection = {
   maxRetriesPerRequest: null,
 };
 
-const concurrency = parseInt(process.env.MAX_EXTRACTION_WORKERS, 10) || 2;
+const concurrency = runtimeConfig.workers.extractionConcurrency;
 const admissionRedis = new Redis(queueRedisUrl, {
   maxRetriesPerRequest: 1,
   enableOfflineQueue: false,
-  connectTimeout: Math.max(500, Number(process.env.REDIS_CONNECT_TIMEOUT_MS) || 2500),
+  connectTimeout: Math.max(500, runtimeConfig.redis.connectTimeoutMs),
 });
-const extractionJobMaxAgeMs = Math.max(
-  30_000,
-  Number(process.env.EXTRACTION_QUEUE_JOB_MAX_AGE_MS) || 3 * 60_000,
-);
+const stopExtractionHeartbeat = startWorkerHeartbeat(admissionRedis, 'extraction');
+const extractionJobMaxAgeMs = runtimeConfig.workers.extractionJobMaxAgeMs;
 
 const worker = new Worker('extraction', async (job) => {
   const {
@@ -47,19 +47,28 @@ const worker = new Worker('extraction', async (job) => {
     forceRefresh = false,
     preferRich = false,
     preferCaptions = false,
+    trace = {},
   } = job.data;
   const jobId = String(job.id || `extract:${videoId}`);
   try {
     const queueAgeMs = Date.now() - job.timestamp;
     if (queueAgeMs > extractionJobMaxAgeMs) {
-      logger.warn('discarding stale extraction job', { videoId, priority, jobId, queueAgeMs });
+      logger.warn('discarding stale extraction job', {
+        videoId, priority, jobId, queueAgeMs,
+        playbackAttemptId: trace.originAttemptId || undefined,
+        linkedPlaybackAttemptIds: trace.linkedAttemptIds || [],
+      });
       return {
         formats: [],
         duration: 0,
         _unavailable: 'The extraction request expired in the queue. Try again.',
       };
     }
-    logger.debug('extraction worker started', { videoId, priority, jobId });
+    logger.debug('extraction worker started', {
+      videoId, priority, jobId,
+      playbackAttemptId: trace.originAttemptId || undefined,
+      linkedPlaybackAttemptIds: trace.linkedAttemptIds || [],
+    });
 
     const info = await extractVideo(videoId, { priority, forceRefresh, preferRich, preferCaptions });
 
@@ -74,6 +83,8 @@ const worker = new Worker('extraction', async (job) => {
     logger.sampledInfo('extraction-worker-result', 'extraction worker result', {
       videoId,
       priority,
+      playbackAttemptId: trace.originAttemptId || undefined,
+      linkedPlaybackAttemptIds: trace.linkedAttemptIds || [],
       formats: fmts.length,
       hlsFormats: hlsCount,
       directFormats: directCount,
@@ -109,17 +120,18 @@ worker.on('error', (err) => {
 logger.info('extraction worker listening', { queue: 'extraction', concurrency });
 
 let rssWorker: Worker | null = null;
-const rssQueueEnabled = ['1', 'true'].includes(String(process.env.RSS_REFRESH_QUEUE_ENABLED || '').toLowerCase());
+let stopRssHeartbeat: (() => Promise<void>) | null = null;
+const rssQueueEnabled = runtimeConfig.workers.rssRefreshEnabled;
 if (rssQueueEnabled) {
   try {
-    const [{ initRedis }, { default: db }, { refreshChannelRSSNow }] = await Promise.all([
+    const [{ initRedis }, { applicationDatabase: db }, { refreshChannelRSSNow }] = await Promise.all([
       import('./lib/cache.js'),
-      import('./db.js'),
+      import('./lib/database-repositories.js'),
       import('./youtube/rss.js'),
     ]);
     if (db._ready !== undefined) await db._ready;
     await initRedis();
-    const rssConcurrency = Math.max(1, Number(process.env.RSS_REFRESH_CONCURRENCY) || 6);
+    const rssConcurrency = runtimeConfig.workers.rssRefreshConcurrency;
     rssWorker = new Worker('rss-refresh', async (job) => {
       const startedAt = Date.now();
       const result = await refreshChannelRSSNow(String(job.data.channelId || ''));
@@ -134,6 +146,7 @@ if (rssQueueEnabled) {
       connection,
       concurrency: rssConcurrency,
     });
+    stopRssHeartbeat = startWorkerHeartbeat(admissionRedis, 'rss-refresh');
     rssWorker.on('failed', (job, error) => {
       logger.warn('RSS refresh job failed', { jobId: job?.id || '?', error: error.message });
     });
@@ -146,10 +159,91 @@ if (rssQueueEnabled) {
   }
 }
 
+let playlistWorker: Worker | null = null;
+let stopPlaylistHeartbeat: (() => Promise<void>) | null = null;
+if (runtimeConfig.workers.playlistRefreshEnabled) {
+  try {
+    const [
+      { initRedis },
+      { executePlaylistRefresh, playlistRefreshTopic },
+      { recordPlaylistRefreshOutcome },
+      { publishTaskEvent },
+    ] = await Promise.all([
+      import('./lib/cache.js'),
+      import('./lib/playlist-refresh-scheduler.js'),
+      import('./lib/playlist-refresh-queue.js'),
+      import('./lib/task-events.js'),
+    ]);
+    await initRedis();
+    playlistWorker = new Worker('playlist-refresh', async job => {
+      const data = job.data as { userId: string; playlistId: string; taskId: string };
+      try {
+        const result = await executePlaylistRefresh(data.userId, data.playlistId);
+        const outcome = await recordPlaylistRefreshOutcome(
+          admissionRedis,
+          data,
+          String(job.id),
+          'completed',
+        );
+        if (outcome.finished) {
+          await publishTaskEvent(
+            playlistRefreshTopic(data.userId, data.taskId),
+            outcome.state.status,
+            outcome.state,
+          );
+        }
+        return result;
+      } catch (error) {
+        const attempts = Math.max(1, Number(job.opts.attempts) || 1);
+        if (job.attemptsMade + 1 >= attempts) {
+          const outcome = await recordPlaylistRefreshOutcome(
+            admissionRedis,
+            data,
+            String(job.id),
+            'failed',
+          );
+          if (outcome.finished) {
+            await publishTaskEvent(
+              playlistRefreshTopic(data.userId, data.taskId),
+              outcome.state.status,
+              outcome.state,
+            );
+          }
+        }
+        throw error;
+      }
+    }, {
+      connection,
+      concurrency: runtimeConfig.workers.playlistRefreshConcurrency,
+    });
+    stopPlaylistHeartbeat = startWorkerHeartbeat(admissionRedis, 'playlist-refresh');
+    playlistWorker.on('failed', (job, error) => {
+      logger.warn('playlist refresh job failed', { jobId: job?.id || '?', error: error.message });
+    });
+    playlistWorker.on('error', error => {
+      logger.error('playlist refresh worker error', { error: error.message });
+    });
+    logger.info('playlist refresh worker listening', {
+      queue: 'playlist-refresh',
+      concurrency: runtimeConfig.workers.playlistRefreshConcurrency,
+    });
+  } catch (error) {
+    logger.error('playlist refresh worker initialization failed', { error: (error as Error).message });
+  }
+}
+
 // Graceful shutdown
 async function shutdown() {
   logger.info('extraction worker shutting down');
-  await Promise.allSettled([worker.close(), rssWorker?.close(), admissionRedis.quit()]);
+  await Promise.allSettled([
+    worker.close(),
+    rssWorker?.close(),
+    playlistWorker?.close(),
+    stopExtractionHeartbeat(),
+    stopRssHeartbeat?.(),
+    stopPlaylistHeartbeat?.(),
+  ]);
+  await admissionRedis.quit().catch(() => admissionRedis.disconnect(false));
   process.exit(0);
 }
 process.on('SIGINT', () => void shutdown());

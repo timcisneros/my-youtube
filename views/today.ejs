@@ -1,4 +1,4 @@
-    <script>(function(){var loading=document.getElementById('today-loading');if(loading)loading.remove();})();</script>
+    <script nonce="<%= cspNonce %>">(function(){var loading=document.getElementById('today-loading');if(loading)loading.remove();})();</script>
     <h1>Today's Videos</h1>
     <% var todayRefreshing = typeof refreshing !== 'undefined' && refreshing; %>
     <% if ((typeof error === 'undefined' || !error) && todayRefreshing) { %>
@@ -7,7 +7,8 @@
     <% if (typeof error !== 'undefined' && error) { %>
       <div class="today-error" role="alert">
         <p class="error"><%= error %></p>
-        <button type="button" onclick="window.location.reload()">Try again</button>
+        <button type="button" id="today-retry">Try again</button>
+        <script nonce="<%= cspNonce %>">document.getElementById('today-retry').addEventListener('click',function(){window.location.reload();});</script>
       </div>
     <% } else if (videos.length === 0 && todayRefreshing) { %>
       <div id="today-refresh-status" class="today-refresh-status" role="status" aria-live="polite">
@@ -15,7 +16,7 @@
       </div>
     <% } else if (videos.length === 0) { %>
       <p class="empty" id="empty-msg">No new videos from your subscriptions today.</p>
-      <script>
+      <script nonce="<%= cspNonce %>">
         (function() {
           var d = new Date();
           var formatted = d.toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
@@ -42,5 +43,5 @@
         </nav>
       <% } %>
     <% } %>
-    <script>document.querySelectorAll('[data-published]').forEach(function(el) { if (el.dataset.published) el.textContent = timeAgo(el.dataset.published); });</script>
+    <script nonce="<%= cspNonce %>">document.querySelectorAll('[data-published]').forEach(function(el) { if (el.dataset.published) el.textContent = timeAgo(el.dataset.published); });</script>
   </main>

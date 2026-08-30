@@ -1,6 +1,8 @@
+import { operationalEnvironment } from './lib/runtime-config.js';
 import { Router } from 'express';
 import crypto from 'crypto';
 import { isCloudflareTunnelProfile } from './lib/cloudflare-access.js';
+import { runtimeConfig } from './lib/runtime-config.js';
 
 const router = Router();
 const MAX_RETURN_TO_LENGTH = 2_048;
@@ -62,17 +64,17 @@ router.get('/logout', (req, res) => {
 // Stream auth tokens — stateless HMAC-signed tokens for stream routes. Derive a
 // domain-separated fallback from the session secret so clustered workers agree
 // even when a dedicated stream secret was not configured.
-const configuredStreamSecret = String(process.env.STREAM_SECRET || '').trim();
+const configuredStreamSecret = String(operationalEnvironment.STREAM_SECRET || '').trim();
 const STREAM_SECRET = /^[a-f0-9]{64}$/i.test(configuredStreamSecret)
   ? Buffer.from(configuredStreamSecret, 'hex')
-  : process.env.SESSION_SECRET
+  : runtimeConfig.session.secret
     ? crypto.createHash('sha256')
       .update('my-youtube:stream-capabilities:v1\0')
-      .update(process.env.SESSION_SECRET)
+      .update(runtimeConfig.session.secret)
       .digest()
     : crypto.randomBytes(32);
 const STREAM_TOKEN_TTL = 8 * 60 * 60 * 1000; // 8 hours
-const configuredShareVideoTokenTtl = Number(process.env.SHARE_VIDEO_TOKEN_TTL_MS);
+const configuredShareVideoTokenTtl = Number(operationalEnvironment.SHARE_VIDEO_TOKEN_TTL_MS);
 const SHARE_VIDEO_TOKEN_TTL = Number.isFinite(configuredShareVideoTokenTtl)
   ? Math.max(60_000, configuredShareVideoTokenTtl)
   : 7 * 24 * 60 * 60 * 1000;

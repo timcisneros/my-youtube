@@ -5,8 +5,8 @@ import { spawn } from 'node:child_process';
 import path from 'node:path';
 import { stopChild } from './helpers/child-process.mjs';
 
-// Use a very short Creative Commons video for testing
-const TEST_VIDEO_ID = 'BaW_jenozKc'; // 1-second test video
+// Exercise the entire compiled playback path without depending on YouTube.
+const TEST_VIDEO_ID = 'PLAYERTEST1';
 const TEST_PORT = 13590;
 
 // ---------------------------------------------------------------------------
@@ -14,6 +14,12 @@ const TEST_PORT = 13590;
 // ---------------------------------------------------------------------------
 
 let sessionCookie = '';
+
+function streamTokenFromWatch(body) {
+  const payload = String(body).match(/<template id="player-bootstrap">([\s\S]*?)<\/template>/)?.[1];
+  if (!payload) return '';
+  return String(JSON.parse(payload).streamToken || '');
+}
 
 async function httpReq(port, method, urlPath, opts = {}) {
   return new Promise((resolve, reject) => {
@@ -52,12 +58,18 @@ describe('End-to-end playback path', { timeout: 120000 }, () => {
 
   before(async () => {
     // Start server as a child process
-    serverProcess = spawn('node', [path.join(import.meta.dirname, '..', 'server.js')], {
+    serverProcess = spawn('node', [path.join(import.meta.dirname, '..', 'dist', 'server.js')], {
       env: {
         ...process.env,
         PORT: String(TEST_PORT),
         SESSION_SECRET: 'test-secret-e2e',
         NODE_ENV: 'test',
+        PLAYER_FIXTURES: '1',
+        REDIS_URL: '',
+        CACHE_REDIS_URL: '',
+        QUEUE_REDIS_URL: '',
+        DATABASE_URL: '',
+        SKIP_DATABASE_MIGRATIONS: '0',
       },
       stdio: ['ignore', 'pipe', 'pipe'],
     });
@@ -115,10 +127,9 @@ describe('End-to-end playback path', { timeout: 120000 }, () => {
   it('GET /api/stream/TEST_VIDEO_ID/dash.mpd should return valid manifest', { timeout: 60000 }, async () => {
     // First get a stream token from the watch page
     const watchRes = await httpReq(TEST_PORT, 'GET', `/watch?v=${TEST_VIDEO_ID}`);
-    const tokenMatch = watchRes.body.match(/streamToken['":\s]+['"]([^'"]+)['"]/);
-    const token = tokenMatch ? tokenMatch[1] : '';
+    const token = streamTokenFromWatch(watchRes.body);
 
-    const dashUrl = `/api/stream/${TEST_VIDEO_ID}/dash.mpd${token ? '?token=' + token : ''}`;
+    const dashUrl = `/api/stream/${TEST_VIDEO_ID}/dash.mpd${token ? '?token=' + encodeURIComponent(token) : ''}`;
     const res = await httpReq(TEST_PORT, 'GET', dashUrl);
     assert.ok(
       res.status === 200 || res.status === 302,
@@ -139,10 +150,9 @@ describe('End-to-end playback path', { timeout: 120000 }, () => {
   it('GET /api/stream/TEST_VIDEO_ID/storyboard should return 200 JSON', { timeout: 60000 }, async () => {
     // Get stream token
     const watchRes = await httpReq(TEST_PORT, 'GET', `/watch?v=${TEST_VIDEO_ID}`);
-    const tokenMatch = watchRes.body.match(/streamToken['":\s]+['"]([^'"]+)['"]/);
-    const token = tokenMatch ? tokenMatch[1] : '';
+    const token = streamTokenFromWatch(watchRes.body);
 
-    const url = `/api/stream/${TEST_VIDEO_ID}/storyboard${token ? '?token=' + token : ''}`;
+    const url = `/api/stream/${TEST_VIDEO_ID}/storyboard${token ? '?token=' + encodeURIComponent(token) : ''}`;
     const res = await httpReq(TEST_PORT, 'GET', url);
 
     // Storyboard may not be available for very short videos — accept 200 or 404
@@ -169,10 +179,9 @@ describe('End-to-end playback path', { timeout: 120000 }, () => {
   it('should extract format and serve segment if DASH manifest available', { timeout: 60000 }, async () => {
     // Get stream token
     const watchRes = await httpReq(TEST_PORT, 'GET', `/watch?v=${TEST_VIDEO_ID}`);
-    const tokenMatch = watchRes.body.match(/streamToken['":\s]+['"]([^'"]+)['"]/);
-    const token = tokenMatch ? tokenMatch[1] : '';
+    const token = streamTokenFromWatch(watchRes.body);
 
-    const dashUrl = `/api/stream/${TEST_VIDEO_ID}/dash.mpd${token ? '?token=' + token : ''}`;
+    const dashUrl = `/api/stream/${TEST_VIDEO_ID}/dash.mpd${token ? '?token=' + encodeURIComponent(token) : ''}`;
     const dashRes = await httpReq(TEST_PORT, 'GET', dashUrl);
 
     if (dashRes.status !== 200) {

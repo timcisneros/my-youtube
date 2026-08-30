@@ -1,3 +1,4 @@
+import { operationalEnvironment } from '../lib/runtime-config.js';
 /**
  * YouTube playlist metadata and item listing.
  */
@@ -40,9 +41,15 @@ const inFlightPlaylists = new Map<string, Promise<PlaylistDetails>>();
 const playlistSingleFlight = { name: 'playlist', maxEntries: 300 } as const;
 const inFlightPlaylistContinuations = new Map<string, Promise<PlaylistDetails>>();
 const playlistContinuationSingleFlight = { name: 'playlist_continuation', maxEntries: 1000 } as const;
+const inFlightPlaylistWindows = new Map<string, Promise<PlaylistDetails>>();
+const playlistWindowSingleFlight = { name: 'playlist_window', maxEntries: 500 } as const;
 const PLAYLIST_CONTINUATION_TTL_MS = Math.min(PLAYLIST_TTL,
-  Math.max(60_000, Number(process.env.PLAYLIST_CONTINUATION_TTL_MS) || 5 * 60_000));
+  Math.max(60_000, Number(operationalEnvironment.PLAYLIST_CONTINUATION_TTL_MS) || 5 * 60_000));
 const PLAYLIST_CONTINUATION_MAX_TOKEN_LENGTH = 4096;
+const PLAYLIST_CONTEXT_MAX_CONTINUATIONS = Math.min(50,
+  Math.max(1, Number(operationalEnvironment.PLAYLIST_CONTEXT_MAX_CONTINUATIONS) || 20));
+const PLAYLIST_CONTEXT_EXPANSION_MS = Math.min(30_000,
+  Math.max(2_000, Number(operationalEnvironment.PLAYLIST_CONTEXT_EXPANSION_MS) || 15_000));
 
 function playlistContinuationCacheKey(playlistId: string, continuation: string, startIndex: number) {
   const tokenHash = createHash('sha256').update(continuation).digest('base64url').slice(0, 32);
@@ -114,6 +121,27 @@ function readEndpointBrowseId(run: unknown): string {
 function readEndpointChannelHandle(run: unknown): string {
   if (!run || typeof run !== 'object') return '';
   return channelHandleFromEndpoint((run as Record<string, unknown>).navigationEndpoint);
+}
+
+function parsePositiveIndex(value: unknown): number {
+  const parsed = Number.parseInt(textFromRuns(value), 10);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : 0;
+}
+
+function readPlaylistItemIndex(video: Record<string, unknown>, fallbackIndex: number): number {
+  const displayedIndex = parsePositiveIndex(video.index);
+  if (displayedIndex) return displayedIndex;
+  let endpointIndex = -1;
+  walkTree(video, candidate => {
+    if (endpointIndex >= 0) return;
+    const endpoint = candidate.watchEndpoint;
+    if (!endpoint || typeof endpoint !== 'object') return;
+    const rawIndex = (endpoint as Record<string, unknown>).index;
+    if (typeof rawIndex === 'number' && Number.isInteger(rawIndex) && rawIndex >= 0) {
+      endpointIndex = rawIndex;
+    }
+  });
+  return endpointIndex >= 0 ? endpointIndex + 1 : fallbackIndex;
 }
 
 function parsePlaylistItems(data: unknown, startIndex = 1): { items: PlaylistVideo[]; nextPageToken: string | null } {
@@ -199,13 +227,14 @@ function parsePlaylistItems(data: unknown, startIndex = 1): { items: PlaylistVid
       || (videoId ? 'Untitled video' : 'Unavailable video');
     const available = Boolean(videoId && video.isPlayable !== false && !unavailableReason);
     if (videoId) seenVideoIds.add(videoId);
+    const fallbackIndex = startIndex + items.length;
     items.push({
       videoId,
       title,
       channelTitle: textFromRuns(video.shortBylineText) || textFromRuns(video.ownerText) || modernChannelTitle,
       channelId: itemChannelId,
       lengthText: textFromRuns(video.lengthText) || modernLengthText,
-      index: startIndex + items.length,
+      index: readPlaylistItemIndex(video, fallbackIndex),
       available,
       unavailableReason,
     });
@@ -273,6 +302,73 @@ function parsePlaylistInitialData(data: unknown, playlistId: string): PlaylistDe
   };
 }
 
+function parsePlaylistPanelData(
+  data: unknown,
+  playlistId: string,
+  startIndex = 1,
+): PlaylistDetails {
+  const items: PlaylistVideo[] = [];
+  const seenVideoIds = new Set<string>();
+  let title = '';
+  let itemCountText = '';
+  walkTree(data, node => {
+    const panel = node.playlistPanelRenderer;
+    if (panel && typeof panel === 'object') {
+      const value = panel as Record<string, unknown>;
+      if (!title) title = textFromRuns(value.title);
+      if (!itemCountText) {
+        const count = Number(value.totalVideos) || Number(value.numItemsToShow) || 0;
+        if (count > 0) itemCountText = `${count} videos`;
+      }
+    }
+    const renderer = node.playlistPanelVideoRenderer;
+    if (!renderer || typeof renderer !== 'object') return;
+    const video = renderer as Record<string, unknown>;
+    const videoId = typeof video.videoId === 'string' && /^[A-Za-z0-9_-]{11}$/.test(video.videoId)
+      ? video.videoId
+      : '';
+    if (videoId && seenVideoIds.has(videoId)) return;
+    const unavailableReason = textFromRuns(video.unplayableText);
+    const available = Boolean(videoId && video.isPlayable !== false && !unavailableReason);
+    if (videoId) seenVideoIds.add(videoId);
+    const byline = video.longBylineText || video.shortBylineText;
+    const bylineRuns = byline && typeof byline === 'object' && Array.isArray((byline as Record<string, unknown>).runs)
+      ? (byline as Record<string, unknown>).runs as unknown[]
+      : [];
+    let channelId = '';
+    for (const run of bylineRuns) {
+      const browseId = readEndpointBrowseId(run);
+      if (browseId.startsWith('UC')) {
+        channelId = browseId;
+        break;
+      }
+    }
+    const fallbackIndex = startIndex + items.length;
+    items.push({
+      videoId,
+      title: textFromRuns(video.title) || (videoId ? 'Untitled video' : 'Unavailable video'),
+      channelTitle: textFromRuns(byline),
+      channelId,
+      lengthText: textFromRuns(video.lengthText),
+      index: parsePositiveIndex(video.indexText) || readPlaylistItemIndex(video, fallbackIndex),
+      available,
+      unavailableReason,
+    });
+  });
+  const firstPlayable = items.find(item => item.available && item.videoId);
+  return {
+    playlistId,
+    title: title || 'Playlist',
+    channelTitle: '',
+    channelId: '',
+    channelHandle: '',
+    itemCountText: itemCountText || (items.length ? `${items.length} videos` : ''),
+    thumbnailVideoId: firstPlayable?.videoId || '',
+    items,
+    nextPageToken: null,
+  };
+}
+
 function parsePlaylistContinuationData(data: unknown, playlistId: string, startIndex = 1): PlaylistDetails {
   const { items, nextPageToken } = parsePlaylistItems(data, startIndex);
   const firstPlayable = items.find((item) => item.available && item.videoId);
@@ -289,7 +385,12 @@ function parsePlaylistContinuationData(data: unknown, playlistId: string, startI
   };
 }
 
-async function getPlaylistContinuation(rawPlaylistId: unknown, pageToken: unknown, startIndex = 1): Promise<PlaylistDetails> {
+async function getPlaylistContinuation(
+  rawPlaylistId: unknown,
+  pageToken: unknown,
+  startIndex = 1,
+  options: PlaylistRequestOptions = {},
+): Promise<PlaylistDetails> {
   const playlistId = extractPlaylistId(rawPlaylistId);
   const continuation = typeof pageToken === 'string' ? pageToken : '';
   const boundedStartIndex = Math.min(100_000, Math.max(1, Math.floor(Number(startIndex) || 1)));
@@ -317,13 +418,113 @@ async function getPlaylistContinuation(rawPlaylistId: unknown, pageToken: unknow
         playlistId,
         boundedStartIndex,
       );
-    });
+    }, options.priority || 'interactive');
     await cache.playlistContinuations.setAsync(cacheKey, {
       data: page,
       expires: Date.now() + PLAYLIST_CONTINUATION_TTL_MS,
     });
     return page;
   }, playlistContinuationSingleFlight);
+}
+
+function playlistWindowCacheKey(playlistId: string, videoId: string, requestedIndex: number) {
+  return `window:${playlistId}:${videoId}:${requestedIndex}`;
+}
+
+async function getPlaylistWatchWindow(
+  playlistId: string,
+  videoId: string,
+  requestedIndex: number,
+  options: PlaylistRequestOptions,
+) {
+  const cacheKey = playlistWindowCacheKey(playlistId, videoId, requestedIndex);
+  const cached = await cache.playlistContinuations.getAsync(cacheKey);
+  if (cached && Date.now() < cached.expires) return cached.data as PlaylistDetails;
+  return runBoundedSingleFlight(inFlightPlaylistWindows, cacheKey, async () => {
+    const shared = await cache.playlistContinuations.getAsync(cacheKey);
+    if (shared && Date.now() < shared.expires) return shared.data as PlaylistDetails;
+    const window = await withYtSlot(async () => {
+      const params = new URLSearchParams({
+        v: videoId,
+        list: playlistId,
+        index: String(requestedIndex),
+        hl: 'en',
+        gl: 'US',
+      });
+      const res = await fetchWithBodyTimeout(`https://www.youtube.com/watch?${params.toString()}`, {
+        headers: { 'User-Agent': 'Mozilla/5.0', 'Accept-Language': '*', Referer: '', Cookie: '' },
+      }, { headerTimeoutMs: 10_000, bodyIdleMs: 10_000 });
+      if (!res.ok) throw new Error(`YouTube playlist window returned ${res.status}`);
+      const html = await readBodyBounded(res, 8 * 1024 * 1024, 'playlist-window-response-too-large');
+      return parsePlaylistPanelData(await parseEmbeddedJsonBuffer(html, 'ytInitialData'), playlistId, requestedIndex);
+    }, options.priority || 'background');
+    if (!window.items.some(item => item.videoId === videoId)) {
+      throw new Error('YouTube playlist window omitted the requested video');
+    }
+    await cache.playlistContinuations.setAsync(cacheKey, {
+      data: window,
+      expires: Date.now() + PLAYLIST_CONTINUATION_TTL_MS,
+    });
+    return window;
+  }, playlistWindowSingleFlight);
+}
+
+async function getPlaylistDetailsAtItem(
+  rawPlaylistId: unknown,
+  videoId: string,
+  requestedIndex = 1,
+  options: PlaylistRequestOptions = {},
+): Promise<PlaylistDetails> {
+  const playlistId = extractPlaylistId(rawPlaylistId);
+  if (!playlistId || !/^[A-Za-z0-9_-]{11}$/.test(videoId)) throw new Error('Invalid playlist item');
+  const boundedIndex = Math.min(100_000, Math.max(1, Math.floor(Number(requestedIndex) || 1)));
+  const base = await getPlaylistDetails(playlistId, options);
+  if (base.items.some(item => item.videoId === videoId)) return base;
+
+  // A watch response is position-addressed and normally returns a bounded
+  // playlist panel around the selected item, avoiding an O(index) walk for a
+  // deep link. Sequential continuations remain a fallback for response-shape
+  // changes and older playlists that omit the watch panel.
+  try {
+    const window = await getPlaylistWatchWindow(playlistId, videoId, boundedIndex, options);
+    return {
+      ...base,
+      items: window.items,
+      nextPageToken: window.nextPageToken,
+    };
+  } catch {
+    // Continue through the playlist's existing opaque cursor chain below.
+  }
+
+  const items = base.items.slice();
+  const seen = new Set(items.map(item => item.videoId).filter(Boolean));
+  let nextPageToken = base.nextPageToken;
+  let nextStart = items.reduce((max, item) => Math.max(max, item.index), 0) + 1;
+  const deadline = Date.now() + PLAYLIST_CONTEXT_EXPANSION_MS;
+  for (let pageNumber = 0;
+    nextPageToken && pageNumber < PLAYLIST_CONTEXT_MAX_CONTINUATIONS && Date.now() < deadline;
+    pageNumber++) {
+    let page: PlaylistDetails;
+    try {
+      page = await getPlaylistContinuation(
+        playlistId, nextPageToken, nextStart, { priority: options.priority || 'background' },
+      );
+    } catch {
+      break;
+    }
+    for (const item of page.items) {
+      if (item.videoId && seen.has(item.videoId)) continue;
+      if (item.videoId) seen.add(item.videoId);
+      items.push(item);
+    }
+    if (items.some(item => item.videoId === videoId)) {
+      return { ...base, items, nextPageToken: page.nextPageToken };
+    }
+    if (!page.items.length || page.nextPageToken === nextPageToken) break;
+    nextPageToken = page.nextPageToken;
+    nextStart = items.reduce((max, item) => Math.max(max, item.index), 0) + 1;
+  }
+  return { ...base, items, nextPageToken };
 }
 
 async function getPlaylistDetails(
@@ -350,4 +551,14 @@ async function getPlaylistDetails(
   }, playlistSingleFlight);
 }
 
-export { extractPlaylistId, getPlaylistContinuation, getPlaylistDetails, parsePlaylistContinuationData, parsePlaylistInitialData, playlistContinuationCacheKey, sanitizePlaylistId };
+export {
+  extractPlaylistId,
+  getPlaylistContinuation,
+  getPlaylistDetails,
+  getPlaylistDetailsAtItem,
+  parsePlaylistContinuationData,
+  parsePlaylistInitialData,
+  parsePlaylistPanelData,
+  playlistContinuationCacheKey,
+  sanitizePlaylistId,
+};

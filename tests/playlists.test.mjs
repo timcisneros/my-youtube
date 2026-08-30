@@ -7,13 +7,19 @@ import {
   extractChannelAboutTokens,
   parseChannelAboutMetadata,
 } from '../youtube/channel-about.js';
-import { extractPlaylistId, parsePlaylistContinuationData, parsePlaylistInitialData, playlistContinuationCacheKey, sanitizePlaylistId } from '../youtube/playlists.js';
+import { extractPlaylistId, parsePlaylistContinuationData, parsePlaylistInitialData, parsePlaylistPanelData, playlistContinuationCacheKey, sanitizePlaylistId } from '../youtube/playlists.js';
+import { buildPlaylistContext, buildPlaylistWatchUrl } from '../lib/playlist-context.js';
 
 const playlistRouteSource = readFileSync(new URL('../routes/playlists.ts', import.meta.url), 'utf8');
 const playlistViewSource = readFileSync(new URL('../views/playlist.ejs', import.meta.url), 'utf8');
 const playlistLibraryViewSource = readFileSync(new URL('../views/playlists.ejs', import.meta.url), 'utf8');
 const channelViewSource = readFileSync(new URL('../views/channel.ejs', import.meta.url), 'utf8');
 const channelRouteSource = readFileSync(new URL('../routes/channel.ts', import.meta.url), 'utf8');
+const playerRouteSource = readFileSync(new URL('../routes/player.ts', import.meta.url), 'utf8');
+const playerViewSource = readFileSync(new URL('../public/player-page.js', import.meta.url), 'utf8');
+const playerVideoContainerSource = readFileSync(new URL('../views/player/video-container.ejs', import.meta.url), 'utf8');
+const playerLinkifySource = playerViewSource;
+const appSource = readFileSync(new URL('../public/app.js', import.meta.url), 'utf8');
 
 describe('playlist parsing', () => {
   it('renders imported playlists as read-only rows without an empty controls column', () => {
@@ -192,6 +198,109 @@ describe('playlist parsing', () => {
       ['modernvid02', 'Modern second', 'Modern Channel', 'UCmodernPlaylistChannel', '1:02:03', 2],
     ]);
     assert.strictEqual(playlist.thumbnailVideoId, 'modernvid01');
+  });
+
+  it('uses YouTube playlist positions instead of renumbering parsed items', () => {
+    const playlist = parsePlaylistInitialData({
+      contents: [
+        { playlistVideoRenderer: {
+          videoId: 'legacyvid01',
+          title: { simpleText: 'Legacy item' },
+          index: { simpleText: '7' },
+        } },
+        { lockupViewModel: {
+          contentId: 'modernvid01',
+          contentType: 'LOCKUP_CONTENT_TYPE_VIDEO',
+          metadata: {
+            lockupMetadataViewModel: { title: { content: 'Modern item' } },
+          },
+          onTap: { innertubeCommand: {
+            watchEndpoint: { videoId: 'modernvid01', playlistId: 'PLpositions', index: 10 },
+          } },
+        } },
+      ],
+    }, 'PLpositions');
+
+    assert.deepStrictEqual(playlist.items.map(item => item.index), [7, 11]);
+  });
+
+  it('parses a position-addressed watch playlist window for deep links', () => {
+    const panelItem = (videoId, title, zeroBasedIndex, indexText) => ({
+      playlistPanelVideoRenderer: {
+        videoId,
+        title: { simpleText: title },
+        indexText: { simpleText: indexText },
+        navigationEndpoint: {
+          watchEndpoint: { videoId, playlistId: 'PLdeep', index: zeroBasedIndex },
+        },
+      },
+    });
+    const playlist = parsePlaylistPanelData({
+      playlistPanelRenderer: {
+        title: { simpleText: 'Deep playlist' },
+        totalVideos: 500,
+        contents: [
+          panelItem('deepvideo99', 'Previous', 198, '199'),
+          panelItem('deepvideo00', 'Selected', 199, '▶'),
+          panelItem('deepvideo01', 'Next', 200, '201'),
+        ],
+      },
+    }, 'PLdeep', 200);
+
+    assert.strictEqual(playlist.title, 'Deep playlist');
+    assert.strictEqual(playlist.itemCountText, '500 videos');
+    assert.deepStrictEqual(playlist.items.map(item => [item.videoId, item.index]), [
+      ['deepvideo99', 199],
+      ['deepvideo00', 200],
+      ['deepvideo01', 201],
+    ]);
+  });
+
+  it('keeps playlist identity and resolves stale URL indices by video ID', () => {
+    const playlist = {
+      playlistId: 'PLcontext',
+      title: 'Context playlist',
+      itemCountText: '12 videos',
+      items: [
+        { videoId: 'position003', index: 3, available: true, title: 'Three' },
+        { videoId: '-rQnZ3AY2BM', index: 4, available: true, title: 'Four' },
+        { videoId: 'position005', index: 5, available: true, title: 'Five' },
+      ],
+    };
+    const context = buildPlaylistContext(playlist, '-rQnZ3AY2BM', 5);
+
+    assert.ok(context);
+    assert.strictEqual(context.currentIndex, 4);
+    assert.strictEqual(context.totalItems, 12);
+    assert.strictEqual(context.prevUrl, '/watch?v=position003&list=PLcontext&index=3');
+    assert.strictEqual(context.nextUrl, '/watch?v=position005&list=PLcontext&index=5');
+    assert.strictEqual(
+      context.items[1].watchUrl,
+      '/watch?v=-rQnZ3AY2BM&list=PLcontext&index=4',
+    );
+    assert.strictEqual(
+      buildPlaylistWatchUrl('PLcontext', playlist.items[2]),
+      '/watch?v=position005&list=PLcontext&index=5',
+    );
+  });
+
+  it('preserves playlist context across watch entry points and navigation', () => {
+    assert.match(playerRouteSource, /getPlaylistDetailsAtItem\(/);
+    assert.match(playerRouteSource, /params\.set\('list', playlistId\)/);
+    assert.match(playerRouteSource, /params\.set\('index', String\(playlistIndex\)\)/);
+    assert.match(playerViewSource, /if \(requestedPlaylistId\) setPlayerTimeout\(loadPlaylistContext, 0\)/);
+    assert.doesNotMatch(playerViewSource, /\['feed', 'feedSession', 'feedStart', 'list', 'index'\]/);
+    assert.match(playerViewSource, /resolvedPlaylistUrl\.searchParams\.set\('index', String\(data\.currentIndex\)\)/);
+    assert.match(playerViewSource, /row\.href = item\.watchUrl/);
+    assert.match(playerViewSource, /playlistWatchUrls\[items\[0\]\.videoId\]/);
+    assert.match(playerViewSource, /queueItems = queueItems\.slice\(queueStart, queueStart \+ 100\)/);
+    assert.match(playerVideoContainerSource, /href="<%= item\.watchUrl %>"/);
+    assert.match(playlistViewSource, /&list=<%= playlist\.playlistId %>&index=<%= v\.index %>/);
+    assert.match(appSource, /window\.youtubeUrlToLocal = youtubeUrlToLocal/);
+    assert.match(appSource, /\['list', 'index', 't'\]/);
+    assert.match(appSource, /u\.pathname === '\/playlist'/);
+    assert.match(playerLinkifySource, /window\.youtubeUrlToLocal\(url\)/);
+    assert.doesNotMatch(playerLinkifySource, /function youtubeUrlToLocal/);
   });
 
   it('validates playlist IDs without accepting URL-like values', () => {

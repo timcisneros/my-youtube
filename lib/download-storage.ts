@@ -1,8 +1,9 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import db from '../db.js';
+import { downloadDatabase as db } from './database-repositories.js';
 import { DOWNLOADS_DIR } from './download-files.js';
 import { incrementMetric, setMetricGauge } from './performance-metrics.js';
+import { runtimeConfig } from './runtime-config.js';
 
 type StorageRedis = {
   eval(script: string, numberOfKeys: number, ...args: Array<string | number>): Promise<unknown>;
@@ -10,40 +11,39 @@ type StorageRedis = {
 
 type DownloadSize = { expectedBytes?: number };
 
-const GIB = 1024 * 1024 * 1024;
 const DOWNLOAD_MAX_FORMAT_BYTES = Math.max(64 * 1024 * 1024,
-  Number(process.env.DOWNLOAD_MAX_FORMAT_BYTES) || 12 * GIB);
+  runtimeConfig.storage.maximumFormatBytes);
 const DOWNLOAD_MAX_VIDEO_BYTES = Math.max(DOWNLOAD_MAX_FORMAT_BYTES,
-  Number(process.env.DOWNLOAD_MAX_VIDEO_BYTES) || 20 * GIB);
+  runtimeConfig.storage.maximumVideoBytes);
 const DOWNLOAD_STORAGE_MAX_BYTES = Math.max(DOWNLOAD_MAX_VIDEO_BYTES,
-  Number(process.env.DOWNLOAD_STORAGE_MAX_BYTES) || 200 * GIB);
+  runtimeConfig.storage.maximumBytes);
 const DOWNLOAD_MIN_FREE_BYTES = Math.max(64 * 1024 * 1024,
-  Number(process.env.DOWNLOAD_MIN_FREE_BYTES) || 2 * GIB);
+  runtimeConfig.storage.minimumFreeBytes);
 const DOWNLOAD_MIN_FREE_RATIO = Math.min(0.5, Math.max(0,
-  Number(process.env.DOWNLOAD_MIN_FREE_RATIO) || 0.05));
+  runtimeConfig.storage.minimumFreeRatio));
 const DOWNLOAD_UNKNOWN_FORMAT_RESERVATION_BYTES = Math.min(
   DOWNLOAD_MAX_FORMAT_BYTES,
   Math.max(64 * 1024 * 1024,
-    Number(process.env.DOWNLOAD_UNKNOWN_FORMAT_RESERVATION_BYTES) || 2 * GIB),
+    runtimeConfig.storage.unknownFormatReservationBytes),
 );
 const DOWNLOAD_STORAGE_RESERVATION_LEASE_MS = Math.max(60_000,
-  Number(process.env.DOWNLOAD_STORAGE_RESERVATION_LEASE_MS) || 2 * 60 * 60_000);
+  runtimeConfig.storage.reservationLeaseMs);
 const DOWNLOAD_PART_MAX_AGE_MS = Math.max(60_000,
-  Number(process.env.DOWNLOAD_PART_MAX_AGE_MS) || 6 * 60 * 60_000);
+  runtimeConfig.storage.partMaximumAgeMs);
 const DOWNLOAD_MAINTENANCE_BATCH_SIZE = Math.min(512, Math.max(8,
-  Number(process.env.DOWNLOAD_MAINTENANCE_BATCH_SIZE) || 64));
+  runtimeConfig.storage.maintenanceBatchSize));
 const DOWNLOAD_MAINTENANCE_TIME_BUDGET_MS = Math.max(100,
-  Number(process.env.DOWNLOAD_MAINTENANCE_TIME_BUDGET_MS) || 5_000);
+  runtimeConfig.storage.maintenanceTimeBudgetMs);
 const DOWNLOAD_MAINTENANCE_INTERVAL_MS = Math.max(5 * 60_000,
-  Number(process.env.DOWNLOAD_MAINTENANCE_INTERVAL_MS) || 60 * 60_000);
+  runtimeConfig.storage.maintenanceIntervalMs);
 const DOWNLOAD_STORAGE_RECONCILE_INTERVAL_MS = Math.max(5 * 60_000,
-  Number(process.env.DOWNLOAD_STORAGE_RECONCILE_INTERVAL_MS) || 60 * 60_000);
+  runtimeConfig.storage.reconcileIntervalMs);
 const DOWNLOAD_STORAGE_RECONCILE_INITIAL_DELAY_MS = Math.max(5_000,
-  Number(process.env.DOWNLOAD_STORAGE_RECONCILE_INITIAL_DELAY_MS) || 60_000);
+  runtimeConfig.storage.reconcileInitialDelayMs);
 const DOWNLOAD_STORAGE_RECONCILE_BATCH_SIZE = Math.min(2_000, Math.max(16,
-  Number(process.env.DOWNLOAD_STORAGE_RECONCILE_BATCH_SIZE) || 256));
+  runtimeConfig.storage.reconcileBatchSize));
 const DOWNLOAD_MAINTENANCE_INITIAL_DELAY_MS = Math.max(5_000,
-  Number(process.env.DOWNLOAD_MAINTENANCE_INITIAL_DELAY_MS) || 30_000);
+  runtimeConfig.storage.maintenanceInitialDelayMs);
 
 class DownloadStorageError extends Error {
   code: string;
@@ -344,6 +344,15 @@ function scheduleStaleDownloadPartCleanup() {
   schedule(DOWNLOAD_MAINTENANCE_INITIAL_DELAY_MS);
 }
 
+function stopDownloadStorageMaintenance() {
+  if (reconciliationInitialTimer) clearTimeout(reconciliationInitialTimer);
+  if (reconciliationTimer) clearInterval(reconciliationTimer);
+  if (stalePartCleanupTimer) clearTimeout(stalePartCleanupTimer);
+  reconciliationInitialTimer = null;
+  reconciliationTimer = null;
+  stalePartCleanupTimer = null;
+}
+
 export {
   DOWNLOAD_MAX_FORMAT_BYTES,
   DOWNLOAD_MAX_VIDEO_BYTES,
@@ -357,4 +366,5 @@ export {
   reserveDownloadStorage,
   scheduleStaleDownloadPartCleanup,
   scheduleDownloadStorageReconciliation,
+  stopDownloadStorageMaintenance,
 };

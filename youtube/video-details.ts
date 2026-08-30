@@ -1,7 +1,8 @@
+import { operationalEnvironment } from '../lib/runtime-config.js';
 /**
  * Video details — oEmbed fast fetch, yt-dlp full fetch, Innertube enrichment.
  */
-import db from '../db.js';
+import { mediaMetadataDatabase as db } from '../lib/database-repositories.js';
 import { cache, withYtSlot, VIDEO_DETAILS_TTL } from './shared.js';
 import { readJsonBounded } from '../lib/bounded-fetch.js';
 import { runBoundedSingleFlight } from '../lib/bounded-singleflight.js';
@@ -16,9 +17,9 @@ const inFlightEnrichment = new Map<string, Promise<unknown>>();
 const videoDetailsSingleFlight = { name: 'video_details', maxEntries: 500 } as const;
 const videoEnrichmentSingleFlight = { name: 'video_enrichment', maxEntries: 300 } as const;
 const VIDEO_ENRICHMENT_RETRY_MS = Math.max(60_000,
-  Number(process.env.VIDEO_ENRICHMENT_RETRY_MS) || 60_000);
+  Number(operationalEnvironment.VIDEO_ENRICHMENT_RETRY_MS) || 60_000);
 const LIVE_VIDEO_DETAILS_TTL_MS = Math.max(30_000,
-  Number(process.env.LIVE_VIDEO_DETAILS_TTL_MS) || 2 * 60_000);
+  Number(operationalEnvironment.LIVE_VIDEO_DETAILS_TTL_MS) || 2 * 60_000);
 
 function mergeVideoDetailSources(primary, extraction) {
   if (!primary) return extraction ? { ...extraction } : null;
@@ -44,6 +45,20 @@ function mergeVideoDetailSources(primary, extraction) {
   // the stream. A stale oEmbed/Watch Next status must not turn a live video
   // back into a VOD in the aggregate envelope.
   if (extraction.liveStatus) merged.liveStatus = extraction.liveStatus;
+  if (merged.liveStatus === 'is_live') {
+    if (primary.viewCountKind === 'concurrent' && primary.viewCount != null) {
+      merged.viewCount = primary.viewCount;
+      merged.viewCountKind = 'concurrent';
+    } else if (extraction.viewCount != null) {
+      // Legacy extraction envelopes predate viewCountKind, but their live
+      // value has always come from yt-dlp's concurrent_view_count field.
+      merged.viewCount = extraction.viewCount;
+      merged.viewCountKind = 'concurrent';
+    } else {
+      merged.viewCount = null;
+      merged.viewCountKind = 'concurrent';
+    }
+  }
   return merged;
 }
 
@@ -135,8 +150,8 @@ async function cacheVideoDetailsFromInfo(videoId, info) {
       ? `${info.upload_date.slice(0, 4)}-${info.upload_date.slice(4, 6)}-${info.upload_date.slice(6, 8)}`
       : '';
   // For live streams, use concurrent_view_count (current viewers) over view_count (total lifetime)
-  const viewCount = isLive && info.concurrent_view_count != null
-    ? String(info.concurrent_view_count)
+  const viewCount = isLive
+    ? info.concurrent_view_count != null ? String(info.concurrent_view_count) : null
     : info.view_count != null ? String(info.view_count) : null;
   const likeCount = info.like_count != null ? String(info.like_count) : null;
   const subscriberCount = info.channel_follower_count != null ? String(info.channel_follower_count) : null;
@@ -188,6 +203,7 @@ async function cacheVideoDetailsFromInfo(videoId, info) {
   const data = {
     videoId, title, description, channelTitle, channelId, channelHandle,
     publishedAt, viewCount, likeCount, subscriberCount,
+    viewCountKind: isLive ? 'concurrent' : 'lifetime',
     subscriberCountResolved: subscriberCount != null,
     duration, liveStatus,
   };
@@ -259,9 +275,13 @@ async function refreshVideoDetails(videoId: string) {
 
 function mergeRefreshedVideoDetails(cachedVideo, snapshot, metadata) {
   const video = { ...cachedVideo };
+  const wasLive = cachedVideo.liveStatus === 'is_live' || cachedVideo.liveStatus === 'is_upcoming';
   if (snapshot.primaryFound) {
     if (snapshot.title) video.title = snapshot.title;
-    if (snapshot.viewCount != null) video.viewCount = snapshot.viewCount;
+    if (snapshot.viewCount != null) {
+      video.viewCount = snapshot.viewCount;
+      video.viewCountKind = snapshot.viewCountKind || (wasLive ? 'concurrent' : 'lifetime');
+    }
     if (snapshot.likeCount != null) video.likeCount = snapshot.likeCount;
     if (snapshot.publishedAt) video.publishedAt = snapshot.publishedAt;
   }
@@ -283,7 +303,16 @@ function mergeRefreshedVideoDetails(cachedVideo, snapshot, metadata) {
     // The lightweight player metadata selects concurrent_view_count for an
     // active broadcast. Watch Next commonly exposes the lifetime view total,
     // which must never be labelled as the number currently watching.
-    if (metadata.viewCount != null) video.viewCount = String(metadata.viewCount);
+    if (metadata.viewCount != null) {
+      video.viewCount = String(metadata.viewCount);
+      video.viewCountKind = metadata.viewCountKind
+        || (metadata.liveStatus === 'is_live' ? 'concurrent' : 'lifetime');
+    } else if (metadata.liveStatus === 'is_live' && snapshot.viewCountKind !== 'concurrent') {
+      // An absent concurrent count is authoritative: do not retain or relabel
+      // a lifetime total from a stale Watch Next/cached envelope.
+      video.viewCount = null;
+      video.viewCountKind = 'concurrent';
+    }
     if (!video.publishedAt && metadata.publishedAt) video.publishedAt = metadata.publishedAt;
     if (!video.title && metadata.title) video.title = metadata.title;
     if (!video.channelTitle && metadata.channelTitle) video.channelTitle = metadata.channelTitle;

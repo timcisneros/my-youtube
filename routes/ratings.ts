@@ -1,6 +1,6 @@
 import { Router } from 'express';
 import { ensureAuth } from '../auth.js';
-import db from '../db.js';
+import { personalizationDatabase as db } from '../lib/database-repositories.js';
 import { cache } from '../youtube/shared.js';
 
 const router = Router();

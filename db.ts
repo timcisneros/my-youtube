@@ -17,12 +17,18 @@ import {
   subscriptionActivityContentHash,
 } from './lib/subscription-activity.js';
 import { buildRssFeedReconciliationPlan } from './lib/rss-feed-reconciliation.js';
+import { runtimeConfig } from './lib/runtime-config.js';
+import { isMainThread, workerData } from 'node:worker_threads';
+import { createSqliteDatabaseClient } from './lib/sqlite-database-client.js';
+import { schemaMigrationAllowed, schemaMigrationIds } from './lib/database-schema-plan.js';
 
 let api: DatabaseAPI | SyncDatabaseAPI;
 
-// When DATABASE_URL is set, use PostgreSQL instead of SQLite
-if (process.env.DATABASE_URL) {
-  api = (await import('./db-pg.js')).default;
+const ownsSqliteDatabase = !isMainThread && workerData?.sqliteDatabaseOwner === true;
+if (!ownsSqliteDatabase
+  && runtimeConfig.database.sqliteWorkerEnabled
+  && !runtimeConfig.database.migrationProcess) {
+  api = createSqliteDatabaseClient();
 } else {
 
 const { default: Database } = await import('better-sqlite3');
@@ -35,7 +41,12 @@ const db = new Database(databasePath);
 db.pragma('journal_mode = WAL');
 let sqliteOptimizeInitialized = false;
 
-const shouldRunDatabaseMigrations = process.env.SKIP_DATABASE_MIGRATIONS !== '1';
+const shouldRunDatabaseMigrations = !runtimeConfig.database.skipMigrations;
+if (runtimeConfig.environment.production
+  && shouldRunDatabaseMigrations
+  && !runtimeConfig.database.migrationProcess) {
+  throw new Error('Production schema changes must run through the dedicated migration process');
+}
 if (shouldRunDatabaseMigrations) {
 db.exec(`
   CREATE TABLE IF NOT EXISTS tags (
@@ -177,6 +188,7 @@ db.exec(`
     video_id TEXT NOT NULL,
     last_position REAL NOT NULL DEFAULT 0,
     duration REAL NOT NULL DEFAULT 0,
+    write_revision INTEGER NOT NULL DEFAULT 0,
     updated_at TEXT DEFAULT (datetime('now')),
     PRIMARY KEY(user_id, video_id)
   );
@@ -286,12 +298,9 @@ db.exec(`
   );
 `);
 
-try {
-  db.prepare('SELECT handle FROM channels LIMIT 1').get();
-} catch {
-  if (shouldRunDatabaseMigrations) {
-    db.exec("ALTER TABLE channels ADD COLUMN handle TEXT NOT NULL DEFAULT ''");
-  }
+const channelColumns = db.pragma('table_info(channels)') as Array<{ name: string }>;
+if (shouldRunDatabaseMigrations && !channelColumns.some(column => column.name === 'handle')) {
+  db.exec("ALTER TABLE channels ADD COLUMN handle TEXT NOT NULL DEFAULT ''");
 }
 
 const hasSchemaMigrationStatement = db.prepare('SELECT 1 FROM schema_migrations WHERE name = ?');
@@ -307,6 +316,7 @@ function assertSchemaMigrationName(name: string) {
 
 function runSqliteSchemaMigration(name: string, operation: () => void) {
   assertSchemaMigrationName(name);
+  if (!schemaMigrationAllowed(name, runtimeConfig.database.migrationPhase)) return false;
   if (!shouldRunDatabaseMigrations || hasSchemaMigrationStatement.get(name)) return false;
   const run = db.transaction(() => {
     if (hasSchemaMigrationStatement.get(name)) return false;
@@ -317,10 +327,21 @@ function runSqliteSchemaMigration(name: string, operation: () => void) {
   return run();
 }
 
+function ensureSqliteColumn(table: string, column: string, definition: string) {
+  if (!shouldRunDatabaseMigrations) return;
+  if (!/^[a-z_]+$/.test(table) || !/^[a-z_]+$/.test(column)) {
+    throw new Error('Invalid SQLite schema identifier');
+  }
+  const columns = db.pragma(`table_info(${table})`) as Array<{ name: string }>;
+  if (!columns.some(existing => existing.name === column)) {
+    db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
+  }
+}
+
 // FTS keeps subscription search independent of library size. The user-facing
 // search is token-prefix based; the primary subscriptions table remains the
 // source of truth and these triggers maintain the index transactionally.
-db.exec(`
+if (shouldRunDatabaseMigrations) db.exec(`
   CREATE VIRTUAL TABLE IF NOT EXISTS subscription_search USING fts5(
     user_id UNINDEXED,
     channel_id UNINDEXED,
@@ -340,7 +361,7 @@ db.exec(`
     DELETE FROM subscription_search WHERE user_id = OLD.user_id AND channel_id = OLD.channel_id;
   END;
 `);
-runSqliteSchemaMigration('subscription-search-backfill-v1', () => {
+runSqliteSchemaMigration(schemaMigrationIds['subscription-search-backfill-v1'], () => {
   db.exec(`INSERT INTO subscription_search(user_id, channel_id, title)
     SELECT subscriptions.user_id, subscriptions.channel_id, subscriptions.title
     FROM subscriptions
@@ -350,35 +371,19 @@ runSqliteSchemaMigration('subscription-search-backfill-v1', () => {
 });
 
 // Conditional RSS validators were added after the original cache schema.
-try {
-  db.prepare('SELECT etag, last_modified FROM rss_cache LIMIT 1').get();
-} catch {
-  try { db.exec("ALTER TABLE rss_cache ADD COLUMN etag TEXT NOT NULL DEFAULT ''"); } catch { /* already added */ }
-  try { db.exec("ALTER TABLE rss_cache ADD COLUMN last_modified TEXT NOT NULL DEFAULT ''"); } catch { /* already added */ }
-}
+ensureSqliteColumn('rss_cache', 'etag', "TEXT NOT NULL DEFAULT ''");
+ensureSqliteColumn('rss_cache', 'last_modified', "TEXT NOT NULL DEFAULT ''");
 
 // Migrate normalized RSS rows created before channel rank was materialized.
-try {
-  db.prepare('SELECT channel_rank FROM rss_videos LIMIT 1').get();
-} catch {
-  db.exec('ALTER TABLE rss_videos ADD COLUMN channel_rank INTEGER NOT NULL DEFAULT 0');
-}
-try {
-  db.prepare('SELECT content_kind, source_url FROM rss_videos LIMIT 1').get();
-} catch {
-  try { db.exec("ALTER TABLE rss_videos ADD COLUMN content_kind TEXT NOT NULL DEFAULT 'video'"); } catch { /* already added */ }
-  try { db.exec("ALTER TABLE rss_videos ADD COLUMN source_url TEXT NOT NULL DEFAULT ''"); } catch { /* already added */ }
-}
-try {
-  db.prepare('SELECT description FROM channels LIMIT 1').get();
-} catch {
-  db.exec("ALTER TABLE channels ADD COLUMN description TEXT NOT NULL DEFAULT ''");
-}
-db.exec(`
+ensureSqliteColumn('rss_videos', 'channel_rank', 'INTEGER NOT NULL DEFAULT 0');
+ensureSqliteColumn('rss_videos', 'content_kind', "TEXT NOT NULL DEFAULT 'video'");
+ensureSqliteColumn('rss_videos', 'source_url', "TEXT NOT NULL DEFAULT ''");
+ensureSqliteColumn('channels', 'description', "TEXT NOT NULL DEFAULT ''");
+if (shouldRunDatabaseMigrations) db.exec(`
   CREATE INDEX IF NOT EXISTS idx_rss_videos_channel_rank
     ON rss_videos(channel_id, channel_rank, published_at DESC);
 `);
-runSqliteSchemaMigration('rss-video-channel-rank-v1', () => {
+runSqliteSchemaMigration(schemaMigrationIds['rss-video-channel-rank-v1'], () => {
   db.exec(`WITH ranked AS (
     SELECT rowid AS target_rowid,
       ROW_NUMBER() OVER (PARTITION BY channel_id ORDER BY published_at DESC, video_id) AS next_rank
@@ -388,7 +393,7 @@ runSqliteSchemaMigration('rss-video-channel-rank-v1', () => {
   SET channel_rank = (SELECT next_rank FROM ranked WHERE target_rowid = rss_videos.rowid)
   WHERE channel_rank = 0`);
 });
-runSqliteSchemaMigration('subscription-activities-from-rss-v1', () => {
+runSqliteSchemaMigration(schemaMigrationIds['subscription-activities-from-rss-v1'], () => {
   db.exec(`INSERT OR IGNORE INTO subscription_activities (
       channel_id, activity_id, kind, status, video_id, title, thumbnail,
       canonical_path, occurred_at, source, content_hash, discovered_at, updated_at
@@ -402,72 +407,39 @@ runSqliteSchemaMigration('subscription-activities-from-rss-v1', () => {
       COALESCE(updated_at, datetime('now')), COALESCE(updated_at, datetime('now'))
     FROM rss_videos`);
 });
-db.exec('CREATE INDEX IF NOT EXISTS idx_related_videos_updated ON related_videos(updated_at)');
+if (shouldRunDatabaseMigrations) db.exec('CREATE INDEX IF NOT EXISTS idx_related_videos_updated ON related_videos(updated_at)');
 
-// Migrate: add live_status column if missing (existing DBs)
-try {
-  db.prepare("SELECT live_status FROM video_durations LIMIT 1").get();
-} catch {
-  db.exec("ALTER TABLE video_durations ADD COLUMN live_status TEXT NOT NULL DEFAULT 'not_live'");
-}
-
-// Migrate: add tags column if missing (existing DBs)
-try {
-  db.prepare("SELECT tags FROM video_durations LIMIT 1").get();
-} catch {
-  db.exec("ALTER TABLE video_durations ADD COLUMN tags TEXT NOT NULL DEFAULT ''");
-}
-
-// Migrate: add description column if missing (existing DBs)
-try {
-  db.prepare("SELECT description FROM video_durations LIMIT 1").get();
-} catch {
-  db.exec("ALTER TABLE video_durations ADD COLUMN description TEXT NOT NULL DEFAULT ''");
-}
+ensureSqliteColumn('video_durations', 'live_status', "TEXT NOT NULL DEFAULT 'not_live'");
+ensureSqliteColumn('video_durations', 'tags', "TEXT NOT NULL DEFAULT ''");
+ensureSqliteColumn('video_durations', 'description', "TEXT NOT NULL DEFAULT ''");
 
 // View counts are cosmetic metadata with an explicit freshness marker. The
 // marker records successful metadata lookups even when YouTube hides a count,
 // preventing repeated upstream work for the same visible thumbnail.
-try {
-  db.prepare("SELECT view_count, view_count_updated_at FROM video_durations LIMIT 1").get();
-} catch {
-  try { db.exec('ALTER TABLE video_durations ADD COLUMN view_count INTEGER'); } catch { /* already added */ }
-  try { db.exec('ALTER TABLE video_durations ADD COLUMN view_count_updated_at TEXT'); } catch { /* already added */ }
-}
+ensureSqliteColumn('video_durations', 'view_count', 'INTEGER');
+ensureSqliteColumn('video_durations', 'view_count_updated_at', 'TEXT');
 
 // Publication time is part of the same thumbnail metadata snapshot, but its
 // negative freshness is independent from the frequently changing view count.
-try {
-  db.prepare("SELECT published_at, published_at_checked_at FROM video_durations LIMIT 1").get();
-} catch {
-  try { db.exec("ALTER TABLE video_durations ADD COLUMN published_at TEXT NOT NULL DEFAULT ''"); } catch { /* already added */ }
-  try { db.exec('ALTER TABLE video_durations ADD COLUMN published_at_checked_at TEXT'); } catch { /* already added */ }
-}
+ensureSqliteColumn('video_durations', 'published_at', "TEXT NOT NULL DEFAULT ''");
+ensureSqliteColumn('video_durations', 'published_at_checked_at', 'TEXT');
 
 // Display identity belongs to the same card metadata envelope. It is used as
 // a fill-only repair source when a feed, playlist, or offline snapshot omitted
 // a title or channel; authoritative non-empty source text still wins.
-try {
-  db.prepare("SELECT title, channel_title, channel_id, identity_checked_at FROM video_durations LIMIT 1").get();
-} catch {
-  try { db.exec("ALTER TABLE video_durations ADD COLUMN title TEXT NOT NULL DEFAULT ''"); } catch { /* already added */ }
-  try { db.exec("ALTER TABLE video_durations ADD COLUMN channel_title TEXT NOT NULL DEFAULT ''"); } catch { /* already added */ }
-  try { db.exec("ALTER TABLE video_durations ADD COLUMN channel_id TEXT NOT NULL DEFAULT ''"); } catch { /* already added */ }
-  try { db.exec('ALTER TABLE video_durations ADD COLUMN identity_checked_at TEXT'); } catch { /* already added */ }
-}
+ensureSqliteColumn('video_durations', 'title', "TEXT NOT NULL DEFAULT ''");
+ensureSqliteColumn('video_durations', 'channel_title', "TEXT NOT NULL DEFAULT ''");
+ensureSqliteColumn('video_durations', 'channel_id', "TEXT NOT NULL DEFAULT ''");
+ensureSqliteColumn('video_durations', 'identity_checked_at', 'TEXT');
 
 // Migrate: add playlist_type column if missing (existing DBs)
-try {
-  db.prepare("SELECT playlist_type FROM saved_playlists LIMIT 1").get();
-} catch {
-  db.exec("ALTER TABLE saved_playlists ADD COLUMN playlist_type TEXT NOT NULL DEFAULT 'youtube'");
-}
-db.exec("CREATE INDEX IF NOT EXISTS idx_saved_playlists_youtube_refresh ON saved_playlists(user_id, updated_at DESC) WHERE playlist_type = 'youtube'");
+ensureSqliteColumn('saved_playlists', 'playlist_type', "TEXT NOT NULL DEFAULT 'youtube'");
+if (shouldRunDatabaseMigrations) db.exec("CREATE INDEX IF NOT EXISTS idx_saved_playlists_youtube_refresh ON saved_playlists(user_id, updated_at DESC) WHERE playlist_type = 'youtube'");
 
 // Queue was historically a second persistent save-for-later collection. Move
 // it into the canonical ordered local playlist, then remove the duplicate
 // table. Oldest queued items become the first Watch later items.
-runSqliteSchemaMigration('watch-queue-to-watch-later-v1', () => {
+runSqliteSchemaMigration(schemaMigrationIds['watch-queue-to-watch-later-v1'], () => {
   const legacyQueue = db.prepare(
     "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'watch_queue'",
   ).get();
@@ -521,21 +493,13 @@ runSqliteSchemaMigration('watch-queue-to-watch-later-v1', () => {
 });
 
 // Migrate: add position column to explore_events if missing
-try {
-  db.prepare("SELECT position FROM explore_events LIMIT 1").get();
-} catch {
-  db.exec("ALTER TABLE explore_events ADD COLUMN position INTEGER NOT NULL DEFAULT 0");
-}
+ensureSqliteColumn('explore_events', 'position', 'INTEGER NOT NULL DEFAULT 0');
 
 // Migrate: add bounce_seconds column to explore_events if missing
-try {
-  db.prepare("SELECT bounce_seconds FROM explore_events LIMIT 1").get();
-} catch {
-  db.exec("ALTER TABLE explore_events ADD COLUMN bounce_seconds INTEGER NOT NULL DEFAULT 0");
-}
+ensureSqliteColumn('explore_events', 'bounce_seconds', 'INTEGER NOT NULL DEFAULT 0');
 
 // Create explore_sessions table
-db.exec(`
+if (shouldRunDatabaseMigrations) db.exec(`
   CREATE TABLE IF NOT EXISTS explore_sessions (
     user_id TEXT NOT NULL,
     session_id TEXT NOT NULL,
@@ -551,15 +515,11 @@ db.exec(`
 `);
 
 // Migrate: add channel_id column to dismissals if missing
-try {
-  db.prepare("SELECT channel_id FROM dismissals LIMIT 1").get();
-} catch {
-  db.exec("ALTER TABLE dismissals ADD COLUMN channel_id TEXT NOT NULL DEFAULT ''");
-}
-db.exec('CREATE INDEX IF NOT EXISTS idx_dismissals_user_channel ON dismissals(user_id, channel_id)');
+ensureSqliteColumn('dismissals', 'channel_id', "TEXT NOT NULL DEFAULT ''");
+if (shouldRunDatabaseMigrations) db.exec('CREATE INDEX IF NOT EXISTS idx_dismissals_user_channel ON dismissals(user_id, channel_id)');
 
 // Create topic_filters table
-db.exec(`
+if (shouldRunDatabaseMigrations) db.exec(`
   CREATE TABLE IF NOT EXISTS topic_filters (
     user_id TEXT NOT NULL,
     topic TEXT NOT NULL,
@@ -572,12 +532,9 @@ db.exec(`
 // candidate set rather than total multi-user history. Per-user co-watch edges
 // materialize the expensive self-join while retaining exact DISTINCT-user
 // semantics at read time.
-const exploreCowatchMaxAgeDays = Math.min(365, Math.max(7,
-  Number(process.env.EXPLORE_COWATCH_MAX_AGE_DAYS) || 90));
-const exploreCowatchPerUserLimit = Math.min(200, Math.max(5,
-  Number(process.env.EXPLORE_COWATCH_PER_USER_LIMIT) || 50));
-const exploreCowatchRefreshIntervalMinutes = Math.min(24 * 60, Math.max(5,
-  Number(process.env.EXPLORE_COWATCH_REFRESH_INTERVAL_MINUTES) || 60));
+const exploreCowatchMaxAgeDays = runtimeConfig.database.exploreCowatchMaximumAgeDays;
+const exploreCowatchPerUserLimit = runtimeConfig.database.exploreCowatchPerUserLimit;
+const exploreCowatchRefreshIntervalMinutes = runtimeConfig.database.exploreCowatchRefreshIntervalMinutes;
 if (shouldRunDatabaseMigrations) {
   db.exec(`
     DROP TRIGGER IF EXISTS trg_explore_watch_insert;
@@ -592,7 +549,7 @@ if (shouldRunDatabaseMigrations) {
     DROP TRIGGER IF EXISTS trg_explore_user_event_delete;
   `);
 }
-db.exec(`
+if (shouldRunDatabaseMigrations) db.exec(`
   CREATE TABLE IF NOT EXISTS explore_video_rollups (
     video_id TEXT PRIMARY KEY,
     engaged_users INTEGER NOT NULL DEFAULT 0,
@@ -815,7 +772,7 @@ db.exec(`
     WHERE user_id = OLD.user_id AND channel_id = OLD.channel_id;
   END;
 `);
-runSqliteSchemaMigration('explore-user-channel-rollup-backfill-v1', () => {
+runSqliteSchemaMigration(schemaMigrationIds['explore-user-channel-rollup-backfill-v1'], () => {
   db.exec(`INSERT INTO explore_user_channel_rollups(
       user_id, channel_id, impressions, clicks, bounces, returns, last_return_at, updated_at
     )
@@ -832,6 +789,16 @@ runSqliteSchemaMigration('explore-user-channel-rollup-backfill-v1', () => {
     WHERE rollups.user_id IS NULL
     GROUP BY events.user_id, events.channel_id`);
 });
+// Reconcile the structural invariant even if an older application release
+// incorrectly recorded the generation marker before all DDL completed.
+// ADD COLUMN is guarded by table_info, so this remains safe and idempotent.
+if (schemaMigrationAllowed(
+  schemaMigrationIds['watch-time-write-revision-v1'],
+  runtimeConfig.database.migrationPhase,
+)) {
+  ensureSqliteColumn('watch_time', 'write_revision', 'INTEGER NOT NULL DEFAULT 0');
+}
+runSqliteSchemaMigration(schemaMigrationIds['watch-time-write-revision-v1'], () => {});
 }
 
 // Normalize thumbnail URLs: ensure absolute https, strip double-protocol artifacts
@@ -1173,9 +1140,15 @@ const stmts = {
     LEFT JOIN channels duration_channel ON duration_channel.channel_id = duration.channel_id`),
   setVideoTags: db.prepare("UPDATE video_durations SET tags = ? WHERE video_id = ?"),
   setVideoDescription: db.prepare("UPDATE video_durations SET description = ? WHERE video_id = ?"),
-  upsertWatchTime: db.prepare(`INSERT INTO watch_time (user_id, video_id, last_position, duration, updated_at)
-    VALUES (?, ?, ?, ?, datetime('now'))
-    ON CONFLICT(user_id, video_id) DO UPDATE SET last_position=excluded.last_position, duration=excluded.duration, updated_at=datetime('now')`),
+  upsertWatchTime: db.prepare(`INSERT INTO watch_time (
+      user_id, video_id, last_position, duration, write_revision, updated_at
+    ) VALUES (?, ?, ?, ?, ?, datetime('now'))
+    ON CONFLICT(user_id, video_id) DO UPDATE SET
+      last_position=excluded.last_position,
+      duration=excluded.duration,
+      write_revision=excluded.write_revision,
+      updated_at=datetime('now')
+    WHERE excluded.write_revision >= watch_time.write_revision`),
   getWatchTime: db.prepare('SELECT last_position, duration FROM watch_time WHERE user_id = ? AND video_id = ?'),
   getAllWatchTimesForUser: db.prepare('SELECT video_id, last_position, duration, updated_at FROM watch_time WHERE user_id = ?'),
   getExploreWatchTimes: db.prepare(`SELECT wt.video_id, wt.last_position, wt.duration, wt.updated_at,
@@ -1408,7 +1381,8 @@ const replaceRssCache = db.transaction((
 const replaceSubscriptionActivities = db.transaction(upsertSubscriptionActivities);
 
 const sqliteReadWorker = createSqliteReadWorker(databasePath);
-const allowSynchronousHeavyReads = sqliteReadWorker === null && process.env.NODE_ENV !== 'production';
+const allowSynchronousHeavyReads = sqliteReadWorker === null
+  && (!runtimeConfig.environment.production || ownsSqliteDatabase);
 
 function normalizeTag(raw) {
   const t = raw.replace(/^#/, '').toLowerCase().replace(/[^a-z0-9-]/g, '').slice(0, 30);
@@ -1748,7 +1722,8 @@ api = {
     const channelTitle = String(identity?.channelTitle || '').trim().slice(0, 300);
     const channelId = String(identity?.channelId || '').trim().slice(0, 128);
     stmts.upsertVideoMetadata.run(
-      videoId, duration, status, viewCount, checkedAt, normalizedPublishedAt, checkedAt,
+      videoId, duration, status, viewCount, viewCount == null ? null : checkedAt,
+      normalizedPublishedAt, checkedAt,
       title, channelTitle, channelId, identityCheckedAt,
     );
     stmts.updateVideoActivityStatus.run(status, status, status, status, videoId);
@@ -1897,8 +1872,11 @@ api = {
       identityCheckedAt,
     };
   },
-  setWatchTime(userId, videoId, position, duration) {
-    stmts.upsertWatchTime.run(userId, videoId, position, duration);
+  setWatchTime(userId, videoId, position, duration, writeRevision = Date.now() * 1024) {
+    const revision = Number.isSafeInteger(writeRevision) && writeRevision >= 0
+      ? writeRevision
+      : Date.now() * 1024;
+    stmts.upsertWatchTime.run(userId, videoId, position, duration, revision);
   },
   getWatchTime(userId, videoId) {
     // eslint-disable-next-line @typescript-eslint/no-explicit-any -- better-sqlite3 returns unknown
@@ -2477,6 +2455,9 @@ api = {
     const boundedLease = Math.min(7 * 24 * 60 * 60, Math.max(60, Number(leaseSeconds) || 3600));
     return stmts.claimMaintenanceLease.run(name, boundedLease).changes > 0;
   },
+  releaseMaintenanceLease(name) {
+    db.prepare('DELETE FROM maintenance_leases WHERE name = ?').run(name);
+  },
   hasSchemaMigration(name) {
     if (!/^[A-Za-z0-9_.:-]{1,160}$/.test(name)) throw new Error('Invalid schema migration name');
     return Boolean(db.prepare('SELECT 1 FROM schema_migrations WHERE name = ?').get(name));
@@ -2493,8 +2474,13 @@ api = {
       return result;
     } catch (e) {
       db.exec('ROLLBACK TO eval_holdout');
+      db.exec('RELEASE eval_holdout');
       throw e;
     }
+  },
+  async close() {
+    await sqliteReadWorker?.close();
+    if (db.open) db.close();
   },
   getCoWatchedVideos(videoIds, excludeUserId, limit, maxAgeDays = 90, maxUsers = 500) {
     if (!videoIds.length) return [];
@@ -2530,9 +2516,8 @@ api = {
   },
 };
 
-} // end else (SQLite path)
+} // end local SQLite owner
 
-// Consumers must treat every database operation as asynchronous. SQLite still
-// resolves immediately, while PostgreSQL returns real promises; exposing the
-// shared DatabaseAPI here keeps production code honest about both backends.
+// Provider selection lives in lib/database-provider.ts. This module owns only
+// the SQLite adapter and its dedicated worker boundary.
 export default api as DatabaseAPI;

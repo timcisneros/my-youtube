@@ -7,15 +7,15 @@
 (function () {
   'use strict';
 
+  var AbrController = window.PlayerAbrController;
+  if (!AbrController) throw new Error('player-abr-controller-missing');
+
   var BUFFER_AHEAD = 30;
   var BUFFER_BEHIND = 60;
   var MIN_BUFFER_AHEAD = 12;
   var ABR_SWITCH_COOLDOWN_MS = 4000;
-  var ABR_DOWNGRADE_BUFFER = 4;
-  var BANDWIDTH_FAST_HALF_LIFE = 3;
-  var BANDWIDTH_SLOW_HALF_LIFE = 9;
-  var MIN_BANDWIDTH_SAMPLE_MS = 50;
-  var DEFAULT_TIME_TO_FIRST_BYTE_MS = 100;
+  var ABR_DOWNGRADE_BUFFER = AbrController.constants.downgradeBuffer;
+  var DEFAULT_TIME_TO_FIRST_BYTE_MS = AbrController.constants.defaultTimeToFirstByteMs;
   var FRAME_SAMPLE_INTERVAL_MS = 2000;
   var FRAME_DROP_RATIO_THRESHOLD = 0.08;
   var FRAME_DROP_MIN_COUNT = 6;
@@ -32,7 +32,7 @@
   var MAX_GAP_JUMP = 0.75;
   var STARTUP_BUFFER_GOAL = 4;
   var MAX_CONCURRENT_MEDIA_REQUESTS = 3;
-  var DEFAULT_BANDWIDTH_ESTIMATE = 500000;
+  var DEFAULT_BANDWIDTH_ESTIMATE = AbrController.constants.defaultBandwidthEstimate;
   var SOURCEBUFFER_WATCHDOG_MS = 1200;
   var SEGMENT_BUSY_WATCHDOG_MS = 2500;
   var MAX_NETWORK_HOLD_CYCLES = 2;
@@ -45,6 +45,10 @@
   var STARTUP_STALL_RECOVERY_MS = 8000;
   var PLAYBACK_STALL_RECOVERY_MS = 14000;
   var LIVE_PLAYBACK_STALL_RECOVERY_MS = 3000;
+  // Refills and SourceBuffer rebuilds need enough time to produce real media
+  // progress. The watchdog must not race them or act as a second ABR owner.
+  var STALL_REFILL_VERIFICATION_MS = 2500;
+  var STALL_REBUILD_VERIFICATION_MS = 5000;
   var STARTUP_READY_TIMEOUT_MS = 30000;
   var BUFFERED_SEEK_PADDING = 0.05;
   var TS_STARTUP_ALIGNMENT_MIN_GAP = 0.1;
@@ -71,6 +75,18 @@
     return 'source';
   }
 
+  function playbackFailureSourceRetryPolicy(code, kind, recoveryAction, permanent) {
+    if (permanent || recoveryAction === 'terminal') return 'none';
+    // Classification belongs at the engine boundary where raw provider and
+    // transport errors become the typed failure contract. Page orchestration
+    // must never infer recovery behavior by parsing an error message.
+    if (kind === 'authentication'
+      || /(?:range-http-(?:401|403|404|410)|segment-http-(?:401|403|404|410)|signed-url|url-expir)/i.test(String(code || ''))) {
+      return 'refresh-current';
+    }
+    return 'avoid-current';
+  }
+
   function createPlaybackFailure(error, context) {
     context = context || {};
     var existing = error && error.playbackFailure;
@@ -79,6 +95,12 @@
         code: existing.code,
         kind: existing.kind,
         recoveryAction: existing.recoveryAction,
+        sourceRetryPolicy: existing.sourceRetryPolicy || playbackFailureSourceRetryPolicy(
+          existing.code,
+          existing.kind,
+          existing.recoveryAction,
+          existing.permanent
+        ),
         retryable: existing.retryable,
         permanent: existing.permanent
       });
@@ -93,6 +115,8 @@
           : kind === 'network' ? 'wait-network'
             : 'source-failover'
     );
+    var sourceRetryPolicy = context.sourceRetryPolicy
+      || playbackFailureSourceRetryPolicy(code, kind, recoveryAction, permanent);
     return {
       code: code,
       kind: kind,
@@ -101,6 +125,7 @@
       provider: context.provider || context.source || '',
       phase: context.phase || 'runtime',
       recoveryAction: recoveryAction,
+      sourceRetryPolicy: sourceRetryPolicy,
       retryable: retryable,
       permanent: permanent,
       generation: context.generation == null ? -1 : context.generation,
@@ -207,6 +232,7 @@
       attempt: this.sourceFailoverAttempts,
       avoidSource: failedSource,
       avoidSources: Object.keys(this.failedSources),
+      sourceRetryPolicy: failure.sourceRetryPolicy,
       resumeTime: failure.at > 0 ? failure.at : Math.max(
         Number(this.engine.video && this.engine.video.currentTime) || 0,
         Number(this.engine.lastGoodTime) || 0
@@ -379,8 +405,11 @@
     this.video = videoElement;
     this.videoId = opts.videoId;
     this.streamToken = opts.streamToken || '';
+    this._playbackSession = opts.playbackSession || null;
     this.tokenRefreshUrl = opts.tokenRefreshUrl || ('/watch/token?v=' + encodeURIComponent(this.videoId));
-    this.manifestUrl = '/api/stream/' + opts.videoId + '/dash.mpd?token=' + this.streamToken;
+    this.manifestUrl = '/api/stream/' + opts.videoId + '/dash.mpd?token=' + this.streamToken
+      + (this._playbackSession && this._playbackSession.attemptId
+        ? '&attempt=' + encodeURIComponent(this._playbackSession.attemptId) : '');
     this.isLive = false;
     this.videoUnavailable = false;
     this.destroyed = false;
@@ -436,9 +465,29 @@
     this.recovering = false;
     this.recoveryTransition = false;
     this.networkTrouble = false;
-    this._recoveryCoordinator = new PlaybackRecoveryCoordinator(this, opts.recovery);
+    var RecoveryCoordinator = window.PlayerRecoveryCoordinator || PlaybackRecoveryCoordinator;
+    this._recoveryCoordinator = new RecoveryCoordinator(this, opts.recovery, {
+      createFailure: createPlaybackFailure,
+      maxSourceFailoverAttempts: MAX_SOURCE_FAILOVER_ATTEMPTS,
+      stableResetMs: RECOVERY_STABLE_RESET_MS,
+      maxTraceEntries: MAX_RECOVERY_TRACE_ENTRIES
+    });
     this._networkingEngine = new NativeNetworkingEngine(this);
     this._player = new PlayerAdapter(this);
+    if (this._playbackSession && this._playbackSession.controller) {
+      var playbackSessionSignal = this._playbackSession.controller.signal;
+      var engineForSession = this;
+      var abortSessionWork = function () {
+        engineForSession._networkingEngine.abortAll();
+        engineForSession._cancelStartupReadiness(
+          engineForSession._playbackSession.error || abortError()
+        );
+      };
+      playbackSessionSignal.addEventListener('abort', abortSessionWork);
+      this._cleanups.push(function () {
+        playbackSessionSignal.removeEventListener('abort', abortSessionWork);
+      });
+    }
     // Production builds split telemetry out of the critical playback bundle.
     // The source build remains self-contained for debugging and direct use.
     this._telemetry = new (window.PlayerTelemetry || PlayerTelemetry)(this);
@@ -620,7 +669,10 @@
   PlayerEngine.prototype.requestSourceRecovery = function (detail) {
     detail = detail || {};
     var generation = detail.loadGeneration == null ? this._loadGeneration : detail.loadGeneration;
-    if (this.destroyed || detail.phase === 'load' || generation !== this._loadGeneration) return null;
+    // Startup and runtime failures share one recovery budget and failed-source
+    // ledger. The caller may execute the returned source command differently,
+    // but it must never maintain a second source-selection state machine.
+    if (this.destroyed || generation !== this._loadGeneration) return null;
     var error = detail.error || new Error(detail.reason || 'native-playback-failed');
     var failure = createPlaybackFailure(error, Object.assign({}, detail.failure || {}, {
       code: detail.failure && detail.failure.code ? detail.failure.code : (detail.reason || error.message),
@@ -682,6 +734,10 @@
     if (transaction.provider && transaction.provider !== provider) return false;
     transaction.provider = provider || this._provider;
     transaction.attached = true;
+    if (this._playbackSession) this._playbackSession.transition('provider-attached', {
+      loadGeneration: generation,
+      provider: this._providerName || ''
+    });
     if (transaction.provider) transaction.provider.loadGeneration = generation;
     if (this._state === 'loading') this._setState('buffering');
     if (!transaction.timer) {
@@ -774,6 +830,10 @@
     if (transaction.timer) clearTimeout(transaction.timer);
     transaction.timer = 0;
     this._startupReadyGeneration = generation;
+    if (this._playbackSession) this._playbackSession.transition('provider-ready', {
+      loadGeneration: generation,
+      provider: this._providerName || ''
+    });
     this._recovering = false;
     var seekInProgress = !!(provider && (provider.seekBufferPending || provider.seekInteractionPending));
     if (!this._serverDown && !seekInProgress) this._setState('ready');
@@ -803,6 +863,7 @@
   };
 
   PlayerEngine.prototype._withLoadDeadline = function (promise, generation) {
+    if (this._playbackSession) return this._playbackSession.bound(promise, 'engine-load');
     var self = this;
     var timer = 0;
     var deadline = new Promise(function (_resolve, reject) {
@@ -843,6 +904,11 @@
     this._beginStartupReadiness(generation);
     this._resetInternalStallWatch();
     this._loadedSource = source;
+    if (this._playbackSession) this._playbackSession.transition('engine-source-selected', {
+      loadGeneration: generation,
+      type: source.type || '',
+      mimeType: source.mimeType || ''
+    });
     this._loadedUrl = source.url;
     this._loadedMimeType = source.mimeType;
     this._pendingLoadStartTime = startTime != null && isFinite(Number(startTime)) && Number(startTime) >= 0
@@ -871,6 +937,7 @@
     });
     var trackedLoad = this._withLoadDeadline(loadWork, generation).catch(function (err) {
       if (generation !== self._loadGeneration || err && err.name === 'AbortError') throw abortError();
+      if (self._playbackSession && err === self._playbackSession.error) throw err;
       if (err && err.serverError) throw err;
       self._recordOfflineLoadFailure(err);
       var terminalError = isNativeTerminalError(err)
@@ -1078,7 +1145,9 @@
     // provider can make them terminal. At that point the same URL is the
     // exhausted source, so the next coherent action is source failover rather
     // than entering another unbounded network wait.
-    if (phase === 'runtime' && failure.recoveryAction === 'wait-network' && failure.retryable) {
+    if (phase === 'runtime'
+      && (failure.recoveryAction === 'wait-network' || failure.recoveryAction === 'refresh-auth')
+      && failure.retryable) {
       failure = Object.assign({}, failure, {
         scope: 'source',
         recoveryAction: 'source-failover'
@@ -1311,7 +1380,9 @@
         if (!data.token) throw new Error('No token in response');
         self._refreshingToken = false;
         self.streamToken = data.token;
-        self.manifestUrl = '/api/stream/' + self.videoId + '/dash.mpd?token=' + data.token;
+        self.manifestUrl = '/api/stream/' + self.videoId + '/dash.mpd?token=' + data.token
+          + (self._playbackSession && self._playbackSession.attemptId
+            ? '&attempt=' + encodeURIComponent(self._playbackSession.attemptId) : '');
         self.emit('token-refreshed', data.token);
         if (self._serverDown) self._exitServerDown();
       })
@@ -1421,284 +1492,18 @@
     this._enterServerDown('stall');
   };
 
-  function PlayerTelemetry(engine) {
+  var PlayerTelemetry = window.PlayerTelemetry || function PlayerTelemetryFallback(engine) {
     this.engine = engine;
     this.events = [];
-    this.attached = false;
-    this.flushTimer = 0;
-    this.firstFrameAt = 0;
-    this.playIntentAt = 0;
-    this.firstPlayingAt = 0;
-    this.seekStartedAt = 0;
-    this.lastSeekLatencyMs = 0;
-    this.firstFrameMeasurementStarted = false;
-    this.firstFrameBaselineTime = 0;
-    this.firstFrameCallbackId = 0;
-    this.firstFrameAnimationId = 0;
     this.destroyed = false;
-    this.unloadSummaryRecorded = false;
-    this._onLoadedData = null;
-    this._onPlay = null;
-    this._onPlaying = null;
-    this._onSeeking = null;
-    this._onSeeked = null;
-    this._onError = null;
-    this._onPageHide = null;
-    this._onBeforeUnload = null;
+  };
+  if (!window.PlayerTelemetry) {
+    PlayerTelemetry.prototype.attach = function () {};
+    PlayerTelemetry.prototype.record = function () {};
+    PlayerTelemetry.prototype.scheduleFlush = function () {};
+    PlayerTelemetry.prototype.flush = function () {};
+    PlayerTelemetry.prototype.destroy = function () { this.destroyed = true; this.events = []; };
   }
-
-  PlayerTelemetry.prototype.attach = function () {
-    if (this.attached || this.destroyed) return;
-    this.attached = true;
-    var self = this;
-    var video = this.engine.video;
-    this._onLoadedData = function () {
-      if (self.playIntentAt) self._startFirstFrameMeasurement();
-    };
-    this._onPlay = function () {
-      if (!self.playIntentAt) self.playIntentAt = performance.now();
-      self._startFirstFrameMeasurement();
-    };
-    this._onPlaying = function () {
-      if (!self.firstPlayingAt) {
-        self.firstPlayingAt = performance.now();
-        self.record('playback-started');
-      }
-    };
-    this._onSeeking = function () {
-      if (!self.seekStartedAt) self.seekStartedAt = performance.now();
-    };
-    this._onSeeked = function () {
-      if (!self.seekStartedAt) return;
-      self.lastSeekLatencyMs = Math.max(0, performance.now() - self.seekStartedAt);
-      self.seekStartedAt = 0;
-      self.record('seek-complete', { seekLatencyMs: self.lastSeekLatencyMs });
-    };
-    this._onError = function () {
-      var err = video.error;
-      self.record('fatal-error', { lastError: err ? 'video-error-' + err.code : 'video-error' });
-    };
-    this._onPageHide = this._onBeforeUnload = function () {
-      self.record('unload-summary');
-      self.flush();
-    };
-    video.addEventListener('loadeddata', this._onLoadedData);
-    video.addEventListener('play', this._onPlay);
-    video.addEventListener('playing', this._onPlaying);
-    video.addEventListener('seeking', this._onSeeking);
-    video.addEventListener('seeked', this._onSeeked);
-    video.addEventListener('error', this._onError);
-    window.addEventListener('pagehide', this._onPageHide);
-    window.addEventListener('beforeunload', this._onBeforeUnload);
-  };
-
-  PlayerTelemetry.prototype._startFirstFrameMeasurement = function () {
-    if (this.destroyed || this.firstFrameAt || this.firstFrameMeasurementStarted) return;
-    var video = this.engine && this.engine.video;
-    if (!video || !this.playIntentAt) return;
-    var self = this;
-    this.firstFrameMeasurementStarted = true;
-    this.firstFrameBaselineTime = Number(video.currentTime) || 0;
-
-    function frameHasAdvanced(metadata) {
-      var mediaTime = metadata && Number(metadata.mediaTime);
-      return !video.paused && (
-        (isFinite(mediaTime) && mediaTime > self.firstFrameBaselineTime + 0.001)
-        || Number(video.currentTime) > self.firstFrameBaselineTime + 0.001
-      );
-    }
-
-    function finish(now, metadata) {
-      self.firstFrameCallbackId = 0;
-      self.firstFrameAnimationId = 0;
-      if (self.destroyed || self.firstFrameAt) return;
-      if (!frameHasAdvanced(metadata)) {
-        schedule();
-        return;
-      }
-      self.firstFrameAt = isFinite(now) ? now : performance.now();
-      self.record('first-frame');
-    }
-
-    function schedule() {
-      if (self.destroyed || self.firstFrameAt) return;
-      if (video.requestVideoFrameCallback) {
-        self.firstFrameCallbackId = video.requestVideoFrameCallback(finish);
-        return;
-      }
-      self.firstFrameAnimationId = requestAnimationFrame(function (now) {
-        finish(now, { mediaTime: Number(video.currentTime) || 0 });
-      });
-    }
-
-    schedule();
-  };
-
-  PlayerTelemetry.prototype.record = function (type, extra) {
-    if (window.__disablePlayerTelemetry || this.destroyed) return;
-    if (type === 'unload-summary') {
-      if (this.unloadSummaryRecorded) return;
-      this.unloadSummaryRecorded = true;
-    }
-    var engine = this.engine;
-    if (!engine || engine.destroyed && type !== 'unload-summary') return;
-    var stats = {};
-    try { stats = engine._player.getStats() || {}; } catch (e) {}
-    var active = stats.activeVariant || {};
-    var event = {
-      type: type,
-      videoId: engine.videoId || '',
-      provider: stats.provider || engine._providerName || '',
-      mode: stats.mode || '',
-      fallbackReason: stats.fallbackReason || engine._fallbackReason || '',
-      transmuxerProvider: stats.transmuxerProvider || '',
-      transmuxedSegmentCount: stats.transmuxedSegmentCount || 0,
-      lastError: stats.lastError || '',
-      lastHttpStatus: stats.lastHttpStatus || 0,
-      activeHeight: active.height || 0,
-      bandwidthEstimate: stats.bandwidthEstimate || 0,
-      bufferAhead: stats.bufferAhead || 0,
-      activeAudio: stats.activeAudio || null,
-      activeTextTrack: stats.activeTextTrack || null,
-      rebufferCount: stats.rebufferCount || 0,
-      rebufferDuration: stats.rebufferDuration || 0,
-      recoveryCount: stats.recoveryCount || 0,
-      recoveryState: stats.recoveryState || '',
-      sourceFailoverAttempts: stats.sourceFailoverAttempts || 0,
-      providerRepairAttempts: stats.providerRepairAttempts || 0,
-      recoveryExhaustedCount: stats.recoveryExhaustedCount || 0,
-      failedSources: Array.isArray(stats.failedSources) ? stats.failedSources.join(',') : '',
-      mediaFetchRetryCount: stats.mediaFetchRetryCount || 0,
-      mediaUrlRefreshCount: stats.mediaUrlRefreshCount || 0,
-      networkHoldCount: stats.networkHoldCount || 0,
-      networkTimeoutCount: stats.networkTimeoutCount || 0,
-      networkResumeCount: stats.networkResumeCount || 0,
-      networkHoldMs: stats.networkHoldMs || 0,
-      networkHoldReason: stats.networkHoldReason || "",
-      lastRecoveryReason: stats.lastRecoveryReason || '',
-      manifestRefreshReason: stats.manifestRefreshReason || '',
-      offlinePlayback: !!stats.offlinePlayback,
-      manifestFromServiceWorker: !!stats.manifestFromServiceWorker,
-      segmentCacheHitCount: stats.segmentCacheHitCount || 0,
-      segmentCacheMissCount: stats.segmentCacheMissCount || 0,
-      lastOfflineError: stats.lastOfflineError || '',
-      droppedFrames: stats.droppedFrames || 0,
-      totalFrames: stats.totalFrames || 0,
-      startupMs: engine._loadStartedAt ? Math.round(performance.now() - engine._loadStartedAt) : 0,
-      firstFrameMs: this.firstFrameAt && engine._loadStartedAt ? Math.round(this.firstFrameAt - engine._loadStartedAt) : 0,
-      videoStartupMs: this.firstFrameAt && this.playIntentAt ? Math.round(this.firstFrameAt - this.playIntentAt) : 0,
-      playToPlayingMs: this.firstPlayingAt && this.playIntentAt ? Math.round(this.firstPlayingAt - this.playIntentAt) : 0,
-      pageToFirstFrameMs: this.firstFrameAt ? Math.round(this.firstFrameAt) : 0,
-      startupBufferMs: stats.startupBufferMs || 0,
-      seekLatencyMs: this.lastSeekLatencyMs || 0,
-      at: engine.video && isFinite(engine.video.currentTime) ? engine.video.currentTime : 0,
-      ts: Date.now()
-    };
-    if (extra) merge(event, extra);
-    // Scheduler and media completion events can fire for every segment. Keep
-    // the newest cumulative snapshot for these event types instead of sending
-    // a request-sized telemetry stream back to the application server.
-    var coalesced = type === 'media-fetch-complete'
-      || type === 'scheduler-drain'
-      || type === 'scheduler-backpressure';
-    var replaced = false;
-    if (coalesced) {
-      for (var eventIndex = this.events.length - 1; eventIndex >= 0; eventIndex--) {
-        if (this.events[eventIndex].type === type) {
-          this.events[eventIndex] = event;
-          replaced = true;
-          break;
-        }
-      }
-    }
-    if (!replaced) this.events.push(event);
-    if (this.events.length > 30) this.events.splice(0, this.events.length - 30);
-    this.scheduleFlush(
-      type === 'fatal-error'
-      || type === 'video-error'
-      || type === 'native-unsupported'
-      || type === 'server-down'
-      || type === 'recovery'
-      || type === 'source-failover'
-      || type === 'recovery-exhausted'
-      || type === 'first-frame'
-    );
-  };
-
-  PlayerTelemetry.prototype.scheduleFlush = function (urgent) {
-    var self = this;
-    if (this.flushTimer) {
-      if (!urgent) return;
-      clearTimeout(this.flushTimer);
-    }
-    this.flushTimer = setTimeout(function () {
-      self.flushTimer = 0;
-      self.flush();
-    }, urgent ? 250 : 2000);
-  };
-
-  PlayerTelemetry.prototype.flush = function () {
-    if (!this.events.length || window.__disablePlayerTelemetry) return;
-    if (!isOnline()) return;
-    if (this.flushTimer) {
-      clearTimeout(this.flushTimer);
-      this.flushTimer = 0;
-    }
-    var payload = JSON.stringify({ events: this.events.splice(0, 20) });
-    try {
-      if (navigator.sendBeacon) {
-        var blob = new Blob([payload], { type: 'application/json' });
-        if (navigator.sendBeacon('/api/player-events', blob)) {
-          if (this.events.length) this.scheduleFlush(false);
-          return;
-        }
-      }
-    } catch (e) {}
-    try {
-      fetch('/api/player-events', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: payload,
-        keepalive: true
-      }).catch(function () {});
-    } catch (e) {}
-    if (this.events.length) this.scheduleFlush(false);
-  };
-
-  PlayerTelemetry.prototype.destroy = function () {
-    if (this.destroyed) return;
-    this.destroyed = true;
-    if (this.flushTimer) {
-      clearTimeout(this.flushTimer);
-      this.flushTimer = 0;
-    }
-    var video = this.engine && this.engine.video;
-    if (video && this.firstFrameCallbackId && video.cancelVideoFrameCallback) {
-      try { video.cancelVideoFrameCallback(this.firstFrameCallbackId); } catch (e) {}
-    }
-    if (this.firstFrameAnimationId) cancelAnimationFrame(this.firstFrameAnimationId);
-    this.firstFrameCallbackId = 0;
-    this.firstFrameAnimationId = 0;
-    if (video && this._onLoadedData) video.removeEventListener('loadeddata', this._onLoadedData);
-    if (video && this._onPlay) video.removeEventListener('play', this._onPlay);
-    if (video && this._onPlaying) video.removeEventListener('playing', this._onPlaying);
-    if (video && this._onSeeking) video.removeEventListener('seeking', this._onSeeking);
-    if (video && this._onSeeked) video.removeEventListener('seeked', this._onSeeked);
-    if (video && this._onError) video.removeEventListener('error', this._onError);
-    if (this._onPageHide) window.removeEventListener('pagehide', this._onPageHide);
-    if (this._onBeforeUnload) window.removeEventListener('beforeunload', this._onBeforeUnload);
-    this._onLoadedData = null;
-    this._onPlay = null;
-    this._onPlaying = null;
-    this._onSeeking = null;
-    this._onSeeked = null;
-    this._onError = null;
-    this._onPageHide = null;
-    this._onBeforeUnload = null;
-    this.attached = false;
-    this.events = [];
-  };
-
   function PlayerAdapter(engine) {
     this.engine = engine;
     this.events = {};
@@ -1720,6 +1525,9 @@
       },
       streaming: {
         audioOnly: false,
+        // Faster live rates are a catch-up policy. Once the provider reaches
+        // its safe edge, real-time playback becomes the authoritative rate.
+        resetCatchupRateAtLiveEdge: true,
         maxConcurrentRequests: MAX_CONCURRENT_MEDIA_REQUESTS,
         bufferingGoal: BUFFER_AHEAD,
         rebufferingGoal: 0.3,
@@ -2793,6 +2601,7 @@
     this.stallReports = 0;
     this.stallRecoveryStage = 0;
     this.stallRecoveryVerificationTimer = 0;
+    this.stallRecoveryVerificationAt = 0;
     this.gapJumpCount = 0;
     this.lastGapSize = 0;
     this.manifestGapJumpCount = 0;
@@ -2857,6 +2666,7 @@
     this.liveWindow = null;
     this.liveLatency = 0;
     this.atLiveEdge = false;
+    this.liveCatchupRateResetCount = 0;
     this.startupLiveTarget = null;
     this.liveWindowDriftRecoveryCount = 0;
     this.videoDuration = 0;
@@ -4790,7 +4600,7 @@
   }
 
   NativeHlsProvider.prototype._alignTsStartupTime = function () {
-    if (!this.isTsPlaylist || this.startupBufferComplete || !this.video || !this.video.buffered.length) return;
+    if (!this.isTsPlaylist || !this.video || !this.video.buffered.length) return;
     var start = this.video.buffered.start(0);
     if (start > 0 && (this.video.currentTime || 0) < start - TS_STARTUP_ALIGNMENT_MIN_GAP) {
       // Seeking to the exact intersection boundary can leave Chromium at
@@ -4810,15 +4620,30 @@
     if (!this.startupBufferComplete && pendingStart != null) return pendingStart;
     if (this.live && this.liveWindow) {
       if (this.seekBufferPending && isFinite(this.lastSeekTarget)) return this._clampSeekTarget(this.lastSeekTarget);
+      this._ensureLiveStartupTarget();
       if (!this.startupBufferComplete && isFinite(this.startupLiveTarget)) return this._clampSeekTarget(this.startupLiveTarget);
     }
     return this.video.currentTime || 0;
+  };
+
+  NativeHlsProvider.prototype._ensureLiveStartupTarget = function () {
+    if (!this.live || !this.liveWindow || this.startupBufferComplete) return this.startupLiveTarget;
+    var windowStart = Number(this.liveWindow.start);
+    var windowEnd = Number(this.liveWindow.end);
+    if (!isFinite(windowStart) || !isFinite(windowEnd) || windowEnd < windowStart) return this.startupLiveTarget;
+    var target = Number(this.startupLiveTarget);
+    if (!isFinite(target) || target < windowStart || target > windowEnd) {
+      target = this._defaultLiveStartTime();
+      this.startupLiveTarget = clamp(target, windowStart, windowEnd);
+    }
+    return this.startupLiveTarget;
   };
 
   NativeHlsProvider.prototype._alignHlsBufferedTarget = function () {
     if (!this.video || !this.video.buffered || !this.video.buffered.length) return;
     var pendingSeek = this.seekBufferPending && isFinite(this.lastSeekTarget);
     if (!this.live && !pendingSeek) return;
+    if (this.live && !pendingSeek) this._ensureLiveStartupTarget();
     var target = pendingSeek
       ? this._clampSeekTarget(this.lastSeekTarget)
       : (!this.startupBufferComplete && isFinite(this.startupLiveTarget) ? this._clampSeekTarget(this.startupLiveTarget) : NaN);
@@ -5189,7 +5014,7 @@
       self.nativeRecoverySuccessCount++;
       self.appendFailures = 0;
       if (preserveLiveEdge) self.followLiveEdge = true;
-      if (reason === 'hls-stall') scheduleStallRecoveryVerification(self, 2, 1000, true);
+      if (reason === 'hls-stall') scheduleStallRecoveryVerification(self, 2, STALL_REBUILD_VERIFICATION_MS, true);
       else self.stallReports = 0;
       self.nativeRecoveryInProgress = false;
       self._tick(true);
@@ -5743,7 +5568,7 @@
     // startup does not remain pinned to the first live segment forever.
     var readinessTarget = startupReadinessTarget(this);
     var bufferedAhead = getBufferAheadAt(this.video, readinessTarget, 0.5);
-    var ready = bufferedAhead + 0.05 >= startupBufferRequirement(this, goal);
+    var ready = bufferedAhead > 0 && bufferedAhead + 0.05 >= startupBufferRequirement(this, goal);
     if (ready && !this.startupBufferComplete) {
       markStartupBufferReady(this);
     }
@@ -5834,6 +5659,7 @@
     }
     this.liveLatency = Math.max(0, this.liveWindow.end - (this.video.currentTime || 0));
     this.atLiveEdge = this.liveLatency <= this._targetLiveLatency() + 1;
+    applyLivePlaybackRatePolicy(this);
   };
 
   NativeHlsProvider.prototype.getLiveRange = function () {
@@ -5985,6 +5811,11 @@
 
   NativeHlsProvider.prototype.reportStall = function (options) {
     var confirmedNoProgress = !!(options && options.confirmedNoProgress);
+    if (
+      this.stallRecoveryStage > 0
+      && this.stallRecoveryVerificationAt
+      && performance.now() < this.stallRecoveryVerificationAt
+    ) return;
     if (this._jumpManifestGap && this._jumpManifestGap()) return;
     var reopeningEndedVod = prepareVodStreamRefill(this);
     this._tick(true);
@@ -6007,34 +5838,30 @@
         if (this.activeAudio) markSegmentsForTime(this.activeAudio, this.video.currentTime || 0, Math.max(2, this._bufferAheadGoal()));
       }
       this._tick(true);
-      if (confirmedNoProgress) scheduleStallRecoveryVerification(this, 1, 750, true);
+      if (confirmedNoProgress) scheduleStallRecoveryVerification(this, 1, STALL_REFILL_VERIFICATION_MS, true);
       return;
     }
     if (this.stallRecoveryStage === 1 && (this.activeVariant || this.audioOnly)) {
       this.nativeRecoveryReasons = this.nativeRecoveryReasons || {};
       if (this._tryNativeRecovery && !this.nativeRecoveryReasons['hls-stall']) {
         this.stallRecoveryStage = 2;
-        this._tryNativeRecovery('hls-stall').then(function () {}).catch(function () {});
+        var self = this;
+        this._tryNativeRecovery('hls-stall').then(function (recovered) {
+          if (!recovered && !self.destroyed) scheduleStallRecoveryVerification(self, 2, 0, true);
+        }).catch(function () {
+          if (!self.destroyed) scheduleStallRecoveryVerification(self, 2, 0, true);
+        });
         return;
       }
-      var lower = this.audioOnly ? null : this._lowerVariant();
-      if (lower) {
-        this.stallRecoveryStage = 3;
-        this.blacklisted[this.activeVariant.id] = true;
-        this._switchVariant(lower, true, 'stall-recovery');
-        return;
-      }
+      this.stallRecoveryStage = 2;
+      scheduleStallRecoveryVerification(this, 2, STALL_REBUILD_VERIFICATION_MS, true);
+      return;
     }
-    if (this.stallRecoveryStage === 2 && !this.nativeRecoveryInProgress) {
-      var recoveryLower = this.audioOnly ? null : this._lowerVariant();
-      if (recoveryLower) {
-        this.stallRecoveryStage = 3;
-        this.blacklisted[this.activeVariant.id] = true;
-        this._switchVariant(recoveryLower, true, 'stall-recovery');
-        return;
-      }
+    if (this.stallRecoveryStage >= 2) {
+      if (this.nativeRecoveryInProgress) return;
+      this.stallRecoveryStage = 3;
+      this._completeNativeRuntimeTerminal('hls-stall-exhausted');
     }
-    if (this.stallReports >= 3) this._completeNativeRuntimeTerminal('hls-stall-exhausted');
   };
 
   NativeHlsProvider.prototype._fetchRange = function (url, range, opts) {
@@ -6211,12 +6038,7 @@
   };
 
   NativeHlsProvider.prototype._recordBandwidthSample = function (byteLength, elapsedMs, timeToFirstByteMs) {
-    var sampleDuration = bandwidthSampleDuration(this, elapsedMs, timeToFirstByteMs);
-    var sample = (byteLength * 8 * 1000) / sampleDuration;
-    if (!isFinite(sample) || sample <= 0) return;
-    this.lastBandwidthSample = sample;
-    this.bandwidthSamples = (this.bandwidthSamples || 0) + 1;
-    updateBandwidthEstimate(this, sample, sampleDuration);
+    AbrController.recordBandwidthSample(this, byteLength, elapsedMs, timeToFirstByteMs);
   };
 
   NativeHlsProvider.prototype._candidateVariants = function () {
@@ -7124,6 +6946,7 @@
       liveWindowEnd: this.liveWindow ? this.liveWindow.end : 0,
       liveLatency: this.liveLatency,
       atLiveEdge: this.atLiveEdge,
+      liveCatchupRateResetCount: this.liveCatchupRateResetCount || 0,
       effectiveBufferingGoal: this._bufferAheadGoal(),
       effectiveBufferBehind: this._bufferBehindGoal(),
       lowLatencyPlaylist: !!this.lowLatencyPlaylist,
@@ -7182,7 +7005,7 @@
     scheduleStallRecoveryVerification(
       this,
       this.stallRecoveryStage === 1 ? 1 : 0,
-      this.stallRecoveryStage === 1 ? 750 : 2000,
+      this.stallRecoveryStage === 1 ? STALL_REFILL_VERIFICATION_MS : 2000,
       true
     );
   };
@@ -7229,6 +7052,7 @@
     this.playlistRefreshTimer = 0;
     clearTimeout(this.stallRecoveryVerificationTimer);
     this.stallRecoveryVerificationTimer = 0;
+    this.stallRecoveryVerificationAt = 0;
     disconnectProviderViewport(this);
     if (this._boundWaiting) this.video.removeEventListener('waiting', this._boundWaiting);
     if (this._boundPlaying) this.video.removeEventListener('playing', this._boundPlaying);
@@ -7306,6 +7130,7 @@
     this.stallReports = 0;
     this.stallRecoveryStage = 0;
     this.stallRecoveryVerificationTimer = 0;
+    this.stallRecoveryVerificationAt = 0;
     this.quotaRecoveries = 0;
     this.unsupportedVideoCount = 0;
     this.unsupportedAudioCount = 0;
@@ -7316,6 +7141,8 @@
     this.explicitDvrRewind = false;
     this.liveLatency = 0;
     this.atLiveEdge = false;
+    this.liveCatchupRateResetCount = 0;
+    this.liveTimelineAlignmentCount = 0;
     this.manifestRefreshCount = 0;
     this.manifestNetworkRefreshCount = 0;
     this.localManifestAdvanceCount = 0;
@@ -7846,12 +7673,7 @@
   };
 
   NativeDashProvider.prototype._recordBandwidthSample = function (byteLength, elapsedMs, timeToFirstByteMs) {
-    var sampleDuration = bandwidthSampleDuration(this, elapsedMs, timeToFirstByteMs);
-    var sample = (byteLength * 8 * 1000) / sampleDuration;
-    if (!isFinite(sample) || sample <= 0) return;
-    this.lastBandwidthSample = sample;
-    this.bandwidthSamples = (this.bandwidthSamples || 0) + 1;
-    updateBandwidthEstimate(this, sample, sampleDuration);
+    AbrController.recordBandwidthSample(this, byteLength, elapsedMs, timeToFirstByteMs);
   };
 
   NativeDashProvider.prototype._probeCapabilities = function (reps) {
@@ -7886,7 +7708,10 @@
     if (this._jumpManifestGap && this._jumpManifestGap()) return;
     if (this._maybeEndVodStream && this._maybeEndVodStream()) return;
     if (endedVodSchedulerIsIdle(this)) return;
-    if (this.live) this._updateLivePositionStats();
+    if (this.live) {
+      this._updateLivePositionStats();
+      this._alignLiveBufferedTarget();
+    }
     this._jumpSmallGap();
     if (this.dashSourceBufferConfigUncertain) {
       if (!this.dashControlTransitionInFlight) flushPendingDashControlTransition(this);
@@ -9104,7 +8929,7 @@
       self.nativeRecoverySuccessCount++;
       self.appendFailures = 0;
       if (preserveLiveEdge) self.followLiveEdge = true;
-      if (reason === 'native-stall') scheduleStallRecoveryVerification(self, 2, 1000, true);
+      if (reason === 'native-stall') scheduleStallRecoveryVerification(self, 2, STALL_REBUILD_VERIFICATION_MS, true);
       else self.stallReports = 0;
       if (reason === 'dash-sourcebuffer-config-reconcile') self.lastDashSourceBufferRecoveryError = '';
       commitDashSourceBufferConfiguration(self, transaction);
@@ -9925,6 +9750,8 @@
       liveWindowStart: this._effectiveLiveWindow && this._effectiveLiveWindow() ? this._effectiveLiveWindow().start : (this.liveWindow ? this.liveWindow.start : 0),
       liveWindowEnd: this._effectiveLiveWindow && this._effectiveLiveWindow() ? this._effectiveLiveWindow().end : (this.liveWindow ? this.liveWindow.end : 0),
       atLiveEdge: this.atLiveEdge,
+      liveCatchupRateResetCount: this.liveCatchupRateResetCount || 0,
+      liveTimelineAlignmentCount: this.liveTimelineAlignmentCount || 0,
       followingLiveEdge: this.followLiveEdge !== false,
       manifestRefreshCount: this.manifestRefreshCount,
       manifestNetworkRefreshCount: this.manifestNetworkRefreshCount || 0,
@@ -10005,6 +9832,14 @@
       var targetLiveLatency = this._targetLiveLatency ? this._targetLiveLatency() : DASH_STABLE_TARGET_LATENCY;
       this.followLiveEdge = target >= liveRange.end - targetLiveLatency - 1;
       this.explicitDvrRewind = !this.followLiveEdge;
+      if (this.explicitDvrRewind) {
+        var rewindReps = [this.activeVideo, this.audio];
+        for (var rewindIndex = 0; rewindIndex < rewindReps.length; rewindIndex++) {
+          if (rewindReps[rewindIndex] && rewindReps[rewindIndex]._dynamicTemplateInfo) {
+            this._advanceDynamicRepresentation(rewindReps[rewindIndex], Date.now(), target);
+          }
+        }
+      }
     }
     if (
       !(generation > 0)
@@ -10056,7 +9891,7 @@
     scheduleStallRecoveryVerification(
       this,
       this.stallRecoveryStage === 1 ? 1 : 0,
-      this.stallRecoveryStage === 1 ? 750 : 2000,
+      this.stallRecoveryStage === 1 ? STALL_REFILL_VERIFICATION_MS : 2000,
       true
     );
   };
@@ -10175,7 +10010,7 @@
       : (this._startupBufferGoal ? this._startupBufferGoal() : STARTUP_BUFFER_GOAL);
     var readinessTarget = startupReadinessTarget(this);
     var bufferedAhead = getBufferAheadAt(this.video, readinessTarget, 0.5);
-    var ready = bufferedAhead + 0.05 >= startupBufferRequirement(this, readyGoal);
+    var ready = bufferedAhead > 0 && bufferedAhead + 0.05 >= startupBufferRequirement(this, readyGoal);
     if (ready && !this.startupBufferComplete) {
       markStartupBufferReady(this);
     }
@@ -10245,6 +10080,13 @@
     var end = Infinity;
     var trackCount = 0;
     for (var i = 0; i < reps.length; i++) {
+      var dynamicWindow = dynamicTemplateLiveWindow(reps[i] && reps[i]._dynamicTemplateInfo, Date.now());
+      if (dynamicWindow) {
+        start = Math.max(start, dynamicWindow.start);
+        end = Math.min(end, dynamicWindow.end);
+        trackCount++;
+        continue;
+      }
       var segs = reps[i].segments || reps[i].templateSegments || [];
       if (!segs.length) continue;
       start = Math.max(start, segs[0].start || 0);
@@ -10285,6 +10127,40 @@
         this.engine._telemetry.record('recovery', { lastError: 'live-edge-drift' });
       } catch (e) {}
     }
+    applyLivePlaybackRatePolicy(this);
+  };
+
+  NativeDashProvider.prototype._alignLiveBufferedTarget = function () {
+    if (!this.live || !this.video || !this.video.buffered || !this.video.buffered.length) return false;
+    var target = this.video.currentTime || 0;
+    if (bufferedContains(this.video.buffered, target)) return false;
+    var ranges = bufferedRanges(this.video.buffered);
+    var nextRange = null;
+    for (var i = 0; i < ranges.length; i++) {
+      if (ranges[i].start > target) {
+        nextRange = ranges[i];
+        break;
+      }
+    }
+    if (!nextRange) return false;
+    var info = (this.activeVideo && this.activeVideo._dynamicTemplateInfo)
+      || (this.audio && this.audio._dynamicTemplateInfo);
+    if (!info || !(Number(info.segmentDuration) > 0) || !(Number(info.timescale) > 0)) return false;
+    var segmentSeconds = Number(info.segmentDuration) / Number(info.timescale);
+    // Number templates expose a stable average duration, while live CMAF tfdt
+    // timestamps remain authoritative and can vary within one interval. Only
+    // reconcile that bounded clock difference; larger holes are real gaps.
+    if (nextRange.start - target > segmentSeconds + 0.25) return false;
+    var padding = Math.min(BUFFERED_SEEK_PADDING, Math.max(0, (nextRange.end - nextRange.start) / 4));
+    var alignedTarget = Math.min(nextRange.start + padding, Math.max(nextRange.start, nextRange.end - 0.001));
+    if (!assignInternalMediaTime(this, alignedTarget)) return false;
+    if (!this.startupBufferComplete) this.startupLiveTarget = alignedTarget;
+    if (this.seekBufferPending || this.seekInteractionPending) this.lastSeekTarget = alignedTarget;
+    this.liveTimelineAlignmentCount = (this.liveTimelineAlignmentCount || 0) + 1;
+    if (this.engine && this.engine._telemetry) {
+      this.engine._telemetry.record('live-timeline-alignment', { gap: nextRange.start - target });
+    }
+    return true;
   };
 
   NativeDashProvider.prototype._scheduleManifestRefresh = function (delayMs) {
@@ -10323,8 +10199,9 @@
     var now = Date.now();
     var advanceRepresentation = this._advanceDynamicRepresentation
       || NativeDashProvider.prototype._advanceDynamicRepresentation;
+    var focusTime = this.explicitDvrRewind && this.video ? this.video.currentTime : undefined;
     for (var i = 0; i < reps.length; i++) {
-      advanceRepresentation.call(this, reps[i], now);
+      advanceRepresentation.call(this, reps[i], now, focusTime);
     }
     this._updateLiveWindowFromReps();
     this._evictExpiredLiveSegmentState();
@@ -10344,10 +10221,10 @@
     return true;
   };
 
-  NativeDashProvider.prototype._advanceDynamicRepresentation = function (rep, now) {
+  NativeDashProvider.prototype._advanceDynamicRepresentation = function (rep, now, focusTime) {
     if (!rep || !rep._dynamicTemplateInfo) return false;
     var info = rep._dynamicTemplateInfo;
-    var segments = advanceDynamicTemplateNumberSegments(rep, info, now || Date.now());
+    var segments = advanceDynamicTemplateNumberSegments(rep, info, now || Date.now(), focusTime);
     annotateSegmentGeneration(rep, segments, rep.initUrl, rep.initRange || null);
     // Reuse the existing segment objects directly. In addition to avoiding a
     // full URL/object rebuild every second, this preserves request and append
@@ -10519,6 +10396,11 @@
 
   NativeDashProvider.prototype.reportStall = function (options) {
     var confirmedNoProgress = !!(options && options.confirmedNoProgress);
+    if (
+      this.stallRecoveryStage > 0
+      && this.stallRecoveryVerificationAt
+      && performance.now() < this.stallRecoveryVerificationAt
+    ) return;
     if (this._jumpManifestGap && this._jumpManifestGap()) return;
     var reopeningEndedVod = prepareVodStreamRefill(this);
     this._tick(true);
@@ -10540,34 +10422,28 @@
           markSegmentsForTime(this.audio, this.video.currentTime, Math.max(2, this._bufferAheadGoal()));
         }
         this._tick(true);
-        if (confirmedNoProgress) scheduleStallRecoveryVerification(this, 1, 750, true);
+        if (confirmedNoProgress) scheduleStallRecoveryVerification(this, 1, STALL_REFILL_VERIFICATION_MS, true);
         return;
       }
       if (this.stallRecoveryStage === 1 && (this.activeVideo || this.audioOnly)) {
         this.nativeRecoveryReasons = this.nativeRecoveryReasons || {};
         if (this._tryNativeRecovery && !this.nativeRecoveryReasons['native-stall']) {
           this.stallRecoveryStage = 2;
-          this._tryNativeRecovery('native-stall').then(function () {}).catch(function () {});
+          var self = this;
+          this._tryNativeRecovery('native-stall').then(function (recovered) {
+            if (!recovered && !self.destroyed) scheduleStallRecoveryVerification(self, 2, 0, true);
+          }).catch(function () {
+            if (!self.destroyed) scheduleStallRecoveryVerification(self, 2, 0, true);
+          });
           return;
         }
-        var lower = this.audioOnly ? null : this._lowerVideoRep();
-        if (lower) {
-          this.stallRecoveryStage = 3;
-          this.blacklisted[this.activeVideo.id] = true;
-          this._switchVideo(lower, true, 'stall-recovery');
-          return;
-        }
+        this.stallRecoveryStage = 2;
+        scheduleStallRecoveryVerification(this, 2, STALL_REBUILD_VERIFICATION_MS, true);
+        return;
       }
-      if (this.stallRecoveryStage === 2 && !this.nativeRecoveryInProgress) {
-        var recoveryLower = this.audioOnly ? null : this._lowerVideoRep();
-        if (recoveryLower) {
-          this.stallRecoveryStage = 3;
-          this.blacklisted[this.activeVideo.id] = true;
-          this._switchVideo(recoveryLower, true, 'stall-recovery');
-          return;
-        }
-      }
-      if (this.stallReports >= 3) {
+      if (this.stallRecoveryStage >= 2) {
+        if (this.nativeRecoveryInProgress) return;
+        this.stallRecoveryStage = 3;
         this._completeNativeRuntimeTerminal('native-stall-exhausted');
       }
     }
@@ -10587,6 +10463,7 @@
     this.manifestRefreshTimer = null;
     clearTimeout(this.stallRecoveryVerificationTimer);
     this.stallRecoveryVerificationTimer = 0;
+    this.stallRecoveryVerificationAt = 0;
     disconnectProviderViewport(this);
     try { this._abortRequests(reason || 'terminal'); } catch (e) {}
     this.dashControlTransitionInFlight = null;
@@ -11387,9 +11264,11 @@
     }
     var swInfo = readServiceWorkerSource(response);
     // Older service workers stamped every synthetic network-miss response as offline.
-    // Trust that hint only when the window also reports offline; otherwise hold the
-    // request so the server-down probe can resume it after a server restart.
-    if (swInfo && swInfo.offline && !isOnline()) return false;
+    // A lone hint while the browser is online is therefore not authoritative. Once
+    // this engine has consumed a durable offline response, however, its playback
+    // mode is authoritative: a later cache miss must reach the provider immediately
+    // instead of entering the application-server recovery queue forever.
+    if (swInfo && swInfo.offline && (engine && engine._offlinePlayback || !isOnline())) return false;
     return shouldHoldNetworkRequest(engine, type, opts, response.originalUri || response.uri);
   }
 
@@ -12047,11 +11926,16 @@
     if (!isFinite(liveContext.availabilityStartTime)) return [];
     var presentationNow = Math.max(periodStart, (nowMs - liveContext.availabilityStartTime) / 1000);
     var periodBoundary = isFinite(periodEnd) ? periodEnd : presentationNow;
+    // An omitted timeShiftBufferDepth means the Period start is still
+    // available. Keep that availability boundary distinct from the bounded
+    // set of Segment objects materialized below.
     var windowDepth = isFinite(liveContext.timeShiftBufferDepth) && liveContext.timeShiftBufferDepth > 0
       ? liveContext.timeShiftBufferDepth
-      : Math.max(seconds * 3, (isFinite(liveContext.minimumUpdatePeriod) ? liveContext.minimumUpdatePeriod : 5) * 3);
+      : 0;
     var windowEnd = Math.min(periodBoundary, presentationNow);
-    var windowStart = Math.max(periodStart, windowEnd - windowDepth);
+    var windowStart = windowDepth > 0
+      ? Math.max(periodStart, windowEnd - windowDepth)
+      : periodStart;
     var firstIndex = Math.max(0, Math.floor((windowStart - periodStart) / seconds));
     var lastIndex = Math.max(firstIndex, Math.ceil((windowEnd - periodStart) / seconds) - 1);
     if (lastIndex - firstIndex >= DYNAMIC_TEMPLATE_SEGMENT_LIMIT) {
@@ -12080,7 +11964,7 @@
     return segments;
   }
 
-  function advanceDynamicTemplateNumberSegments(rep, info, nowMs) {
+  function advanceDynamicTemplateNumberSegments(rep, info, nowMs, focusTime) {
     var segmentDuration = parseInt(info.segmentDuration || '0', 10);
     if (!segmentDuration) return rep.segments || rep.templateSegments || [];
     var seconds = segmentDuration / info.timescale;
@@ -12090,15 +11974,27 @@
     var periodStart = info.periodStart || 0;
     var presentationNow = Math.max(periodStart, (nowMs - context.availabilityStartTime) / 1000);
     var periodBoundary = isFinite(info.periodEnd) ? info.periodEnd : presentationNow;
+    // No finite depth is the full Period, not a short implicit live window.
+    // DYNAMIC_TEMPLATE_SEGMENT_LIMIT bounds memory independently.
     var windowDepth = isFinite(context.timeShiftBufferDepth) && context.timeShiftBufferDepth > 0
       ? context.timeShiftBufferDepth
-      : Math.max(seconds * 3, (isFinite(context.minimumUpdatePeriod) ? context.minimumUpdatePeriod : 5) * 3);
+      : 0;
     var windowEnd = Math.min(periodBoundary, presentationNow);
-    var windowStart = Math.max(periodStart, windowEnd - windowDepth);
+    var windowStart = windowDepth > 0
+      ? Math.max(periodStart, windowEnd - windowDepth)
+      : periodStart;
     var firstIndex = Math.max(0, Math.floor((windowStart - periodStart) / seconds));
     var lastIndex = Math.max(firstIndex, Math.ceil((windowEnd - periodStart) / seconds) - 1);
     if (lastIndex - firstIndex >= DYNAMIC_TEMPLATE_SEGMENT_LIMIT) {
-      firstIndex = lastIndex - DYNAMIC_TEMPLATE_SEGMENT_LIMIT + 1;
+      if (isFinite(focusTime) && focusTime >= windowStart && focusTime <= windowEnd) {
+        var availableFirstIndex = firstIndex;
+        var focusIndex = clamp(Math.floor((focusTime - periodStart) / seconds), firstIndex, lastIndex);
+        firstIndex = Math.max(firstIndex, focusIndex - 2);
+        lastIndex = Math.min(lastIndex, firstIndex + DYNAMIC_TEMPLATE_SEGMENT_LIMIT - 1);
+        firstIndex = Math.max(availableFirstIndex, lastIndex - DYNAMIC_TEMPLATE_SEGMENT_LIMIT + 1);
+      } else {
+        firstIndex = lastIndex - DYNAMIC_TEMPLATE_SEGMENT_LIMIT + 1;
+      }
     }
     var existing = rep.segments || rep.templateSegments || [];
     var byIndex = {};
@@ -12678,6 +12574,12 @@
     var start = Infinity;
     var end = 0;
     for (var i = 0; i < reps.length; i++) {
+      var dynamicWindow = dynamicTemplateLiveWindow(reps[i] && reps[i]._dynamicTemplateInfo, Date.now());
+      if (dynamicWindow) {
+        start = Math.min(start, dynamicWindow.start);
+        end = Math.max(end, dynamicWindow.end);
+        continue;
+      }
       var segs = reps[i].templateSegments || [];
       if (!segs.length) continue;
       start = Math.min(start, segs[0].start || 0);
@@ -12688,6 +12590,20 @@
       start = Math.max(start, end - timeShiftBufferDepth);
     }
     return { start: start, end: end };
+  }
+
+  function dynamicTemplateLiveWindow(info, nowMs) {
+    if (!info || !info.liveContext || !isFinite(info.liveContext.availabilityStartTime)) return null;
+    var context = info.liveContext;
+    var periodStart = info.periodStart || 0;
+    var clock = isFinite(context.publishTime) ? context.publishTime : nowMs;
+    var presentationNow = Math.max(periodStart, (clock - context.availabilityStartTime) / 1000);
+    var end = isFinite(info.periodEnd) ? Math.min(info.periodEnd, presentationNow) : presentationNow;
+    var depth = isFinite(context.timeShiftBufferDepth) && context.timeShiftBufferDepth > 0
+      ? context.timeShiftBufferDepth
+      : 0;
+    var start = depth ? Math.max(periodStart, end - depth) : periodStart;
+    return end > start ? { start: start, end: end } : null;
   }
 
   function isSequenceLivePart(url, part) {
@@ -13045,6 +12961,19 @@
       }
     }
     synchronizeMediaSourceDuration(provider);
+  }
+
+  function applyLivePlaybackRatePolicy(provider) {
+    if (!provider || !provider.live || !provider.atLiveEdge || !provider.engine) return false;
+    var player = provider.engine._player;
+    if (!player || !player.getPlaybackRate) return false;
+    var streaming = player.config && player.config.streaming ? player.config.streaming : {};
+    if (streaming.resetCatchupRateAtLiveEdge === false || player.getPlaybackRate() <= 1.01) return false;
+    if (player.cancelTrickPlay) player.cancelTrickPlay();
+    else if (player.setPlaybackRate) player.setPlaybackRate(1);
+    else return false;
+    provider.liveCatchupRateResetCount = (provider.liveCatchupRateResetCount || 0) + 1;
+    return true;
   }
 
   function playableSegmentEnd(segments) {
@@ -13688,7 +13617,7 @@
       found = true;
       cursor = Math.max(cursor, Number(segment.end) || cursor);
     }
-    return found ? Math.max(0, cursor - target) : 0;
+    return found ? Math.max(0, cursor - target) : null;
   }
 
   function startupMediaAvailability(provider, target) {
@@ -14003,6 +13932,7 @@
     provider.stallRecoveryStage = 0;
     clearTimeout(provider.stallRecoveryVerificationTimer);
     provider.stallRecoveryVerificationTimer = 0;
+    provider.stallRecoveryVerificationAt = 0;
     if (recoveryReason && provider.nativeRecoveryReasons) {
       delete provider.nativeRecoveryReasons[recoveryReason];
     }
@@ -14012,8 +13942,10 @@
     minimumStage = minimumStage == null ? 2 : minimumStage;
     delayMs = delayMs == null ? 1000 : delayMs;
     clearTimeout(provider.stallRecoveryVerificationTimer);
+    provider.stallRecoveryVerificationAt = performance.now() + Math.max(0, delayMs);
     provider.stallRecoveryVerificationTimer = setTimeout(function () {
       provider.stallRecoveryVerificationTimer = 0;
+      provider.stallRecoveryVerificationAt = 0;
       if (
         provider.destroyed
         || provider.stallRecoveryStage < minimumStage
@@ -14025,125 +13957,8 @@
     }, delayMs);
   }
 
-  function updateEwma(provider, accumulatorKey, weightKey, sample, weight, halfLife) {
-    var alpha = Math.exp(Math.log(0.5) / halfLife);
-    var adjustedAlpha = Math.pow(alpha, Math.max(0.001, weight));
-    provider[accumulatorKey] = sample * (1 - adjustedAlpha)
-      + adjustedAlpha * (provider[accumulatorKey] || 0);
-    provider[weightKey] = (provider[weightKey] || 0) + Math.max(0.001, weight);
-    var zeroFactor = 1 - Math.pow(alpha, provider[weightKey]);
-    return zeroFactor > 0 ? provider[accumulatorKey] / zeroFactor : sample;
-  }
-
-  function updateTimeToFirstByteEstimate(provider, timeToFirstByteMs) {
-    if (!isFinite(timeToFirstByteMs) || timeToFirstByteMs < 0) {
-      return provider.bandwidthTtfbEstimate || DEFAULT_TIME_TO_FIRST_BYTE_MS;
-    }
-    var seconds = timeToFirstByteMs / 1000;
-    var weight = Math.sqrt(2) * Math.exp(-(seconds * seconds) / 2);
-    provider.bandwidthTtfbEstimate = updateEwma(
-      provider,
-      'bandwidthTtfbAccumulator',
-      'bandwidthTtfbWeight',
-      Math.max(5, timeToFirstByteMs),
-      weight,
-      BANDWIDTH_SLOW_HALF_LIFE
-    );
-    return provider.bandwidthTtfbEstimate;
-  }
-
-  function bandwidthSampleDuration(provider, elapsedMs, timeToFirstByteMs) {
-    var elapsed = Math.max(1, Number(elapsedMs) || 0);
-    if (!isFinite(timeToFirstByteMs) || timeToFirstByteMs < 0) return elapsed;
-    var estimate = updateTimeToFirstByteEstimate(provider, timeToFirstByteMs);
-    return Math.max(
-      MIN_BANDWIDTH_SAMPLE_MS,
-      elapsed - Math.min(timeToFirstByteMs, estimate)
-    );
-  }
-
-  // Samples are weighted by transfer duration. This prevents a tiny LL-HLS
-  // part from having the same influence as a multi-second media fragment.
-  function updateBandwidthEstimate(provider, sample, sampleDurationMs) {
-    var weight = Math.max(MIN_BANDWIDTH_SAMPLE_MS, sampleDurationMs || 0) / 1000;
-    provider.bandwidthFast = updateEwma(
-      provider,
-      'bandwidthFastAccumulator',
-      'bandwidthFastWeight',
-      sample,
-      weight,
-      BANDWIDTH_FAST_HALF_LIFE
-    );
-    provider.bandwidthSlow = updateEwma(
-      provider,
-      'bandwidthSlowAccumulator',
-      'bandwidthSlowWeight',
-      sample,
-      weight,
-      BANDWIDTH_SLOW_HALF_LIFE
-    );
-    provider.bandwidth = Math.min(provider.bandwidthFast, provider.bandwidthSlow);
-  }
-
-  function abrSegmentDuration(provider) {
-    var segments = provider && provider.activeVideo && provider.activeVideo.segments
-      ? provider.activeVideo.segments
-      : (provider && provider.segments ? provider.segments : []);
-    var currentTime = provider && provider.video ? Number(provider.video.currentTime) || 0 : 0;
-    for (var i = 0; i < segments.length; i++) {
-      var segment = segments[i];
-      if (segment.end > currentTime - 0.05) {
-        var duration = Number(segment.duration) || (Number(segment.end) - Number(segment.start));
-        if (isFinite(duration) && duration > 0) return duration;
-      }
-    }
-    return 4;
-  }
-
-  function automaticAbrSwitchHasRunway(provider) {
-    if (!provider || provider.live) return true;
-    if (
-      provider.vodEndOfStreamPending
-      || provider.vodEndOfStreamRefillPending
-      || (provider.mediaSource && provider.mediaSource.readyState === 'ended')
-    ) return false;
-    var duration = Number(provider.duration || (provider.video && provider.video.duration));
-    var currentTime = Number(provider.video && provider.video.currentTime) || 0;
-    if (!isFinite(duration) || duration <= 0 || currentTime <= 0) return true;
-    // Once only the terminal media interval remains, a rendition transition
-    // cannot improve enough frames to justify invalidating the active segment
-    // ledger. Let the current generation reach endOfStream instead.
-    return duration - currentTime > Math.max(4, abrSegmentDuration(provider) * 2);
-  }
-
-  function abrUpgradeIsSafe(provider, candidate, bufferAhead) {
-    if (!provider || !candidate || !provider.bandwidthSamples || bufferAhead <= 0.05) return false;
-    var estimate = effectiveBandwidthEstimate(provider);
-    var bitrate = Number(candidate.bandwidth) || 0;
-    if (!isFinite(estimate) || estimate <= 0 || bitrate <= 0) return false;
-    var duration = abrSegmentDuration(provider);
-    var timeToFirstByte = (provider.bandwidthTtfbEstimate || DEFAULT_TIME_TO_FIRST_BYTE_MS) / 1000;
-    var predictedFetchSeconds = timeToFirstByte + bitrate * duration / estimate;
-    if (!provider.live) {
-      return predictedFetchSeconds <= bufferAhead + 0.05;
-    }
-    // A live estimate can be optimistic when a larger representation changes
-    // CDN/proxy throughput. Keep enough playable media after the predicted
-    // fetch to absorb that error, with a stronger gate above 720p. Short live
-    // windows can still reach 720p without waiting for an impossible VOD-sized
-    // buffer, while 1080p+ promotions require a durable reserve.
-    var highResolution = (Number(candidate.height) || 0) > 720;
-    var reserve = Math.max(
-      ABR_DOWNGRADE_BUFFER,
-      Math.min(highResolution ? 8 : 5, duration * (highResolution ? 1 : 0.5))
-    );
-    var minimumBuffer = Math.max(
-      ABR_DOWNGRADE_BUFFER + (highResolution ? 3 : 1),
-      Math.min(highResolution ? 8 : 6, duration * (highResolution ? 1.5 : 1))
-    );
-    return bufferAhead >= minimumBuffer
-      && predictedFetchSeconds <= Math.max(0, bufferAhead - reserve) + 0.05;
-  }
+  var automaticAbrSwitchHasRunway = AbrController.automaticSwitchHasRunway;
+  var abrUpgradeIsSafe = AbrController.upgradeIsSafe;
 
   function sampleFramePressure(provider, now) {
     var abr = provider && provider.engine && provider.engine._player
@@ -17601,13 +17416,7 @@
     return score;
   }
 
-  function effectiveBandwidthEstimate(provider) {
-    var abr = provider && provider.engine && provider.engine._player ? provider.engine._player.config.abr || {} : {};
-    if (provider && !provider.bandwidthSamples && abr.useNetworkInformation !== false && navigator.connection && navigator.connection.downlink) {
-      return navigator.connection.downlink * 1000000;
-    }
-    return (provider && provider.bandwidth) || abr.defaultBandwidthEstimate || DEFAULT_BANDWIDTH_ESTIMATE;
-  }
+  var effectiveBandwidthEstimate = AbrController.effectiveBandwidthEstimate;
 
   function effectiveRetryParameters(provider) {
     var streaming = provider && provider.engine && provider.engine._player ? provider.engine._player.config.streaming || {} : {};
@@ -17894,10 +17703,12 @@
     _jumpManifestGap: NativeDashProvider.prototype._jumpManifestGap,
     _scheduleManifestRefresh: NativeDashProvider.prototype._scheduleManifestRefresh,
     _advanceDynamicManifest: NativeDashProvider.prototype._advanceDynamicManifest,
+    _advanceDynamicRepresentation: NativeDashProvider.prototype._advanceDynamicRepresentation,
     _refreshManifest: NativeDashProvider.prototype._refreshManifest,
     _refreshPlaybackManifest: NativeDashProvider.prototype._refreshPlaybackManifest,
     _updateLiveWindowFromReps: NativeDashProvider.prototype._updateLiveWindowFromReps,
     _updateLivePositionStats: NativeDashProvider.prototype._updateLivePositionStats,
+    _alignLiveBufferedTarget: NativeDashProvider.prototype._alignLiveBufferedTarget,
     _evictExpiredLiveSegmentState: NativeDashProvider.prototype._evictExpiredLiveSegmentState,
     _onPlaying: NativeDashProvider.prototype._onPlaying,
     _switchVideo: NativeDashProvider.prototype._switchVideo,
@@ -17979,6 +17790,7 @@
     _refreshHlsGenerationInit: NativeHlsProvider.prototype._refreshHlsGenerationInit,
     _appendSegmentData: NativeHlsProvider.prototype._appendSegmentData,
     _appendTransmuxedOutput: NativeHlsProvider.prototype._appendTransmuxedOutput,
+    _alignTsStartupTime: NativeHlsProvider.prototype._alignTsStartupTime,
     _recoverQuota: NativeHlsProvider.prototype._recoverQuota,
     createHlsAppendTransaction: createHlsAppendTransaction,
     invalidateHlsAppendTransactions: invalidateHlsAppendTransactions,
@@ -18072,6 +17884,9 @@
     _bufferBehindGoal: NativeHlsProvider.prototype._bufferBehindGoal,
     _targetLiveLatency: NativeHlsProvider.prototype._targetLiveLatency,
     _defaultLiveStartTime: NativeHlsProvider.prototype._defaultLiveStartTime,
+    _ensureLiveStartupTarget: NativeHlsProvider.prototype._ensureLiveStartupTarget,
+    _schedulerTime: NativeHlsProvider.prototype._schedulerTime,
+    _alignHlsBufferedTarget: NativeHlsProvider.prototype._alignHlsBufferedTarget,
     initialPlaybackTime: hlsInitialPlaybackTime,
     _updateLivePositionStats: NativeHlsProvider.prototype._updateLivePositionStats,
     _checkBufferMilestones: NativeHlsProvider.prototype._checkBufferMilestones,
@@ -18079,6 +17894,9 @@
     getStats: NativeHlsProvider.prototype.getStats,
     supportsAudioOnly: NativeHlsProvider.prototype.supportsAudioOnly,
     isAudioOnly: NativeHlsProvider.prototype.isAudioOnly
+  };
+  window.NativeLivePlaybackPolicyForTest = {
+    apply: applyLivePlaybackRatePolicy
   };
   window.NativePlayerSourceBufferForTest = {
     append: appendBuffer,

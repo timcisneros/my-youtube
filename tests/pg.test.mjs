@@ -1,6 +1,6 @@
 import { describe, it, before, after } from 'node:test';
 import assert from 'node:assert';
-import db from '../db.js';
+import db from '../lib/database-provider.js';
 import { getExploreVideos } from '../youtube/explore.js';
 import { cache } from '../youtube/shared.js';
 

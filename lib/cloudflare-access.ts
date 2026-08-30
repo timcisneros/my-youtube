@@ -1,7 +1,9 @@
+import { operationalEnvironment } from './runtime-config.js';
 import crypto from 'node:crypto';
 import type { RequestHandler } from 'express';
 import { createRemoteJWKSet, jwtVerify } from 'jose';
 import LRUMap from './lru-map.js';
+import { runtimeConfig } from './runtime-config.js';
 
 const CLOUDFLARE_TUNNEL_PROFILE = 'cloudflare-tunnel';
 const ACCESS_ASSERTION_HEADER = 'cf-access-jwt-assertion';
@@ -35,7 +37,7 @@ type AccessSessionOptions = {
 let configuredVerifier: AccessVerifier | null = null;
 
 function isCloudflareTunnelProfile() {
-  return String(process.env.DEPLOYMENT_PROFILE || '').trim() === CLOUDFLARE_TUNNEL_PROFILE;
+  return runtimeConfig.environment.deploymentProfile === CLOUDFLARE_TUNNEL_PROFILE;
 }
 
 function normalizeTeamOrigin(teamDomain: string) {
@@ -61,8 +63,8 @@ function normalizeTeamOrigin(teamDomain: string) {
 }
 
 function configuredAccessVerifierOptions(): AccessVerifierOptions {
-  const teamDomain = String(process.env.CLOUDFLARE_ACCESS_TEAM_DOMAIN || '').trim();
-  const audience = String(process.env.CLOUDFLARE_ACCESS_AUD || '').trim();
+  const teamDomain = String(operationalEnvironment.CLOUDFLARE_ACCESS_TEAM_DOMAIN || '').trim();
+  const audience = String(operationalEnvironment.CLOUDFLARE_ACCESS_AUD || '').trim();
   if (!teamDomain) throw new Error('CLOUDFLARE_ACCESS_TEAM_DOMAIN is required by the cloudflare-tunnel profile');
   if (!/^[A-Za-z0-9_-]{16,256}$/.test(audience)) {
     throw new Error('CLOUDFLARE_ACCESS_AUD must be the Access application audience tag');
@@ -72,14 +74,14 @@ function configuredAccessVerifierOptions(): AccessVerifierOptions {
 
 function validateCloudflareTunnelEnvironment() {
   if (!isCloudflareTunnelProfile()) return;
-  if (process.env.NODE_ENV !== 'production') {
+  if (!runtimeConfig.environment.production) {
     throw new Error('DEPLOYMENT_PROFILE=cloudflare-tunnel requires NODE_ENV=production');
   }
-  const sessionSecret = String(process.env.SESSION_SECRET || '');
+  const sessionSecret = runtimeConfig.session.secret;
   if (sessionSecret.length < 32 || /replace|changeme|generate-a-random/i.test(sessionSecret)) {
     throw new Error('The cloudflare-tunnel profile requires SESSION_SECRET with at least 32 characters');
   }
-  const publicBaseUrl = String(process.env.PUBLIC_BASE_URL || '').trim();
+  const publicBaseUrl = runtimeConfig.http.publicBaseUrl;
   let publicOrigin: URL;
   try {
     publicOrigin = new URL(publicBaseUrl);
@@ -89,7 +91,7 @@ function validateCloudflareTunnelEnvironment() {
   if (publicOrigin.protocol !== 'https:' || publicOrigin.origin !== publicBaseUrl.replace(/\/$/, '')) {
     throw new Error('PUBLIC_BASE_URL must be an HTTPS origin without a path, query, or credentials');
   }
-  if (Math.max(0, Math.floor(Number(process.env.TRUST_PROXY_HOPS) || 0)) < 1) {
+  if (runtimeConfig.http.trustProxyHops < 1) {
     throw new Error('The cloudflare-tunnel profile requires TRUST_PROXY_HOPS=1');
   }
   configuredAccessVerifierOptions();

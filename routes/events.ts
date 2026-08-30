@@ -1,14 +1,16 @@
+import { operationalEnvironment } from '../lib/runtime-config.js';
 import { Router } from 'express';
 import { ensureAuth } from '../auth.js';
 import { openEventStream } from '../lib/sse.js';
 import { getLatestTaskEvent, subscribeTaskEvents } from '../lib/task-events.js';
 import { playlistRefreshTopic } from '../lib/playlist-refresh-scheduler.js';
+import { getPlaylistRefreshTaskState } from '../lib/playlist-refresh-queue.js';
 import { downloadProgressTopic } from '../lib/download-queue.js';
 import { startVideoDetailsUpdates } from '../lib/video-details-events.js';
 import { videoDetailsTopic } from '../lib/video-details-topic.js';
 import { startVideoStatusUpdates } from '../lib/video-status-events.js';
 import { isTimeSensitiveVideoStatus, videoStatusTopic } from '../lib/video-status-topic.js';
-import db from '../db.js';
+import { downloadDatabase as db } from '../lib/database-repositories.js';
 import {
   getSubscriptionFeedRefreshStatus,
   subscriptionFeedRefreshTopic,
@@ -16,17 +18,17 @@ import {
 
 const router = Router();
 const FEED_EVENT_MAX_AGE_MS = Math.max(30_000,
-  Number(process.env.FEED_EVENT_MAX_AGE_MS)
-  || Number(process.env.TODAY_EVENT_MAX_AGE_MS)
+  Number(operationalEnvironment.FEED_EVENT_MAX_AGE_MS)
+  || Number(operationalEnvironment.TODAY_EVENT_MAX_AGE_MS)
   || 10 * 60_000);
 const DOWNLOAD_EVENT_MAX_AGE_MS = Math.max(60_000,
-  Number(process.env.DOWNLOAD_EVENT_MAX_AGE_MS) || 2 * 60 * 60_000);
+  Number(operationalEnvironment.DOWNLOAD_EVENT_MAX_AGE_MS) || 2 * 60 * 60_000);
 const VIDEO_DETAILS_EVENT_MAX_AGE_MS = Math.max(60_000,
-  Number(process.env.VIDEO_DETAILS_EVENT_MAX_AGE_MS)
-  || Number(process.env.LIVE_DETAILS_EVENT_MAX_AGE_MS)
+  Number(operationalEnvironment.VIDEO_DETAILS_EVENT_MAX_AGE_MS)
+  || Number(operationalEnvironment.LIVE_DETAILS_EVENT_MAX_AGE_MS)
   || 12 * 60 * 60_000);
 const VIDEO_STATUS_EVENT_MAX_AGE_MS = Math.max(60_000,
-  Number(process.env.VIDEO_STATUS_EVENT_MAX_AGE_MS) || 12 * 60 * 60_000);
+  Number(operationalEnvironment.VIDEO_STATUS_EVENT_MAX_AGE_MS) || 12 * 60 * 60_000);
 
 router.get('/subscription-feed', ensureAuth, async (req, res) => {
   const stream = openEventStream(req, res, FEED_EVENT_MAX_AGE_MS);
@@ -80,7 +82,12 @@ router.get('/playlist-refresh/:taskId', ensureAuth, async (req, res) => {
   if (stream.closed) return;
   if (latest?.status === 'complete') finish('ready');
   else if (latest?.status === 'failed') finish('failed');
-  else stream.send('pending');
+  else {
+    const durable = await getPlaylistRefreshTaskState(req.session.userId, taskId);
+    if (durable?.status === 'complete') finish('ready');
+    else if (durable?.status === 'failed') finish('failed');
+    else stream.send('pending');
+  }
 });
 
 router.get('/download/:videoId', ensureAuth, async (req, res) => {

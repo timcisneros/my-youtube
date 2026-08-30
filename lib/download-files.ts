@@ -4,9 +4,12 @@ import { randomUUID } from 'node:crypto';
 import LRUMap from './lru-map.js';
 import { incrementMetric } from './performance-metrics.js';
 import { projectPath } from './project-paths.js';
+import { runtimeConfig } from './runtime-config.js';
 
 const DOWNLOADS_DIR = projectPath('data', 'downloads');
+const DOWNLOAD_STORAGE_IDENTITY_PATH = path.join(DOWNLOADS_DIR, '.storage-identity');
 fs.mkdirSync(DOWNLOADS_DIR, { recursive: true });
+let storageIdentityPromise: Promise<string> | null = null;
 
 type DownloadedFormat = {
   formatId: string;
@@ -30,17 +33,46 @@ const manifestWrites = new Map<string, Promise<DownloadedFormat[]>>();
 const STAT_CACHE_TTL_MS = 5000;
 // A modest positive TTL keeps segment requests syscall-free while bounding
 // cross-worker staleness when another worker finishes a new local format.
-const MANIFEST_CACHE_TTL_MS = Math.min(5 * 60_000, Math.max(
-  5_000,
-  Number(process.env.DOWNLOAD_MANIFEST_CACHE_TTL_MS) || 30_000,
-));
-const MANIFEST_NEGATIVE_TTL_MS = Math.min(30_000, Math.max(
-  1_000,
-  Number(process.env.DOWNLOAD_MANIFEST_NEGATIVE_TTL_MS) || 5_000,
-));
+const MANIFEST_CACHE_TTL_MS = runtimeConfig.storage.manifestCacheTtlMs;
+const MANIFEST_NEGATIVE_TTL_MS = runtimeConfig.storage.manifestNegativeTtlMs;
 
 function validPart(value: string) {
   return /^[A-Za-z0-9_-]{1,64}$/.test(value);
+}
+
+function validStorageIdentity(value: string) {
+  return /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(value);
+}
+
+async function ensureDownloadStorageIdentity() {
+  if (storageIdentityPromise !== null) return storageIdentityPromise;
+  storageIdentityPromise = (async () => {
+    const candidate = randomUUID();
+    try {
+      const file = await fs.promises.open(DOWNLOAD_STORAGE_IDENTITY_PATH, 'wx', 0o600);
+      try {
+        await file.writeFile(`${candidate}\n`, 'utf8');
+        await file.sync();
+      } finally {
+        await file.close();
+      }
+      return candidate;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+    }
+    // A concurrent process may have created the file but not completed its
+    // first write yet. Keep this bounded and fail readiness on corruption.
+    for (let attempt = 0; attempt < 20; attempt++) {
+      const identity = (await fs.promises.readFile(DOWNLOAD_STORAGE_IDENTITY_PATH, 'utf8')).trim();
+      if (validStorageIdentity(identity)) return identity;
+      await new Promise(resolve => setTimeout(resolve, 25));
+    }
+    throw new Error('Download storage identity is missing or corrupt');
+  })().catch(error => {
+    storageIdentityPromise = null;
+    throw error;
+  });
+  return storageIdentityPromise;
 }
 
 function downloadedFormatPath(videoId: string, formatId: string) {
@@ -333,11 +365,13 @@ async function deleteVideoDownloadFiles(videoId: string) {
 
 export {
   DOWNLOADS_DIR,
+  DOWNLOAD_STORAGE_IDENTITY_PATH,
   backfillDownloadedFormatManifests,
   deleteVideoDownloadFiles,
   downloadedFormatManifestPath,
   downloadedFormatPath,
   getDownloadedFormat,
+  ensureDownloadStorageIdentity,
   invalidateDownloadedVideo,
   listDownloadedFormats,
   recordDownloadedFormats,

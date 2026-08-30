@@ -1,3 +1,4 @@
+import { operationalEnvironment } from './runtime-config.js';
 import path from 'node:path';
 
 // This module lives at lib/project-paths.ts in source mode and
@@ -6,12 +7,20 @@ import path from 'node:path';
 const inferredProjectRoot = import.meta.url.endsWith('.ts')
   ? path.resolve(import.meta.dirname, '..')
   : path.resolve(import.meta.dirname, '..', '..');
-const projectRoot = process.env.APP_ROOT
-  ? path.resolve(process.env.APP_ROOT)
+const projectRoot = operationalEnvironment.APP_ROOT
+  ? path.resolve(operationalEnvironment.APP_ROOT)
   : inferredProjectRoot;
 
 function projectPath(...parts: string[]) {
   return path.join(projectRoot, ...parts);
 }
 
-export { projectPath };
+// Code and immutable assets always belong to the installed release. APP_ROOT
+// relocates mutable application data only; treating it as a source root makes
+// workers lose views, browser fixtures, and public assets when data is mounted
+// on a separate volume.
+function sourcePath(...parts: string[]) {
+  return path.join(inferredProjectRoot, ...parts);
+}
+
+export { projectPath, sourcePath };

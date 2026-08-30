@@ -1,3 +1,4 @@
+import { operationalEnvironment } from './runtime-config.js';
 /**
  * WebSocket transport for extraction events. Both WebSocket and SSE consume
  * the same cross-worker task-event topic.
@@ -15,8 +16,8 @@ import {
 
 let wss = null;
 const connectionCleanups = new Set<() => void>();
-const STATUS_CONNECTION_MAX_AGE_MS = Math.max(10_000, Number(process.env.STATUS_CONNECTION_MAX_AGE_MS) || 45_000);
-const STATUS_WS_MAX_BUFFERED_BYTES = Math.max(16 * 1024, Number(process.env.STATUS_WS_MAX_BUFFERED_BYTES) || 256 * 1024);
+const STATUS_CONNECTION_MAX_AGE_MS = Math.max(10_000, Number(operationalEnvironment.STATUS_CONNECTION_MAX_AGE_MS) || 45_000);
+const STATUS_WS_MAX_BUFFERED_BYTES = Math.max(16 * 1024, Number(operationalEnvironment.STATUS_WS_MAX_BUFFERED_BYTES) || 256 * 1024);
 
 function sendStatus(ws, data): boolean {
   try {

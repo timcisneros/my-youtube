@@ -1,3 +1,4 @@
+import { operationalEnvironment } from './runtime-config.js';
 import { Worker } from 'node:worker_threads';
 import { compactExtractionResult } from './extraction-result.js';
 import { incrementMetric, observeMetric, setMetricGauge } from './performance-metrics.js';
@@ -27,17 +28,17 @@ type ParserLane = {
 };
 
 const PARSE_OFFLOAD_THRESHOLD_BYTES = Math.max(64 * 1024,
-  Number(process.env.UPSTREAM_PARSE_OFFLOAD_BYTES) || 256 * 1024);
+  Number(operationalEnvironment.UPSTREAM_PARSE_OFFLOAD_BYTES) || 256 * 1024);
 const PARSE_WORKER_MAX_PENDING = Math.min(64, Math.max(1,
-  Number(process.env.UPSTREAM_PARSE_WORKER_MAX_PENDING) || 16));
+  Number(operationalEnvironment.UPSTREAM_PARSE_WORKER_MAX_PENDING) || 16));
 const PARSE_WORKER_TIMEOUT_MS = Math.max(500,
-  Number(process.env.UPSTREAM_PARSE_WORKER_TIMEOUT_MS) || 5_000);
+  Number(operationalEnvironment.UPSTREAM_PARSE_WORKER_TIMEOUT_MS) || 5_000);
 const EXTRACTION_PARSE_OFFLOAD_THRESHOLD_BYTES = Math.max(64 * 1024,
-  Number(process.env.EXTRACTION_PARSE_OFFLOAD_BYTES) || PARSE_OFFLOAD_THRESHOLD_BYTES);
+  Number(operationalEnvironment.EXTRACTION_PARSE_OFFLOAD_BYTES) || PARSE_OFFLOAD_THRESHOLD_BYTES);
 const EXTRACTION_PARSE_WORKER_MAX_PENDING = Math.min(32, Math.max(1,
-  Number(process.env.EXTRACTION_PARSE_WORKER_MAX_PENDING) || 8));
+  Number(operationalEnvironment.EXTRACTION_PARSE_WORKER_MAX_PENDING) || 8));
 const EXTRACTION_PARSE_WORKER_TIMEOUT_MS = Math.max(500,
-  Number(process.env.EXTRACTION_PARSE_WORKER_TIMEOUT_MS) || 10_000);
+  Number(operationalEnvironment.EXTRACTION_PARSE_WORKER_TIMEOUT_MS) || 10_000);
 
 let sequence = 0;
 const upstreamLane: ParserLane = {
@@ -223,14 +224,14 @@ function extractEmbeddedJsonSync(buffer: Buffer, marker: string) {
 }
 
 function parseJsonBuffer(buffer: Buffer): Promise<ParsedJson> | ParsedJson {
-  if (process.env.UPSTREAM_PARSE_WORKER === '0' || buffer.byteLength < PARSE_OFFLOAD_THRESHOLD_BYTES) {
+  if (operationalEnvironment.UPSTREAM_PARSE_WORKER === '0' || buffer.byteLength < PARSE_OFFLOAD_THRESHOLD_BYTES) {
     return JSON.parse(buffer.toString('utf8'));
   }
   return enqueueParse(upstreamLane, 'json', buffer) as Promise<ParsedJson>;
 }
 
 function parseEmbeddedJsonBuffer(buffer: Buffer, marker: string): Promise<ParsedJson> | ParsedJson {
-  if (process.env.UPSTREAM_PARSE_WORKER === '0' || buffer.byteLength < PARSE_OFFLOAD_THRESHOLD_BYTES) {
+  if (operationalEnvironment.UPSTREAM_PARSE_WORKER === '0' || buffer.byteLength < PARSE_OFFLOAD_THRESHOLD_BYTES) {
     return extractEmbeddedJsonSync(buffer, marker);
   }
   return enqueueParse(upstreamLane, 'embedded-json', buffer, marker) as Promise<ParsedJson>;
@@ -241,8 +242,8 @@ function parseExtractionJsonBuffer(
   extractedVia: string,
 ): Promise<ParsedJson> | ParsedJson {
   if (
-    process.env.UPSTREAM_PARSE_WORKER === '0'
-    || process.env.EXTRACTION_PARSE_WORKER === '0'
+    operationalEnvironment.UPSTREAM_PARSE_WORKER === '0'
+    || operationalEnvironment.EXTRACTION_PARSE_WORKER === '0'
     || buffer.byteLength < EXTRACTION_PARSE_OFFLOAD_THRESHOLD_BYTES
   ) {
     const info = JSON.parse(buffer.toString('utf8'));

@@ -1,3 +1,4 @@
+import { operationalEnvironment } from './runtime-config.js';
 /**
  * Hot segment cache — caches frequently-requested video segments in Redis.
  * When multiple users watch the same video, segments are served from Redis
@@ -12,12 +13,12 @@ import { incrementMetric, observeMetric, setMetricGauge } from './performance-me
 const MAX_SEGMENT_SIZE = 2 * 1024 * 1024; // 2MB
 const SEGMENT_TTL = 30 * 60; // 30 minutes in seconds
 const HOT_THRESHOLD = 2; // Cache after 2nd request
-const WRITE_BUDGET_BYTES = Math.max(16 * 1024 * 1024, Number(process.env.SEGMENT_CACHE_WRITE_BUDGET_BYTES) || 128 * 1024 * 1024);
+const WRITE_BUDGET_BYTES = Math.max(16 * 1024 * 1024, Number(operationalEnvironment.SEGMENT_CACHE_WRITE_BUDGET_BYTES) || 128 * 1024 * 1024);
 const NEGATIVE_CACHE_MS = 15_000;
 const BUDGET_KEY = 'seg:write-budget';
-const COLLECTION_BUDGET_BYTES = Math.max(MAX_SEGMENT_SIZE, Number(process.env.SEGMENT_CACHE_COLLECTION_BUDGET_BYTES) || 16 * 1024 * 1024);
-const MAX_SEGMENT_FLIGHTS = Math.max(8, Number(process.env.MAX_SEGMENT_FLIGHTS) || 128);
-const SEGMENT_FLIGHT_TIMEOUT_MS = Math.max(5_000, Number(process.env.SEGMENT_FLIGHT_TIMEOUT_MS) || 45_000);
+const COLLECTION_BUDGET_BYTES = Math.max(MAX_SEGMENT_SIZE, Number(operationalEnvironment.SEGMENT_CACHE_COLLECTION_BUDGET_BYTES) || 16 * 1024 * 1024);
+const MAX_SEGMENT_FLIGHTS = Math.max(8, Number(operationalEnvironment.MAX_SEGMENT_FLIGHTS) || 128);
+const SEGMENT_FLIGHT_TIMEOUT_MS = Math.max(5_000, Number(operationalEnvironment.SEGMENT_FLIGHT_TIMEOUT_MS) || 45_000);
 let activeCollectionBytes = 0;
 
 type SegmentPayload = {

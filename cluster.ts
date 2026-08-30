@@ -1,7 +1,10 @@
+import 'dotenv/config';
+
 import cluster from 'node:cluster';
 import os from 'node:os';
 import { fork as forkProcess } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { runtimeConfig } from './lib/runtime-config.js';
 
 type MetricsCollection = {
   requesters: Array<{ worker: import('node:cluster').Worker; requestId: string }>;
@@ -13,35 +16,37 @@ type MetricsCollection = {
 const availableCpuCount = typeof os.availableParallelism === 'function'
   ? os.availableParallelism()
   : os.cpus().length;
-const configuredWorkerCount = Number(process.env.WEB_CONCURRENCY || process.env.WORKER_COUNT);
 const WORKER_COUNT = Math.max(1, Math.min(16,
-  Number.isFinite(configuredWorkerCount) && configuredWorkerCount > 0
-    ? Math.floor(configuredWorkerCount)
+  runtimeConfig.cluster.requestedWorkers > 0
+    ? runtimeConfig.cluster.requestedWorkers
     : Math.min(availableCpuCount, 4),
 ));
-const METRICS_COLLECTION_TIMEOUT_MS = Math.max(100, Number(process.env.CLUSTER_METRICS_TIMEOUT_MS) || 1_000);
-const METRICS_SNAPSHOT_TTL_MS = Math.max(250, Number(process.env.METRICS_SNAPSHOT_TTL_MS) || 1_000);
+const METRICS_COLLECTION_TIMEOUT_MS = runtimeConfig.cluster.metricsCollectionTimeoutMs;
+const METRICS_SNAPSHOT_TTL_MS = runtimeConfig.cluster.metricsSnapshotTtlMs;
 
 if (cluster.isPrimary) {
   const metricsCollections = new Map<string, MetricsCollection>();
   const workerSlots = new Map<number, number>();
   let activeMetricsCollectionId: string | null = null;
   let cachedMetricsBody: { body: string; expiresAt: number } | null = null;
+  let shuttingDown = false;
+  let migrationChild: ReturnType<typeof forkProcess> | null = null;
   console.log(`Primary ${process.pid} starting ${WORKER_COUNT} workers`);
 
   async function runMigrationsOnce() {
-    if (process.env.SKIP_DATABASE_MIGRATIONS === '1') return;
+    if (runtimeConfig.database.skipMigrations) return;
     const migrationEntry = fileURLToPath(import.meta.url.endsWith('.ts')
       ? new URL('./migrate.ts', import.meta.url)
       : new URL('./migrate.js', import.meta.url));
     await new Promise<void>((resolve, reject) => {
-      const child = forkProcess(migrationEntry, [], {
-        env: process.env,
+      const child = migrationChild = forkProcess(migrationEntry, [], {
+        env: { ...process.env, DATABASE_PROCESS_ROLE: 'migrator' },
         execArgv: process.execArgv,
         stdio: 'inherit',
       });
       child.once('error', reject);
       child.once('exit', (code, signal) => {
+        migrationChild = null;
         if (code === 0) resolve();
         else reject(new Error(`Database migration process failed (code=${code}, signal=${signal})`));
       });
@@ -112,6 +117,7 @@ if (cluster.isPrimary) {
   }
 
   function forkWorker(slot: number) {
+    if (shuttingDown) return null;
     const worker = cluster.fork({
       CLUSTER_WORKER_COUNT: String(WORKER_COUNT),
       CLUSTER_WORKER_SLOT: String(slot),
@@ -120,6 +126,40 @@ if (cluster.isPrimary) {
     attachWorker(worker);
     return worker;
   }
+
+  function finishPrimaryShutdown() {
+    if (!shuttingDown || workerSlots.size > 0) return;
+    console.log(`Primary ${process.pid} shutdown complete`);
+    process.exit(0);
+  }
+
+  function shutdownPrimary(signal: string) {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    console.log(`Primary ${process.pid} draining workers`, { signal });
+    migrationChild?.kill('SIGTERM');
+    for (const collection of metricsCollections.values()) clearTimeout(collection.timer);
+    metricsCollections.clear();
+    activeMetricsCollectionId = null;
+    cachedMetricsBody = null;
+    const workers = Object.values(cluster.workers || {}).filter(
+      (worker): worker is import('node:cluster').Worker => Boolean(worker),
+    );
+    for (const worker of workers) {
+      if (worker.isConnected()) worker.send({ type: 'shutdown', signal });
+      else worker.process.kill('SIGTERM');
+    }
+    if (!workers.length) finishPrimaryShutdown();
+    const deadline = setTimeout(() => {
+      console.error(`Primary ${process.pid} shutdown deadline exceeded`);
+      for (const worker of Object.values(cluster.workers || {})) worker?.process.kill('SIGKILL');
+      process.exit(1);
+    }, runtimeConfig.lifecycle.shutdownGraceMs + 5_000);
+    deadline.unref();
+  }
+
+  process.on('SIGTERM', () => shutdownPrimary('SIGTERM'));
+  process.on('SIGINT', () => shutdownPrimary('SIGINT'));
 
   await runMigrationsOnce();
   // The schema is ready now; every current and replacement worker can skip
@@ -136,6 +176,11 @@ if (cluster.isPrimary) {
       collection.requesters = collection.requesters.filter(requester => requester.worker.id !== worker.id);
       collection.expectedWorkerIds.delete(worker.id);
       if (!collection.expectedWorkerIds.size) finishMetricsCollection(requestId);
+    }
+    if (shuttingDown) {
+      console.log(`Worker ${worker.process.pid} drained (code=${code}, signal=${signal})`);
+      finishPrimaryShutdown();
+      return;
     }
     console.error(`Worker ${worker.process.pid} exited (code=${code}, signal=${signal}) — restarting`);
     forkWorker(slot);

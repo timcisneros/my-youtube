@@ -1,3 +1,4 @@
+import { operationalEnvironment } from './runtime-config.js';
 import { timingSafeEqual } from 'node:crypto';
 
 function normalizedAddress(value: unknown) {
@@ -33,8 +34,8 @@ function metricsTokenFromRequest(req) {
 }
 
 function isMetricsRequestAuthorized(req) {
-  if (process.env.METRICS_ALLOW_PUBLIC === '1') return true;
-  const expectedToken = String(process.env.METRICS_TOKEN || '').trim();
+  if (operationalEnvironment.METRICS_ALLOW_PUBLIC === '1') return true;
+  const expectedToken = String(operationalEnvironment.METRICS_TOKEN || '').trim();
   const actualToken = metricsTokenFromRequest(req);
   if (expectedToken && actualToken && safeTokenEqual(actualToken, expectedToken)) return true;
   return isLoopback(requestClientAddress(req));

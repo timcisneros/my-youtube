@@ -73,7 +73,7 @@
       </nav>
     <% } %>
 
-    <script>
+    <script nonce="<%= cspNonce %>">
     (function() {
       function fetchJsonWithDeadline(url, options, timeoutMs) {
         var controller = new AbortController();

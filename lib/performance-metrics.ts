@@ -1,4 +1,6 @@
+import { operationalEnvironment } from './runtime-config.js';
 import { monitorEventLoopDelay, performance } from 'node:perf_hooks';
+import { runtimeConfig } from './runtime-config.js';
 
 type Labels = Record<string, string | number | boolean>;
 type MetricHistogram = { count: number; sum: number; limits: number[]; buckets: number[] };
@@ -16,9 +18,9 @@ const pendingClusterCollections = new Map<string, (bodies: string[]) => void>();
 const HISTOGRAM_BUCKETS_MS = [5, 10, 25, 50, 100, 250, 500, 1000, 2500, 5000, 10_000, 30_000];
 const HISTOGRAM_BUCKETS_SECONDS = [0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30];
 const HISTOGRAM_BUCKETS_BYTES = [1024, 4096, 16_384, 65_536, 262_144, 524_288, 1_048_576, 2_097_152, 4_194_304];
-const MAX_METRIC_SERIES = Math.max(100, Number(process.env.MAX_METRIC_SERIES) || 2_000);
-const CLUSTER_METRICS_TIMEOUT_MS = Math.max(100, Number(process.env.CLUSTER_METRICS_TIMEOUT_MS) || 1_500);
-const METRICS_SNAPSHOT_TTL_MS = Math.max(250, Number(process.env.METRICS_SNAPSHOT_TTL_MS) || 1_000);
+const MAX_METRIC_SERIES = runtimeConfig.metrics.maximumSeries;
+const CLUSTER_METRICS_TIMEOUT_MS = runtimeConfig.cluster.metricsCollectionTimeoutMs;
+const METRICS_SNAPSHOT_TTL_MS = runtimeConfig.cluster.metricsSnapshotTtlMs;
 const KNOWN_HTTP_METHODS = new Set(['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS']);
 const eventLoopDelay = monitorEventLoopDelay({ resolution: 20 });
 let droppedMetricSeries = 0;
@@ -268,7 +270,7 @@ function renderCachedPerformanceMetrics(commonLabels: Labels = {}) {
 }
 
 function collectPerformanceMetricsUncached() {
-  if (!process.send || !process.env.CLUSTER_WORKER_COUNT || process.env.METRICS_CLUSTER_AGGREGATION === '0') {
+  if (!process.send || runtimeConfig.cluster.workerCount === 1 || operationalEnvironment.METRICS_CLUSTER_AGGREGATION === '0') {
     return Promise.resolve(renderCachedPerformanceMetrics());
   }
 
@@ -309,7 +311,7 @@ function collectPerformanceMetrics() {
 
 process.on('message', (rawMessage: MetricsMessage) => {
   const message = rawMessage || {};
-  if (message.type === 'performance-metrics-snapshot-request' && message.requestId && process.send && process.env.CLUSTER_WORKER_COUNT) {
+  if (message.type === 'performance-metrics-snapshot-request' && message.requestId && process.send && runtimeConfig.cluster.workerCount > 1) {
     try {
       process.send({
         type: 'performance-metrics-snapshot',

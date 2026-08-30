@@ -1071,6 +1071,7 @@ async function configureConditions(browserName, page, network, device) {
 async function prewarmBenchmarkServer(baseURL) {
   const paths = [
     '/__player-benchmark',
+    '/player-abr-controller.js?v=1',
     '/native-player-engine.js?v=18',
     '/__player-benchmark/mux-player.js',
     '/api/stream/PLAYERTEST1/dash.mpd',

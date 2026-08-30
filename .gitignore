@@ -1,6 +1,7 @@
 node_modules/
 data/
 dist/
+public/assets/
 tmp/
 test-results/
 playwright-report/

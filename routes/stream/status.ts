@@ -1,8 +1,9 @@
+import { operationalEnvironment } from '../../lib/runtime-config.js';
 import { extractionStatus } from './shared.js';
 import { openEventStream } from '../../lib/sse.js';
 import { publishTaskEvent, subscribeTaskEvents } from '../../lib/task-events.js';
 
-const STATUS_CONNECTION_MAX_AGE_MS = Math.max(10_000, Number(process.env.STATUS_CONNECTION_MAX_AGE_MS) || 45_000);
+const STATUS_CONNECTION_MAX_AGE_MS = Math.max(10_000, Number(operationalEnvironment.STATUS_CONNECTION_MAX_AGE_MS) || 45_000);
 
 function extractionProgressTopic(videoId: string) {
   return `extraction-progress:${videoId}`;

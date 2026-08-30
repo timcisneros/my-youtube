@@ -1,6 +1,6 @@
 import { Router, type RequestHandler } from 'express';
 import { createShareVideoToken, createStreamToken, ensureAuth, loginRedirectPath } from '../auth.js';
-import db from '../db.js';
+import { mediaMetadataDatabase as db } from '../lib/database-repositories.js';
 import { runtimeAssetUrl } from '../lib/runtime-assets.js';
 import {
   VIDEO_ID_RE,
@@ -106,12 +106,17 @@ router.get('/:videoId', ensureAuth, async (req, res) => {
     res.removeHeader('X-Frame-Options');
     res.set({
       'Cache-Control': 'no-store',
-      'Content-Security-Policy': "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; media-src 'self' blob:; connect-src 'self'; font-src 'self'; frame-ancestors 'self' https://discord.com https://*.discord.com https://discordapp.com https://*.discordapp.com; base-uri 'none'; form-action 'none'; object-src 'none'",
+      'Content-Security-Policy': `default-src 'none'; script-src 'self' 'nonce-${res.locals.cspNonce}'; style-src 'self'; img-src 'self' data:; media-src 'self' blob:; connect-src 'self'; font-src 'self'; frame-ancestors 'self' https://discord.com https://*.discord.com https://discordapp.com https://*.discordapp.com; base-uri 'none'; form-action 'none'; object-src 'none'`,
     });
     return res.render('embed-player', {
       share,
       streamToken,
+      playerRuntimeRegistryUrl: runtimeAssetUrl('player-runtime-registry.js'),
+      playbackSessionUrl: runtimeAssetUrl('playback-session.js'),
+      playerRecoveryCoordinatorUrl: runtimeAssetUrl('player-recovery-coordinator.js'),
+      playerAbrControllerUrl: runtimeAssetUrl('player-abr-controller.js'),
       nativePlayerUrl: runtimeAssetUrl('native-player-engine.min.js'),
+      playerRuntimeUrl: runtimeAssetUrl('player-runtime.js'),
       embedPlayerUrl: runtimeAssetUrl('embed-player.js'),
       embedStylesUrl: runtimeAssetUrl('embed-player.css'),
     });

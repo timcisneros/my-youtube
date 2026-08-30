@@ -1,7 +1,7 @@
 /**
  * Duration helpers — fetch, cache, and format video durations.
  */
-import db from '../db.js';
+import { mediaMetadataDatabase as db } from '../lib/database-repositories.js';
 import { cache } from './shared.js';
 import type { VideoCardMetadata } from '../types.js';
 

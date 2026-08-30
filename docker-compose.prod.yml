@@ -1,8 +1,66 @@
-# Immutable small-host production release: one Node process, SQLite, and Nginx.
+# Immutable small-host production release: two alternating Node slots behind a
+# long-lived Nginx gateway. Only one slot receives new requests, while the
+# previous slot remains available for connection draining and instant rollback.
 # Images are built by .github/workflows/production-release.yml. Deploy through
 # deploy/production-release.sh; do not run `up --build` on the production host.
 
 name: my-youtube-production
+
+x-app-environment: &app_environment
+  NODE_ENV: production
+  SESSION_SECRET: ${SESSION_SECRET:?Set SESSION_SECRET in .env.production}
+  STREAM_SECRET: ${STREAM_SECRET:-}
+  COOKIES_FILE_PATH: /app/data/cookies.txt
+
+x-app-volumes: &app_volumes
+  - app_data:/app/data
+
+x-web-service: &web_service
+  pull_policy: missing
+  restart: unless-stopped
+  command: ["node", "dist/server.js"]
+  stop_grace_period: 30s
+  expose:
+    - "3000"
+  environment: &web_environment
+    <<: *app_environment
+    NODE_ENV: production
+    PORT: 3000
+    WEB_CONCURRENCY: 1
+    SKIP_DATABASE_MIGRATIONS: "1"
+    TRUST_PROXY_HOPS: 1
+    NODE_OPTIONS: --max-old-space-size=384
+    MAX_CONCURRENT_YTDLP: 2
+    YTDLP_MAX_QUEUE: 16
+    YTDLP_QUEUE_TIMEOUT_MS: 75000
+    EXTRACTION_DEADLINE_MS: 75000
+    INNERTUBE_HEDGE_DELAY_MS: 750
+    WATCH_TIME_WRITE_DELAY_MS: 5000
+    WATCH_TIME_MAX_PENDING: 1000
+    STATUS_MAX_CONNECTIONS: 200
+    STATUS_MAX_CONNECTIONS_PER_IP: 4
+    OUTBOUND_MEDIA_GLOBAL_CONCURRENCY: 16
+    OUTBOUND_MEDIA_MAX_QUEUE: 64
+    MAX_SEGMENT_FLIGHTS: 32
+    SINGLEFLIGHT_MAX_KEYS: 200
+    PAGINATION_MAX_PAGE: 2500
+    METRICS_TOKEN: ${METRICS_TOKEN:-}
+  volumes: *app_volumes
+  healthcheck:
+    test:
+      - CMD
+      - node
+      - -e
+      - fetch('http://127.0.0.1:3000/health/ready').then(r=>{if(!r.ok)process.exit(1)}).catch(()=>process.exit(1))
+    interval: 10s
+    timeout: 5s
+    retries: 6
+    start_period: 30s
+  mem_limit: 640m
+  security_opt:
+    - no-new-privileges:true
+  cap_drop:
+    - ALL
 
 services:
   migrate:
@@ -10,75 +68,36 @@ services:
     pull_policy: missing
     restart: "no"
     command: ["node", "dist/migrate.js"]
-    environment: &app_environment
-      NODE_ENV: production
-      SESSION_SECRET: ${SESSION_SECRET:?Set SESSION_SECRET in .env.production}
-      STREAM_SECRET: ${STREAM_SECRET:-}
-      COOKIES_FILE_PATH: /app/data/cookies.txt
-    volumes: &app_volumes
-      - app_data:/app/data
-    security_opt:
-      - no-new-privileges:true
-    cap_drop:
-      - ALL
-
-  web:
-    image: ${APP_IMAGE:?Set APP_IMAGE}:${RELEASE_SHA:?Set RELEASE_SHA}
-    pull_policy: missing
-    restart: unless-stopped
-    command: ["node", "dist/server.js"]
-    stop_grace_period: 30s
-    expose:
-      - "3000"
     environment:
       <<: *app_environment
-      NODE_ENV: production
-      PORT: 3000
-      WEB_CONCURRENCY: 1
-      SKIP_DATABASE_MIGRATIONS: "1"
-      TRUST_PROXY_HOPS: 1
-      NODE_OPTIONS: --max-old-space-size=384
-      MAX_CONCURRENT_YTDLP: 2
-      YTDLP_MAX_QUEUE: 16
-      YTDLP_QUEUE_TIMEOUT_MS: 75000
-      EXTRACTION_DEADLINE_MS: 75000
-      INNERTUBE_HEDGE_DELAY_MS: 750
-      WATCH_TIME_WRITE_DELAY_MS: 5000
-      WATCH_TIME_MAX_PENDING: 1000
-      STATUS_MAX_CONNECTIONS: 200
-      STATUS_MAX_CONNECTIONS_PER_IP: 4
-      OUTBOUND_MEDIA_GLOBAL_CONCURRENCY: 16
-      OUTBOUND_MEDIA_MAX_QUEUE: 64
-      MAX_SEGMENT_FLIGHTS: 32
-      SINGLEFLIGHT_MAX_KEYS: 200
-      PAGINATION_MAX_PAGE: 2500
-      METRICS_TOKEN: ${METRICS_TOKEN:-}
-    volumes:
-      *app_volumes
-    healthcheck:
-      test:
-        - CMD
-        - node
-        - -e
-        - fetch('http://127.0.0.1:3000/health/ready').then(r=>{if(!r.ok)process.exit(1)}).catch(()=>process.exit(1))
-      interval: 10s
-      timeout: 5s
-      retries: 6
-      start_period: 30s
-    mem_limit: 640m
+      DATABASE_MIGRATION_PHASE: ${DATABASE_MIGRATION_PHASE:-expand}
+    volumes: *app_volumes
     security_opt:
       - no-new-privileges:true
     cap_drop:
       - ALL
 
+  web_blue:
+    <<: *web_service
+    image: ${APP_IMAGE:?Set APP_IMAGE}:${WEB_BLUE_RELEASE:?Set WEB_BLUE_RELEASE}
+
+  web_green:
+    <<: *web_service
+    image: ${APP_IMAGE:?Set APP_IMAGE}:${WEB_GREEN_RELEASE:?Set WEB_GREEN_RELEASE}
+
   edge:
-    image: ${EDGE_IMAGE:?Set EDGE_IMAGE}:${RELEASE_SHA:?Set RELEASE_SHA}
+    # The gateway is deliberately not replaced during ordinary application
+    # releases. EDGE_RELEASE changes only when the gateway topology itself is
+    # upgraded; application assets are proxied from the active web slot.
+    image: ${EDGE_IMAGE:?Set EDGE_IMAGE}:${EDGE_RELEASE:?Set EDGE_RELEASE}
     pull_policy: missing
     restart: unless-stopped
     ports:
       - "127.0.0.1:${PRODUCTION_PORT:-8080}:80"
     volumes:
       - thumbnail_cache:/var/cache/nginx/thumbnails
+      - ./deploy/nginx-compose.conf:/etc/nginx/nginx.conf:ro
+      - ./.release-state/nginx:/etc/nginx/runtime:ro
     healthcheck:
       test: ["CMD", "wget", "-q", "--spider", "http://127.0.0.1/health/ready"]
       interval: 10s
@@ -94,8 +113,8 @@ services:
     image: ${APP_IMAGE:?Set APP_IMAGE}:${RELEASE_SHA:?Set RELEASE_SHA}
     pull_policy: missing
     profiles: [maintenance]
-    entrypoint: ["tar"]
-    command: ["--help"]
+    entrypoint: ["node"]
+    command: ["dist/scripts/backup-data.js", "--help"]
     volumes:
       - app_data:/data:ro
       - ./backups:/backup

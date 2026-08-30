@@ -5,12 +5,20 @@
 import { Queue, QueueEvents, type Job } from 'bullmq';
 import { incrementMetric, setMetricGauge } from './performance-metrics.js';
 import { watchQueueMetricEvents } from './queue-metrics-events.js';
+import { runtimeConfig } from './runtime-config.js';
+import logger from './logger.js';
+import { sanitizePlaybackAttemptId } from './playback-trace.js';
 import {
   queueAdmissionKeys,
   releaseQueueJob,
   reserveQueueJob,
   type QueueAdmissionClient,
 } from './queue-admission.js';
+import {
+  observeWorkerAvailability,
+  waitForWorkerLoss,
+  type HeartbeatRedis,
+} from './worker-heartbeat.js';
 
 let queue = null;
 let queueEvents = null;
@@ -18,24 +26,15 @@ let connection = null;
 let queueReady = false;
 let queueCircuitUntil = 0;
 
-const QUEUE_CONNECT_TIMEOUT_MS = Math.max(500, Number(process.env.REDIS_CONNECT_TIMEOUT_MS) || 2500);
-const QUEUE_OPERATION_TIMEOUT_MS = Math.max(250, Number(process.env.REDIS_OPERATION_TIMEOUT_MS) || 2000);
-const EXTRACTION_QUEUE_MAX_JOBS = Math.max(2, Number(process.env.EXTRACTION_QUEUE_MAX_JOBS) || 200);
-const EXTRACTION_QUEUE_PLAYBACK_RESERVE = Math.max(
-  1,
-  Math.min(EXTRACTION_QUEUE_MAX_JOBS - 1, Number(process.env.EXTRACTION_QUEUE_PLAYBACK_RESERVE) || 50),
-);
+const QUEUE_CONNECT_TIMEOUT_MS = runtimeConfig.redis.connectTimeoutMs;
+const QUEUE_OPERATION_TIMEOUT_MS = runtimeConfig.redis.commandTimeoutMs;
+const EXTRACTION_QUEUE_MAX_JOBS = runtimeConfig.queues.extraction.maximumJobs;
+const EXTRACTION_QUEUE_PLAYBACK_RESERVE = runtimeConfig.queues.extraction.playbackReserve;
 const EXTRACTION_QUEUE_MAX_BACKGROUND = EXTRACTION_QUEUE_MAX_JOBS - EXTRACTION_QUEUE_PLAYBACK_RESERVE;
-const EXTRACTION_QUEUE_ADMISSION_LEASE_MS = Math.max(
-  60_000,
-  Number(process.env.EXTRACTION_QUEUE_ADMISSION_LEASE_MS) || 15 * 60_000,
-);
-const EXTRACTION_QUEUE_JOB_MAX_AGE_MS = Math.max(
-  30_000,
-  Number(process.env.EXTRACTION_QUEUE_JOB_MAX_AGE_MS) || 3 * 60_000,
-);
-const QUEUE_METRICS_DEBOUNCE_MS = Math.max(25, Number(process.env.QUEUE_METRICS_DEBOUNCE_MS) || 100);
-const ownsQueueMetrics = !process.env.CLUSTER_WORKER_COUNT || process.env.CLUSTER_WORKER_SLOT === '0';
+const EXTRACTION_QUEUE_ADMISSION_LEASE_MS = runtimeConfig.queues.extraction.admissionLeaseMs;
+const EXTRACTION_QUEUE_JOB_MAX_AGE_MS = runtimeConfig.workers.extractionJobMaxAgeMs;
+const QUEUE_METRICS_DEBOUNCE_MS = runtimeConfig.queues.metricsDebounceMs;
+const ownsQueueMetrics = runtimeConfig.cluster.workerCount === 1 || runtimeConfig.cluster.workerSlot === 0;
 let stalePrunePromise: Promise<number> | null = null;
 
 function withDeadline<T>(promise: Promise<T>, timeoutMs: number, label: string): Promise<T> {
@@ -105,7 +104,7 @@ async function pruneStaleJobs(client: QueueAdmissionClient) {
 }
 
 async function initQueue() {
-  const queueRedisUrl = process.env.QUEUE_REDIS_URL || process.env.REDIS_URL;
+  const queueRedisUrl = runtimeConfig.redis.queueUrl;
   if (!queueRedisUrl) return false;
   let candidateQueue: Queue | null = null;
   let candidateEvents: QueueEvents | null = null;
@@ -178,12 +177,39 @@ async function enqueueExtraction(videoId, timeoutMs) {
     : 'playback';
   const priority = priorityName === 'playback' ? 1 : 10;
   const jobId = `extract:${videoId}`;
+  const playbackAttemptId = sanitizePlaybackAttemptId(options.playbackAttemptId);
+
+  function mergedTrace(data) {
+    const previous = data && data.trace && typeof data.trace === 'object' ? data.trace : {};
+    const linked = Array.isArray(previous.linkedAttemptIds)
+      ? previous.linkedAttemptIds.filter(value => sanitizePlaybackAttemptId(value))
+      : [];
+    if (playbackAttemptId && linked.indexOf(playbackAttemptId) === -1) linked.push(playbackAttemptId);
+    return {
+      originAttemptId: sanitizePlaybackAttemptId(previous.originAttemptId) || playbackAttemptId,
+      linkedAttemptIds: linked.slice(-8),
+    };
+  }
 
   let job;
+  let admissionRedisClient: QueueAdmissionClient | null = null;
   let admissionStatus: 'reserved' | 'joined' | null = null;
   try {
     const client = await withDeadline(admissionClient(), QUEUE_OPERATION_TIMEOUT_MS, 'BullMQ admission client');
     if (!client) throw new Error('BullMQ admission client unavailable');
+    admissionRedisClient = client;
+    const availability = await withDeadline(
+      observeWorkerAvailability(client as unknown as HeartbeatRedis, 'extraction'),
+      QUEUE_OPERATION_TIMEOUT_MS,
+      'Extraction worker availability',
+    );
+    if (availability.workers === 0) {
+      incrementMetric('extraction_queue_admission_total', {
+        priority: priorityName,
+        result: 'no_consumer',
+      });
+      return null;
+    }
     const admissionOptions = {
       namespace: 'extraction',
       jobId,
@@ -242,6 +268,7 @@ async function enqueueExtraction(videoId, timeoutMs) {
           forceRefresh: options.forceRefresh === true,
           preferRich: options.preferRich === true,
           preferCaptions: options.preferCaptions === true,
+          trace: mergedTrace(null),
         }, {
           jobId, // dedup by videoId
           priority,
@@ -266,18 +293,32 @@ async function enqueueExtraction(videoId, timeoutMs) {
     } else if (priorityName === 'playback') {
       // Promote an existing speculative job when the user actually clicks it.
       // changePriority is harmlessly rejected once a job is already active.
+      const promotedData = {
+        ...job.data,
+        priority: 'playback',
+        forceRefresh: job.data.forceRefresh === true || options.forceRefresh === true,
+        preferRich: job.data.preferRich === true || options.preferRich === true,
+        preferCaptions: job.data.preferCaptions === true || options.preferCaptions === true,
+      };
+      job.data = promotedData;
       await withDeadline(Promise.all([
         job.changePriority({ priority }).catch(() => {}),
-        job.updateData({
-          ...job.data,
-          priority: 'playback',
-          forceRefresh: job.data.forceRefresh === true || options.forceRefresh === true,
-          preferRich: job.data.preferRich === true || options.preferRich === true,
-          preferCaptions: job.data.preferCaptions === true || options.preferCaptions === true,
-        }).catch(() => {}),
+        job.updateData(promotedData).catch(() => {}),
       ]), QUEUE_OPERATION_TIMEOUT_MS, 'BullMQ promote');
       const keys = queueAdmissionKeys('extraction');
       await client.zrem(keys.background, jobId).catch(() => {});
+    }
+    if (playbackAttemptId) {
+      await withDeadline(job.updateData({
+        ...job.data,
+        trace: mergedTrace(job.data),
+      }), QUEUE_OPERATION_TIMEOUT_MS, 'BullMQ playback trace link').catch(() => {});
+      logger.debug('playback attempt linked to extraction job', {
+        videoId,
+        jobId,
+        playbackAttemptId,
+        admissionStatus,
+      });
     }
   } catch (err) {
     tripQueueCircuit(err);
@@ -288,11 +329,43 @@ async function enqueueExtraction(videoId, timeoutMs) {
   const startedAt = Date.now();
   const waitTimeoutMs = options.timeoutMs || 90000;
   try {
-    const result = await withDeadline(
+    const monitor = new AbortController();
+    const completion = withDeadline(
       job.waitUntilFinished(queueEvents, waitTimeoutMs),
       waitTimeoutMs + QUEUE_OPERATION_TIMEOUT_MS,
       'BullMQ wait',
+    ).then(
+      result => ({ kind: 'completed' as const, result }),
+      error => ({ kind: 'failed' as const, error }),
     );
+    const consumerLoss = admissionRedisClient
+      ? waitForWorkerLoss(
+        admissionRedisClient as unknown as HeartbeatRedis,
+        'extraction',
+        { signal: monitor.signal },
+      ).then((lost): { kind: 'consumer-lost' } | { kind: 'monitor-stopped' } => (
+        lost ? { kind: 'consumer-lost' } : { kind: 'monitor-stopped' }
+      ))
+      : new Promise<{ kind: 'monitor-stopped' }>(() => {});
+    const outcome = await Promise.race([completion, consumerLoss]);
+    monitor.abort();
+    if (outcome.kind === 'consumer-lost') {
+      const state = String(await withDeadline(
+        job.getState(),
+        QUEUE_OPERATION_TIMEOUT_MS,
+        'BullMQ lost-consumer state',
+      ).catch(() => 'unknown'));
+      if (state === 'waiting' || state === 'prioritized' || state === 'delayed' || state === 'waiting-children') {
+        await withDeadline(job.remove(), QUEUE_OPERATION_TIMEOUT_MS, 'BullMQ remove orphaned job').catch(() => {});
+      }
+      await releaseAdmission(jobId).catch(() => {});
+      incrementMetric('extraction_queue_consumer_lost_total', { state });
+      console.warn(`[extraction-queue] Consumer lease disappeared while ${videoId} was ${state}; using local fallback`);
+      return null;
+    }
+    if (outcome.kind === 'monitor-stopped') throw new Error('Extraction worker monitor stopped');
+    if (outcome.kind === 'failed') throw outcome.error;
+    const result = outcome.result;
     await releaseAdmission(jobId).catch(() => {});
     return { status: 'completed', result, waitMs: Date.now() - startedAt };
   } catch (err) {
@@ -345,4 +418,15 @@ async function promoteExtraction(videoId) {
 
 function hasQueue() { return queue !== null && queueEvents !== null && queueReady && Date.now() >= queueCircuitUntil; }
 
-export { initQueue, enqueueExtraction, promoteExtraction, hasQueue };
+async function closeQueue() {
+  const activeQueue = queue;
+  const activeEvents = queueEvents;
+  queue = null;
+  queueEvents = null;
+  queueReady = false;
+  queueCircuitUntil = 0;
+  setMetricGauge('extraction_queue_ready', 0);
+  await Promise.allSettled([activeQueue?.close(), activeEvents?.close()]);
+}
+
+export { initQueue, enqueueExtraction, promoteExtraction, hasQueue, closeQueue };

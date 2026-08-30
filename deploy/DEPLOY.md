@@ -25,23 +25,27 @@ reaching your users.
 ## Production Releases
 
 Use `.github/workflows/production-release.yml` for releases to the small-host
-production profile. A release is an exact commit, built once in CI and published
-as separate application and edge images. The production host never runs
-`git pull`, `pnpm install`, or `docker compose build`.
+production profile. Every successful `CI` run caused by a push to `master`
+automatically releases that exact tested commit. Pull requests and failed or
+cancelled CI runs never deploy. The workflow can also be started manually for a
+specific commit, tag, or branch; manual releases repeat the complete verification
+gate before publishing. A release is built once and published as separate
+application and edge images. The production host never runs `git pull`,
+`pnpm install`, or `docker compose build`.
 
 The release controller performs these steps under an exclusive host lock:
 
 1. Pull the new commit-tagged images and verify the Compose configuration.
-2. Stop the single application instance and make a timestamped data-volume backup.
-3. Run the database migration as a one-shot container.
-4. Start the application, require `/health/ready`, then start and validate Nginx.
-5. Check the public readiness URL when configured and record the release as current.
-6. Restore the previous image tag automatically if startup or validation fails.
+2. Make a timestamped online data-volume backup while the healthy slot continues serving.
+3. Run backward-compatible expand migrations as a one-shot container.
+4. Start the inactive application slot and require `/health/ready` before handoff.
+5. Atomically reload Nginx toward the candidate and verify the public readiness URL.
+6. Record the release while retaining the previous healthy slot for immediate rollback.
 
 Database migrations must remain backward-compatible with the immediately previous
 application release because rollback changes images, not database contents. The
-small-host profile has a brief maintenance interruption during backup and
-migration; it does not claim zero downtime.
+blue/green handoff does not intentionally interrupt application traffic; existing
+connections drain against the previous slot while new connections use the candidate.
 
 ### One-time production host setup
 
@@ -68,8 +72,7 @@ Keep TLS at the host reverse proxy or tunnel and forward it to
 
 ### GitHub production environment
 
-Create a protected GitHub environment named `production`, require a reviewer,
-and configure:
+Create a GitHub environment named `production` and configure:
 
 | Name | Kind | Purpose |
 | --- | --- | --- |
@@ -80,10 +83,14 @@ and configure:
 | `PRODUCTION_SSH_PRIVATE_KEY` | Secret | Dedicated deployment key |
 | `PRODUCTION_SSH_KNOWN_HOSTS` | Secret | Pinned `known_hosts` entry; never use `StrictHostKeyChecking=no` |
 
-Run **Production release** from GitHub Actions and provide the commit, tag, or
-branch. CI resolves it to a full commit SHA, repeats the release test gate,
-publishes non-overwritable SHA tags with provenance attestations, and deploys only
-after the production environment approval.
+For fully automatic continuous deployment, do not configure required reviewers
+on the `production` environment. Add a required reviewer if you prefer CI-approved
+releases to pause for a human deployment approval. In either mode, GitHub resolves
+the release to a full commit SHA, publishes non-overwritable SHA tags with
+provenance attestations, verifies the application through the production edge,
+and then performs the health-gated blue/green handoff. **Production release** can
+still be run manually to redeploy another ref; that path runs the full release
+test suite itself because it is not inheriting a completed `CI` run.
 
 For an operator-initiated rollback on the host:
 

@@ -7,7 +7,7 @@
  *
  * Usage: pnpm run eval:explore
  */
-import db from '../db.js';
+import db from '../lib/database-provider.js';
 import { getExploreVideos, DEFAULT_EXPLORE_CONFIG } from '../youtube/explore.js';
 import type { ExploreConfig } from '../youtube/explore.js';
 

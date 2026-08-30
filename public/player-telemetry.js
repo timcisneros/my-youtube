@@ -1,4 +1,6 @@
-// Generated optional telemetry feature chunk from native-player-engine.js.
+// Optional player telemetry feature. This file is the canonical implementation
+// consumed by the native engine through the explicit window.PlayerTelemetry
+// browser boundary; the build only minifies it.
 (function () {
   'use strict';
   function isOnline() {
@@ -140,9 +142,17 @@
     var stats = {};
     try { stats = engine._player.getStats() || {}; } catch (e) {}
     var active = stats.activeVariant || {};
+    var playbackSession = engine._playbackSession || null;
+    var sessionSnapshot = playbackSession && playbackSession.snapshot
+      ? playbackSession.snapshot()
+      : null;
     var event = {
       type: type,
       videoId: engine.videoId || '',
+      attemptId: sessionSnapshot ? sessionSnapshot.attemptId : '',
+      phase: sessionSnapshot ? sessionSnapshot.phase : '',
+      loadGeneration: engine._loadGeneration || 0,
+      sourceGeneration: sessionSnapshot ? sessionSnapshot.sourceGeneration : 0,
       provider: stats.provider || engine._providerName || '',
       mode: stats.mode || '',
       fallbackReason: stats.fallbackReason || engine._fallbackReason || '',
@@ -216,6 +226,8 @@
       || type === 'recovery'
       || type === 'source-failover'
       || type === 'recovery-exhausted'
+      || type === 'startup-load-timeout'
+      || type === 'startup-buffer-timeout'
       || type === 'first-frame'
     );
   };

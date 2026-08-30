@@ -1,3 +1,4 @@
+import { operationalEnvironment } from './runtime-config.js';
 import type { Request, Response } from 'express';
 import { acquireStatusConnection } from './status-connection-limiter.js';
 import { incrementMetric } from './performance-metrics.js';
@@ -10,13 +11,13 @@ type EventStream = {
 };
 
 const SSE_EVENT_MAX_BYTES = Math.max(64 * 1024,
-  Number(process.env.SSE_EVENT_MAX_BYTES) || 4 * 1024 * 1024);
+  Number(operationalEnvironment.SSE_EVENT_MAX_BYTES) || 4 * 1024 * 1024);
 const SSE_PENDING_MAX_BYTES = Math.max(SSE_EVENT_MAX_BYTES,
-  Number(process.env.SSE_PENDING_MAX_BYTES) || 8 * 1024 * 1024);
+  Number(operationalEnvironment.SSE_PENDING_MAX_BYTES) || 8 * 1024 * 1024);
 const SSE_PENDING_MAX_EVENTS = Math.max(1,
-  Number(process.env.SSE_PENDING_MAX_EVENTS) || 16);
+  Number(operationalEnvironment.SSE_PENDING_MAX_EVENTS) || 16);
 const SSE_BACKPRESSURE_TIMEOUT_MS = Math.max(1_000,
-  Number(process.env.SSE_BACKPRESSURE_TIMEOUT_MS) || 10_000);
+  Number(operationalEnvironment.SSE_BACKPRESSURE_TIMEOUT_MS) || 10_000);
 
 function openEventStream(req: Request, res: Response, maxAgeMs: number): EventStream | null {
   const releaseConnection = acquireStatusConnection(req.ip, 'task_sse');

@@ -1,3 +1,4 @@
+import { operationalEnvironment } from './runtime-config.js';
 import { getLatestTaskEvent } from './task-events.js';
 import { refreshVideoMetadata } from './duration-metadata.js';
 import { isTimeSensitiveVideoStatus, videoStatusTopic } from './video-status-topic.js';
@@ -9,7 +10,7 @@ type VideoStatusEntry = {
 };
 
 const VIDEO_STATUS_INTERVAL_MS = Math.max(30_000,
-  Number(process.env.VIDEO_STATUS_INTERVAL_MS) || 60_000);
+  Number(operationalEnvironment.VIDEO_STATUS_INTERVAL_MS) || 60_000);
 const entries = new Map<string, VideoStatusEntry>();
 
 function schedule(videoId: string, entry: VideoStatusEntry, delayMs: number) {

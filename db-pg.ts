@@ -26,6 +26,8 @@ import {
   subscriptionActivityContentHash,
 } from './lib/subscription-activity.js';
 import { buildRssFeedReconciliationPlan } from './lib/rss-feed-reconciliation.js';
+import { runtimeConfig } from './lib/runtime-config.js';
+import { schemaMigrationAllowed, schemaMigrationIds } from './lib/database-schema-plan.js';
 
 /**
  * PostgreSQL database backend — used when DATABASE_URL is set.
@@ -39,24 +41,26 @@ import { buildRssFeedReconciliationPlan } from './lib/rss-feed-reconciliation.js
 import pg, { type PoolClient } from 'pg';
 const { Pool } = pg;
 
-const databaseWorkerCount = Math.max(1, Number(process.env.CLUSTER_WORKER_COUNT) || 1);
+const databaseWorkerCount = runtimeConfig.cluster.workerCount;
 const defaultDatabasePoolMax = Math.max(2, Math.floor(20 / databaseWorkerCount));
-const databasePoolMax = Math.max(2, Number(process.env.DATABASE_POOL_MAX) || defaultDatabasePoolMax);
+const databasePoolMax = Math.max(2, runtimeConfig.database.poolMax || defaultDatabasePoolMax);
 const pool = new Pool({
-  connectionString: process.env.DATABASE_URL,
+  connectionString: runtimeConfig.database.url,
   // Keep the default aggregate connection budget stable when the web process
   // is clustered. DATABASE_POOL_MAX remains an explicit per-worker override.
   max: databasePoolMax,
-  connectionTimeoutMillis: Math.max(500, Number(process.env.DATABASE_CONNECT_TIMEOUT_MS) || 3000),
-  idleTimeoutMillis: Math.max(1000, Number(process.env.DATABASE_IDLE_TIMEOUT_MS) || 30_000),
-  query_timeout: Math.max(1000, Number(process.env.DATABASE_QUERY_TIMEOUT_MS) || 15_000),
-  statement_timeout: Math.max(1000, Number(process.env.DATABASE_QUERY_TIMEOUT_MS) || 15_000),
+  connectionTimeoutMillis: runtimeConfig.database.connectTimeoutMs,
+  idleTimeoutMillis: runtimeConfig.database.idleTimeoutMs,
+  query_timeout: runtimeConfig.database.queryTimeoutMs,
+  statement_timeout: runtimeConfig.database.queryTimeoutMs,
   // Heroku / cloud providers may need SSL
-  ssl: process.env.DATABASE_SSL === 'false'
+  ssl: runtimeConfig.database.ssl === 'disable'
     ? false
-    : process.env.DATABASE_URL && process.env.DATABASE_URL.includes('sslmode=')
+    : runtimeConfig.database.ssl === 'require'
+      ? { rejectUnauthorized: false }
+    : runtimeConfig.database.url && runtimeConfig.database.url.includes('sslmode=')
       ? undefined
-      : process.env.DATABASE_URL && (process.env.DATABASE_URL.includes('amazonaws.com') || process.env.DATABASE_URL.includes('neon.tech') || process.env.DATABASE_URL.includes('supabase'))
+      : runtimeConfig.database.url && (runtimeConfig.database.url.includes('amazonaws.com') || runtimeConfig.database.url.includes('neon.tech') || runtimeConfig.database.url.includes('supabase'))
         ? { rejectUnauthorized: false }
         : undefined,
 });
@@ -218,6 +222,7 @@ const initSQL = `
     video_id TEXT NOT NULL,
     last_position DOUBLE PRECISION NOT NULL DEFAULT 0,
     duration DOUBLE PRECISION NOT NULL DEFAULT 0,
+    write_revision BIGINT NOT NULL DEFAULT 0,
     updated_at TIMESTAMPTZ DEFAULT NOW(),
     PRIMARY KEY(user_id, video_id)
   );
@@ -377,12 +382,9 @@ const initSQL = `
     ON explore_cowatch_edges(updated_at);
 `;
 
-const exploreCowatchMaxAgeDays = Math.min(365, Math.max(7,
-  Number(process.env.EXPLORE_COWATCH_MAX_AGE_DAYS) || 90));
-const exploreCowatchPerUserLimit = Math.min(200, Math.max(5,
-  Number(process.env.EXPLORE_COWATCH_PER_USER_LIMIT) || 50));
-const exploreCowatchRefreshIntervalMinutes = Math.min(24 * 60, Math.max(5,
-  Number(process.env.EXPLORE_COWATCH_REFRESH_INTERVAL_MINUTES) || 60));
+const exploreCowatchMaxAgeDays = runtimeConfig.database.exploreCowatchMaximumAgeDays;
+const exploreCowatchPerUserLimit = runtimeConfig.database.exploreCowatchPerUserLimit;
+const exploreCowatchRefreshIntervalMinutes = runtimeConfig.database.exploreCowatchRefreshIntervalMinutes;
 const exploreRollupTriggerSQL = `
   CREATE OR REPLACE FUNCTION maintain_explore_watch_rollups() RETURNS TRIGGER AS $$
   DECLARE
@@ -558,6 +560,7 @@ async function runPostgresSchemaMigration(
   operation: (client: PoolClient) => Promise<void>,
 ) {
   assertSchemaMigrationName(name);
+  if (!schemaMigrationAllowed(name, runtimeConfig.database.migrationPhase)) return false;
   const client = await pool.connect();
   try {
     await client.query('BEGIN');
@@ -584,30 +587,35 @@ async function runPostgresSchemaMigration(
 
 // Clustered entrypoints run this phase once before forking. Single-process and
 // standalone worker entrypoints retain the safe auto-migration default.
-const _ready = (process.env.SKIP_DATABASE_MIGRATIONS === '1' ? Promise.resolve() : pool.query(initSQL).then(async () => {
+if (runtimeConfig.environment.production
+  && !runtimeConfig.database.skipMigrations
+  && !runtimeConfig.database.migrationProcess) {
+  throw new Error('Production schema changes must run through the dedicated migration process');
+}
+const _ready = (runtimeConfig.database.skipMigrations ? Promise.resolve() : pool.query(initSQL).then(async () => {
   await pool.query(exploreRollupTriggerSQL);
-  await pool.query("ALTER TABLE rss_cache ADD COLUMN IF NOT EXISTS etag TEXT NOT NULL DEFAULT ''").catch(() => {});
-  await pool.query("ALTER TABLE channels ADD COLUMN IF NOT EXISTS handle TEXT NOT NULL DEFAULT ''").catch(() => {});
-  await pool.query("ALTER TABLE channels ADD COLUMN IF NOT EXISTS description TEXT NOT NULL DEFAULT ''").catch(() => {});
-  await pool.query("ALTER TABLE rss_cache ADD COLUMN IF NOT EXISTS last_modified TEXT NOT NULL DEFAULT ''").catch(() => {});
-  await pool.query('ALTER TABLE rss_videos ADD COLUMN IF NOT EXISTS channel_rank INTEGER NOT NULL DEFAULT 0').catch(() => {});
-  await pool.query("ALTER TABLE rss_videos ADD COLUMN IF NOT EXISTS content_kind TEXT NOT NULL DEFAULT 'video'").catch(() => {});
-  await pool.query("ALTER TABLE rss_videos ADD COLUMN IF NOT EXISTS source_url TEXT NOT NULL DEFAULT ''").catch(() => {});
+  await pool.query("ALTER TABLE rss_cache ADD COLUMN IF NOT EXISTS etag TEXT NOT NULL DEFAULT ''");
+  await pool.query("ALTER TABLE channels ADD COLUMN IF NOT EXISTS handle TEXT NOT NULL DEFAULT ''");
+  await pool.query("ALTER TABLE channels ADD COLUMN IF NOT EXISTS description TEXT NOT NULL DEFAULT ''");
+  await pool.query("ALTER TABLE rss_cache ADD COLUMN IF NOT EXISTS last_modified TEXT NOT NULL DEFAULT ''");
+  await pool.query('ALTER TABLE rss_videos ADD COLUMN IF NOT EXISTS channel_rank INTEGER NOT NULL DEFAULT 0');
+  await pool.query("ALTER TABLE rss_videos ADD COLUMN IF NOT EXISTS content_kind TEXT NOT NULL DEFAULT 'video'");
+  await pool.query("ALTER TABLE rss_videos ADD COLUMN IF NOT EXISTS source_url TEXT NOT NULL DEFAULT ''");
   await pool.query(`CREATE INDEX IF NOT EXISTS idx_rss_videos_channel_rank
-    ON rss_videos(channel_id, channel_rank, published_at DESC)`).catch(() => {});
+    ON rss_videos(channel_id, channel_rank, published_at DESC)`);
   // Migrate: add position column to explore_events if missing
-  await pool.query('ALTER TABLE explore_events ADD COLUMN IF NOT EXISTS position INTEGER NOT NULL DEFAULT 0').catch(() => {});
-  await pool.query("ALTER TABLE saved_playlists ADD COLUMN IF NOT EXISTS playlist_type TEXT NOT NULL DEFAULT 'youtube'").catch(() => {});
-  await pool.query('ALTER TABLE video_durations ADD COLUMN IF NOT EXISTS view_count BIGINT').catch(() => {});
-  await pool.query('ALTER TABLE video_durations ADD COLUMN IF NOT EXISTS view_count_updated_at TIMESTAMPTZ').catch(() => {});
-  await pool.query("ALTER TABLE video_durations ADD COLUMN IF NOT EXISTS published_at TEXT NOT NULL DEFAULT ''").catch(() => {});
-  await pool.query('ALTER TABLE video_durations ADD COLUMN IF NOT EXISTS published_at_checked_at TIMESTAMPTZ').catch(() => {});
-  await pool.query("ALTER TABLE video_durations ADD COLUMN IF NOT EXISTS title TEXT NOT NULL DEFAULT ''").catch(() => {});
-  await pool.query("ALTER TABLE video_durations ADD COLUMN IF NOT EXISTS channel_title TEXT NOT NULL DEFAULT ''").catch(() => {});
-  await pool.query("ALTER TABLE video_durations ADD COLUMN IF NOT EXISTS channel_id TEXT NOT NULL DEFAULT ''").catch(() => {});
-  await pool.query('ALTER TABLE video_durations ADD COLUMN IF NOT EXISTS identity_checked_at TIMESTAMPTZ').catch(() => {});
-  await pool.query("CREATE INDEX IF NOT EXISTS idx_saved_playlists_youtube_refresh ON saved_playlists(user_id, updated_at DESC) WHERE playlist_type = 'youtube'").catch(() => {});
-  await runPostgresSchemaMigration('watch-queue-to-watch-later-v1', async client => {
+  await pool.query('ALTER TABLE explore_events ADD COLUMN IF NOT EXISTS position INTEGER NOT NULL DEFAULT 0');
+  await pool.query("ALTER TABLE saved_playlists ADD COLUMN IF NOT EXISTS playlist_type TEXT NOT NULL DEFAULT 'youtube'");
+  await pool.query('ALTER TABLE video_durations ADD COLUMN IF NOT EXISTS view_count BIGINT');
+  await pool.query('ALTER TABLE video_durations ADD COLUMN IF NOT EXISTS view_count_updated_at TIMESTAMPTZ');
+  await pool.query("ALTER TABLE video_durations ADD COLUMN IF NOT EXISTS published_at TEXT NOT NULL DEFAULT ''");
+  await pool.query('ALTER TABLE video_durations ADD COLUMN IF NOT EXISTS published_at_checked_at TIMESTAMPTZ');
+  await pool.query("ALTER TABLE video_durations ADD COLUMN IF NOT EXISTS title TEXT NOT NULL DEFAULT ''");
+  await pool.query("ALTER TABLE video_durations ADD COLUMN IF NOT EXISTS channel_title TEXT NOT NULL DEFAULT ''");
+  await pool.query("ALTER TABLE video_durations ADD COLUMN IF NOT EXISTS channel_id TEXT NOT NULL DEFAULT ''");
+  await pool.query('ALTER TABLE video_durations ADD COLUMN IF NOT EXISTS identity_checked_at TIMESTAMPTZ');
+  await pool.query("CREATE INDEX IF NOT EXISTS idx_saved_playlists_youtube_refresh ON saved_playlists(user_id, updated_at DESC) WHERE playlist_type = 'youtube'");
+  await runPostgresSchemaMigration(schemaMigrationIds['watch-queue-to-watch-later-v1'], async client => {
     const { rows } = await client.query("SELECT to_regclass('public.watch_queue') AS relation");
     if (!rows[0]?.relation) return;
     await client.query(
@@ -676,14 +684,14 @@ const _ready = (process.env.SKIP_DATABASE_MIGRATIONS === '1' ? Promise.resolve()
     CREATE INDEX IF NOT EXISTS idx_explore_sessions_user_started
       ON explore_sessions(user_id, started_at DESC);
     CREATE INDEX IF NOT EXISTS idx_explore_sessions_started ON explore_sessions(started_at);
-  `).catch(() => {});
+  `);
   // Migrate: add channel_id column to dismissals if missing
-  await pool.query("ALTER TABLE dismissals ADD COLUMN IF NOT EXISTS channel_id TEXT NOT NULL DEFAULT ''").catch(() => {});
+  await pool.query("ALTER TABLE dismissals ADD COLUMN IF NOT EXISTS channel_id TEXT NOT NULL DEFAULT ''");
   // Migrate: add bounce_seconds column to explore_events if missing
-  await pool.query("ALTER TABLE explore_events ADD COLUMN IF NOT EXISTS bounce_seconds INTEGER NOT NULL DEFAULT 0").catch(() => {});
+  await pool.query("ALTER TABLE explore_events ADD COLUMN IF NOT EXISTS bounce_seconds INTEGER NOT NULL DEFAULT 0");
   // Backfill only user/channel pairs that predate the incremental behavior
   // rollup. Existing pairs are maintained transactionally by event writes.
-  await runPostgresSchemaMigration('explore-user-channel-rollup-backfill-v1', async client => {
+  await runPostgresSchemaMigration(schemaMigrationIds['explore-user-channel-rollup-backfill-v1'], async client => {
     await client.query(`INSERT INTO explore_user_channel_rollups(
         user_id, channel_id, impressions, clicks, bounces, returns, last_return_at, updated_at
       )
@@ -710,7 +718,7 @@ const _ready = (process.env.SKIP_DATABASE_MIGRATIONS === '1' ? Promise.resolve()
     .catch(error => console.warn('[db-pg] pg_trgm subscription index unavailable:', error.message));
   // Backfill normalized RSS rows once. This keeps upgrades warm without
   // reparsing every user's JSON feed on each Today/Explore request.
-  await runPostgresSchemaMigration('normalized-rss-from-cache-v1', async client => {
+  await runPostgresSchemaMigration(schemaMigrationIds['normalized-rss-from-cache-v1'], async client => {
     const { rows: rssRows } = await client.query('SELECT EXISTS(SELECT 1 FROM rss_videos) AS exists');
     if (rssRows[0]?.exists) return;
     const { rows: cachedFeeds } = await client.query('SELECT channel_id, data FROM rss_cache');
@@ -742,7 +750,7 @@ const _ready = (process.env.SKIP_DATABASE_MIGRATIONS === '1' ? Promise.resolve()
       );
     }
   });
-  await runPostgresSchemaMigration('rss-video-channel-rank-v1', async client => {
+  await runPostgresSchemaMigration(schemaMigrationIds['rss-video-channel-rank-v1'], async client => {
     await client.query(`
       WITH ranked AS (
         SELECT channel_id, video_id,
@@ -754,7 +762,7 @@ const _ready = (process.env.SKIP_DATABASE_MIGRATIONS === '1' ? Promise.resolve()
       WHERE rv.channel_id = ranked.channel_id AND rv.video_id = ranked.video_id
     `);
   });
-  await runPostgresSchemaMigration('subscription-activities-from-rss-v1', async client => {
+  await runPostgresSchemaMigration(schemaMigrationIds['subscription-activities-from-rss-v1'], async client => {
     await client.query(`INSERT INTO subscription_activities (
         channel_id, activity_id, kind, status, video_id, title, thumbnail,
         canonical_path, occurred_at, source, content_hash, discovered_at, updated_at
@@ -769,7 +777,7 @@ const _ready = (process.env.SKIP_DATABASE_MIGRATIONS === '1' ? Promise.resolve()
       FROM rss_videos
       ON CONFLICT(channel_id, activity_id) DO NOTHING`);
   });
-  await runPostgresSchemaMigration('rss-channel-stats-from-cache-v1', async client => {
+  await runPostgresSchemaMigration(schemaMigrationIds['rss-channel-stats-from-cache-v1'], async client => {
     const { rows: statRows } = await client.query('SELECT EXISTS(SELECT 1 FROM rss_channel_stats) AS exists');
     if (statRows[0]?.exists) return;
     const { rows: cachedFeeds } = await client.query('SELECT channel_id, data FROM rss_cache');
@@ -793,7 +801,7 @@ const _ready = (process.env.SKIP_DATABASE_MIGRATIONS === '1' ? Promise.resolve()
       );
     }
   });
-  await runPostgresSchemaMigration('double-protocol-thumbnails-v1', async client => {
+  await runPostgresSchemaMigration(schemaMigrationIds['double-protocol-thumbnails-v1'], async client => {
     const r1 = await client.query(
       `UPDATE subscriptions SET thumbnail = SUBSTRING(thumbnail FROM 7) WHERE thumbnail LIKE 'https:https:%'`,
     );
@@ -804,6 +812,16 @@ const _ready = (process.env.SKIP_DATABASE_MIGRATIONS === '1' ? Promise.resolve()
       console.log(`[db-pg] fixed double-protocol thumbnails: ${r1.rowCount} subscriptions, ${r2.rowCount} channels`);
     }
   });
+  // Reconcile the structural invariant before consulting the marker. This
+  // repairs databases where a legacy generation marker was recorded ahead of
+  // its DDL and makes the expansion safe to resume after interruption.
+  if (schemaMigrationAllowed(
+    schemaMigrationIds['watch-time-write-revision-v1'],
+    runtimeConfig.database.migrationPhase,
+  )) {
+    await pool.query('ALTER TABLE watch_time ADD COLUMN IF NOT EXISTS write_revision BIGINT NOT NULL DEFAULT 0');
+  }
+  await runPostgresSchemaMigration(schemaMigrationIds['watch-time-write-revision-v1'], async () => {});
 })).catch(err => {
   console.error('[db-pg] init error:', err);
   process.exit(1);
@@ -1616,13 +1634,13 @@ const api: DatabaseAPI = {
          video_id, duration, live_status, view_count, view_count_updated_at,
          published_at, published_at_checked_at,
          title, channel_title, channel_id, identity_checked_at
-       ) VALUES ($1, $2, $3, $4, NOW(), $5, NOW(), $6, $7, $8,
+       ) VALUES ($1, $2, $3, $4, CASE WHEN $4 IS NULL THEN NULL ELSE NOW() END, $5, NOW(), $6, $7, $8,
          CASE WHEN $9::boolean THEN NOW() ELSE NULL END)
        ON CONFLICT (video_id) DO UPDATE SET
          duration = EXCLUDED.duration,
          live_status = EXCLUDED.live_status,
          view_count = EXCLUDED.view_count,
-         view_count_updated_at = NOW(),
+         view_count_updated_at = CASE WHEN EXCLUDED.view_count IS NULL THEN NULL ELSE NOW() END,
          published_at = CASE WHEN EXCLUDED.published_at != ''
            THEN EXCLUDED.published_at ELSE video_durations.published_at END,
          published_at_checked_at = NOW(),
@@ -1857,13 +1875,20 @@ const api: DatabaseAPI = {
     };
   },
 
-  async setWatchTime(userId, videoId, position, duration) {
+  async setWatchTime(userId, videoId, position, duration, writeRevision = Date.now() * 1024) {
+    const revision = Number.isSafeInteger(writeRevision) && writeRevision >= 0
+      ? writeRevision
+      : Date.now() * 1024;
     await q(
-      `INSERT INTO watch_time (user_id, video_id, last_position, duration, updated_at)
-       VALUES ($1, $2, $3, $4, NOW())
+      `INSERT INTO watch_time (user_id, video_id, last_position, duration, write_revision, updated_at)
+       VALUES ($1, $2, $3, $4, $5, NOW())
        ON CONFLICT (user_id, video_id) DO UPDATE SET
-         last_position = EXCLUDED.last_position, duration = EXCLUDED.duration, updated_at = NOW()`,
-      [userId, videoId, position, duration]
+         last_position = EXCLUDED.last_position,
+         duration = EXCLUDED.duration,
+         write_revision = EXCLUDED.write_revision,
+         updated_at = NOW()
+       WHERE EXCLUDED.write_revision >= watch_time.write_revision`,
+      [userId, videoId, position, duration, revision]
     );
   },
 
@@ -2824,6 +2849,9 @@ const api: DatabaseAPI = {
     );
     return (rowCount || 0) > 0;
   },
+  async releaseMaintenanceLease(name) {
+    await q('DELETE FROM maintenance_leases WHERE name = $1', [name]);
+  },
   async hasSchemaMigration(name) {
     assertSchemaMigrationName(name);
     const { rowCount } = await q('SELECT 1 FROM schema_migrations WHERE name = $1', [name]);
@@ -2850,6 +2878,10 @@ const api: DatabaseAPI = {
       client.release();
       updateDatabasePoolMetrics();
     }
+  },
+  async close() {
+    await pool.end();
+    updateDatabasePoolMetrics();
   },
   async getCoWatchedVideos(videoIds, excludeUserId, limit, maxAgeDays = 90, maxUsers = 500) {
     if (!videoIds.length) return [];

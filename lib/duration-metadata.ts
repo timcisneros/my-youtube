@@ -1,4 +1,5 @@
-import db from '../db.js';
+import { operationalEnvironment } from './runtime-config.js';
+import { mediaMetadataDatabase as db } from './database-repositories.js';
 import { fetchVideoMeta } from '../yt-meta.js';
 import { acquireLock, renewLock, releaseLock, SharedLRUMap } from './cache.js';
 import { incrementMetric, setMetricGauge } from './performance-metrics.js';
@@ -9,6 +10,8 @@ interface VideoMetadata {
   duration: number;
   liveStatus: string;
   viewCount: number | null;
+  viewCountKind?: 'concurrent' | 'lifetime';
+  viewCountKnown?: boolean;
   publishedAt: string;
   title: string;
   channelTitle: string;
@@ -28,10 +31,10 @@ interface ResolveMetadataOptions {
 }
 
 const metadataInflight = new Map<string, ActiveMetadataRequest>();
-const MAX_METADATA_INFLIGHT = Math.max(16, Number(process.env.MAX_METADATA_INFLIGHT) || 256);
+const MAX_METADATA_INFLIGHT = Math.max(16, Number(operationalEnvironment.MAX_METADATA_INFLIGHT) || 256);
 const metadataNegativeCache = new SharedLRUMap(2000, 'duration-negative-v1', { maxL1Bytes: 2 * 1024 * 1024, maxL1ValueBytes: 16 * 1024 });
 const METADATA_LEASE_MS = 30_000;
-const METADATA_NEGATIVE_TTL_MS = Math.max(60_000, Number(process.env.DURATION_NEGATIVE_TTL_MS) || 10 * 60_000);
+const METADATA_NEGATIVE_TTL_MS = Math.max(60_000, Number(operationalEnvironment.DURATION_NEGATIVE_TTL_MS) || 10 * 60_000);
 
 function abortError(signal?: AbortSignal) {
   return signal?.reason instanceof Error ? signal.reason : new DOMException('Aborted', 'AbortError');
@@ -92,7 +95,7 @@ async function resolveOwned(
   if (!options.skipStoredLookup && await isNegativeCached(videoId)) return null;
 
   const lockKey = `duration-meta:${videoId}`;
-  let token = await acquireLock(lockKey, METADATA_LEASE_MS);
+  let token = await acquireLock(lockKey, METADATA_LEASE_MS, 'best-effort');
   if (!token) {
     // Another worker owns the lookup. Poll the shared database instead of
     // launching the same API/scrape/yt-dlp fallback chain again.
@@ -104,7 +107,7 @@ async function resolveOwned(
         if (await isNegativeCached(videoId)) return null;
       }
       if ((options.mode || 'full') === 'full') {
-        token = await acquireLock(lockKey, METADATA_LEASE_MS);
+        token = await acquireLock(lockKey, METADATA_LEASE_MS, 'best-effort');
         if (token) break;
       } else if (options.skipStoredLookup) {
         // The lock owner will publish its fresh result. Do not mistake the
@@ -116,7 +119,7 @@ async function resolveOwned(
     // metadata. Give a full caller one chance to take ownership and continue
     // through its heavier compatibility fallbacks.
     if (!token && (options.mode || 'full') === 'full') {
-      token = await acquireLock(lockKey, METADATA_LEASE_MS);
+      token = await acquireLock(lockKey, METADATA_LEASE_MS, 'best-effort');
     }
     if (!token) return null;
   }

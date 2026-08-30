@@ -26,9 +26,9 @@ function createHarness() {
   ].join('\n'));
 
   const dockerMock = `#!/bin/sh
-printf '%s|%s\\n' "\${RELEASE_SHA:-unset}" "$*" >> "$RELEASE_TEST_LOG"
+printf '%s|%s|%s\\n' "\${RELEASE_SHA:-unset}" "\${DATABASE_MIGRATION_PHASE:-unset}" "$*" >> "$RELEASE_TEST_LOG"
 case " $* " in
-  *" exec -T web "*|*" exec -T edge "*)
+  *" exec -T web_blue "*|*" exec -T web_green "*|*" exec -T edge "*)
     if [ -n "\${FAIL_RELEASE:-}" ] && [ "\${RELEASE_SHA:-}" = "$FAIL_RELEASE" ]; then
       exit 1
     fi
@@ -80,22 +80,86 @@ test('production release records healthy revisions and supports manual rollback'
 
   assert.match(harness.run('deploy', first), new RegExp(`release ${first} is healthy`));
   assert.equal(harness.state('current'), first);
+  assert.equal(harness.state('active-slot'), 'blue');
   assert.match(harness.run('deploy', second), new RegExp(`release ${second} is healthy`));
   assert.equal(harness.state('current'), second);
   assert.equal(harness.state('previous'), first);
+  assert.equal(harness.state('active-slot'), 'green');
 
   assert.match(harness.run('rollback', second), new RegExp(`rolled back to ${first}`));
   assert.equal(harness.state('current'), first);
   assert.equal(harness.state('previous'), second);
+  assert.equal(harness.state('active-slot'), 'blue');
 });
 
-test('production release restores the current image after a readiness failure', () => {
+test('production release keeps the healthy app serving while validating the inactive slot before handoff', () => {
+  const harness = createHarness();
+  const release = '3'.repeat(40);
+  harness.run('deploy', release);
+  const log = harness.log();
+  const backup = log.indexOf('run --rm --no-deps --user 0 backup dist/scripts/backup-data.js');
+  const migrate = log.indexOf('run --rm --no-deps migrate');
+  const edge = log.indexOf('up -d --no-deps edge');
+  const candidate = log.indexOf('up -d --no-deps web_blue');
+
+  assert.ok(backup >= 0, 'online backup helper should run');
+  assert.ok(backup < migrate, 'backup should finish before migration');
+  assert.ok(migrate < candidate, 'migration should finish before candidate startup');
+  assert.ok(candidate < edge, 'the candidate should be healthy before the gateway publishes it');
+  assert.doesNotMatch(log, /stop edge web_(?:blue|green)/);
+});
+
+test('production release leaves the active slot untouched after candidate readiness failure', () => {
   const harness = createHarness();
   const healthy = 'a'.repeat(40);
   const broken = 'b'.repeat(40);
   harness.run('deploy', healthy);
+  const before = harness.log().length;
 
   assert.throws(() => harness.run('deploy', broken, { FAIL_RELEASE: broken }));
   assert.equal(harness.state('current'), healthy);
-  assert.match(harness.log(), new RegExp(`${healthy}\\|.*up -d --no-deps web`));
+  assert.equal(harness.state('active-slot'), 'blue');
+  assert.match(harness.log(), new RegExp(`${broken}\\|.*up -d --no-deps web_green`));
+  const brokenLog = harness.log().slice(before);
+  assert.doesNotMatch(brokenLog, /nginx -s reload/);
+});
+
+test('contract migrations retire the old generation before both slots are reseeded', () => {
+  const harness = createHarness();
+  const first = 'c'.repeat(40);
+  const second = 'd'.repeat(40);
+  harness.run('deploy', first);
+  harness.run('deploy', second);
+  const before = harness.log().length;
+  assert.match(harness.run('finalize-schema', second), /schema contracts finalized/);
+  const log = harness.log().slice(before);
+  assert.match(log, /stop web_blue/);
+  assert.match(log, /\|contract\|.*run --rm --no-deps migrate/);
+  assert.match(log, /up -d --no-deps web_blue/);
+  assert.equal(harness.state('blue-release'), second);
+  assert.equal(harness.state('green-release'), second);
+});
+
+test('production workflow gates deployment on a real edge-to-app contract', () => {
+  const workflow = readFileSync(join(repositoryRoot, '.github', 'workflows', 'production-release.yml'), 'utf8');
+  const verifier = readFileSync(join(repositoryRoot, 'scripts', 'verify-edge-runtime.sh'), 'utf8');
+  assert.match(workflow, /edge-contract:[\s\S]*verify-edge-runtime\.sh/);
+  assert.match(workflow, /deploy:[\s\S]*needs: \[prepare, publish, edge-contract\]/);
+  assert.match(workflow, /Seed retained runtime assets from the healthy release/);
+  assert.match(workflow, /Retain this healthy edge generation for the next release/);
+  assert.match(workflow, /deploy\/nginx-compose\.conf/);
+  assert.match(verifier, /Accept-Encoding: br/);
+  assert.match(verifier, /\/api\/stream\/PLAYERTEST1\/dash\.mpd/);
+  assert.match(verifier, /Range: bytes=0-1023/);
+});
+
+test('production workflow deploys only successful master pushes from CI', () => {
+  const workflow = readFileSync(join(repositoryRoot, '.github', 'workflows', 'production-release.yml'), 'utf8');
+  assert.match(workflow, /workflow_run:\s*\n\s+workflows: \[CI\]\s*\n\s+types: \[completed\]\s*\n\s+branches: \[master\]/);
+  assert.match(workflow, /github\.event\.workflow_run\.conclusion == 'success'/);
+  assert.match(workflow, /github\.event\.workflow_run\.event == 'push'/);
+  assert.match(workflow, /github\.event\.workflow_run\.head_repository\.full_name == github\.repository/);
+  assert.match(workflow, /github\.event\.workflow_run\.head_sha \|\| inputs\.ref/);
+  assert.match(workflow, /verify:[\s\S]*if: github\.event_name == 'workflow_dispatch'/);
+  assert.match(workflow, /publish:[\s\S]*always\(\)[\s\S]*needs\.verify\.result == 'success'/);
 });

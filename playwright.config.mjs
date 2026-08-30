@@ -11,6 +11,9 @@ export default defineConfig({
   use: {
     baseURL: process.env.PLAYWRIGHT_BASE_URL || 'http://127.0.0.1:3011',
     browserName: 'chromium',
+    // The suite injects isolated player harnesses into authenticated pages.
+    // CSP itself is asserted at the HTTP boundary in integration tests.
+    bypassCSP: true,
     launchOptions: executablePath ? { executablePath } : undefined,
   },
   webServer: process.env.PLAYWRIGHT_BASE_URL ? undefined : {

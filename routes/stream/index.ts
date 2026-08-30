@@ -38,7 +38,7 @@ router.get('/:videoId/prefetch', async (req, res) => {
   const { videoId } = req.params;
   res.status(204).end();
   if (!getCached(videoId) && !await hasCachedPlayback(videoId)
-    && req.app.extractionRateCheck && !req.app.extractionRateCheck(req.ip, videoId)) return;
+    && req.app.extractionRateCheck && !await req.app.extractionRateCheck(req.ip, videoId)) return;
   buildMPD(videoId, { priority: 'prefetch' }).catch(err => console.warn(`[prefetch ${videoId}]`, err.message));
 });
 

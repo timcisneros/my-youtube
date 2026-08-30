@@ -1,6 +1,10 @@
 name: Production release
 
 on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+    branches: [master]
   workflow_dispatch:
     inputs:
       ref:
@@ -18,6 +22,11 @@ concurrency:
 
 jobs:
   prepare:
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.event == 'push' &&
+      github.event.workflow_run.head_repository.full_name == github.repository)
     runs-on: ubuntu-latest
     outputs:
       release_sha: ${{ steps.release.outputs.sha }}
@@ -26,7 +35,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.ref }}
+          ref: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.head_sha || inputs.ref }}
       - id: release
         name: Resolve immutable release identifiers
         shell: bash
@@ -40,8 +49,32 @@ jobs:
 
   verify:
     needs: prepare
+    if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
+    services:
+      redis:
+        image: redis:7.4-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_DB: myyoutube_release_test
+          POSTGRES_USER: myyoutube
+          POSTGRES_PASSWORD: release-test-only
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U myyoutube -d myyoutube_release_test"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
     steps:
       - uses: actions/checkout@v4
         with:
@@ -56,13 +89,37 @@ jobs:
           sudo apt-get update
           sudo apt-get install --yes ffmpeg
       - run: pnpm install --frozen-lockfile
-      - run: pnpm run check:player-page
+      - run: pnpm exec playwright install --with-deps chromium
       - run: pnpm run typecheck
       - run: pnpm run build
+      - run: pnpm run check:player-page
+      - run: pnpm run lint
+      - run: pnpm run lint:dead
+      - run: pnpm run test:player:guard
       - run: pnpm run test:all
+      - run: pnpm run test:subscriptions
+      - run: pnpm run test:e2e
+      - run: pnpm run test:database-contract
+      - run: pnpm run test:redis-cache
+        env:
+          REDIS_URL: redis://127.0.0.1:6379/0
+          CACHE_REDIS_URL: redis://127.0.0.1:6379/1
+      - run: pnpm run test:pg
+        env:
+          DATABASE_URL: postgres://myyoutube:release-test-only@127.0.0.1:5432/myyoutube_release_test
+          SESSION_SECRET: release-verification-only-secret
+      - run: pnpm run test:database-contract
+        env:
+          DATABASE_URL: postgres://myyoutube:release-test-only@127.0.0.1:5432/myyoutube_release_test
+          SESSION_SECRET: release-verification-only-secret
+      - run: pnpm run test:player:parity
 
   publish:
     needs: [prepare, verify]
+    if: >-
+      always() &&
+      needs.prepare.result == 'success' &&
+      (github.event_name == 'workflow_run' || needs.verify.result == 'success')
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -79,6 +136,19 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Seed retained runtime assets from the healthy release
+        shell: bash
+        env:
+          STABLE_EDGE_IMAGE: ${{ needs.prepare.outputs.edge_image }}:stable
+        run: |
+          mkdir -p public/assets
+          if docker pull "$STABLE_EDGE_IMAGE" >/dev/null 2>&1; then
+            prior_container=$(docker create "$STABLE_EDGE_IMAGE")
+            trap 'docker rm -f "$prior_container" >/dev/null 2>&1 || true' EXIT
+            docker cp "$prior_container:/srv/my-youtube/public/assets/." public/assets/
+            docker cp "$prior_container:/srv/my-youtube/public/assets-manifest.json" \
+              public/assets-manifest.json
+          fi
       - name: Refuse to overwrite an existing release
         env:
           APP_TAG: ${{ needs.prepare.outputs.app_image }}:${{ needs.prepare.outputs.release_sha }}
@@ -131,11 +201,40 @@ jobs:
           subject-digest: ${{ steps.edge.outputs.digest }}
           push-to-registry: true
 
-  deploy:
+  edge-contract:
     needs: [prepare, publish]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      packages: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.release_sha }}
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Pull immutable release images
+        run: |
+          docker pull "${{ needs.prepare.outputs.app_image }}:${{ needs.prepare.outputs.release_sha }}"
+          docker pull "${{ needs.prepare.outputs.edge_image }}:${{ needs.prepare.outputs.release_sha }}"
+      - name: Verify requests through the production edge
+        run: >-
+          sh scripts/verify-edge-runtime.sh
+          "${{ needs.prepare.outputs.app_image }}:${{ needs.prepare.outputs.release_sha }}"
+          "${{ needs.prepare.outputs.edge_image }}:${{ needs.prepare.outputs.release_sha }}"
+
+  deploy:
+    needs: [prepare, publish, edge-contract]
     runs-on: ubuntu-latest
     timeout-minutes: 15
     environment: production
+    permissions:
+      contents: read
+      packages: write
     env:
       PROD_HOST: ${{ vars.PRODUCTION_HOST }}
       PROD_USER: ${{ vars.PRODUCTION_USER }}
@@ -150,6 +249,11 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: ${{ needs.prepare.outputs.release_sha }}
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
       - name: Validate deployment configuration
         shell: bash
         run: |
@@ -176,6 +280,8 @@ jobs:
             "$PROD_USER@$PROD_HOST:$PROD_PATH/docker-compose.prod.yml"
           scp -i "$HOME/.ssh/production" deploy/production-release.sh \
             "$PROD_USER@$PROD_HOST:$PROD_PATH/deploy/production-release.sh"
+          scp -i "$HOME/.ssh/production" deploy/nginx-compose.conf \
+            "$PROD_USER@$PROD_HOST:$PROD_PATH/deploy/nginx-compose.conf"
       - name: Deploy and verify
         shell: bash
         run: |
@@ -183,3 +289,9 @@ jobs:
             "cd %q && chmod 750 deploy/production-release.sh && APP_IMAGE=%q EDGE_IMAGE=%q RELEASE_SHA=%q PUBLIC_HEALTH_URL=%q deploy/production-release.sh deploy" \
             "$PROD_PATH" "$APP_IMAGE" "$EDGE_IMAGE" "$RELEASE_SHA" "$PUBLIC_HEALTH_URL"
           ssh -i "$HOME/.ssh/production" "$PROD_USER@$PROD_HOST" "$remote_command"
+      - name: Retain this healthy edge generation for the next release
+        shell: bash
+        run: >-
+          docker buildx imagetools create
+          --tag "${EDGE_IMAGE}:stable"
+          "${EDGE_IMAGE}:${RELEASE_SHA}"

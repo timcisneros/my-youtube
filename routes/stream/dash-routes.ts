@@ -42,7 +42,7 @@ function mountDashRoutes(router) {
       }
       // Only charge extraction admission after both worker-local and shared
       // caches miss. Otherwise a cluster handoff can reject cached playback.
-      if (!await hasCachedPlayback(videoId) && req.app.extractionRateCheck && !req.app.extractionRateCheck(req.ip, videoId)) {
+      if (!await hasCachedPlayback(videoId) && req.app.extractionRateCheck && !await req.app.extractionRateCheck(req.ip, videoId)) {
         res.set('Retry-After', '60');
         return res.status(429).end('Extraction rate limit exceeded');
       }
@@ -222,9 +222,15 @@ function mountDashRoutes(router) {
       let entry = await urlLookup.getAsync(lookupKey);
       if (!entry) {
         // A segment can land on a different worker than the manifest request.
-        // Rehydrate just this URL from the shared extraction result instead of
-        // deleting a valid shared manifest and forcing a complete rebuild.
-        const info = await extractFormats(videoId);
+        // Rehydrate the adaptive source generation. A basic live extraction
+        // only contains HLS renditions and can never repair a DASH format ID,
+        // so explicitly wait for the rich extractor instead of turning a
+        // recoverable cache miss into a terminal 410.
+        const info = await extractFormats(videoId, {
+          priority: 'playback',
+          forceRefresh: true,
+          preferRich: true,
+        });
         const fmt = (info.formats || []).find((f: { format_id }) => String(f.format_id) === String(formatId));
         if (!fmt?.url) return sourceGenerationUnavailable(res, 'Format generation is no longer available');
         entry = { url: fmt.url, headers: sanitizeHeaders(fmt.http_headers), expires: Date.now() + CACHE_TTL };
@@ -258,6 +264,10 @@ function mountDashRoutes(router) {
         const info = await extractFormats(videoId, {
           priority: 'playback',
           forceRefresh: true,
+          // Signed live DASH URLs commonly expire while the broadcast is
+          // still running. Their replacement must include the same adaptive
+          // format generation; the fast HLS-only result is not sufficient.
+          preferRich: true,
         });
         const fmt = (info.formats || []).find((f: { format_id }) => String(f.format_id) === String(formatId));
         if (!fmt?.url) return sourceGenerationUnavailable(res, 'Format generation is no longer available after refresh');

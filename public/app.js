@@ -1,5 +1,21 @@
 // Offline detection — badge only, no navigation blocking
+// PJAX responses are rendered with their own response nonce, which is not
+// valid under the already-loaded document's CSP. Retain the nonce that
+// authorized this runtime so trusted same-origin page scripts can be replayed
+// after an in-place navigation without being blocked by the current policy.
+var _documentScriptNonce = document.currentScript && document.currentScript.nonce || '';
+
 var _isOffline = !navigator.onLine;
+
+// Runtime dependencies are resolved through the page-owned context. Window
+// properties remain a read-only compatibility facade for older cached pages.
+function resolvePlayerRuntime(name, legacyName) {
+  if (window.PlayerRuntimeRegistry && window.PlayerRuntimeRegistry.resolve) {
+    var value = window.PlayerRuntimeRegistry.resolve(name);
+    if (value != null) return value;
+  }
+  return legacyName ? window[legacyName] : undefined;
+}
 
 // User-visible requests must always have a terminal path. This helper keeps
 // the deadline armed while callers consume the response body (the callback's
@@ -290,21 +306,32 @@ function renderOfflineWatch(main, videoId, input) {
     error.appendChild(retry);
     container.replaceChildren(error);
   }
-  if (window.PlayerEngine) {
+  if (window.PlayerRuntime) {
     var video = document.getElementById('player');
-    var engine = new PlayerEngine(video, { videoId: videoId, streamToken: '' });
-    window._player = engine.getPlayer();
-    window._playerEngine = engine;
-    return withUiRequestDeadline(function () {
-      return engine.init().then(function () { return engine.load(); });
-    }, Number(window.__offlinePlayerTimeoutMs) || 45000, 'Offline playback took too long to start.').then(function () {
+    var offlineRuntime = window.PlayerRuntime.create({
+      owner: 'offline-watch-player',
+      video: video,
+      videoId: videoId,
+      streamToken: '',
+      deadlineMs: Number(window.__offlinePlayerTimeoutMs) || undefined
+    });
+    if (!offlineRuntime) {
+      showOfflinePlayerError('The offline video player could not be loaded.');
+      return Promise.resolve();
+    }
+    var engine = offlineRuntime.engine;
+    offlineRuntime.beginSource('offline');
+    var offlineLoad = engine.init().then(function () { return engine.load(); });
+    offlineLoad = offlineRuntime.bound(offlineLoad, 'offline-load');
+    return offlineLoad.then(function () {
+      offlineRuntime.markReady({ provider: engine._providerName || 'offline' });
       if (window._clearVisiblePlayerDeadline) window._clearVisiblePlayerDeadline();
       if (container) container.classList.add('player-ready');
       setNavStreamVia('offline');
       finishShellLoad();
     }).catch(function (err) {
       console.error('[player-engine] offline fallback load failed:', err);
-      try { engine.destroy(); } catch (e) {}
+      offlineRuntime.dispose('offline-load-failed');
       showOfflinePlayerError(err && err.name === 'TimeoutError'
         ? 'Offline playback took too long to start.'
         : 'This video is not available offline.');
@@ -1333,12 +1360,18 @@ function initPageRefresh() {
 
   // Destroy active player before navigating away to stop buffering
   function destroyPlayer() {
-    if (window._cleanupPlayer) {
+    if (window.PlayerRuntimeRegistry && window.PlayerRuntimeRegistry.dispose) {
+      if (window.PlayerRuntimeRegistry.dispose('navigation')) {
+        clearVisiblePlayerDeadline();
+        return;
+      }
+    } else if (window._cleanupPlayer) {
       try { window._cleanupPlayer(); } catch (e) {}
       window._cleanupPlayer = null;
     }
-    if (window._playerEngine) {
-      if (window._playerEngine.destroy) window._playerEngine.destroy();
+    var activeEngine = resolvePlayerRuntime('engine', '_playerEngine');
+    if (activeEngine) {
+      if (activeEngine.destroy) activeEngine.destroy();
       window._playerEngine = null;
     }
     window._player = null;
@@ -1540,6 +1573,7 @@ function initPageRefresh() {
       var scripts = document.querySelectorAll('main script');
       scripts.forEach(function (s) {
         var ns = document.createElement('script');
+        if (_documentScriptNonce) ns.nonce = _documentScriptNonce;
         ns.textContent = s.textContent;
         s.parentNode.replaceChild(ns, s);
       });
@@ -1564,7 +1598,10 @@ function initPageRefresh() {
       controller.abort();
     }, navigationTimeoutMs) : 0;
     navigationTimeoutId = navigationTimeout;
-    startBar();
+    // Event-driven page refreshes replace already-visible content in the
+    // background. Keep the current navigation bounded, but do not flash a
+    // second foreground loading bar immediately after the first one finishes.
+    if (!options.suppressLoadingBar) startBar();
     try {
       var fetchOpts = { headers: { 'Accept': 'text/html' } };
       if (controller) fetchOpts.signal = controller.signal;
@@ -1630,7 +1667,11 @@ function initPageRefresh() {
   // Event-driven feed changes use the regular bounded navigation pipeline,
   // replacing the current document in place without growing browser history.
   window._refreshCurrentPage = function () {
-    return navigate(window.location.href, { replaceHistory: true, preserveScroll: true });
+    return navigate(window.location.href, {
+      replaceHistory: true,
+      preserveScroll: true,
+      suppressLoadingBar: true
+    });
   };
 
   document.addEventListener('click', function (e) {
@@ -1779,6 +1820,7 @@ function initLiveChat() {
   var seenOrder = [];
   var seenStart = 0;
   var nodesById = new Map();
+  var messageNodeCache = new Map();
   var replayQueue = [];
   var queuedReplayIds = new Set();
   var replayQueueDirty = false;
@@ -2045,6 +2087,19 @@ function initLiveChat() {
     for (var runIndex = 0; runIndex < runs.length; runIndex++) {
       var run = runs[runIndex] || {};
       var label = String(run.text || '');
+      if (run.type !== 'emoji' && run.url) {
+        var link = document.createElement('a');
+        var localUrl = youtubeUrlToLocal(run.url);
+        link.href = localUrl || run.url;
+        link.textContent = label || run.url;
+        link.title = run.url;
+        if (!localUrl) {
+          link.target = '_blank';
+          link.rel = 'noopener';
+        }
+        container.appendChild(link);
+        continue;
+      }
       if (run.type !== 'emoji' || !run.isCustomEmoji || !run.imageUrl) {
         container.appendChild(document.createTextNode(label));
         continue;
@@ -2099,7 +2154,10 @@ function initLiveChat() {
       avatar.decoding = 'async';
       avatar.fetchPriority = 'low';
       if (message.authorImage) {
-        setChatImageSource(avatar, message.avatarSrc || proxiedChatImage(message.authorImage));
+        // Only virtualized viewport rows are mounted, so native lazy loading
+        // already bounds traffic. Assign avatars immediately to avoid every
+        // visible row popping in after the artificial hydration delay.
+        avatar.src = message.avatarSrc || proxiedChatImage(message.authorImage);
         avatar.addEventListener('error', function () {
           deferredChatImages.delete(avatar);
           avatar.classList.add('avatar-broken');
@@ -2123,7 +2181,8 @@ function initLiveChat() {
       offset.setAttribute('aria-label', offset.title);
       offset.addEventListener('click', function () {
         var seconds = Math.max(0, Number(message.offsetMs) / 1000);
-        if (window._playerSeekTo) window._playerSeekTo(seconds, { begin: false });
+        var seekPlayer = resolvePlayerRuntime('seekTo', '_playerSeekTo');
+        if (seekPlayer) seekPlayer(seconds, { begin: false });
         else if (video) video.currentTime = seconds;
       });
       meta.appendChild(offset);
@@ -2251,19 +2310,21 @@ function initLiveChat() {
     var nextNodes = new Map();
     var visibleEntries = [];
     var newNodesCreated = 0;
+    var nodeCreateBudget = autoFollow ? virtualNodeCreateBudget : 24;
     var needsMoreNodes = false;
     var firstMessageIndex = autoFollow ? end - 1 : start;
     var finalMessageIndex = autoFollow ? start - 1 : end;
     var messageStep = autoFollow ? -1 : 1;
     for (var messageIndex = firstMessageIndex; messageIndex !== finalMessageIndex; messageIndex += messageStep) {
       var message = messageHistory[messageIndex];
-      var row = previousNodes.get(message.id);
+      var row = previousNodes.get(message.id) || messageNodeCache.get(message.id);
       if (!row) {
-        if (newNodesCreated >= virtualNodeCreateBudget) {
+        if (newNodesCreated >= nodeCreateBudget) {
           needsMoreNodes = true;
           continue;
         }
         row = createMessageNode(message);
+        messageNodeCache.set(message.id, row);
         newNodesCreated++;
       }
       row.setAttribute('role', 'listitem');
@@ -2331,6 +2392,7 @@ function initLiveChat() {
         removedHeight += estimatedMessageHeight(expiredMessage);
         historyById.delete(expiredMessage.id);
         measuredMessageHeights.delete(expiredMessage.id);
+        messageNodeCache.delete(expiredMessage.id);
       }
     }
     var queueDrained = pendingRenderStart >= pendingRenderMessages.length;
@@ -2397,6 +2459,7 @@ function initLiveChat() {
       if (historyIndex !== -1) messageHistory.splice(historyIndex, 1);
       historyById.delete(id);
       measuredMessageHeights.delete(id);
+      messageNodeCache.delete(id);
       list.dataset.messageCount = String(messageHistory.length);
       scheduleVirtualRender();
     } else if (seen.has(id)) {
@@ -2591,6 +2654,7 @@ function initLiveChat() {
     seenOrder = [];
     seenStart = 0;
     nodesById.clear();
+    messageNodeCache.clear();
     pendingRenderMessages = [];
     pendingRenderStart = 0;
     removedBeforeRender.clear();
@@ -2656,7 +2720,7 @@ function initLiveChat() {
   list.addEventListener('wheel', onListScrollIntent, { passive: true });
   list.addEventListener('touchstart', onListScrollIntent, { passive: true });
   document.addEventListener('visibilitychange', onVisibilityChange);
-  window._cleanupLiveChat = function () {
+  var cleanupLiveChat = function () {
     disposed = true;
     clearTimer();
     if (initialIdleHandle && typeof cancelIdleCallback === 'function') cancelIdleCallback(initialIdleHandle);
@@ -2697,6 +2761,13 @@ function initLiveChat() {
     }
     section.dataset.chatInitialized = '0';
   };
+  if (window.PlayerRuntimeRegistry) {
+    window.PlayerRuntimeRegistry.provide('liveChatCleanup', cleanupLiveChat);
+    window.PlayerRuntimeRegistry.addCleanup(cleanupLiveChat);
+    window.PlayerRuntimeRegistry.setGlobal('_cleanupLiveChat', cleanupLiveChat);
+  } else {
+    window._cleanupLiveChat = cleanupLiveChat;
+  }
   // Let player startup and its controls become interactive before chat parsing
   // begins. The timeout still guarantees a prompt first chat page on a busy
   // main thread or browsers that rarely expose an idle period.
@@ -2713,30 +2784,42 @@ function initLiveChat() {
 }
 
 // Comments
-function ytUrlToLocal(url) {
+function youtubeUrlToLocal(url) {
   try {
     var u = new URL(url);
     var host = u.hostname.replace(/^(www|m)\./, '');
+    function localWatchUrl(videoId) {
+      var params = new URLSearchParams({ v: videoId });
+      ['list', 'index', 't'].forEach(function(key) {
+        var value = u.searchParams.get(key);
+        if (value) params.set(key, value);
+      });
+      return '/watch?' + params.toString();
+    }
     if (host === 'youtube.com') {
       var v = u.searchParams.get('v');
-      if (u.pathname === '/watch' && v) return '/watch?v=' + v + (u.searchParams.get('t') ? '&t=' + u.searchParams.get('t') : '');
+      if (u.pathname === '/watch' && v) return localWatchUrl(v);
+      if (u.pathname === '/playlist' && u.searchParams.get('list')) {
+        return '/playlist?list=' + encodeURIComponent(u.searchParams.get('list'));
+      }
       if (u.pathname.startsWith('/channel/')) return u.pathname;
       if (u.pathname.startsWith('/@')) return u.pathname;
-      if (u.pathname.startsWith('/shorts/')) return '/watch?v=' + u.pathname.slice(8);
-      if (u.pathname.startsWith('/live/') && u.pathname.length > 6) return '/watch?v=' + u.pathname.slice(6) + (u.searchParams.get('t') ? '&t=' + u.searchParams.get('t') : '');
+      if (u.pathname.startsWith('/shorts/')) return localWatchUrl(u.pathname.slice(8));
+      if (u.pathname.startsWith('/live/') && u.pathname.length > 6) return localWatchUrl(u.pathname.slice(6));
     }
     if (host === 'youtu.be') {
       var id = u.pathname.slice(1);
-      if (id) return '/watch?v=' + id + (u.searchParams.get('t') ? '&t=' + u.searchParams.get('t') : '');
+      if (id) return localWatchUrl(id);
     }
   } catch {}
   return null;
 }
+window.youtubeUrlToLocal = youtubeUrlToLocal;
 
 function linkifyCommentText(text) {
   // Linkify URLs — route YouTube links through our app
   text = text.replace(/(https?:\/\/[^\s<]+)/g, function (url) {
-    var local = ytUrlToLocal(url);
+    var local = youtubeUrlToLocal(url);
     if (local) return '<a href="' + escapeHtml(local) + '">' + escapeHtml(url) + '</a>';
     return '<a href="' + escapeHtml(url) + '" target="_blank" rel="noopener">' + escapeHtml(url) + '</a>';
   });
@@ -3420,22 +3503,83 @@ function escapeHtml(str) {
 // Last-resort guard for the whole watch runtime. It also covers failures where
 // player-page.js itself never executes, so no bundle-local error handler exists.
 var visiblePlayerDeadline = 0;
+var playerRuntimeRetryAttempted = false;
 function clearVisiblePlayerDeadline() {
   if (visiblePlayerDeadline) clearTimeout(visiblePlayerDeadline);
   visiblePlayerDeadline = 0;
+}
+function playerPageRuntimeUrl() {
+  var scripts = document.querySelectorAll('script[src]');
+  for (var index = scripts.length - 1; index >= 0; index--) {
+    var source = scripts[index].getAttribute('src') || '';
+    try {
+      var url = new URL(source, window.location.href);
+      if (/^(?:\/assets\/[a-f0-9]{16})?\/player-page(?:\.min)?\.js$/.test(url.pathname)) return url;
+    } catch (e) {}
+  }
+  return null;
+}
+function showPlayerRuntimeBootError(container) {
+  if (!container || !container.isConnected || window.__playerPageRuntimeLoaded) return;
+  container.classList.remove('player-buffering');
+  container.classList.add('player-fallback');
+  var error = document.createElement('div');
+  error.className = 'player-error';
+  error.textContent = 'The video player failed to initialize. ';
+  var retry = document.createElement('button');
+  retry.type = 'button';
+  retry.textContent = 'Try again';
+  retry.addEventListener('click', function () { window.location.reload(); });
+  error.appendChild(retry);
+  container.replaceChildren(error);
+  setNavStreamVia('');
+  finishShellLoad();
+}
+function retryPlayerPageRuntime(container, sourceUrl) {
+  playerRuntimeRetryAttempted = true;
+  sourceUrl.searchParams.set('runtime-retry', String(Date.now()));
+  var retryScript = document.createElement('script');
+  retryScript.src = sourceUrl.href;
+  retryScript.async = false;
+  retryScript.onload = function () {
+    if (!window.__playerPageRuntimeLoaded) showPlayerRuntimeBootError(container);
+  };
+  retryScript.onerror = function () { showPlayerRuntimeBootError(container); };
+  document.head.appendChild(retryScript);
 }
 function armVisiblePlayerDeadline() {
   clearVisiblePlayerDeadline();
   var container = document.getElementById('player-container');
   var video = document.getElementById('player');
   if (!container || !video) return;
+  if (window.__playerRuntimeOwnsStartupDeadline) return;
+  var hasWatchBootstrap = !!document.getElementById('player-bootstrap');
+  if (hasWatchBootstrap) {
+    if (window.__playerPageRuntimeLoaded) return;
+    var runtimeBootDeadlineMs = Math.min(
+      Math.max(100, Number(window.__playerRuntimeBootTimeoutMs) || 3000),
+      Math.max(100, Number(window.__visiblePlayerTimeoutMs) || 95000)
+    );
+    visiblePlayerDeadline = setTimeout(function () {
+      visiblePlayerDeadline = 0;
+      if (!container.isConnected || window.__playerPageRuntimeLoaded) return;
+      var sourceUrl = playerPageRuntimeUrl();
+      if (sourceUrl && !playerRuntimeRetryAttempted) {
+        retryPlayerPageRuntime(container, sourceUrl);
+        return;
+      }
+      showPlayerRuntimeBootError(container);
+    }, runtimeBootDeadlineMs);
+    return;
+  }
   visiblePlayerDeadline = setTimeout(function () {
     visiblePlayerDeadline = 0;
     if (!container.isConnected
       || container.classList.contains('player-ready')
       || container.classList.contains('player-fallback')) return;
     try {
-      if (window._playerEngine && window._playerEngine.destroy) window._playerEngine.destroy();
+      var activeEngine = resolvePlayerRuntime('engine', '_playerEngine');
+      if (activeEngine && activeEngine.destroy) activeEngine.destroy();
     } catch (e) {}
     container.classList.remove('player-buffering');
     container.classList.add('player-fallback');

@@ -776,10 +776,9 @@ a { color: #3ea6ff; text-decoration: none; }
   contain: strict;
 }
 .live-chat-message {
-  /* Browser-native list virtualization: off-screen messages retain a learned
-     intrinsic height but skip layout and paint until they approach view. */
-  content-visibility: auto;
-  contain-intrinsic-size: auto 48px;
+  /* The chat renderer already mounts only the viewport plus overscan. A
+     second browser-native virtualization layer caused blank rows and image
+     pop-in during fast wheel/touch scrolling. */
   contain: layout paint style;
   display: grid;
   grid-template-columns: 28px minmax(0, 1fr);
@@ -891,6 +890,11 @@ a { color: #3ea6ff; text-decoration: none; }
 .live-chat-offset:hover,
 .live-chat-offset:focus-visible { color: #3ea6ff; text-decoration: underline; }
 .live-chat-text { white-space: pre-wrap; }
+.live-chat-text a {
+  white-space: normal;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
 .live-chat-emoji {
   display: inline-block;
   width: 1.35em;

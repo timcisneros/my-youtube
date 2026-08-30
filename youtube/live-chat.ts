@@ -1,3 +1,4 @@
+import { operationalEnvironment } from '../lib/runtime-config.js';
 import { createHash } from 'node:crypto';
 import { getInnertubeWebConfig, USER_AGENT } from '../extractors.js';
 import {
@@ -24,6 +25,7 @@ interface LiveChatAuthorBadge {
 interface LiveChatMessageRun {
   type: 'text' | 'emoji';
   text: string;
+  url?: string;
   imageUrl?: string;
   isCustomEmoji?: boolean;
 }
@@ -67,7 +69,7 @@ interface LiveChatPage {
 
 const LIVE_CHAT_URL = 'https://www.youtube.com/youtubei/v1/live_chat/get_live_chat';
 const LIVE_CHAT_REPLAY_URL = 'https://www.youtube.com/youtubei/v1/live_chat/get_live_chat_replay';
-const LIVE_CHAT_TIMEOUT_MS = Math.max(6_000, Number(process.env.LIVE_CHAT_TIMEOUT_MS) || 12_000);
+const LIVE_CHAT_TIMEOUT_MS = Math.max(6_000, Number(operationalEnvironment.LIVE_CHAT_TIMEOUT_MS) || 12_000);
 const liveChatInflight = new Map<string, Promise<LiveChatPage>>();
 const liveChatSingleFlight = { name: 'live_chat', maxEntries: 500 } as const;
 
@@ -81,6 +83,25 @@ function cleanText(value: unknown, maxLength = 5_000) {
 function imageFromThumbnails(value): string {
   const thumbnails = Array.isArray(value?.thumbnails) ? value.thumbnails : [];
   return cleanText(thumbnails.slice(-1)?.[0]?.url, 2_000);
+}
+
+function linkFromRun(run): string {
+  const raw = cleanText(
+    run?.navigationEndpoint?.urlEndpoint?.url
+      || run?.navigationEndpoint?.commandMetadata?.webCommandMetadata?.url,
+    2_000,
+  );
+  if (!raw) return '';
+  try {
+    const parsed = new URL(raw, 'https://www.youtube.com');
+    const redirected = /(?:^|\.)youtube\.com$/i.test(parsed.hostname)
+      && parsed.pathname === '/redirect' ? parsed.searchParams.get('q') : '';
+    const destination = redirected ? new URL(redirected) : parsed;
+    if (!['http:', 'https:'].includes(destination.protocol)) return '';
+    return cleanText(destination.href, 2_000);
+  } catch {
+    return '';
+  }
 }
 
 function messageRunsFromValue(value): LiveChatMessageRun[] {
@@ -99,8 +120,10 @@ function messageRunsFromValue(value): LiveChatMessageRun[] {
   for (const run of runs.slice(0, 250)) {
     if (remaining <= 0) break;
     if (typeof run?.text === 'string') {
-      const text = cleanText(run.text, remaining);
-      if (text) normalized.push({ type: 'text', text });
+      const url = linkFromRun(run);
+      let text = cleanText(run.text, remaining);
+      if (url && /(?:…|\.\.\.)\s*$/.test(text)) text = cleanText(url, remaining);
+      if (text) normalized.push({ type: 'text', text, ...(url ? { url } : {}) });
       remaining -= text.length;
       continue;
     }

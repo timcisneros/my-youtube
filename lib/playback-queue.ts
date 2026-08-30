@@ -1,4 +1,5 @@
 const MAX_PLAYBACK_QUEUE_ITEMS = 100;
+const MAX_PLAYBACK_QUEUE_CANDIDATES = 5_000;
 const PLAYBACK_QUEUE_MAX_AGE_MS = 48 * 60 * 60_000;
 const VIDEO_ID_PATTERN = /^[A-Za-z0-9_-]{11}$/;
 
@@ -54,7 +55,7 @@ function normalizePlaybackQueueItem(value: unknown): PlaybackQueueItem | null {
   return normalized;
 }
 
-function normalizePlaybackQueueItems(values: unknown): PlaybackQueueItem[] {
+function normalizePlaybackQueueItems(values: unknown, maxItems = MAX_PLAYBACK_QUEUE_ITEMS): PlaybackQueueItem[] {
   if (!Array.isArray(values)) return [];
   const seen = new Set<string>();
   const items: PlaybackQueueItem[] = [];
@@ -63,7 +64,7 @@ function normalizePlaybackQueueItems(values: unknown): PlaybackQueueItem[] {
     if (!item || seen.has(item.videoId)) continue;
     seen.add(item.videoId);
     items.push(item);
-    if (items.length >= MAX_PLAYBACK_QUEUE_ITEMS) break;
+    if (items.length >= maxItems) break;
   }
   return items;
 }
@@ -94,12 +95,22 @@ function createPlaybackQueue(
   values: unknown,
   currentVideoId = '',
 ): PlaybackQueueState | null {
-  const items = normalizePlaybackQueueItems(values);
-  if (!items.length) return null;
+  const candidates = normalizePlaybackQueueItems(values, MAX_PLAYBACK_QUEUE_CANDIDATES);
+  if (!candidates.length) return null;
+  const candidateCurrentIndex = VIDEO_ID_PATTERN.test(currentVideoId)
+    ? candidates.findIndex(item => item.videoId === currentVideoId)
+    : -1;
+  const start = candidateCurrentIndex >= 0 && candidates.length > MAX_PLAYBACK_QUEUE_ITEMS
+    ? Math.max(0, Math.min(
+      candidateCurrentIndex - Math.floor(MAX_PLAYBACK_QUEUE_ITEMS / 2),
+      candidates.length - MAX_PLAYBACK_QUEUE_ITEMS,
+    ))
+    : 0;
+  const items = candidates.slice(start, start + MAX_PLAYBACK_QUEUE_ITEMS);
   return {
     source,
     items,
-    currentIndex: VIDEO_ID_PATTERN.test(currentVideoId)
+    currentIndex: candidateCurrentIndex >= 0
       ? items.findIndex(item => item.videoId === currentVideoId)
       : -1,
     updatedAt: Date.now(),
@@ -218,6 +229,7 @@ function clearPlaybackQueue(value: unknown, currentVideoId: string) {
 }
 
 export {
+  MAX_PLAYBACK_QUEUE_ITEMS,
   VIDEO_ID_PATTERN,
   addPlaybackQueueItem,
   activatePlaybackQueue,

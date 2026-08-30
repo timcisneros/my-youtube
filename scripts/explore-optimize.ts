@@ -11,7 +11,7 @@
  *
  * Usage: pnpm run optimize:explore [userId1] [userId2] ...
  */
-import db from '../db.js';
+import db from '../lib/database-provider.js';
 import { getExploreVideos, DEFAULT_EXPLORE_CONFIG } from '../youtube/explore.js';
 import type { ExploreConfig } from '../youtube/explore.js';
 import { cache } from '../youtube/shared.js';

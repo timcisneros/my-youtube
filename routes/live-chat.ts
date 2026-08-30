@@ -1,3 +1,4 @@
+import { operationalEnvironment } from '../lib/runtime-config.js';
 import { Router } from 'express';
 import { ensureAuth } from '../auth.js';
 import { isTransientUpstreamError } from '../lib/bounded-fetch.js';
@@ -7,7 +8,7 @@ import { getLiveChatPage } from '../youtube/live-chat.js';
 
 const router = Router();
 const LIVE_CHAT_STREAM_MAX_AGE_MS = Math.max(60_000,
-  Number(process.env.LIVE_CHAT_STREAM_MAX_AGE_MS) || 5 * 60_000);
+  Number(operationalEnvironment.LIVE_CHAT_STREAM_MAX_AGE_MS) || 5 * 60_000);
 
 router.get('/:videoId/stream', ensureAuth, async (req, res) => {
   const videoId = req.params.videoId;

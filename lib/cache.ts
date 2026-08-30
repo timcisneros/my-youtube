@@ -1,3 +1,4 @@
+import { operationalEnvironment } from './runtime-config.js';
 /**
  * Two-tier cache abstraction:
  * - L1: per-worker LRUMap (instant sync access)
@@ -7,12 +8,28 @@
 import LRUMap from './lru-map.js';
 import { randomUUID } from 'node:crypto';
 import { incrementMetric, observeMetric, setMetricGauge } from './performance-metrics.js';
+import { runtimeConfig } from './runtime-config.js';
+
+type LockPolicy = 'best-effort' | 'required';
+type LockHandle = Readonly<{
+  token: string;
+  scope: 'local' | 'distributed';
+}>;
+
+class CoordinationUnavailableError extends Error {
+  constructor(key: string) {
+    super(`Distributed coordination is unavailable for ${key}`);
+    this.name = 'CoordinationUnavailableError';
+  }
+}
 
 let redis = null;
 let cacheRedis = null;
 let redisInitPromise: Promise<boolean> | null = null;
 let redisMetricsCollectedAt = 0;
 let redisMetricsInflight: Promise<void> | null = null;
+const localLocks = new Map<string, { token: string; expiresAt: number }>();
+const LOCAL_LOCK_MAX_ENTRIES = 10_000;
 
 function readyRedis() {
   return redis && redis.status === 'ready' ? redis : null;
@@ -23,6 +40,12 @@ function readyCacheRedis() {
 }
 
 function resolveRedisUrls(env: NodeJS.ProcessEnv = process.env) {
+  if (env === process.env) {
+    return {
+      coordinationUrl: runtimeConfig.redis.coordinationUrl,
+      cacheUrl: runtimeConfig.redis.cacheUrl,
+    };
+  }
   const coordinationUrl = env.REDIS_URL || '';
   return {
     coordinationUrl,
@@ -32,8 +55,8 @@ function resolveRedisUrls(env: NodeJS.ProcessEnv = process.env) {
 
 async function connectRedis(url: string, clientName: 'coordination' | 'cache') {
   const { Redis } = await import('ioredis');
-  const connectTimeout = Math.max(250, Number(process.env.REDIS_CONNECT_TIMEOUT_MS) || 2000);
-  const commandTimeout = Math.max(250, Number(process.env.REDIS_COMMAND_TIMEOUT_MS) || 2000);
+  const connectTimeout = runtimeConfig.redis.connectTimeoutMs;
+  const commandTimeout = runtimeConfig.redis.commandTimeoutMs;
   const candidate = new Redis(url, {
     maxRetriesPerRequest: 1,
     lazyConnect: true,
@@ -120,13 +143,13 @@ class SharedLRUMap extends LRUMap {
     this._ns = namespace;
     this._pendingWrites = new Map();
     this._maxRedisBytes = Math.max(16 * 1024, options.maxRedisBytes
-      || Number(process.env.SHARED_CACHE_MAX_VALUE_BYTES)
+      || Number(operationalEnvironment.SHARED_CACHE_MAX_VALUE_BYTES)
       || 2 * 1024 * 1024);
     this._maxL1Bytes = Math.max(64 * 1024, options.maxL1Bytes
-      || Number(process.env.SHARED_CACHE_L1_MAX_BYTES)
+      || Number(operationalEnvironment.SHARED_CACHE_L1_MAX_BYTES)
       || 32 * 1024 * 1024);
     this._maxL1ValueBytes = Math.min(this._maxL1Bytes, Math.max(16 * 1024, options.maxL1ValueBytes
-      || Number(process.env.SHARED_CACHE_L1_MAX_VALUE_BYTES)
+      || Number(operationalEnvironment.SHARED_CACHE_L1_MAX_VALUE_BYTES)
       || Math.max(this._maxRedisBytes, 4 * 1024 * 1024)));
     this._l1Bytes = 0;
     this._l1Sizes = new Map();
@@ -301,28 +324,58 @@ class SharedLRUMap extends LRUMap {
  * DEL can remove a successor's lock if the first owner's lease expires while
  * it is still working.
  */
-async function acquireLock(key, ttlMs) {
+function acquireLocalLock(key: string, ttlMs: number): LockHandle | null {
+  const now = Date.now();
+  const existing = localLocks.get(key);
+  if (existing && existing.expiresAt > now) return null;
+  if (existing) localLocks.delete(key);
+  if (localLocks.size >= LOCAL_LOCK_MAX_ENTRIES) {
+    for (const [candidate, lock] of localLocks) {
+      if (lock.expiresAt <= now) localLocks.delete(candidate);
+      if (localLocks.size < LOCAL_LOCK_MAX_ENTRIES) break;
+    }
+  }
+  if (localLocks.size >= LOCAL_LOCK_MAX_ENTRIES) return null;
+  const token = randomUUID();
+  localLocks.set(key, { token, expiresAt: now + Math.max(1, ttlMs || 30_000) });
+  return Object.freeze({ token, scope: 'local' });
+}
+
+function unavailableLock(key: string, ttlMs: number, policy: LockPolicy) {
+  if (policy === 'required' && runtimeConfig.cluster.workerCount > 1) {
+    throw new CoordinationUnavailableError(key);
+  }
+  return acquireLocalLock(key, ttlMs);
+}
+
+async function acquireLock(key: string, ttlMs: number, policy: LockPolicy = 'best-effort'): Promise<LockHandle | null> {
   const client = readyRedis();
-  if (!client) return 'local';
+  if (!client) return unavailableLock(key, ttlMs, policy);
   const token = randomUUID();
   try {
     const result = await client.set(`lock:${key}`, token, 'NX', 'PX', ttlMs || 30000);
-    return result === 'OK' ? token : null;
+    return result === 'OK' ? Object.freeze({ token, scope: 'distributed' as const }) : null;
   } catch {
-    return 'local'; // fail-open; the process-local in-flight map still deduplicates
+    return unavailableLock(key, ttlMs, policy);
   }
 }
 
-async function renewLock(key, token, ttlMs) {
+async function renewLock(key: string, handle: LockHandle | null, ttlMs: number) {
+  if (!handle) return false;
+  if (handle.scope === 'local') {
+    const lock = localLocks.get(key);
+    if (!lock || lock.token !== handle.token || lock.expiresAt <= Date.now()) return false;
+    lock.expiresAt = Date.now() + Math.max(1, ttlMs || 30_000);
+    return true;
+  }
   const client = readyRedis();
-  if (!client || token === 'local') return true;
-  if (!token) return false;
+  if (!client) return false;
   try {
     const result = await client.eval(
       "if redis.call('get', KEYS[1]) == ARGV[1] then return redis.call('pexpire', KEYS[1], ARGV[2]) else return 0 end",
       1,
       `lock:${key}`,
-      token,
+      handle.token,
       String(ttlMs || 30000),
     );
     return Number(result) === 1;
@@ -331,15 +384,21 @@ async function renewLock(key, token, ttlMs) {
   }
 }
 
-async function releaseLock(key, token) {
+async function releaseLock(key: string, handle: LockHandle | null) {
+  if (!handle) return;
+  if (handle.scope === 'local') {
+    const lock = localLocks.get(key);
+    if (lock?.token === handle.token) localLocks.delete(key);
+    return;
+  }
   const client = readyRedis();
-  if (!client || token === 'local' || !token) return;
+  if (!client) return;
   try {
     await client.eval(
       "if redis.call('get', KEYS[1]) == ARGV[1] then return redis.call('del', KEYS[1]) else return 0 end",
       1,
       `lock:${key}`,
-      token,
+      handle.token,
     );
   } catch {}
 }
@@ -409,6 +468,25 @@ async function collectRedisMetrics() {
   return redisMetricsInflight;
 }
 
+async function closeRedis() {
+  const clients = [...new Set([redis, cacheRedis].filter(Boolean))];
+  redis = null;
+  cacheRedis = null;
+  redisInitPromise = null;
+  redisMetricsInflight = null;
+  redisMetricsCollectedAt = 0;
+  localLocks.clear();
+  await Promise.allSettled(clients.map(async client => {
+    try {
+      await client.quit();
+    } catch {
+      client.disconnect(false);
+    }
+  }));
+  setMetricGauge('redis_ready', 0, { client: 'coordination' });
+  setMetricGauge('redis_ready', 0, { client: 'cache' });
+}
+
 export {
   initRedis,
   SharedLRUMap,
@@ -420,5 +498,8 @@ export {
   hasCacheRedis,
   getCacheRedisClient,
   collectRedisMetrics,
+  closeRedis,
   resolveRedisUrls,
 };
+export { CoordinationUnavailableError };
+export type { LockHandle, LockPolicy };

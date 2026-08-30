@@ -1,3 +1,4 @@
+import { operationalEnvironment } from './runtime-config.js';
 import { Worker } from 'node:worker_threads';
 import type { CursorPageResult, ExploreCandidateSignals, ExploreUserSignals, PageResult, RSSVideoRow, TodayVideoRow } from '../types.js';
 import type { ExploreCandidateSignalArgs } from './explore-candidate-signals.js';
@@ -51,12 +52,12 @@ const OPERATION_PRIORITY: Record<WorkerRequest['operation'], number> = {
 };
 
 function createSqliteReadWorker(databasePath: string) {
-  if (process.env.SQLITE_EXPLORE_WORKER === '0') return null;
+  if (operationalEnvironment.SQLITE_EXPLORE_WORKER === '0') return null;
   const workerUrl = import.meta.url.endsWith('.ts')
     ? new URL('./sqlite-explore-worker.ts', import.meta.url)
     : new URL('./sqlite-explore-worker.js', import.meta.url);
-  const maxPending = Math.max(4, Number(process.env.SQLITE_EXPLORE_WORKER_MAX_PENDING) || 64);
-  const timeoutMs = Math.max(250, Number(process.env.SQLITE_EXPLORE_WORKER_TIMEOUT_MS) || 5_000);
+  const maxPending = Math.max(4, Number(operationalEnvironment.SQLITE_EXPLORE_WORKER_MAX_PENDING) || 64);
+  const timeoutMs = Math.max(250, Number(operationalEnvironment.SQLITE_EXPLORE_WORKER_TIMEOUT_MS) || 5_000);
   let sequence = 0;
   let queueOrder = 0;
   let available = true;

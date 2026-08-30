@@ -45,7 +45,7 @@
           </details>
         </div>
       </details>
-      <script>
+      <script nonce="<%= cspNonce %>">
       (function() {
         function showLoading(el, msg) { el.innerHTML = '<span class="import-spinner"></span>' + msg; }
         function boundedFetch(url, options, consume, timeoutMs) {
@@ -232,7 +232,7 @@
         </div>
       <% } %>
     </div>
-    <script>
+    <script nonce="<%= cspNonce %>">
     (function() {
       var list = document.querySelector('.sub-list');
       if (!list) return;

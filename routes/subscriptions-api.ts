@@ -8,7 +8,7 @@ import { spawn, execFile } from 'child_process';
 import { randomUUID } from 'node:crypto';
 import { promises as fs } from 'fs';
 import path from 'path';
-import db from '../db.js';
+import { subscriptionDatabase as db } from '../lib/database-repositories.js';
 import { availableBrowsers, resolveYtdlpBin, ytdlpBaseArgs } from '../ytdlp.js';
 import { invalidateSubCaches } from '../youtube/index.js';
 import type { Subscription } from '../types.js';
@@ -164,7 +164,7 @@ router.post('/fetch', async (req, res) => {
   const fetchKey = String(req.session.userId);
   if (browserFetchInflight.has(fetchKey)) return res.status(409).json({ error: 'Subscription import already in progress' });
   const lockKey = `subscription-browser-fetch:${fetchKey}`;
-  const lockToken = await acquireLock(lockKey, 45_000);
+  const lockToken = await acquireLock(lockKey, 45_000, 'required');
   if (!lockToken) return res.status(409).json({ error: 'Subscription import already in progress' });
   browserFetchInflight.add(fetchKey);
   const renewTimer = setInterval(() => { void renewLock(lockKey, lockToken, 45_000); }, 15_000);
@@ -194,7 +194,7 @@ router.post('/fetch-cookies', express.text({ type: '*/*', limit: '1mb' }), async
   const fetchKey = String(req.session.userId);
   if (browserFetchInflight.has(fetchKey)) return res.status(409).json({ error: 'Account import already in progress' });
   const lockKey = `subscription-browser-fetch:${fetchKey}`;
-  const lockToken = await acquireLock(lockKey, 45_000);
+  const lockToken = await acquireLock(lockKey, 45_000, 'required');
   if (!lockToken) return res.status(409).json({ error: 'Account import already in progress' });
   browserFetchInflight.add(fetchKey);
   const renewTimer = setInterval(() => { void renewLock(lockKey, lockToken, 45_000); }, 15_000);

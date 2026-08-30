@@ -1,9 +1,10 @@
+import { operationalEnvironment } from '../../lib/runtime-config.js';
 import fs from 'fs';
 import { createHash, randomUUID } from 'crypto';
 import { Readable, Transform } from 'stream';
 import { pipeline } from 'stream/promises';
 import express from 'express';
-import db from '../../db.js';
+import { downloadDatabase as db } from '../../lib/database-repositories.js';
 import { incrementMetric, observeMetric, setMetricGauge } from '../../lib/performance-metrics.js';
 import {
   fetchWithConnTimeout,
@@ -22,6 +23,7 @@ import {
   hasDownloadQueue,
 } from '../../lib/download-queue.js';
 import { publishTaskEvent } from '../../lib/task-events.js';
+import { runtimeConfig } from '../../lib/runtime-config.js';
 import {
   deleteVideoDownloadFiles,
   downloadedFormatPath,
@@ -58,7 +60,7 @@ let activeBgDownloads = 0;
 const downloadRequirements = new Map<string, Set<string>>();
 const downloadStorageReleases = new Map<string, () => Promise<void>>();
 const downloadExistingBytes = new Map<string, number>();
-const DOWNLOAD_PROGRESS_UPDATE_MS = Math.max(250, Number(process.env.DOWNLOAD_PROGRESS_UPDATE_MS) || 1000);
+const DOWNLOAD_PROGRESS_UPDATE_MS = Math.max(250, Number(operationalEnvironment.DOWNLOAD_PROGRESS_UPDATE_MS) || 1000);
 const downloadProgressStates = new Map<string, {
   dirty: boolean;
   timer: NodeJS.Timeout | null;
@@ -485,7 +487,7 @@ function mountDownloadRoutes(router: import('express').Router) {
       await checkDownloadStorageCapacity(expectedBytes);
       const queueAvailable = hasDownloadQueue();
       if (!queueAvailable) {
-        if (Math.max(1, Number(process.env.CLUSTER_WORKER_COUNT) || 1) > 1) {
+        if (runtimeConfig.cluster.workerCount > 1) {
           return res.status(503).json({ error: 'A download worker is required in clustered mode' });
         }
         const availableSlots = Math.max(0, MAX_BG_DOWNLOADS - activeDownloadCount());

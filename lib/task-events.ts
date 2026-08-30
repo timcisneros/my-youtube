@@ -1,3 +1,4 @@
+import { operationalEnvironment } from './runtime-config.js';
 /**
  * Shared task-event bus.
  *
@@ -23,10 +24,22 @@ type PublishedTaskEvent = TaskEvent & {
 type TaskEventListener = (event: TaskEvent) => void;
 
 const TASK_EVENTS_CHANNEL = 'my-youtube:task-events:v1';
+const RETAIN_AND_PUBLISH_SCRIPT = `
+local current = redis.call('GET', KEYS[1])
+if current then
+  local ok, decoded = pcall(cjson.decode, current)
+  if ok and tonumber(decoded.occurredAt or 0) > tonumber(ARGV[2]) then
+    return 0
+  end
+end
+redis.call('SET', KEYS[1], ARGV[1], 'PX', ARGV[3])
+redis.call('PUBLISH', KEYS[2], ARGV[1])
+return 1
+`;
 const DEFAULT_TASK_EVENT_MAX_BYTES = 32 * 1024;
 const LIVE_CHAT_TASK_EVENT_MAX_BYTES = Math.max(256 * 1024,
-  Number(process.env.LIVE_CHAT_EVENT_MAX_BYTES) || 2 * 1024 * 1024);
-const TASK_EVENT_STATE_TTL_MS = Math.max(60_000, Number(process.env.TASK_EVENT_STATE_TTL_MS) || 2 * 60 * 60_000);
+  Number(operationalEnvironment.LIVE_CHAT_EVENT_MAX_BYTES) || 2 * 1024 * 1024);
+const TASK_EVENT_STATE_TTL_MS = Math.max(60_000, Number(operationalEnvironment.TASK_EVENT_STATE_TTL_MS) || 2 * 60 * 60_000);
 const sourceId = `${process.pid}:${randomUUID()}`;
 const listeners = new Map<string, Set<TaskEventListener>>();
 const latestEvents = new LRUMap<string, { event: TaskEvent; expiresAt: number }>(5_000);
@@ -48,6 +61,9 @@ function taskEventMaxBytes(topic: string) {
 }
 
 function dispatchTaskEvent(topic: string, event: TaskEvent) {
+  const previous = latestEvents.get(topic);
+  if (previous && previous.expiresAt > Date.now()
+    && previous.event.occurredAt > event.occurredAt) return;
   latestEvents.set(topic, { event, expiresAt: Date.now() + TASK_EVENT_STATE_TTL_MS });
   const current = listeners.get(topic);
   if (!current) return;
@@ -143,8 +159,15 @@ async function publishTaskEvent(
 
   dispatchTaskEvent(topic, event);
   if (!publisher) return;
-  await publisher.set(taskStateKey(topic), serialized, 'PX', TASK_EVENT_STATE_TTL_MS).catch(() => {});
-  await publisher.publish(TASK_EVENTS_CHANNEL, serialized).catch(() => {});
+  await publisher.eval(
+    RETAIN_AND_PUBLISH_SCRIPT,
+    2,
+    taskStateKey(topic),
+    TASK_EVENTS_CHANNEL,
+    serialized,
+    event.occurredAt,
+    TASK_EVENT_STATE_TTL_MS,
+  ).catch(() => {});
 }
 
 async function getLatestTaskEvent(topic: string): Promise<TaskEvent | null> {

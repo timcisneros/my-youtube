@@ -1,11 +1,13 @@
 import { incrementMetric, setMetricGauge } from './performance-metrics.js';
+import { runtimeConfig } from './runtime-config.js';
 
 type StatusTransport = 'sse' | 'duration_sse' | 'task_sse' | 'websocket';
 
-const workerCount = Math.max(1, Number(process.env.CLUSTER_WORKER_COUNT) || 1);
-const globalConnectionBudget = Math.max(1, Number(process.env.STATUS_MAX_CONNECTIONS) || 1_000);
+const workerCount = runtimeConfig.cluster.workerCount;
+const globalConnectionBudget = runtimeConfig.statusConnections.maximum;
 const localConnectionBudget = Math.max(1, Math.ceil(globalConnectionBudget / workerCount));
-const perIpConnectionBudget = Math.max(1, Number(process.env.STATUS_MAX_CONNECTIONS_PER_IP) || 8);
+const configuredPerIpConnectionBudget = runtimeConfig.statusConnections.perIpMaximum;
+const perIpConnectionBudget = Math.max(1, Math.ceil(configuredPerIpConnectionBudget / workerCount));
 const activeByIp = new Map<string, number>();
 const activeByTransport: Record<StatusTransport, number> = {
   sse: 0,

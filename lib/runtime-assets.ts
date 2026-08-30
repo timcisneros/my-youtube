@@ -1,9 +1,9 @@
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { projectPath } from './project-paths.js';
+import { sourcePath } from './project-paths.js';
 
-const publicDirectory = projectPath('public');
+const publicDirectory = sourcePath('public');
 const runtimeAssetVersions = new Map<string, string>();
 
 function safeRuntimeAssetName(assetName: string) {
@@ -25,9 +25,10 @@ function runtimeAssetVersion(assetName: string) {
 
 function runtimeAssetUrl(assetName: string) {
   const safeName = safeRuntimeAssetName(assetName);
-  return `/${safeName}?v=${runtimeAssetVersion(safeName)}`;
+  return `/assets/${runtimeAssetVersion(safeName)}/${safeName}`;
 }
 
 export {
+  runtimeAssetVersion,
   runtimeAssetUrl,
 };

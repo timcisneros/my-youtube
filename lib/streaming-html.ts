@@ -1,9 +1,10 @@
+import { operationalEnvironment } from './runtime-config.js';
 import type { RequestHandler } from 'express';
 import logger from './logger.js';
 import { incrementMetric } from './performance-metrics.js';
 
 const DEFAULT_PAGE_STREAM_DEADLINE_MS = Math.max(1_000,
-  Number(process.env.PAGE_STREAM_DEADLINE_MS) || 25_000);
+  Number(operationalEnvironment.PAGE_STREAM_DEADLINE_MS) || 25_000);
 const STREAM_DOCUMENT_END = '</main><script src="/app.js"></script>\n</body>\n</html>';
 
 function escapeHtmlText(value: string) {

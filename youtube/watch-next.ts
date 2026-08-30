@@ -1,7 +1,8 @@
+import { operationalEnvironment } from '../lib/runtime-config.js';
 import { getClientVersion } from '../extractors.js';
 import { fetchWithBodyTimeout, readJsonBounded, retryTransientUpstream } from '../lib/bounded-fetch.js';
 import { runBoundedSingleFlight } from '../lib/bounded-singleflight.js';
-import { acquireLock, hasCacheRedis, hasRedis, releaseLock, renewLock } from '../lib/cache.js';
+import { acquireLock, hasCacheRedis, hasRedis, releaseLock, renewLock, type LockHandle } from '../lib/cache.js';
 import { incrementMetric, observeMetric } from '../lib/performance-metrics.js';
 import { channelHandleFromEndpoint, normalizeChannelHandle } from '../lib/channel-handle.js';
 import { cache, withYtSlot } from './shared.js';
@@ -23,6 +24,7 @@ interface WatchNextSnapshot {
   title: string;
   likeCount: string | null;
   viewCount: string | null;
+  viewCountKind: 'concurrent' | 'lifetime' | null;
   publishedAt: string;
   description: string;
   descriptionLinks: DescriptionLink[];
@@ -41,10 +43,10 @@ interface WatchNextSnapshot {
 type WatchNextOptions = { forceRefresh?: boolean };
 
 const WATCH_NEXT_URL = 'https://www.youtube.com/youtubei/v1/next';
-const WATCH_NEXT_TTL_MS = Math.max(30_000, Number(process.env.WATCH_NEXT_TTL_MS) || 60_000);
+const WATCH_NEXT_TTL_MS = Math.max(30_000, Number(operationalEnvironment.WATCH_NEXT_TTL_MS) || 60_000);
 const WATCH_NEXT_STALE_TTL_MS = Math.max(WATCH_NEXT_TTL_MS,
-  Number(process.env.WATCH_NEXT_STALE_TTL_MS) || 30 * 60_000);
-const WATCH_NEXT_TIMEOUT_MS = Math.max(6_000, Number(process.env.WATCH_NEXT_TIMEOUT_MS) || 10_000);
+  Number(operationalEnvironment.WATCH_NEXT_STALE_TTL_MS) || 30 * 60_000);
+const WATCH_NEXT_TIMEOUT_MS = Math.max(6_000, Number(operationalEnvironment.WATCH_NEXT_TIMEOUT_MS) || 10_000);
 const WATCH_NEXT_LOCK_LEASE_MS = 30_000;
 const WATCH_NEXT_LOCK_WAIT_MS = 20_000;
 const watchNextInflight = new Map<string, Promise<WatchNextSnapshot>>();
@@ -231,6 +233,7 @@ function parseWatchNextSnapshot(data): WatchNextSnapshot {
     title: '',
     likeCount: null,
     viewCount: null,
+    viewCountKind: null,
     publishedAt: '',
     description: '',
     descriptionLinks: [],
@@ -260,9 +263,15 @@ function parseWatchNextSnapshot(data): WatchNextSnapshot {
           break;
         }
       }
-      const viewText = textFromRuns(primary.viewCount?.videoViewCountRenderer?.viewCount)
-        || textFromRuns(primary.viewCount?.videoViewCountRenderer?.shortViewCount);
-      if (viewText) snapshot.viewCount = compactCount(viewText);
+      const viewRenderer = primary.viewCount?.videoViewCountRenderer;
+      const viewText = textFromRuns(viewRenderer?.viewCount)
+        || textFromRuns(viewRenderer?.shortViewCount);
+      if (viewText) {
+        snapshot.viewCount = compactCount(viewText);
+        snapshot.viewCountKind = viewRenderer?.isLive === true || /watching/i.test(viewText)
+          ? 'concurrent'
+          : 'lifetime';
+      }
       const dateText = textFromRuns(primary.dateText);
       if (dateText) {
         const published = new Date(dateText);
@@ -340,7 +349,10 @@ function mergeWatchNextSnapshots(
   if (fresh.primaryFound) {
     if (fresh.title) merged.title = fresh.title;
     if (fresh.likeCount != null) merged.likeCount = fresh.likeCount;
-    if (fresh.viewCount != null) merged.viewCount = fresh.viewCount;
+    if (fresh.viewCount != null) {
+      merged.viewCount = fresh.viewCount;
+      merged.viewCountKind = fresh.viewCountKind;
+    }
     if (fresh.publishedAt) merged.publishedAt = fresh.publishedAt;
   }
   if (fresh.secondaryFound) {
@@ -420,10 +432,10 @@ async function getWatchNextSnapshot(videoId: string, options: WatchNextOptions =
     staleSnapshot = doubleCheckedEntry?.data || staleSnapshot;
 
     const lockKey = `watch-next:${videoId}`;
-    let lockToken: string | null = null;
+    let lockToken: LockHandle | null = null;
     let renewTimer: NodeJS.Timeout | null = null;
     if (hasRedis() && hasCacheRedis()) {
-      lockToken = await acquireLock(lockKey, WATCH_NEXT_LOCK_LEASE_MS);
+      lockToken = await acquireLock(lockKey, WATCH_NEXT_LOCK_LEASE_MS, 'best-effort');
       if (!lockToken) {
         // Another worker is already refreshing this video. A complete stale
         // snapshot is preferable to making this request wait and poll Redis.
@@ -444,7 +456,7 @@ async function getWatchNextSnapshot(videoId: string, options: WatchNextOptions =
           staleSnapshot = sharedEntry?.data || staleSnapshot;
         }
         incrementMetric('watch_next_coordination_fallbacks_total', { reason: 'wait_timeout' });
-      } else if (lockToken !== 'local') {
+      } else if (lockToken.scope === 'distributed') {
         renewTimer = setInterval(() => {
           void renewLock(lockKey, lockToken!, WATCH_NEXT_LOCK_LEASE_MS);
         }, Math.floor(WATCH_NEXT_LOCK_LEASE_MS / 3));

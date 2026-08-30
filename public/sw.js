@@ -1,7 +1,8 @@
 // RUNTIME_ASSET_URLS_START
-var RUNTIME_ASSET_URLS = {"idbHelpers":"/idb-helpers.js?v=4524b91f47e936e5","app":"/app.js?v=96bc5c8c49f035d4","liveChatWorker":"/live-chat-worker.js?v=1a53dc18a29b2fb2","style":"/style.css?v=d30c271e1f9cd923","nativePlayer":"/native-player-engine.min.js?v=dfe950ac22d657ff","playerTelemetry":"/player-telemetry.min.js?v=3851b22ea7703496","playerPage":"/player-page.min.js?v=e41a157fee43587f","revision":"5608c4634fde28bc"};
+var RUNTIME_ASSET_URLS = {"idbHelpers":"/assets/4524b91f47e936e5/idb-helpers.js","playerRuntimeRegistry":"/assets/7200e6123198364c/player-runtime-registry.js","playbackSession":"/assets/4811ccb7debeb782/playback-session.js","playerRuntime":"/assets/420893c123faec61/player-runtime.js","playerRecoveryCoordinator":"/assets/936eae34f5fe464f/player-recovery-coordinator.js","playerAbrController":"/assets/bb36a8f4d5923664/player-abr-controller.js","app":"/assets/2dc248b8e50e80eb/app.js","liveChatWorker":"/assets/881c552c0c0b91b5/live-chat-worker.js","style":"/assets/b038e72f6c7ea952/style.css","serviceWorkerMediaPolicy":"/assets/aeac1a8e2465273d/sw-media-policy.js","nativePlayer":"/assets/e0d39f758d1cf66e/native-player-engine.min.js","playerTelemetry":"/assets/c2f56a4c0c72b551/player-telemetry.min.js","playerPage":"/assets/d1a283122c309a1c/player-page.min.js","revision":"722e9065261f5d6c"};
 // RUNTIME_ASSET_URLS_END
 importScripts(RUNTIME_ASSET_URLS.idbHelpers);
+importScripts(RUNTIME_ASSET_URLS.serviceWorkerMediaPolicy);
 // Service Worker — cache-first for static assets, segment caching for video proxy
 var STATIC_CACHE = 'my-youtube-static-' + RUNTIME_ASSET_URLS.revision;
 var SEGMENT_CACHE = 'my-youtube-segments-v7';
@@ -74,6 +75,12 @@ function getOfflineFormatMeta(formatKey) {
 
 var STATIC_ASSETS = [
   RUNTIME_ASSET_URLS.idbHelpers,
+  RUNTIME_ASSET_URLS.serviceWorkerMediaPolicy,
+  RUNTIME_ASSET_URLS.playerRuntimeRegistry,
+  RUNTIME_ASSET_URLS.playbackSession,
+  RUNTIME_ASSET_URLS.playerRecoveryCoordinator,
+  RUNTIME_ASSET_URLS.playerAbrController,
+  RUNTIME_ASSET_URLS.playerRuntime,
   RUNTIME_ASSET_URLS.app,
   RUNTIME_ASSET_URLS.style,
   '/fonts/roboto.css',
@@ -83,14 +90,27 @@ var STATIC_ASSETS = [
 ];
 var VERSIONED_RUNTIME_ASSETS = [
   RUNTIME_ASSET_URLS.idbHelpers,
+  RUNTIME_ASSET_URLS.serviceWorkerMediaPolicy,
+  RUNTIME_ASSET_URLS.playerRuntimeRegistry,
+  RUNTIME_ASSET_URLS.playbackSession,
+  RUNTIME_ASSET_URLS.playerRecoveryCoordinator,
+  RUNTIME_ASSET_URLS.playerRuntime,
   RUNTIME_ASSET_URLS.app,
   RUNTIME_ASSET_URLS.style,
   RUNTIME_ASSET_URLS.nativePlayer,
   RUNTIME_ASSET_URLS.playerTelemetry,
   RUNTIME_ASSET_URLS.playerPage
 ];
+var CURRENT_RUNTIME_ASSET_BY_NAME = {};
+VERSIONED_RUNTIME_ASSETS.forEach(function (assetUrl) {
+  var parsed = new URL(assetUrl, self.location.origin);
+  CURRENT_RUNTIME_ASSET_BY_NAME[parsed.pathname.split('/').pop()] = parsed.href;
+});
 var STATIC_PATHS = [
   '/idb-helpers.js',
+  '/player-runtime-registry.js',
+  '/playback-session.js',
+  '/player-abr-controller.js',
   '/app.js',
   '/native-player-engine.js',
   '/native-player-engine.min.js',
@@ -104,6 +124,11 @@ var STATIC_PATHS = [
   '/manifest.json',
   '/favicon.svg'
 ];
+
+function runtimeAssetName(pathname) {
+  var match = String(pathname || '').match(/^\/assets\/[a-f0-9]{16}\/([A-Za-z0-9][A-Za-z0-9._-]*)$/);
+  return match ? match[1] : '';
+}
 
 // Strip auth token from URL so cached content is token-agnostic.
 // This way segments/MPDs cached during online play are found during offline play
@@ -206,6 +231,14 @@ function cacheValidStreamManifest(cache, cacheKey, response) {
       statusText: response.statusText,
       headers: headers
     })).then(function () { return trimRuntimeCache(cache); }).then(function () { return true; });
+  });
+}
+
+function markOfflineManifestSources(body) {
+  return String(body || '').replace(/<BaseURL>([^<]+)<\/BaseURL>/g, function (match, sourceUrl) {
+    if (/(?:[?&]|&amp;)source=offline(?:[&#]|$)/.test(sourceUrl)) return match;
+    var separator = sourceUrl.indexOf('?') === -1 ? '?' : '&amp;';
+    return '<BaseURL>' + sourceUrl + separator + 'source=offline</BaseURL>';
   });
 }
 
@@ -404,7 +437,18 @@ self.addEventListener('install', function (event) {
 self.addEventListener('activate', function (event) {
   event.waitUntil(
     caches.keys().then(function (keys) {
-      var keep = [STATIC_CACHE, SEGMENT_CACHE, IMAGE_CACHE, RUNTIME_CACHE, OFFLINE_CACHE];
+      // Keep the immediately preceding runtime generation alive for tabs that
+      // were already parsing its watch document when this worker activated.
+      // Deleting it here used to strand those tabs between adapter/engine
+      // generations and made every subsequent video fail until a hard reload.
+      var priorStatic = keys.filter(function (key) {
+        return key.indexOf('my-youtube-static-') === 0 && key !== STATIC_CACHE;
+      }).slice(-1);
+      var priorRuntime = keys.filter(function (key) {
+        return key.indexOf('my-youtube-runtime-') === 0 && key !== RUNTIME_CACHE;
+      }).slice(-1);
+      var keep = [STATIC_CACHE, SEGMENT_CACHE, IMAGE_CACHE, RUNTIME_CACHE, OFFLINE_CACHE]
+        .concat(priorStatic, priorRuntime);
       return Promise.all(
         keys.filter(function (k) { return keep.indexOf(k) === -1; })
             .map(function (k) { return caches.delete(k); })
@@ -474,7 +518,7 @@ self.addEventListener('message', function (event) {
         headers: { 'Content-Type': 'text/html; charset=utf-8' }
       }))];
       if (bundle.mpd) {
-        writes.push(cache.put(new Request(mpdUrl), new Response(bundle.mpd, {
+        writes.push(cache.put(new Request(mpdUrl), new Response(markOfflineManifestSources(bundle.mpd), {
           status: 200,
           headers: {
             'Content-Type': 'application/dash+xml',
@@ -573,8 +617,13 @@ function buildOfflineWatchPage(bundle) {
     + '</main>\n'
     + '<script>window.__offlineVideoMetadata = ' + serializedMetadata + ';<\/script>\n'
     + '<script src="' + RUNTIME_ASSET_URLS.playerTelemetry + '"><\/script>\n'
+    + '<script src="' + RUNTIME_ASSET_URLS.playbackSession + '"><\/script>\n'
+    + '<script src="' + RUNTIME_ASSET_URLS.playerRecoveryCoordinator + '"><\/script>\n'
     + '<script src="' + RUNTIME_ASSET_URLS.nativePlayer + '"><\/script>\n'
     + '<script src="' + RUNTIME_ASSET_URLS.idbHelpers + '"><\/script>\n'
+    + '<script src="' + RUNTIME_ASSET_URLS.playerRuntimeRegistry + '"><\/script>\n'
+    + '<script src="' + RUNTIME_ASSET_URLS.playerRuntime + '"><\/script>\n'
+    + '<script>window.__playerRuntimeOwnsStartupDeadline = true;<\/script>\n'
     + '<script src="' + RUNTIME_ASSET_URLS.app + '"><\/script>\n'
     + '<script>\n'
     + '(function() {\n'
@@ -598,19 +647,18 @@ function buildOfflineWatchPage(bundle) {
     + '    container.replaceChildren(error);\n'
     + '  }\n'
     + '  if (!container || !video) return;\n'
-    + '  if (!window.PlayerEngine) { showError("The offline video player could not be loaded."); return; }\n'
-    + '  var engine = new PlayerEngine(video, { videoId: "' + bundle.videoId + '", streamToken: "' + bundle.streamToken + '" });\n'
-    + '  window._playerEngine = engine;\n'
-    + '  window._player = engine.getPlayer();\n'
-    + '  var settled = false;\n'
-    + '  var startupTimer = setTimeout(function() {\n'
-    + '    if (settled) return; settled = true; engine.destroy();\n'
-    + '    showError("Offline playback took too long to start.");\n'
-    + '  }, 60000);\n'
-    + '  engine.init().then(function () { return engine.load(); }).then(function() {\n'
-    + '    if (settled) return; settled = true; clearTimeout(startupTimer);\n'
+    + '  if (!window.PlayerRuntime) { showError("The offline video player could not be loaded."); return; }\n'
+    + '  var runtime = window.PlayerRuntime.create({ owner: "offline-watch-player", video: video, videoId: "' + bundle.videoId + '", streamToken: "' + bundle.streamToken + '" });\n'
+    + '  if (!runtime) { showError("The offline video player could not be loaded."); return; }\n'
+    + '  var engine = runtime.engine;\n'
+    + '  engine.manifestUrl += "&source=offline";\n'
+    + '  runtime.beginSource("offline");\n'
+    + '  var load = engine.init().then(function () { return engine.load(); });\n'
+    + '  load = runtime.bound(load, "offline-load");\n'
+    + '  load.then(function() {\n'
+    + '    runtime.markReady({ provider: "offline" });\n'
     + '  }).catch(function (err) {\n'
-    + '    if (settled) return; settled = true; clearTimeout(startupTimer);\n'
+    + '    runtime.fail(err); runtime.dispose("offline-load-failed");\n'
     + '    console.error("[player-engine] offline load failed:", err); showError();\n'
     + '  });\n'
     + '})();\n'
@@ -727,31 +775,33 @@ function cachedNavigationResponse(url) {
     return offlineCache.match(cacheKey).then(function (durable) {
       if (durable) return withSourceHeaders(durable, 'offline-navigation', true);
       return caches.open(RUNTIME_CACHE).then(function (cache) {
-        return cache.match(cacheKey).then(function (cached) {
-          if (cached) return withSourceHeaders(cached, 'runtime-navigation', true);
-          return cache.match('/offline').then(function (offlinePage) {
-            if (!offlinePage) {
-              return new Response('<h1>Offline</h1>', {
-                status: 503,
-                headers: {
-                  'Content-Type': 'text/html; charset=utf-8',
-                  'Cache-Control': 'no-store',
-                  'X-SW-Offline': '1'
-                }
-              });
-            }
-            return offlinePage.text().then(function (body) {
-              return new Response(body, {
-                status: 200,
-                headers: {
-                  'Content-Type': 'text/html; charset=utf-8',
-                  'Cache-Control': 'no-store',
-                  'X-SW-Cached': '1',
-                  'X-SW-Source': 'offline-fallback',
-                  'X-SW-Offline': '1',
-                  'X-SW-Fallback': '1'
-                }
-              });
+        // Authenticated navigation HTML contains user-owned tags, ratings,
+        // resume state, and queue state. It must never be reused across a
+        // logout/login boundary. Only the sanitized watch document written by
+        // cache-offline-bundle is durable; every other offline navigation is
+        // rebuilt client-side from device-local IndexedDB state.
+        return cache.match('/offline').then(function (offlinePage) {
+          if (!offlinePage) {
+            return new Response('<h1>Offline</h1>', {
+              status: 503,
+              headers: {
+                'Content-Type': 'text/html; charset=utf-8',
+                'Cache-Control': 'no-store',
+                'X-SW-Offline': '1'
+              }
+            });
+          }
+          return offlinePage.text().then(function (body) {
+            return new Response(body, {
+              status: 200,
+              headers: {
+                'Content-Type': 'text/html; charset=utf-8',
+                'Cache-Control': 'no-store',
+                'X-SW-Cached': '1',
+                'X-SW-Source': 'offline-fallback',
+                'X-SW-Offline': '1',
+                'X-SW-Fallback': '1'
+              }
             });
           });
         });
@@ -828,6 +878,7 @@ function serverRestartRecoveryResponse(url) {
 
 self.addEventListener('fetch', function (event) {
   var url = new URL(event.request.url);
+  var mediaPolicy = self.ServiceWorkerMediaPolicy.classify(event.request);
 
   // Only handle same-origin
   if (url.origin !== self.location.origin) return;
@@ -840,30 +891,13 @@ self.addEventListener('fetch', function (event) {
       event.respondWith(cachedNavigationResponse(url));
       return;
     }
-    var finishNavigationCacheWrite;
-    var navigationCacheWriteLifetime = new Promise(function (resolve) {
-      finishNavigationCacheWrite = resolve;
-    });
-    event.waitUntil(navigationCacheWriteLifetime);
     event.respondWith(
       fetch(event.request).then(function (response) {
         if (response.status === 502 || response.status === 503 || response.status === 504) {
-          finishNavigationCacheWrite();
           return serverRestartRecoveryResponse(url);
         }
-        // Never store a followed login redirect under the originally requested
-        // watch URL. Doing so can resurrect an expired-session page offline.
-        if (response.ok && !response.redirected
-          && (isOfflineCapablePage(url) || url.pathname === '/offline')) {
-          var clone = response.clone();
-          caches.open(RUNTIME_CACHE).then(function (cache) {
-            return cache.put(navigationCacheUrl(url), clone)
-              .then(function () { return trimRuntimeCache(cache); });
-          }).then(finishNavigationCacheWrite, finishNavigationCacheWrite);
-        } else finishNavigationCacheWrite();
         return response;
       }).catch(function () {
-        finishNavigationCacheWrite();
         if (serviceWorkerIsDefinitelyOffline()) return cachedNavigationResponse(url);
         return serverRestartRecoveryResponse(url);
       })
@@ -873,8 +907,16 @@ self.addEventListener('fetch', function (event) {
 
   // DASH MPD manifests: network-first with cache fallback
   // Cache by pathname only (strip token) so offline playback works
-  if (url.pathname.match(/^\/api\/stream\/[^/]+\/dash\.mpd$/)) {
+  if (mediaPolicy.kind === 'dash-manifest') {
     var mpdCacheKey = new Request(url.origin + url.pathname);
+    if (url.searchParams.get('source') === 'offline') {
+      event.respondWith(caches.open(OFFLINE_CACHE).then(function (cache) {
+        return validatedCachedStreamManifest(cache, mpdCacheKey).then(function (cached) {
+          return cached ? withSourceHeaders(cached, 'offline-bundle', true) : networkMissResponse();
+        });
+      }));
+      return;
+    }
     var finishManifestWrite;
     var manifestWriteLifetime = new Promise(function (resolve) { finishManifestWrite = resolve; });
     event.waitUntil(manifestWriteLifetime);
@@ -906,7 +948,7 @@ self.addEventListener('fetch', function (event) {
   }
 
   // HLS playlists: network-first with cache fallback, matching DASH MPD behavior.
-  if (url.pathname.match(/^\/api\/stream\/[^/]+\/hls\.m3u8$/) || url.pathname.match(/^\/api\/stream\/[^/]+\/hls\/[^/]+\.m3u8$/)) {
+  if (mediaPolicy.kind === 'hls-playlist') {
     var hlsPlaylistCacheKey = new Request(stripToken(event.request.url));
     var finishHlsPlaylistWrite;
     var hlsPlaylistWriteLifetime = new Promise(function (resolve) { finishHlsPlaylistWrite = resolve; });
@@ -936,7 +978,7 @@ self.addEventListener('fetch', function (event) {
   }
 
   // Poster/thumbnail images: cache-first (immutable per video)
-  if (url.pathname.match(/^\/api\/stream\/[^/]+\/(poster|thumb)$/) || url.pathname.match(/^\/channel\/[^/]+\/avatar$/)) {
+  if (mediaPolicy.kind === 'media-image') {
     event.respondWith(
       caches.open(OFFLINE_CACHE).then(function (offlineCache) {
         return offlineCache.match(event.request).then(function (durable) {
@@ -963,7 +1005,7 @@ self.addEventListener('fetch', function (event) {
 
   // HLS proxied sub-manifests and fMP4 segments. Cache by token-stripped URL plus Range,
   // since HLS byte-range media requests share one object URL across many segments.
-  if (url.pathname.match(/^\/api\/stream\/[^/]+\/hls-proxy$/)) {
+  if (mediaPolicy.kind === 'hls-proxy') {
     var hlsProxyCacheKey = cacheKeyWithRange(event.request);
     // Playlist URLs are marked by the server-side manifest rewriter. Keep them
     // network-first so live windows always advance. Only finalized VOD
@@ -1045,7 +1087,7 @@ self.addEventListener('fetch', function (event) {
   // Video segment proxy: cache successful 200 responses for re-watches
   // Match /api/stream/{videoId}/proxy/{itag} with range requests
   // Cache keys strip the auth token so segments work offline with any/no token
-  if (url.pathname.match(/^\/api\/stream\/[^/]+\/proxy\/\d+$/)) {
+  if (mediaPolicy.kind === 'segment-proxy') {
     var cacheKey = cacheKeyWithRange(event.request);
     event.respondWith(
       caches.open(SEGMENT_CACHE).then(function (cache) {
@@ -1068,10 +1110,9 @@ self.addEventListener('fetch', function (event) {
   }
 
   // DASH format segments: check durable IDB chunks first, then use network.
-  if (url.pathname.match(/^\/api\/stream\/[^/]+\/fmt\/\d+$/)) {
-    var fmtParts = url.pathname.match(/^\/api\/stream\/([^/]+)\/fmt\/(\d+)$/);
-    var fmtVideoId = fmtParts ? fmtParts[1] : '';
-    var fmtFormatId = fmtParts ? fmtParts[2] : '';
+  if (mediaPolicy.kind === 'format') {
+    var fmtVideoId = mediaPolicy.params.videoId;
+    var fmtFormatId = mediaPolicy.params.formatId;
     var fmtIdbKey = fmtVideoId + ':' + fmtFormatId;
     var fmtRange = event.request.headers.get('Range');
     // Explicit offline downloads are already persisted in chunked IndexedDB.
@@ -1081,6 +1122,8 @@ self.addEventListener('fetch', function (event) {
       event.respondWith(fetch(event.request).catch(function () { return networkMissResponse(); }));
       return;
     }
+    var explicitOfflineSource = url.searchParams.get('source') === 'offline';
+    if (!explicitOfflineSource && !serviceWorkerIsDefinitelyOffline()) return;
     event.respondWith(
       // 1. Check IDB for chunk-based format data
       // One indexed metadata lookup per format is cached with bounded LRU/TTL
@@ -1145,32 +1188,55 @@ self.addEventListener('fetch', function (event) {
         })
         .then(function (idbResponse) {
           if (idbResponse) return idbResponse;
-          // 2. Normal online playback is network-only here. Explicit offline
-          // formats live in IndexedDB; caching whole 200 responses made every
-          // range read allocate the entire video and duplicated offline bytes.
-          return fetch(event.request).catch(function () { return networkMissResponse(); });
+          return explicitOfflineSource
+            ? networkMissResponse()
+            : fetch(event.request).catch(function () { return networkMissResponse(); });
         })
         .catch(function () {
-          // IDB error — fall through to network
-          return fetch(event.request).catch(function () {
-            return networkMissResponse();
-          });
+          return explicitOfflineSource
+            ? networkMissResponse()
+            : fetch(event.request).catch(function () { return networkMissResponse(); });
         })
     );
     return;
   }
 
   // Skip remaining API routes
-  if (url.pathname.startsWith('/api/')) return;
+  if (mediaPolicy.kind === 'api') return;
 
   // Cache-first for known static assets and vendor files
-  var isStatic = STATIC_PATHS.indexOf(url.pathname) !== -1
+  var addressedRuntimeAsset = runtimeAssetName(url.pathname);
+  var isStatic = !!addressedRuntimeAsset || STATIC_PATHS.indexOf(url.pathname) !== -1
     || url.pathname.startsWith('/vendor/');
 
   if (isStatic) {
-    var runtimeVersion = url.searchParams.get('v');
-    var versionedRuntime = !!runtimeVersion
-      && VERSIONED_RUNTIME_ASSETS.indexOf(url.pathname + url.search) !== -1;
+    var runtimeVersion = addressedRuntimeAsset
+      ? url.pathname.split('/')[2]
+      : url.searchParams.get('v');
+    var runtimeName = addressedRuntimeAsset || url.pathname.split('/').pop();
+    var currentRuntimeAsset = CURRENT_RUNTIME_ASSET_BY_NAME[runtimeName];
+    if (runtimeVersion && currentRuntimeAsset && url.searchParams.has('runtime-retry')) {
+      // The page supervisor only adds this marker after the cached bundle did
+      // not execute. Bypass that cache entry and replace it from the network;
+      // redirecting back through cache-first would simply replay the failure.
+      var runtimeRecoveryRequest = new Request(currentRuntimeAsset, {
+        cache: 'reload',
+        credentials: 'same-origin'
+      });
+      event.respondWith(
+        fetch(runtimeRecoveryRequest).then(function (response) {
+          if (response.ok) {
+            caches.open(STATIC_CACHE).then(function (cache) {
+              return cache.put(runtimeRecoveryRequest, response.clone());
+            }).catch(function () {});
+          }
+          return response;
+        })
+      );
+      return;
+    }
+    var versionedRuntime = !!runtimeVersion && !!currentRuntimeAsset
+      && new URL(currentRuntimeAsset).pathname === url.pathname;
     if (versionedRuntime) {
       event.respondWith(
         caches.match(event.request).then(function (cached) {
@@ -1186,6 +1252,18 @@ self.addEventListener('fetch', function (event) {
           }).catch(function () {
             return caches.match(event.request);
           });
+        })
+      );
+      return;
+    }
+    if (runtimeVersion && currentRuntimeAsset) {
+      // An existing tab may still request its previous content-addressed URL.
+      // Serve that exact generation when retained; otherwise redirect to the
+      // canonical current URL. Never cache current bytes under an old hash.
+      event.respondWith(
+        caches.match(event.request).then(function (cached) {
+          if (cached) return cached;
+          return Response.redirect(currentRuntimeAsset, 307);
         })
       );
       return;

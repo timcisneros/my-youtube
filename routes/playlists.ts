@@ -2,7 +2,7 @@ import { Router } from 'express';
 import crypto from 'crypto';
 import { ensureAuth } from '../auth.js';
 import { extractPlaylistId, getPlaylistContinuation, getPlaylistDetails, getThumbnailMetadata } from '../youtube/index.js';
-import db from '../db.js';
+import { playlistDatabase as db } from '../lib/database-repositories.js';
 import {
   buildCursorNavigation,
   decodeLocalPlaylistCursor,
@@ -10,7 +10,7 @@ import {
   encodeLocalPlaylistCursor,
   encodeTimestampCursor,
 } from '../lib/cursor-pagination.js';
-import { enqueuePlaylistRefresh, enqueuePlaylistRefreshBatch } from '../lib/playlist-refresh-scheduler.js';
+import { enqueuePlaylistRefreshBatch } from '../lib/playlist-refresh-scheduler.js';
 import {
   WATCH_LATER_PLAYLIST_ID,
   addToWatchLater,
@@ -122,7 +122,7 @@ async function buildLocalPlaylist(userId: string, playlistId: string, requestedC
   };
 }
 
-function refreshStaleSavedPlaylists(userId: string, playlists: Array<{ playlist_id: string; playlist_type?: string; updated_at?: string }>) {
+async function refreshStaleSavedPlaylists(userId: string, playlists: Array<{ playlist_id: string; playlist_type?: string; updated_at?: string }>) {
   const staleCutoff = Date.now() - 6 * 60 * 60 * 1000;
   const stalePlaylistIds: string[] = [];
   for (const playlist of playlists) {
@@ -131,7 +131,7 @@ function refreshStaleSavedPlaylists(userId: string, playlists: Array<{ playlist_
     if (Number.isFinite(updated) && updated > staleCutoff) continue;
     stalePlaylistIds.push(playlist.playlist_id);
   }
-  return enqueuePlaylistRefreshBatch(userId, stalePlaylistIds);
+  return await enqueuePlaylistRefreshBatch(userId, stalePlaylistIds);
 }
 
 router.get('/', ensureAuth, async (req, res) => {
@@ -145,7 +145,7 @@ router.get('/', ensureAuth, async (req, res) => {
       req.session.userId, PLAYLIST_LIBRARY_PAGE_SIZE, token, direction,
     ));
     const playlists = page.items;
-    const refresh = refreshStaleSavedPlaylists(req.session.userId, playlists);
+    const refresh = await refreshStaleSavedPlaylists(req.session.userId, playlists);
     const navigation = buildCursorNavigation(playlists, page.hasMore, token !== null, direction,
       (item, nextDirection) => encodeTimestampCursor(item.updated_at, item.playlist_id, nextDirection));
     return res.streamContent('playlists', {
@@ -242,11 +242,11 @@ router.post('/local', ensureAuth, async (req, res) => {
 router.post('/refresh', ensureAuth, async (req, res) => {
   const playlistId = extractPlaylistId(req.body?.list || req.query.list);
   if (playlistId) {
-    await enqueuePlaylistRefresh(req.session.userId, playlistId);
-    return res.json({ ok: true });
+    const refresh = await enqueuePlaylistRefreshBatch(req.session.userId, [playlistId]);
+    return res.status(refresh.taskId ? 202 : 200).json({ ok: true, ...refresh });
   }
   const youtubePlaylistIds = await Promise.resolve(db.getSavedYoutubePlaylistIds(req.session.userId, 20));
-  const refresh = enqueuePlaylistRefreshBatch(
+  const refresh = await enqueuePlaylistRefreshBatch(
     req.session.userId,
     youtubePlaylistIds,
   );

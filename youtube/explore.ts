@@ -1,3 +1,4 @@
+import { operationalEnvironment } from '../lib/runtime-config.js';
 /**
  * Explore page — surfaces unwatched videos from subscribed channels,
  * ranked by a local algorithm using watch history, tags, and recency.
@@ -213,12 +214,12 @@ const TRENDING_WINDOW_HOURS = 24;
 const EMERGING_MAX_SUBS = 2;
 const EMERGING_MAX_IMPRESSIONS = 10;
 const NEW_SUB_RAMP_DAYS = 14;
-const EXPLORE_RICH_SCORE_CANDIDATE_LIMIT = Math.max(100, Number(process.env.EXPLORE_RICH_SCORE_CANDIDATE_LIMIT) || 2000);
-const EXPLORE_RICH_TEXT_CANDIDATE_LIMIT = Math.max(100, Number(process.env.EXPLORE_RICH_TEXT_CANDIDATE_LIMIT) || 800);
+const EXPLORE_RICH_SCORE_CANDIDATE_LIMIT = Math.max(100, Number(operationalEnvironment.EXPLORE_RICH_SCORE_CANDIDATE_LIMIT) || 2000);
+const EXPLORE_RICH_TEXT_CANDIDATE_LIMIT = Math.max(100, Number(operationalEnvironment.EXPLORE_RICH_TEXT_CANDIDATE_LIMIT) || 800);
 const EXPLORE_PERSONAL_HISTORY_LIMIT = Math.min(1000, Math.max(100,
-  Number(process.env.EXPLORE_PERSONAL_HISTORY_LIMIT) || 500));
-const EXPLORE_COWATCH_MAX_AGE_DAYS = Math.max(7, Number(process.env.EXPLORE_COWATCH_MAX_AGE_DAYS) || 90);
-const EXPLORE_COWATCH_MAX_USERS = Math.max(10, Number(process.env.EXPLORE_COWATCH_MAX_USERS) || 500);
+  Number(operationalEnvironment.EXPLORE_PERSONAL_HISTORY_LIMIT) || 500));
+const EXPLORE_COWATCH_MAX_AGE_DAYS = Math.max(7, Number(operationalEnvironment.EXPLORE_COWATCH_MAX_AGE_DAYS) || 90);
+const EXPLORE_COWATCH_MAX_USERS = Math.max(10, Number(operationalEnvironment.EXPLORE_COWATCH_MAX_USERS) || 500);
 
 const FAST_KEYWORDS = new Set([
   'news', 'breaking', 'react', 'reaction', 'reacting', 'drama', 'update',
@@ -276,18 +277,32 @@ function getTimeSlot(hour: number): number {
 const exploreInflight = new Map<string, Promise<ExploreResult>>();
 const exploreSingleFlight = { name: 'explore_build', maxEntries: 100 } as const;
 
+type ExploreDatabase = Pick<DatabaseAPI,
+  | 'getCoWatchedVideos'
+  | 'getExploreCandidateSignals'
+  | 'getExploreRssSnapshotForUser'
+  | 'getExploreSessionsForBackfill'
+  | 'getExploreUserSignals'
+  | 'getExploreWatchTimes'
+  | 'getRecentExploreSessions'
+  | 'getRecentSubscriptionDates'
+  | 'getRelatedVideosForSources'
+  | 'updateExploreSession'
+>;
+
 interface ExploreBuildOptions {
-  database?: DatabaseAPI;
+  database?: ExploreDatabase;
   useCache?: boolean;
   instrument?: boolean;
   feedVersion?: string;
 }
 
-let defaultDatabasePromise: Promise<DatabaseAPI> | null = null;
+let defaultDatabasePromise: Promise<ExploreDatabase> | null = null;
 
-function getDefaultDatabase(): Promise<DatabaseAPI> {
+function getDefaultDatabase(): Promise<ExploreDatabase> {
   if (defaultDatabasePromise === null) {
-    defaultDatabasePromise = import('../db.js').then(module => module.default);
+    defaultDatabasePromise = import('../lib/database-repositories.js')
+      .then(module => module.exploreDatabase);
   }
   return defaultDatabasePromise;
 }
@@ -1939,7 +1954,7 @@ async function _buildExploreVideos(
 
 async function buildExploreVideosForBenchmark(
   userId: string,
-  database: DatabaseAPI,
+  database: ExploreDatabase,
   config: ExploreConfig = DEFAULT_EXPLORE_CONFIG,
 ): Promise<ExploreResult> {
   return _buildExploreVideos(userId, undefined, config, {
@@ -1959,7 +1974,7 @@ async function getExploreVideos(userId: string, sessionStartMs?: number, config:
     const lockKey = `explore-build:${userId}`;
     const eventTopic = `explore-build:${userId}`;
     const leaseMs = 30_000;
-    let token = await acquireLock(lockKey, leaseMs);
+    let token = await acquireLock(lockKey, leaseMs, 'best-effort');
     if (!token) {
       // During a refresh, an expired snapshot is preferable to multiplying the
       // same database/scoring build across every worker.
@@ -1988,7 +2003,7 @@ async function getExploreVideos(userId: string, sessionStartMs?: number, config:
       }
       const shared = await cache.exploreVideos.getAsync(userId);
       if (shared && shared.feedVersion === feedVersion && Date.now() < shared.expires) return shared.data;
-      token = await acquireLock(lockKey, leaseMs);
+      token = await acquireLock(lockKey, leaseMs, 'best-effort');
       observeMetric('explore_lock_wait_seconds', (performance.now() - waitStartedAt) / 1000);
       if (!token) throw new Error('explore-build-lock-timeout');
     }

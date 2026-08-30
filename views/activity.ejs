@@ -35,5 +35,5 @@
         <% } %>
       </div>
     <% } %>
-    <script>document.querySelectorAll('[data-published]').forEach(function(el) { if (el.dataset.published) el.textContent = timeAgo(el.dataset.published); });</script>
+    <script nonce="<%= cspNonce %>">document.querySelectorAll('[data-published]').forEach(function(el) { if (el.dataset.published) el.textContent = timeAgo(el.dataset.published); });</script>
   </main>

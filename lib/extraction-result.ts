@@ -1,6 +1,7 @@
-const MAX_EXTRACTION_FORMATS = Math.max(64, Number(process.env.EXTRACTION_MAX_FORMATS) || 512);
-const MAX_STORYBOARD_FRAGMENTS = Math.max(100, Number(process.env.EXTRACTION_MAX_STORYBOARD_FRAGMENTS) || 2000);
-const MAX_MANUAL_SUBTITLE_LANGUAGES = Math.max(10, Number(process.env.EXTRACTION_MAX_SUBTITLE_LANGUAGES) || 100);
+import { operationalEnvironment } from './runtime-config.js';
+const MAX_EXTRACTION_FORMATS = Math.max(64, Number(operationalEnvironment.EXTRACTION_MAX_FORMATS) || 512);
+const MAX_STORYBOARD_FRAGMENTS = Math.max(100, Number(operationalEnvironment.EXTRACTION_MAX_STORYBOARD_FRAGMENTS) || 2000);
+const MAX_MANUAL_SUBTITLE_LANGUAGES = Math.max(10, Number(operationalEnvironment.EXTRACTION_MAX_SUBTITLE_LANGUAGES) || 100);
 const MAX_SUBTITLE_VARIANTS = 8;
 const MAX_CHAPTERS = 500;
 

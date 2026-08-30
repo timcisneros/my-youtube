@@ -1,3 +1,4 @@
+import { operationalEnvironment } from '../../lib/runtime-config.js';
 import { Readable } from 'stream';
 import { pipeline } from 'stream/promises';
 import express from 'express';
@@ -7,7 +8,7 @@ import { withYtSlot } from '../../youtube/shared.js';
 import { resolveVideoMetadata } from '../../lib/duration-metadata.js';
 import { acquireStatusConnection } from '../../lib/status-connection-limiter.js';
 import { isYouTubeCdnUrl, fetchLiveStoryboardSpec } from '../../extractors.js';
-import db from '../../db.js';
+import { mediaMetadataDatabase as db } from '../../lib/database-repositories.js';
 import {
   PROXY_HEADERS,
   isClientGone,
@@ -19,11 +20,12 @@ import {
   dedup,
 } from './shared.js';
 import { getCached, extractFormats } from './extraction.js';
+import { isPlayerFixtureVideo } from './player-fixture.js';
 
 const liveStoryboardInflight = new Map<string, Promise<Record<string, unknown> | null>>();
 const LIVE_STORYBOARD_TTL_MS = 30 * 60 * 1000;
 const LIVE_STORYBOARD_NEGATIVE_TTL_MS = 5 * 60 * 1000;
-const DURATION_STATUS_MAX_AGE_MS = Math.max(5_000, Number(process.env.DURATION_STATUS_MAX_AGE_MS) || 30_000);
+const DURATION_STATUS_MAX_AGE_MS = Math.max(5_000, Number(operationalEnvironment.DURATION_STATUS_MAX_AGE_MS) || 30_000);
 
 // Cached wrapper around extractors.fetchLiveStoryboardSpec
 async function getLiveStoryboardSpec(videoId) {
@@ -92,7 +94,19 @@ function parseDescriptionChapters(description, duration) {
 
 async function servePosterImage(req: Request, res: Response) {
   try {
-    const { videoId } = req.params;
+    const videoId = String(req.params.videoId);
+    if (isPlayerFixtureVideo(videoId)) {
+      const fixturePoster = Buffer.from(
+        'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=',
+        'base64',
+      );
+      res.set({
+        'Content-Type': 'image/png',
+        'Content-Length': String(fixturePoster.length),
+        'Cache-Control': 'public, max-age=86400',
+      });
+      return res.send(fixturePoster);
+    }
     // hq720.jpg is 1280x720, always available, fills widescreen — single fetch
     const upstream = await fetchWithConnTimeout(`https://i.ytimg.com/vi/${videoId}/hq720.jpg`, {
       headers: PROXY_HEADERS,
@@ -122,7 +136,7 @@ async function servePosterImage(req: Request, res: Response) {
 
 function mountAssetRoutes(router) {
   // GET /api/stream/:videoId/poster
-  // Uses predictable YouTube thumbnail URL — no yt-dlp needed
+  // Uses a deterministic local image in fixture mode and YouTube otherwise.
   router.get('/:videoId/poster', servePosterImage);
 
   router.get('/:videoId/duration', async (req, res) => {
@@ -190,7 +204,8 @@ function mountAssetRoutes(router) {
   // Returns YouTube storyboard metadata (sprite sheet URLs + layout info)
   router.get('/:videoId/storyboard', async (req, res) => {
     try {
-      const { videoId } = req.params;
+      const videoId = String(req.params.videoId);
+      if (isPlayerFixtureVideo(videoId)) return res.status(204).end();
       const info = getCached(videoId, { staleOk: true }) || await extractFormats(videoId);
 
       // yt-dlp puts storyboard data in formats with protocol "mhtml" or in storyboards field
@@ -401,11 +416,11 @@ function mountBatchRoutes(router) {
     const dbChannelIds = stored.channelIds;
     const identityCheckedAt = stored.identityCheckedAt;
     const viewCountMaxAgeMs = Math.max(60_000,
-      Number(process.env.THUMBNAIL_VIEW_COUNT_TTL_MS) || 6 * 60 * 60_000);
+      Number(operationalEnvironment.THUMBNAIL_VIEW_COUNT_TTL_MS) || 6 * 60 * 60_000);
     const publicationRetryMs = Math.max(60 * 60_000,
-      Number(process.env.THUMBNAIL_PUBLICATION_RETRY_MS) || 24 * 60 * 60_000);
+      Number(operationalEnvironment.THUMBNAIL_PUBLICATION_RETRY_MS) || 24 * 60 * 60_000);
     const identityRetryMs = Math.max(60 * 60_000,
-      Number(process.env.THUMBNAIL_IDENTITY_RETRY_MS) || 24 * 60 * 60_000);
+      Number(operationalEnvironment.THUMBNAIL_IDENTITY_RETRY_MS) || 24 * 60 * 60_000);
     const refreshIds = ids.filter(id => {
       if (dbDurations[id] === undefined) return true;
       const viewUpdatedAt = Date.parse(viewCountUpdatedAt[id] || '');
