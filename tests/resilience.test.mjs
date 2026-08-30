@@ -2319,7 +2319,7 @@ describe('Remaining performance coordination', () => {
     assert.match(eventsRouteSource, /event\.status === 'changed'[\s\S]*stream\.send\('changed'/);
     assert.match(eventsRouteSource, /router\.get\('\/video-status'/);
     assert.match(eventsRouteSource, /startVideoStatusUpdates/);
-    assert.match(todayViewSource, /data-page-refresh-on-change="if-empty"/);
+    assert.doesNotMatch(todayViewSource, /data-page-refresh-on-change="if-empty"/);
     assert.doesNotMatch(todayViewSource, /feed=today|feedSession|feedStart/);
     assert.match(todayViewSource, /watchHref: '\/watch\?v='/);
     assert.doesNotMatch(todayViewSource, /setInterval|pollToday|Check again|Updating|Still checking/i);

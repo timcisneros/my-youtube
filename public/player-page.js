@@ -15,7 +15,31 @@
   }
   var bootstrap = readPlayerBootstrap();
   var videoId = String(bootstrap.videoId || '');
+  var adoptedPlaybackHandoff = window.__preparedPlaybackHandoff;
+  if (!adoptedPlaybackHandoff
+    || !adoptedPlaybackHandoff.ready
+    || adoptedPlaybackHandoff.videoId !== videoId
+    || !adoptedPlaybackHandoff.video
+    || !adoptedPlaybackHandoff.engine
+    || adoptedPlaybackHandoff.engine.destroyed) {
+    adoptedPlaybackHandoff = null;
+  }
   var initialVideo = document.getElementById('player');
+  if (adoptedPlaybackHandoff && initialVideo !== adoptedPlaybackHandoff.video) {
+    initialVideo.replaceWith(adoptedPlaybackHandoff.video);
+    initialVideo = adoptedPlaybackHandoff.video;
+  }
+  if (adoptedPlaybackHandoff) {
+    adoptedPlaybackHandoff.adopted = true;
+    adoptedPlaybackHandoff.adopting = false;
+    if (adoptedPlaybackHandoff.isLive) bootstrap.liveStatus = 'is_live';
+    initialVideo.id = 'player';
+    initialVideo.className = 'player-video';
+    initialVideo.removeAttribute('style');
+    initialVideo.removeAttribute('aria-hidden');
+    adoptedPlaybackHandoff.engine.background = false;
+    window._playerProvider = adoptedPlaybackHandoff.engine._providerName || '';
+  }
   var playerRuntime = window.PlayerRuntime && initialVideo
     ? window.PlayerRuntime.create({
         owner: 'watch-player',
@@ -23,9 +47,11 @@
         videoId: videoId,
         streamToken: String(bootstrap.streamToken || ''),
         attemptId: bootstrap.playbackAttemptId,
-        deadlineMs: Math.max(1000, Number(window.__visiblePlayerTimeoutMs) || 95000)
+        deadlineMs: Math.max(1000, Number(window.__visiblePlayerTimeoutMs) || 95000),
+        engine: adoptedPlaybackHandoff ? adoptedPlaybackHandoff.engine : null
       })
     : null;
+  if (adoptedPlaybackHandoff) window.__preparedPlaybackHandoff = null;
   var playerRuntimeScope = playerRuntime
     ? playerRuntime.scope
     : (window.PlayerRuntimeRegistry ? window.PlayerRuntimeRegistry.begin('watch-player') : null);
@@ -162,6 +188,7 @@
         : '';
       var engine = runtime.engine;
       var player = runtime.player;
+      if (adoptedPlaybackHandoff) player.configure('streaming.bufferingGoal', 30);
       player.configure('streaming.audioOnly', audioOnlyEnabled);
       var playerDrmServers = bootstrap.playerDrmServers || {};
       if (playerDrmServers && Object.keys(playerDrmServers).length) {
@@ -195,7 +222,7 @@
       }
       var autoplayNextEnabled = readAutoplayNextPreference();
 
-      var finalVia = '';
+      var finalVia = adoptedPlaybackHandoff && engine.getVia ? engine.getVia() : '';
       function safePlayerCall(fn) {
         try { return fn(); } catch {}
       }
@@ -390,6 +417,13 @@
       };
 
       // --- Build custom DOM structure ---
+
+      // This surface has a complete control set of its own. Keep the native
+      // control bar disabled even if a browser restored the media element's
+      // controls state before the player runtime attached.
+      video.controls = false;
+      video.removeAttribute('controls');
+      if (video.controlsList && video.controlsList.add) video.controlsList.add('nodownload');
 
       // Create video container wrapper
       var videoContainer = document.createElement('div');
@@ -593,6 +627,7 @@
         quality: 'M9 3C8.11 2.99 7.25 3.29 6.54 3.83C5.84 4.38 5.34 5.14 5.12 6H3C2.73 6 2.48 6.10 2.29 6.29C2.10 6.48 2 6.73 2 7C2 7.26 2.10 7.51 2.29 7.70C2.48 7.89 2.73 8 3 8H5.12C5.34 8.85 5.84 9.61 6.55 10.16C7.25 10.70 8.11 10.99 9 10.99C9.88 10.99 10.74 10.70 11.44 10.16C12.15 9.61 12.65 8.85 12.87 8H21C21.26 8 21.51 7.89 21.70 7.70C21.89 7.51 22 7.26 22 7C22 6.73 21.89 6.48 21.70 6.29C21.51 6.10 21.26 6 21 6H12.87C12.65 5.14 12.15 4.38 11.45 3.83C10.74 3.29 9.88 2.99 9 3ZM9 5C9.53 5 10.03 5.21 10.41 5.58C10.78 5.96 11 6.46 11 7C11 7.53 10.78 8.03 10.41 8.41C10.03 8.78 9.53 9 9 9C8.46 9 7.96 8.78 7.58 8.41C7.21 8.03 7 7.53 7 7C7 6.46 7.21 5.96 7.58 5.58C7.96 5.21 8.46 5 9 5ZM15 13C14.11 12.99 13.25 13.29 12.54 13.83C11.84 14.38 11.34 15.14 11.12 16H3C2.73 16 2.48 16.10 2.29 16.29C2.10 16.48 2 16.73 2 17C2 17.26 2.10 17.51 2.29 17.70C2.48 17.89 2.73 18 3 18H11.12C11.34 18.85 11.84 19.61 12.55 20.16C13.25 20.70 14.11 20.99 15 20.99C15.88 20.99 16.74 20.70 17.44 20.16C18.15 19.61 18.65 18.85 18.87 18H21C21.26 18 21.51 17.89 21.70 17.70C21.89 17.51 22 17.26 22 17C22 16.73 21.89 16.48 21.70 16.29C21.51 16.10 21.26 16 21 16H18.87C18.65 15.14 18.15 14.38 17.45 13.83C16.74 13.29 15.88 12.99 15 13ZM15 15C15.53 15 16.03 15.21 16.41 15.58C16.78 15.96 17 16.46 17 17C17 17.53 16.78 18.03 16.41 18.41C16.03 18.78 15.53 19 15 19C14.46 19 13.96 18.78 13.58 18.41C13.21 18.03 13 17.53 13 17C13 16.46 13.21 15.96 13.58 15.58C13.96 15.21 14.46 15 15 15Z',
         speed: 'M12 1c1.44 0 2.87.28 4.21.83a11 11 0 0 1 3.45 2.27l-1.81 1.05A9 9 0 0 0 3 12a9 9 0 0 0 18-.00l-.01-.44a8.99 8.99 0 0 0-.14-1.20l1.81-1.05A11.00 11.00 0 0 1 10.51 22.9 11 11 0 0 1 12 1Zm7.08 6.25-7.96 3.25a1.74 1.74 0 1 0 1.73 2.99l6.80-5.26a.57.57 0 0 0-.56-.98Z',
         captions: 'M21.20 3.01L21 3H3L2.79 3.01C2.30 3.06 1.84 3.29 1.51 3.65C1.18 4.02 .99 4.50 1 5V19L1.01 19.20C1.05 19.66 1.26 20.08 1.58 20.41C1.91 20.73 2.33 20.94 2.79 20.99L3 21H21L21.20 20.98C21.66 20.94 22.08 20.73 22.41 20.41C22.73 20.08 22.94 19.66 22.99 19.20L23 19V5C23.00 4.50 22.81 4.02 22.48 3.65C22.15 3.29 21.69 3.06 21.20 3.01ZM3 19V5H21V19H3ZM6.97 8.34C6.42 8.64 5.96 9.09 5.64 9.63L5.50 9.87C5.16 10.53 4.99 11.26 5 12L5.00 12.27C5.04 12.92 5.21 13.55 5.50 14.12L5.64 14.36C5.96 14.90 6.42 15.35 6.97 15.65L7.21 15.77C7.79 16.01 8.43 16.06 9.03 15.91L9.29 15.83C9.88 15.61 10.39 15.23 10.77 14.73C10.93 14.53 11.00 14.27 10.97 14.02C10.94 13.77 10.82 13.53 10.63 13.37C10.44 13.20 10.19 13.11 9.93 13.12C9.68 13.13 9.44 13.24 9.26 13.43L9.19 13.50C9.05 13.70 8.85 13.85 8.62 13.94L8.54 13.97C8.35 14.02 8.16 14.00 7.99 13.92L7.91 13.88C7.67 13.75 7.48 13.56 7.35 13.32L7.28 13.20C7.11 12.88 7.02 12.52 7.00 12.16L7 12C6.99 11.58 7.09 11.16 7.28 10.79L7.35 10.67C7.48 10.43 7.67 10.24 7.91 10.11C8.10 10.00 8.32 9.97 8.54 10.02L8.62 10.05C8.81 10.12 8.98 10.24 9.11 10.39L9.19 10.49L9.26 10.57C9.43 10.74 9.66 10.85 9.91 10.87C10.15 10.89 10.40 10.81 10.59 10.66C10.79 10.51 10.92 10.29 10.96 10.05C11.01 9.80 10.96 9.55 10.83 9.34L10.77 9.26L10.60 9.05C10.24 8.65 9.79 8.35 9.29 8.16L9.03 8.08C8.34 7.91 7.60 8.00 6.97 8.34ZM14.97 8.34C14.42 8.64 13.96 9.09 13.64 9.63L13.50 9.87C13.16 10.53 12.99 11.26 13 12L13.00 12.27C13.04 12.92 13.21 13.55 13.50 14.12L13.64 14.36C13.96 14.90 14.42 15.35 14.97 15.65L15.21 15.77C15.79 16.01 16.43 16.06 17.03 15.91L17.29 15.83C17.88 15.61 18.39 15.23 18.77 14.73C18.93 14.53 19.00 14.27 18.97 14.02C18.94 13.77 18.82 13.53 18.63 13.37C18.44 13.20 18.19 13.11 17.93 13.12C17.68 13.13 17.44 13.24 17.26 13.43L17.19 13.50C17.05 13.70 16.85 13.85 16.62 13.94L16.54 13.97C16.35 14.02 16.16 14.00 15.99 13.92L15.91 13.88C15.67 13.75 15.48 13.56 15.35 13.32L15.28 13.20C15.11 12.88 15.02 12.52 15.00 12.16L15 12C14.99 11.58 15.09 11.16 15.28 10.79L15.35 10.67C15.48 10.43 15.67 10.24 15.91 10.11C16.10 10.00 16.32 9.97 16.54 10.02L16.62 10.05C16.81 10.12 16.98 10.24 17.11 10.39L17.19 10.49L17.26 10.57C17.43 10.74 17.66 10.85 17.91 10.87C18.15 10.89 18.40 10.81 18.59 10.66C18.79 10.51 18.92 10.29 18.96 10.05C19.01 9.80 18.96 9.55 18.83 9.34L18.77 9.26L18.60 9.05C18.24 8.65 17.79 8.35 17.29 8.16L17.03 8.08C16.34 7.91 15.60 8.00 14.97 8.34Z',
+        pictureInPicture: 'M19 11h-8v6h8v-6Zm2-8H3C1.9 3 1 3.9 1 5v14c0 1.1.9 2 2 2h18c1.1 0 2-.9 2-2V5c0-1.1-.9-2-2-2Zm0 16H3V5h18v14Z',
         loop: 'M7 7h10v3l4-4-4-4v3H5v6h2V7zm10 10H7v-3l-4 4 4 4v-3h12v-6h-2v4z',
         autoplayOff: 'M21 3L3 3v18h18V3zM9 16V8l8 4-8 4z',
         autoplayOn: 'M21 1H3v18h18V1zM9 14V6l8 4-8 4zm12 8H3v2h18v-2z',
@@ -646,6 +681,70 @@
       var _captionOverflowStateSpan = captionRow.stateSpan;
       overflowMenu.appendChild(captionRow.button);
 
+      // Picture-in-Picture uses the standard API where available and retains
+      // WebKit's presentation-mode API as a fallback for older Safari builds.
+      var pictureInPictureRow = makeOverflowRow(
+        menuIconPaths.pictureInPicture,
+        'Picture in picture',
+        'Off',
+        false
+      );
+      function supportsStandardPictureInPicture() {
+        return !video.disablePictureInPicture
+          && document.pictureInPictureEnabled !== false
+          && typeof video.requestPictureInPicture === 'function'
+          && typeof document.exitPictureInPicture === 'function';
+      }
+      function supportsWebKitPictureInPicture() {
+        if (typeof video.webkitSetPresentationMode !== 'function') return false;
+        if (typeof video.webkitSupportsPresentationMode !== 'function') return true;
+        try { return video.webkitSupportsPresentationMode('picture-in-picture'); } catch (e) { return false; }
+      }
+      function isPictureInPictureActive() {
+        return document.pictureInPictureElement === video
+          || video.webkitPresentationMode === 'picture-in-picture';
+      }
+      function updatePictureInPictureRow() {
+        var supported = supportsStandardPictureInPicture() || supportsWebKitPictureInPicture();
+        var active = supported && isPictureInPictureActive();
+        pictureInPictureRow.button.disabled = !supported;
+        pictureInPictureRow.button.setAttribute('aria-pressed', active ? 'true' : 'false');
+        pictureInPictureRow.stateSpan.textContent = supported ? (active ? 'On' : 'Off') : 'Unavailable';
+        pictureInPictureRow.button.title = supported
+          ? (active ? 'Exit picture in picture' : 'Open picture in picture')
+          : 'Picture in picture is not available in this browser';
+      }
+      pictureInPictureRow.button.addEventListener('click', function () {
+        if (pictureInPictureRow.button.disabled) return;
+        var operation;
+        try {
+          if (supportsStandardPictureInPicture()) {
+            operation = document.pictureInPictureElement === video
+              ? document.exitPictureInPicture()
+              : video.requestPictureInPicture();
+          } else {
+            video.webkitSetPresentationMode(isPictureInPictureActive() ? 'inline' : 'picture-in-picture');
+            operation = Promise.resolve();
+          }
+        } catch (error) {
+          operation = Promise.reject(error);
+        }
+        pictureInPictureRow.button.disabled = true;
+        Promise.resolve(operation).catch(function (error) {
+          console.warn('[picture-in-picture]', error.message || error);
+        }).finally(updatePictureInPictureRow);
+      });
+      video.addEventListener('enterpictureinpicture', updatePictureInPictureRow);
+      video.addEventListener('leavepictureinpicture', updatePictureInPictureRow);
+      video.addEventListener('webkitpresentationmodechanged', updatePictureInPictureRow);
+      addPlayerCleanup(function () {
+        video.removeEventListener('enterpictureinpicture', updatePictureInPictureRow);
+        video.removeEventListener('leavepictureinpicture', updatePictureInPictureRow);
+        video.removeEventListener('webkitpresentationmodechanged', updatePictureInPictureRow);
+      });
+      updatePictureInPictureRow();
+      overflowMenu.appendChild(pictureInPictureRow.button);
+
       // Loop toggle row
       var loopRow = makeOverflowRow(menuIconPaths.loop, 'Loop', 'Off', false);
       loopRow.button.addEventListener('click', function () {
@@ -664,6 +763,8 @@
         persistAutoplayNextPreference(autoplayNextEnabled);
         autoplayRow.stateSpan.textContent = autoplayNextEnabled ? 'On' : 'Off';
         autoplayRow.button.setAttribute('aria-pressed', autoplayNextEnabled ? 'true' : 'false');
+        if (autoplayNextEnabled) prepareCurrentQueueHead();
+        else abandonPlaybackHandoff();
       });
       overflowMenu.appendChild(autoplayRow.button);
 
@@ -812,6 +913,20 @@
         } else {
           showPlayerMenu(overflowMenu);
         }
+      });
+
+      // Browsers expose "Show controls" when their native context menu reaches
+      // any <video>, even when the site supplies custom controls. YouTube owns
+      // that interaction too; route it to this player's settings menu so the
+      // browser cannot layer a second control bar over the standalone surface.
+      function onPlayerContextMenu(e) {
+        e.preventDefault();
+        showControls();
+        showPlayerMenu(overflowMenu);
+      }
+      container.addEventListener('contextmenu', onPlayerContextMenu);
+      addPlayerCleanup(function () {
+        container.removeEventListener('contextmenu', onPlayerContextMenu);
       });
 
       qualityRow.button.addEventListener('click', function () {
@@ -1312,6 +1427,31 @@
         }
       });
       player.addEventListener('loaded', checkLive);
+      // A buffered queue successor completed its media lifecycle while hidden,
+      // before this page installed the live/VOD listeners. Reconcile from the
+      // adopted provider so dynamic manifests get live controls immediately.
+      if (adoptedPlaybackHandoff) {
+        checkLive();
+        if (adoptedPlaybackHandoff.isLive) {
+          var adoptedChat = document.getElementById('player-live-chat');
+          var adoptedMediaRow = document.getElementById('player-media-row');
+          var adoptedComments = document.querySelector('.comments-section');
+          var adoptedChatNeedsRestart = adoptedChat
+            && (adoptedChat.dataset.mode !== 'live' || adoptedChat.hidden);
+          if (adoptedComments) adoptedComments.hidden = true;
+          if (adoptedChat) {
+            adoptedChat.dataset.mode = 'live';
+            adoptedChat.hidden = false;
+            var adoptedChatHeading = adoptedChat.querySelector('.player-live-chat-header h2');
+            if (adoptedChatHeading) adoptedChatHeading.textContent = 'Live chat';
+          }
+          if (adoptedMediaRow) adoptedMediaRow.classList.add('chat-visible');
+          if (adoptedChatNeedsRestart) {
+            if (window._cleanupLiveChat) window._cleanupLiveChat();
+            if (typeof initLiveChat === 'function') initLiveChat();
+          }
+        }
+      }
 
       // --- Controls auto-hide ---
       var hideTimer = 0;
@@ -2603,6 +2743,14 @@
       var playbackQueueState = bootstrap.playbackQueue || null;
       var queueNextUrl = '';
       var recommendedNextUrl = '';
+      var prefetchedPlaybackVideoIds = Object.create(null);
+      var pendingPlaybackHandoff = null;
+      var preparedPlaybackHandoff = null;
+      var playbackHandoffGeneration = 0;
+      // An adopted successor may already be playing before this page runtime
+      // attaches its event listeners. Seed from media state so the following
+      // queue item is prepared too, preserving seamless playback across a run.
+      var currentPlaybackStarted = !video.paused && !video.ended;
       var playlistWatchUrls = bootstrap.playlistWatchUrls || {};
       var requestedPlaylistId = bootstrap.requestedPlaylistId || '';
       var requestedPlaylistIndex = Number(bootstrap.requestedPlaylistIndex) || 0;
@@ -2778,6 +2926,222 @@
         status.classList.toggle('is-error', !!isError);
       }
 
+      function prefetchPlaybackVideo(item) {
+        var nextVideoId = item && String(item.videoId || '');
+        if (!/^[A-Za-z0-9_-]{11}$/.test(nextVideoId)
+          || nextVideoId === '' + videoId + ''
+          || prefetchedPlaybackVideoIds[nextVideoId]) return;
+        prefetchedPlaybackVideoIds[nextVideoId] = true;
+        // The endpoint acknowledges immediately and finishes the deduplicated
+        // manifest build in the background. Do not bind this request to the
+        // current player lifecycle: it must survive the navigation it prepares.
+        fetch('/api/stream/' + encodeURIComponent(nextVideoId) + '/prefetch', {
+          method: 'GET',
+          credentials: 'same-origin',
+          cache: 'no-store',
+          keepalive: true
+        }).catch(function () {
+          // Prefetch is opportunistic. Normal playback remains the fallback.
+          delete prefetchedPlaybackVideoIds[nextVideoId];
+        });
+      }
+
+      function disposePlaybackHandoff(handoff) {
+        if (!handoff || handoff.adopting || handoff.adopted) return;
+        handoff.cancelled = true;
+        if (handoff.liveEdgeTimer) clearTimeout(handoff.liveEdgeTimer);
+        handoff.liveEdgeTimer = 0;
+        if (handoff.controller) handoff.controller.abort();
+        if (handoff.engine && !handoff.engine.destroyed) handoff.engine.destroy();
+        if (handoff.video && handoff.video.parentNode) handoff.video.parentNode.removeChild(handoff.video);
+        if (window.__preparedPlaybackHandoff === handoff) window.__preparedPlaybackHandoff = null;
+      }
+
+      function abandonPlaybackHandoff() {
+        playbackHandoffGeneration++;
+        disposePlaybackHandoff(pendingPlaybackHandoff);
+        if (preparedPlaybackHandoff !== pendingPlaybackHandoff) {
+          disposePlaybackHandoff(preparedPlaybackHandoff);
+        }
+        pendingPlaybackHandoff = null;
+        preparedPlaybackHandoff = null;
+      }
+
+      function preparePlaybackHandoff(item, targetUrl) {
+        var nextVideoId = item && String(item.videoId || '');
+        if (!autoplayNextEnabled
+          || !currentPlaybackStarted
+          || isLivePlayback()
+          || !window.PlayerEngine
+          || !/^[A-Za-z0-9_-]{11}$/.test(nextVideoId)) return;
+        if ((pendingPlaybackHandoff && pendingPlaybackHandoff.videoId === nextVideoId)
+          || (preparedPlaybackHandoff && preparedPlaybackHandoff.videoId === nextVideoId)) return;
+
+        abandonPlaybackHandoff();
+        var generation = ++playbackHandoffGeneration;
+        var controller = new AbortController();
+        var handoff = {
+          videoId: nextVideoId,
+          targetUrl: targetUrl,
+          controller: controller,
+          engine: null,
+          video: null,
+          ready: false,
+          adopting: false,
+          adopted: false,
+          cancelled: false,
+          isLive: false,
+          liveEdgeTimer: 0
+        };
+        pendingPlaybackHandoff = handoff;
+
+        fetch('/watch/token?v=' + encodeURIComponent(nextVideoId), {
+          headers: { Accept: 'application/json' },
+          credentials: 'same-origin',
+          signal: controller.signal
+        }).then(function (response) {
+          if (!response.ok) throw new Error('Playback handoff token unavailable');
+          return response.json();
+        }).then(function (data) {
+          if (handoff.cancelled || generation !== playbackHandoffGeneration || !data.token) {
+            throw new DOMException('Playback handoff cancelled', 'AbortError');
+          }
+          var nextVideo = document.createElement('video');
+          nextVideo.className = 'player-video player-handoff-preload';
+          nextVideo.preload = 'auto';
+          nextVideo.playsInline = true;
+          nextVideo.setAttribute('playsinline', '');
+          nextVideo.setAttribute('aria-hidden', 'true');
+          nextVideo.style.cssText = 'position:absolute;width:1px;height:1px;opacity:0;pointer-events:none;left:0;bottom:0';
+          container.appendChild(nextVideo);
+
+          var nextEngine = new window.PlayerEngine(nextVideo, {
+            videoId: nextVideoId,
+            streamToken: String(data.token),
+            background: true
+          });
+          handoff.video = nextVideo;
+          handoff.engine = nextEngine;
+          var nextPlayer = nextEngine.getPlayer();
+          nextPlayer.configure('streaming.audioOnly', audioOnlyEnabled);
+          // Buffer only a short runway while the current video is playing.
+          // The adopted page restores the normal 30-second forward buffer.
+          nextPlayer.configure('streaming.bufferingGoal', 4);
+          nextPlayer.configure('streaming.startupBufferGoal', 4);
+          return nextEngine.init().then(function () {
+            var nextManifestUrl = '/api/stream/' + encodeURIComponent(nextVideoId)
+              + '/dash.mpd?token=' + encodeURIComponent(String(data.token));
+            return nextPlayer.load(nextManifestUrl).catch(function (manifestError) {
+              // The manifest endpoint may select HLS or progressive playback
+              // for this video. Resolve the same typed fallback as the visible
+              // player, still into the hidden successor element.
+              return fetch(nextManifestUrl, {
+                headers: { Accept: 'application/dash+xml, application/json' },
+                signal: controller.signal
+              }).then(function (response) {
+                var contentType = response.headers.get('content-type') || '';
+                if (!response.ok || contentType.indexOf('json') === -1) throw manifestError;
+                return response.json();
+              }).then(function (manifestData) {
+                var source = playbackSourceFromResponse(manifestData);
+                if (!source) throw manifestError;
+                return nextPlayer.loadSource(source);
+              });
+            });
+          });
+        }).then(function () {
+          if (handoff.cancelled || generation !== playbackHandoffGeneration) return;
+          var buffered = handoff.video && handoff.video.buffered;
+          var playableSeconds = buffered && buffered.length
+            ? buffered.end(buffered.length - 1) - buffered.start(0)
+            : 0;
+          if (!(playableSeconds > 0)) throw new Error('Playback handoff did not produce a playable range');
+          var nextPlayer = handoff.engine.getPlayer();
+          handoff.isLive = !!handoff.engine.isLive;
+          try { handoff.isLive = handoff.isLive || !!(nextPlayer.isLive && nextPlayer.isLive()); } catch (e) {}
+          if (handoff.isLive) {
+            var refreshLiveEdge = function () {
+              if (handoff.cancelled || handoff.adopting || handoff.adopted) return;
+              try { if (nextPlayer.seekToLiveEdge) nextPlayer.seekToLiveEdge(); } catch (e) {}
+              handoff.liveEdgeTimer = setTimeout(refreshLiveEdge, 3000);
+            };
+            refreshLiveEdge();
+          }
+          handoff.ready = true;
+          pendingPlaybackHandoff = null;
+          preparedPlaybackHandoff = handoff;
+          window.__preparedPlaybackHandoff = handoff;
+        }).catch(function (error) {
+          if (error && error.name !== 'AbortError') {
+            console.warn('[playback-handoff]', error.message || error);
+          }
+          if (pendingPlaybackHandoff === handoff) pendingPlaybackHandoff = null;
+          disposePlaybackHandoff(handoff);
+        });
+      }
+
+      function prepareCurrentQueueHead() {
+        var items = futureQueueItems();
+        if (!items.length) {
+          abandonPlaybackHandoff();
+          return;
+        }
+        var targetUrl = playlistWatchUrls[items[0].videoId]
+          || '/watch?v=' + encodeURIComponent(items[0].videoId);
+        preparePlaybackHandoff(items[0], targetUrl);
+      }
+
+      function promotePreparedPlayback(targetUrl) {
+        var handoff = preparedPlaybackHandoff;
+        var normalizedTarget = '';
+        var normalizedHandoffTarget = '';
+        try {
+          var parsedTarget = new URL(targetUrl, window.location.origin);
+          var parsedHandoffTarget = new URL(handoff && handoff.targetUrl || '', window.location.origin);
+          normalizedTarget = parsedTarget.pathname + parsedTarget.search + parsedTarget.hash;
+          normalizedHandoffTarget = parsedHandoffTarget.pathname + parsedHandoffTarget.search + parsedHandoffTarget.hash;
+        } catch (e) {}
+        if (!handoff
+          || !handoff.ready
+          || handoff.cancelled
+          || normalizedHandoffTarget !== normalizedTarget
+          || !window._navigatePreparedWatch) return false;
+        handoff.adopting = true;
+        if (handoff.liveEdgeTimer) clearTimeout(handoff.liveEdgeTimer);
+        handoff.liveEdgeTimer = 0;
+        if (handoff.isLive) {
+          try {
+            var handoffPlayer = handoff.engine.getPlayer();
+            if (handoffPlayer.seekToLiveEdge) handoffPlayer.seekToLiveEdge();
+          } catch (e) {}
+        }
+        handoff.video.muted = video.muted;
+        handoff.video.volume = video.volume;
+        handoff.video.playbackRate = video.playbackRate;
+        handoff.video.id = 'player';
+        handoff.video.className = 'player-video';
+        handoff.video.removeAttribute('style');
+        handoff.video.removeAttribute('aria-hidden');
+        video.replaceWith(handoff.video);
+        container.classList.add('player-ready');
+        handoff.video.play().catch(function () {});
+        Promise.resolve(window._navigatePreparedWatch(targetUrl, handoff)).catch(function (error) {
+          console.warn('[playback-handoff]', error.message || error);
+          window.location.assign(targetUrl);
+        });
+        return true;
+      }
+
+      function advanceToPlaybackUrl(targetUrl) {
+        if (!targetUrl) return false;
+        if (!promotePreparedPlayback(targetUrl)) window.location.href = targetUrl;
+        return true;
+      }
+
+      addPlayerCleanup(function () {
+        abandonPlaybackHandoff();
+      });
+
       function persistPlaybackQueueOrder() {
         return syncPlaybackQueue('reorder', {
           videoIds: futureQueueItems().map(function (item) { return item.videoId; })
@@ -2809,6 +3173,8 @@
         queueNextUrl = items.length
           ? (playlistWatchUrls[items[0].videoId] || '/watch?v=' + encodeURIComponent(items[0].videoId))
           : '';
+        if (items.length) prefetchPlaybackVideo(items[0]);
+        prepareCurrentQueueHead();
         count.textContent = items.length ? '· ' + items.length : '';
         var clear = document.getElementById('player-queue-clear');
         if (clear) clear.disabled = items.length === 0;
@@ -2826,6 +3192,11 @@
           var link = document.createElement('a');
           link.href = playlistWatchUrls[item.videoId] || '/watch?v=' + encodeURIComponent(item.videoId);
           link.className = 'player-queue-link';
+          if (index === 0) link.addEventListener('click', function (event) {
+            if (event.defaultPrevented || event.button !== 0 || event.metaKey || event.ctrlKey
+              || event.shiftKey || event.altKey) return;
+            if (promotePreparedPlayback(link.href)) event.preventDefault();
+          });
           var thumb = document.createElement('img');
           thumb.src = '/api/stream/' + encodeURIComponent(item.videoId) + '/thumb';
           thumb.alt = '';
@@ -3069,7 +3440,7 @@
           return;
         }
         var nextUrl = nextPlaybackUrl();
-        setMediaSessionAction('nexttrack', nextUrl ? function () { window.location.href = nextUrl; } : null);
+        setMediaSessionAction('nexttrack', nextUrl ? function () { advanceToPlaybackUrl(nextUrl); } : null);
       }
 
       function setRecommendedNextVideo(candidate) {
@@ -5290,7 +5661,7 @@
         }
         var target = nextPlaybackUrl();
         if (target) {
-          window.location.href = target;
+          advanceToPlaybackUrl(target);
           return;
         }
 
@@ -5315,7 +5686,7 @@
             || !video.ended
           ) return;
           var readyTarget = nextPlaybackUrl();
-          if (readyTarget) window.location.href = readyTarget;
+          if (readyTarget) advanceToPlaybackUrl(readyTarget);
         });
       }
       video.addEventListener('ended', function () {
@@ -5369,6 +5740,8 @@
         }, 3000);
       }
       video.addEventListener('playing', function () {
+        currentPlaybackStarted = true;
+        prepareCurrentQueueHead();
         startupPlaybackSettled = true;
         startupPlaybackRetryAttached = false;
         startStallWatch();
@@ -5504,7 +5877,11 @@
         reveal();
       }
 
-      attachPromise.then(function () { return loadVideo(); }).catch(function (error) {
+      attachPromise.then(function () {
+        // A queue successor already owns a playable MediaSource. Loading here
+        // would discard precisely the buffer that made the handoff seamless.
+        return adoptedPlaybackHandoff ? undefined : loadVideo();
+      }).catch(function (error) {
         return recoverStartupSource(error);
       }).then(function () {
         activateSuccessfulLoad();

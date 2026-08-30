@@ -1533,10 +1533,19 @@ function initPageRefresh() {
     }
   }
 
-  function swapContent(html, seq) {
+  function swapContent(html, seq, options) {
+    options = options || {};
+    var playbackHandoff = options.playbackHandoff || null;
     if (seq && seq !== navigationSeq) return Promise.resolve(false);
-    destroyPlayer();
+    if (!playbackHandoff) destroyPlayer();
     var doc = new DOMParser().parseFromString(html, 'text/html');
+    var playerRuntimeScript = playbackHandoff
+      ? doc.querySelector('head script[src*="player-page"]')
+      : null;
+    // The watch runtime must execute only after the buffered video is installed
+    // in the new main. A rolling deploy may give it a new asset URL, so remove
+    // it from generic head injection and run it explicitly below.
+    if (playerRuntimeScript) playerRuntimeScript.remove();
     var resourcesReady = injectHeadResources(doc);
     var newMain = doc.querySelector('main');
     if (!newMain) return Promise.reject(new Error('Navigation response did not contain <main>'));
@@ -1548,9 +1557,28 @@ function initPageRefresh() {
     // so the page is never shown unstyled
     return resourcesReady.then(function () {
       if (seq && seq !== navigationSeq) return false;
+      if (playbackHandoff) {
+        playbackHandoff.adopting = true;
+        window.__preparedPlaybackHandoff = playbackHandoff;
+        // Keep the successor alive while disposing the completed player. The
+        // handoff video may already be visible in the old player container.
+        if (playbackHandoff.video && playbackHandoff.video.parentNode) {
+          playbackHandoff.video.parentNode.removeChild(playbackHandoff.video);
+        }
+        destroyPlayer();
+      }
       var currentMain = document.querySelector('main');
       if (!currentMain) throw new Error('Current page did not contain <main>');
       currentMain.innerHTML = newMain.innerHTML;
+      if (playbackHandoff && playbackHandoff.video) {
+        var placeholderVideo = currentMain.querySelector('#player');
+        if (!placeholderVideo) throw new Error('Prepared watch response did not contain a player');
+        playbackHandoff.video.id = 'player';
+        playbackHandoff.video.className = 'player-video';
+        playbackHandoff.video.removeAttribute('style');
+        playbackHandoff.video.removeAttribute('aria-hidden');
+        placeholderVideo.replaceWith(playbackHandoff.video);
+      }
       updateActiveNav();
       initComments();
       initLiveChat();
@@ -1577,9 +1605,68 @@ function initPageRefresh() {
         ns.textContent = s.textContent;
         s.parentNode.replaceChild(ns, s);
       });
-      return true;
+      if (!playbackHandoff || !playerRuntimeScript) return true;
+      return new Promise(function (resolve, reject) {
+        var script = document.createElement('script');
+        if (_documentScriptNonce) script.nonce = _documentScriptNonce;
+        var source = playerRuntimeScript.getAttribute('src') || '';
+        script.src = source + (source.indexOf('?') === -1 ? '?' : '&')
+          + 'handoff=' + encodeURIComponent(String(seq || Date.now()));
+        script.async = false;
+        script.onload = function () { script.remove(); resolve(true); };
+        script.onerror = function () {
+          script.remove();
+          reject(new Error('Prepared player runtime failed to initialize'));
+        };
+        document.head.appendChild(script);
+      });
     });
   }
+
+  // Promote an already-buffered queue successor while its watch document is
+  // fetched in the background. The media element remains alive across the DOM
+  // swap, so the new page adopts the existing MediaSource instead of loading it
+  // again from an empty buffer.
+  window._navigatePreparedWatch = async function (href, playbackHandoff) {
+    var targetUrl = new URL(href, window.location.origin);
+    if (targetUrl.origin !== window.location.origin
+      || !isWatchDocumentUrl(targetUrl)
+      || !playbackHandoff
+      || !playbackHandoff.ready
+      || !playbackHandoff.video
+      || !playbackHandoff.engine) {
+      throw new Error('Invalid prepared watch navigation');
+    }
+    abortNavigationRequest();
+    var seq = ++navigationSeq;
+    var controller = window.AbortController ? new AbortController() : null;
+    navigationController = controller;
+    var timeoutId = controller ? setTimeout(function () { controller.abort(); }, navigationTimeoutMs) : 0;
+    navigationTimeoutId = timeoutId;
+    try {
+      var fetchOptions = { headers: { Accept: 'text/html' } };
+      if (controller) fetchOptions.signal = controller.signal;
+      var response = await fetch(targetUrl.href, fetchOptions);
+      if (seq !== navigationSeq) return false;
+      var authRedirect = authenticationRedirectUrl(response);
+      if (authRedirect) throw new Error('Prepared watch authentication expired');
+      if (!response.ok || response.headers.get('X-SW-Fallback') === '1') {
+        throw new Error('Prepared watch document unavailable');
+      }
+      var html = await response.text();
+      clearNavigationRequest(controller, timeoutId);
+      timeoutId = 0;
+      if (seq !== navigationSeq) return false;
+      history.pushState({}, '', targetUrl.href);
+      await swapContent(html, seq, { playbackHandoff: playbackHandoff });
+      if (seq !== navigationSeq) return false;
+      window.scrollTo(0, 0);
+      return true;
+    } catch (error) {
+      clearNavigationRequest(controller, timeoutId);
+      throw error;
+    }
+  };
 
   async function navigate(href, options) {
     options = options || {};

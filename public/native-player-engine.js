@@ -404,6 +404,7 @@
   function PlayerEngine(videoElement, opts) {
     this.video = videoElement;
     this.videoId = opts.videoId;
+    this.background = opts.background === true;
     this.streamToken = opts.streamToken || '';
     this._playbackSession = opts.playbackSession || null;
     this.tokenRefreshUrl = opts.tokenRefreshUrl || ('/watch/token?v=' + encodeURIComponent(this.videoId));
@@ -1082,7 +1083,7 @@
       throw new Error('playback-source-provider-required');
     }
     this._providerName = this._provider.name;
-    window._playerProvider = this._providerName;
+    if (!this.background) window._playerProvider = this._providerName;
     console.log('[player-engine] provider=' + this._providerName + ' mode=' + source.type);
     return this._provider.load();
   };
@@ -1113,7 +1114,7 @@
       if (!window.MediaSource) throw new Error('mse-unavailable');
       self._provider = new NativeDashProvider(self, manifest.url, manifest.text);
       self._providerName = self._provider.name;
-      window._playerProvider = self._providerName;
+      if (!self.background) window._playerProvider = self._providerName;
       console.log('[player-engine] provider=native-dash');
       return self._provider.load();
     });
@@ -1168,7 +1169,7 @@
       this._provider.nativeUnsupportedReason = reason;
     } else {
       this._providerName = this._providerName || 'native-terminal';
-      window._playerProvider = this._providerName;
+      if (!this.background) window._playerProvider = this._providerName;
     }
     if (this._provider && this._provider.quiesce) {
       try { this._provider.quiesce('terminal-' + phase); } catch (quiesceError) {
@@ -1432,7 +1433,7 @@
     this._terminalErrorPhase = '';
     this._destroyProvider();
     this._providerName = '';
-    window._playerProvider = '';
+    if (!this.background) window._playerProvider = '';
     if (this._textController) {
       try { this._textController.setTextTrackVisibility(false); } catch (e) {}
       if ('activeTrackId' in this._textController) this._textController.activeTrackId = '';

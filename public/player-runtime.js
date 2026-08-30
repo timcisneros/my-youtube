@@ -22,17 +22,20 @@
 
     var owner = options.owner || 'player';
     var scope = options.scope || registry.begin(owner);
-    var session = new Session({
+    var session = options.session || new Session({
       attemptId: options.attemptId || '',
       videoId: options.videoId || '',
       deadlineMs: Math.max(1000, Number(options.deadlineMs) || deadlineFor(owner))
     });
-    var engine = new Engine(video, {
+    var engine = options.engine || new Engine(video, {
       videoId: options.videoId || '',
       streamToken: options.streamToken || '',
       tokenRefreshUrl: options.tokenRefreshUrl,
       playbackSession: session
     });
+    // A queue handoff may adopt an engine whose MediaSource is already loaded.
+    // Give that engine the new page session without reconstructing its buffers.
+    if (options.engine) engine._playbackSession = session;
     var player = engine.getPlayer();
     var disposed = false;
 

@@ -14,7 +14,13 @@ import type { CursorDirection, TodayPageCursor } from '../types.js';
 
 const TODAY_COLD_START_BUDGET_MS = 1500;
 const TODAY_INCREMENTAL_TTL_MS = Math.min(TODAY_TTL, Math.max(60_000, Number(operationalEnvironment.TODAY_INCREMENTAL_TTL_MS) || 5 * 60_000));
-const TODAY_PAGE_SIZE = Math.min(200, Math.max(20, Number(operationalEnvironment.TODAY_PAGE_SIZE) || 60));
+// The Today view should contain a normal busy day's complete feed. The old
+// default of 60 made the result look nondeterministic: the exact same refresh
+// path was complete on quiet days and silently moved the 61st upload onto a
+// continuation on busy days. The database query is already bounded at 200, so
+// use that existing safety ceiling as the default as well. Deployments that
+// deliberately prefer smaller pages can still opt in with TODAY_PAGE_SIZE.
+const TODAY_PAGE_SIZE = Math.min(200, Math.max(20, Number(operationalEnvironment.TODAY_PAGE_SIZE) || 200));
 const TODAY_AUTOPLAY_SCAN_PAGE_SIZE = 200;
 const TODAY_AUTOPLAY_MAX_SCAN = 2_000;
 

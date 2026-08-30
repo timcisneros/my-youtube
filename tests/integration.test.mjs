@@ -1111,6 +1111,52 @@ describe('Database layer (SQLite)', () => {
       }
     });
 
+    it('should include more than sixty videos in the default Today page', async () => {
+      const runSuffix = Date.now().toString(36).slice(-6);
+      const todayUser = `${TEST_USER}-today-busy-${runSuffix}`;
+      const channelIds = Array.from(
+        { length: 3 },
+        (_value, index) => `UCtodayBusy${runSuffix}${index}`,
+      );
+      const midnight = new Date();
+      midnight.setHours(0, 0, 0, 0);
+      const cacheKey = `${todayUser}:base:${midnight.toISOString()}:${TODAY_PAGE_SIZE}:first`;
+      try {
+        await db.upsertSubscriptions(todayUser, channelIds.map((channelId, index) => ({
+          channelId,
+          title: `Busy channel ${index + 1}`,
+          thumbnail: '',
+          description: '',
+        })));
+        for (let channelIndex = 0; channelIndex < channelIds.length; channelIndex++) {
+          const channelId = channelIds[channelIndex];
+          await db.setRssCache(channelId, {
+            channelTitle: `Busy channel ${channelIndex + 1}`,
+            items: Array.from({ length: 25 }, (_value, itemIndex) => {
+              const sequence = channelIndex * 25 + itemIndex;
+              return {
+                videoId: `td${String(sequence).padStart(9, '0')}`,
+                title: `Today's upload ${sequence + 1}`,
+                publishedAt: new Date(Date.now() - sequence * 1_000).toISOString(),
+                channelId,
+              };
+            }),
+          });
+        }
+
+        const page = await getTodayVideosPage(todayUser, null);
+        assert.strictEqual(TODAY_PAGE_SIZE, 200);
+        assert.strictEqual(page.videos.length, 75);
+        assert.strictEqual(new Set(page.videos.map(video => video.videoId)).size, 75);
+        assert.strictEqual(page.nextCursor, null);
+      } finally {
+        await youtubeCache.todayVideos.deleteAsync(cacheKey);
+        for (const channelId of channelIds) {
+          await db.deleteSubscription(todayUser, channelId);
+        }
+      }
+    });
+
     it('advances through Today order, then wraps only to newly published videos', async () => {
       const runSuffix = Date.now().toString(36).slice(-6);
       const todayUser = `${TEST_USER}-today-autoplay-${runSuffix}`;
