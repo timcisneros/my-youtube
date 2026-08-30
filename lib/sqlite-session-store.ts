@@ -28,6 +28,10 @@ class SQLiteWorkerSessionStore extends session.Store {
         if (!message?.ready) return;
         this.worker.off('message', onReady);
         resolve();
+        // Startup owns the worker until this public readiness contract is
+        // fulfilled. Ordinary RPC calls take over reference ownership when
+        // readiness continuations issue them.
+        this.worker.unref();
       };
       this.worker.on('message', onReady);
       this.worker.once('error', reject);
@@ -40,7 +44,6 @@ class SQLiteWorkerSessionStore extends session.Store {
     this.pruneTimer = setInterval(() => void this.call('prune', []).catch(() => {}), 60 * 60_000);
     this.pruneTimer.unref?.();
     this.ready.catch(() => clearInterval(this.pruneTimer));
-    this.worker.unref();
   }
 
   private receive(message: { id?: number; result?: unknown; error?: { message: string; name: string } }) {

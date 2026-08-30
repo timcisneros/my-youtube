@@ -111,10 +111,17 @@ describe('End-to-end playback path', { timeout: 120000 }, () => {
     assert.ok(sessionCookie, 'Should have received a session cookie');
   });
 
-  it('GET /watch?v=TEST_VIDEO_ID should return 200 with video element', { timeout: 60000 }, async () => {
+  it('GET /watch?v=TEST_VIDEO_ID should return a CSP-authorized fixture player', { timeout: 60000 }, async () => {
     const res = await httpReq(TEST_PORT, 'GET', `/watch?v=${TEST_VIDEO_ID}`);
     assert.strictEqual(res.status, 200, `Expected 200, got ${res.status}`);
     assert.ok(res.body.includes('<video'), 'Page should contain a <video element');
+    const csp = String(res.headers['content-security-policy'] || '');
+    const nonce = csp.match(/script-src[^;]*'nonce-([^']+)'/)?.[1] || '';
+    assert.ok(nonce, 'Watch fixture CSP should publish a script nonce');
+    assert.ok(
+      res.body.includes(`<script nonce="${nonce}">`),
+      'Watch fixture bootstrap should use the response CSP nonce',
+    );
   });
 
   it('GET /api/stream/TEST_VIDEO_ID/poster should return 200 with image content-type', { timeout: 60000 }, async () => {

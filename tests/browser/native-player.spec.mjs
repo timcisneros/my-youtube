@@ -2475,6 +2475,31 @@ test('prepared watch navigation preserves the buffered successor across the page
   });
 });
 
+test('visible-player deadline preserves established playback and its timeline', async ({ page }) => {
+  await page.goto('/auth/login');
+  await page.setContent([
+    '<nav><span id="stream-via"></span></nav>',
+    '<main><div class="player-embed player-buffering" id="player-container">',
+    '<video id="player"></video>',
+    '<div class="player-controls-container"><div class="player-seek-bar-container"></div></div>',
+    '</div></main>',
+  ].join(''));
+  await page.addScriptTag({ content: `
+    window.__visiblePlayerTimeoutMs = 100;
+    var activeVideo = document.getElementById('player');
+    Object.defineProperty(activeVideo, 'currentTime', { configurable: true, value: 12 });
+    Object.defineProperty(activeVideo, 'paused', { configurable: true, value: false });
+    Object.defineProperty(activeVideo, 'readyState', { configurable: true, value: 4 });
+  ` });
+  await page.addScriptTag({ path: 'public/app.js' });
+  await page.waitForTimeout(250);
+
+  await expect(page.locator('#player')).toHaveCount(1);
+  await expect(page.locator('.player-seek-bar-container')).toHaveCount(1);
+  await expect(page.locator('#player-container')).toHaveClass(/player-ready/);
+  await expect(page.locator('#player-container')).not.toHaveClass(/player-fallback/);
+});
+
 test('stalled PJAX page navigation falls back to a full document request', async ({ page }) => {
   await page.route('**/channel/stalled', route => route.fulfill({
     status: 200,
@@ -9134,7 +9159,7 @@ test('service-worker caches versioned player runtime without per-navigation reva
   expect(route).toContain("runtimeAssetUrl('native-player-engine.min.js')");
   expect(route).toContain("runtimeAssetUrl('player-page.min.js')");
   expect(head).not.toContain('/native-player-engine.js?v=18');
-  expect(head).toContain("<script src=\"<%= runtimeAssetUrl('app.js') %>\" defer></script>");
+  expect(head).toContain("<script src=\"<%= runtimeAssetUrl('app.js') %>\" nonce=\"<%= cspNonce %>\" defer></script>");
   expect(head).toContain("<script src=\"<%= runtimeAssetUrl('idb-helpers.js') %>\" defer></script>");
   expect(head).toContain("<script src=\"<%= runtimeAssetUrl('player-runtime-registry.js') %>\" defer></script>");
 });

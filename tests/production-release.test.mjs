@@ -163,3 +163,12 @@ test('production workflow deploys only successful master pushes from CI', () => 
   assert.match(workflow, /verify:[\s\S]*if: github\.event_name == 'workflow_dispatch'/);
   assert.match(workflow, /publish:[\s\S]*always\(\)[\s\S]*needs\.verify\.result == 'success'/);
 });
+
+test('live quality certification uses the version-pinned Playwright browser by default', () => {
+  const workflow = readFileSync(join(repositoryRoot, '.github', 'workflows', 'live-performance-canary.yml'), 'utf8');
+  const canary = readFileSync(join(repositoryRoot, 'scripts', 'live-performance-canary.mjs'), 'utf8');
+  assert.match(workflow, /playwright install --with-deps chromium/);
+  assert.match(canary, /LIVE_CANARY_CHROMIUM_EXECUTABLE[\s\S]*PLAYWRIGHT_CHROMIUM_EXECUTABLE/);
+  assert.doesNotMatch(canary, /['"]\/usr\/bin\/chromium-browser['"]/);
+  assert.match(canary, /configured Chromium executable does not exist/);
+});

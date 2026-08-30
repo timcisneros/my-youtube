@@ -73,7 +73,10 @@ function createSqliteDatabaseClient(): DatabaseAPI {
   worker.on('exit', code => {
     if (!closed) failAll(new Error(`SQLite database worker exited unexpectedly with code ${code}`));
   });
-  worker.unref();
+  // Worker startup fulfills the public _ready promise, so it must remain a
+  // referenced dependency until the ready message arrives. The ready handler
+  // releases it, and each later RPC refs it only for that call's lifetime.
+  updateReference();
 
   function call(method: keyof DatabaseAPI, args: unknown[]) {
     if (!available || closed) return Promise.reject(new Error('SQLite database worker is unavailable'));

@@ -270,10 +270,18 @@ const storageState = String(process.env.LIVE_CANARY_STORAGE_STATE || '').trim() 
 const cookieHeader = String(process.env.LIVE_CANARY_COOKIE || '').trim();
 const watchQuery = String(process.env.LIVE_CANARY_WATCH_QUERY || '').trim();
 const outputPath = path.resolve(process.env.LIVE_CANARY_OUTPUT || 'tmp/live-canary/latest.json');
-const executableCandidate = process.env.LIVE_CANARY_CHROMIUM_EXECUTABLE
-  || process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE
-  || '/usr/bin/chromium-browser';
-const launchOptions = existsSync(executableCandidate) ? { executablePath: executableCandidate } : {};
+const executableCandidate = String(
+  process.env.LIVE_CANARY_CHROMIUM_EXECUTABLE
+    || process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE
+    || '',
+).trim();
+if (executableCandidate && !existsSync(executableCandidate)) {
+  throw new Error(`configured Chromium executable does not exist: ${executableCandidate}`);
+}
+// Default to Playwright's version-pinned browser. Runner images can expose a
+// system Chromium with a different codec build, which makes media capability
+// certification depend on the host image instead of the checked-in lockfile.
+const launchOptions = executableCandidate ? { executablePath: executableCandidate } : {};
 const browserType = { chromium, firefox, webkit }[browserName];
 const deviceOptions = {
   wide: { viewport: { width: 2560, height: 1440 }, deviceScaleFactor: 1, hasTouch: false },

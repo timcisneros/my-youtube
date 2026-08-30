@@ -1,7 +1,13 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
-import { brotliCompressSync, constants as zlibConstants, gzipSync } from 'node:zlib';
+import {
+  brotliCompressSync,
+  brotliDecompressSync,
+  constants as zlibConstants,
+  gunzipSync,
+  gzipSync,
+} from 'node:zlib';
 import { transformSync } from 'esbuild';
 
 const root = path.resolve(import.meta.dirname, '..');
@@ -174,14 +180,46 @@ if (process.argv.includes('--check')) {
   const currentTelemetry = fs.existsSync(telemetryOutputPath) ? fs.readFileSync(telemetryOutputPath, 'utf8') : '';
   const currentTelemetryMin = fs.existsSync(telemetryMinOutputPath) ? fs.readFileSync(telemetryMinOutputPath, 'utf8') : '';
   const currentServiceWorker = fs.existsSync(serviceWorkerPath) ? fs.readFileSync(serviceWorkerPath, 'utf8') : '';
-  const compressedAssetsCurrent = [...compressedAssets].every(([assetPath, contents]) => (
-    fs.existsSync(assetPath) && fs.readFileSync(assetPath).equals(contents)
+  // zlib and Brotli output can change between the supported Node releases even
+  // when the payload is identical. Validate the committed compressed payloads,
+  // not implementation-specific encoder bytes.
+  const compressedFileContains = (assetPath, contents, decompress) => {
+    if (!fs.existsSync(assetPath)) return false;
+    try {
+      return decompress(fs.readFileSync(assetPath)).equals(contents);
+    } catch {
+      return false;
+    }
+  };
+  const compressedAssetsCurrent = [...generatedAssets].every(([assetPath, contents]) => (
+    compressedFileContains(`${assetPath}.br`, contents, brotliDecompressSync)
+      && compressedFileContains(`${assetPath}.gz`, contents, gunzipSync)
   ));
-  const addressedAssetsCurrent = [...addressedAssets].every(([assetPath, contents]) => (
-    fs.existsSync(assetPath) && fs.readFileSync(assetPath).equals(contents)
-  ));
-  const addressedAssetsManifestCurrent = fs.existsSync(addressedAssetsManifestPath)
-    && fs.readFileSync(addressedAssetsManifestPath, 'utf8') === addressedAssetsManifest;
+
+  // Content-addressed assets are a generated, gitignored deployment cache. A
+  // clean checkout legitimately has none; if a local cache is present, require
+  // the complete current revision and validate its logical contents.
+  const addressedAssetsPresent = [...addressedAssets.keys()].some(assetPath => fs.existsSync(assetPath));
+  const addressedAssetsCurrent = !addressedAssetsPresent || [...addressedAssets].every(([assetPath, contents]) => {
+    if (!fs.existsSync(assetPath)) return false;
+    if (assetPath.endsWith('.br')) {
+      return compressedFileContains(assetPath, addressedAssets.get(assetPath.slice(0, -3)), brotliDecompressSync);
+    }
+    if (assetPath.endsWith('.gz')) {
+      return compressedFileContains(assetPath, addressedAssets.get(assetPath.slice(0, -3)), gunzipSync);
+    }
+    return fs.readFileSync(assetPath).equals(contents);
+  });
+  let addressedAssetsManifestCurrent = false;
+  try {
+    const manifest = JSON.parse(fs.readFileSync(addressedAssetsManifestPath, 'utf8'));
+    const currentRevision = Array.isArray(manifest.revisions)
+      ? manifest.revisions.find(entry => entry && entry.revision === assetRevision)
+      : null;
+    addressedAssetsManifestCurrent = manifest.current === assetRevision
+      && !!currentRevision
+      && JSON.stringify(currentRevision.files) === JSON.stringify(currentAddressedFiles);
+  } catch {}
   if (currentMin !== minOutput || currentNativeMin !== nativeMinOutput
     || currentTelemetry !== telemetryOutput || currentTelemetryMin !== telemetryMinOutput
     || currentServiceWorker !== serviceWorkerOutput || !compressedAssetsCurrent

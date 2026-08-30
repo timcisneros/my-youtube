@@ -1634,7 +1634,7 @@ const api: DatabaseAPI = {
          video_id, duration, live_status, view_count, view_count_updated_at,
          published_at, published_at_checked_at,
          title, channel_title, channel_id, identity_checked_at
-       ) VALUES ($1, $2, $3, $4, CASE WHEN $4 IS NULL THEN NULL ELSE NOW() END, $5, NOW(), $6, $7, $8,
+       ) VALUES ($1, $2, $3, $4::bigint, CASE WHEN $4::bigint IS NULL THEN NULL ELSE NOW() END, $5, NOW(), $6, $7, $8,
          CASE WHEN $9::boolean THEN NOW() ELSE NULL END)
        ON CONFLICT (video_id) DO UPDATE SET
          duration = EXCLUDED.duration,

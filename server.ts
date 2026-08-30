@@ -611,6 +611,7 @@ if (fixtureMode) {
   app.get('/watch', (req, res) => {
     const fixtureQuality = String(req.query.fixtureQuality || '');
     const fixtureLiveKey = String(req.query.fixtureLiveKey || 'default').slice(0, 120);
+    const nonce = String(res.locals.cspNonce || '');
     const fixtureSource = fixtureQuality === '1080'
       ? `/api/stream/PLAYERTEST1/dash.mpd?fixtureLive=quality1080&fixtureLiveKey=${encodeURIComponent(fixtureLiveKey)}`
       : '/api/stream/PLAYERTEST1/dash.mpd';
@@ -631,7 +632,7 @@ if (fixtureMode) {
 <script src="/native-player-engine.min.js?v=21"></script>
 <script src="/player-telemetry.min.js?v=21"></script>
 <script src="/app.js?v=21"></script>
-<script>
+<script nonce="${nonce}">
 // Static watch-shell contract exercised by the browser guard. Keep it parsed
 // but do not execute it; the functional fixture player is initialized below.
 if (false) {

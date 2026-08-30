@@ -3634,6 +3634,16 @@ function retryPlayerPageRuntime(container, sourceUrl) {
   retryScript.onerror = function () { showPlayerRuntimeBootError(container); };
   document.head.appendChild(retryScript);
 }
+function visiblePlayerHasStarted(container, video) {
+  if (!container || !video || !video.isConnected || !container.contains(video)) return false;
+  if (Number(video.currentTime) > 0) return true;
+  if (!video.paused && Number(video.readyState) >= 2) return true;
+  try {
+    return video.buffered.length > 0;
+  } catch (e) {
+    return false;
+  }
+}
 function armVisiblePlayerDeadline() {
   clearVisiblePlayerDeadline();
   var container = document.getElementById('player-container');
@@ -3664,6 +3674,17 @@ function armVisiblePlayerDeadline() {
     if (!container.isConnected
       || container.classList.contains('player-ready')
       || container.classList.contains('player-fallback')) return;
+    // The shell deadline is a last-resort startup guard, not an authority to
+    // tear down established playback. Minimal and transitional player
+    // runtimes may not own the normal readiness class, but advancing media or
+    // a real buffered range proves that the video (and its timeline) is live.
+    if (visiblePlayerHasStarted(container, video)) {
+      container.classList.remove('player-buffering');
+      container.classList.add('player-ready');
+      setNavStreamVia('');
+      finishShellLoad();
+      return;
+    }
     try {
       var activeEngine = resolvePlayerRuntime('engine', '_playerEngine');
       if (activeEngine && activeEngine.destroy) activeEngine.destroy();

@@ -125,7 +125,10 @@ function abortableDelay(delayMs: number, signal?: AbortSignal) {
       signal?.removeEventListener('abort', onAbort);
       resolve(true);
     }, delayMs);
-    timer.unref?.();
+    // This delay resolves an actively awaited request monitor. Keeping it
+    // referenced guarantees the observer can report a disappeared worker even
+    // after that worker's heartbeat handle has been removed. Abort still owns
+    // prompt timer cleanup when the request completes first.
     signal?.addEventListener('abort', onAbort, { once: true });
   });
 }
