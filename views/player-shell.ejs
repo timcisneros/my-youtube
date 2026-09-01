@@ -12,6 +12,12 @@
   playlistNextUrl: typeof playlist !== 'undefined' && playlist ? playlist.nextUrl : '',
   requestedPlaylistId: typeof requestedPlaylistId !== 'undefined' ? requestedPlaylistId : '',
   requestedPlaylistIndex: typeof requestedPlaylistIndex !== 'undefined' ? requestedPlaylistIndex : 0,
+  playlistQueueContext: typeof playlist !== 'undefined' && playlist ? {
+    playlistId: playlist.playlistId,
+    title: playlist.title || 'Playlist',
+    currentIndex: playlist.currentIndex,
+    totalItems: playlist.totalItems || playlist.items.length,
+  } : null,
   playlistWatchUrls: typeof playlist !== 'undefined' && playlist && Array.isArray(playlist.items)
     ? Object.fromEntries(playlist.items.filter(item => item.watchUrl).map(item => [item.videoId, item.watchUrl]))
     : {},

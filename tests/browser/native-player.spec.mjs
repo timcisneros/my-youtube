@@ -148,6 +148,35 @@ test('live chat renders proxied, text-safe messages and stops at the broadcast e
   expect(requests).toBe(1);
 });
 
+test('comments show a thumb and numeric like count without a visible likes label', async ({ page }) => {
+  await page.route('**/api/comments/PLAYERTEST1', route => route.fulfill({
+    contentType: 'application/json',
+    body: JSON.stringify({
+      comments: [{
+        author: 'Viewer', authorImage: '', authorUrl: '', text: 'A comment',
+        likeCount: '42', publishedAt: '2026-08-31T00:00:00.000Z', replyContinuation: null,
+      }],
+      nextPageToken: null,
+    }),
+  }));
+  await page.goto('/auth/login');
+  await page.setContent(`
+    <section class="comments-section" data-video-id="PLAYERTEST1">
+      <h3>Comments</h3><div class="comments-list"></div>
+      <button class="load-more-btn">Load more</button><p class="comments-status"></p>
+    </section>`);
+  await page.addStyleTag({ path: 'public/style.css' });
+  await page.addScriptTag({ path: 'public/app.js' });
+  await page.evaluate(() => window.initComments());
+
+  const likes = page.locator('.comment-like-count');
+  await expect(likes).toHaveText('42');
+  await expect(likes).toHaveAttribute('aria-label', '42 likes');
+  await expect(likes.locator('.comment-like-icon')).toHaveCount(1);
+  await expect(page.locator('.comment-meta')).not.toContainText('likes');
+  await expect(page.locator('.comment-meta-separator')).toHaveCount(1);
+});
+
 test('live chat renders server fan-out without starting a viewer poll chain', async ({ page }) => {
   const requests = [];
   page.on('request', request => {
@@ -3508,6 +3537,65 @@ test('native adapter exposes defensive configuration snapshots', async ({ page }
   expect(shakaRequests).toHaveLength(0);
 });
 
+test('queued playback warm-starts ABR and honors a manual startup quality before buffering', async ({ page }) => {
+  const shakaRequests = await blockShakaScript(page);
+  await page.goto('/auth/login');
+  await setPlayerContent(page, '<video id="player"></video>');
+
+  const state = await page.evaluate(() => {
+    const video = document.getElementById('player');
+    const engine = new window.PlayerEngine(video, { videoId: 'TESTVIDEO01', streamToken: 'test-token' });
+    const reps = [
+      { id: '360', height: 360, bandwidth: 800_000 },
+      { id: '720', height: 720, bandwidth: 1_800_000 },
+      { id: '1080', height: 1080, bandwidth: 3_500_000 },
+    ];
+    const provider = {
+      engine,
+      bandwidth: 5_000_000,
+      bandwidthSamples: 0,
+      manualTrackId: null,
+      activeVideo: null,
+      _candidateVideos() { return reps; },
+      _chooseForBudget: window.NativeDashProviderForTest._chooseForBudget,
+    };
+
+    engine.getPlayer().configure({ abr: {
+      defaultBandwidthEstimate: 5_000_000,
+      initialBandwidthSampleCount: 0,
+      useNetworkInformation: false,
+    } });
+    const cold = window.NativeDashProviderForTest.chooseVideoRep.call(provider);
+
+    provider.bandwidthSamples = 6;
+    engine.getPlayer().configure('abr.initialBandwidthSampleCount', 6);
+    const warm = window.NativeDashProviderForTest.chooseVideoRep.call(provider);
+
+    provider.bandwidth = 500_000;
+    provider.bandwidthSamples = 1;
+    engine.getPlayer().configure({ abr: {
+      startupTargetHeight: 720,
+      startupTargetIsManual: true,
+    } });
+    const manual = window.NativeDashProviderForTest.chooseVideoRep.call(provider);
+
+    return {
+      cold: cold.height,
+      warm: warm.height,
+      manual: manual.height,
+      config: engine.getPlayer().getConfiguration().abr,
+    };
+  });
+
+  expect(state.cold).toBe(360);
+  expect(state.warm).toBe(1080);
+  expect(state.manual).toBe(720);
+  expect(state.config.initialBandwidthSampleCount).toBe(6);
+  expect(state.config.startupTargetHeight).toBe(720);
+  expect(state.config.startupTargetIsManual).toBe(true);
+  expect(shakaRequests).toHaveLength(0);
+});
+
 test('native adapter exposes Shaka-shaped buffered info and timeline introspection', async ({ page }) => {
   const shakaRequests = [];
   await page.route('**/vendor/shaka/shaka-player.compiled.js', route => {
@@ -4653,7 +4741,9 @@ test('watch page renders centralized non-blocking metadata and playlist startup'
   expect(route).not.toContain('const fetchedPlaylist = await playlistP;');
   expect(player).toContain("fetch('/watch/playlist-context?' + params.toString())");
   expect(player).toContain('if (requestedPlaylistId) setPlayerTimeout(loadPlaylistContext, 0);');
-  expect(player).toContain('row.href = item.watchUrl;');
+  expect(player).toContain('var playlistContextPromise = playlistQueueContext');
+  expect(player).toContain('playlistWatchUrls[item.videoId] = item.watchUrl;');
+  expect(player).toContain("var playlistContext = document.getElementById('player-queue-context');");
   expect(player).not.toContain("['feed', 'feedSession', 'feedStart', 'list', 'index']");
   expect(player).toMatch(
     /video\.addEventListener\('playing', function \(\) \{[\s\S]{0,300}startSupplementalPlayerData\(\)/
@@ -4748,6 +4838,9 @@ test('watch details apply video metrics after transient failures', async ({ page
         viewCount: '123456',
         likeCount: '7890',
         subscriberCount: '45600',
+        channelId: 'UCretrydetailsfixture0001',
+        channelHandle: '@ResolvedFixture',
+        channelTitle: 'Resolved fixture channel',
         liveStatus: 'is_live',
         detailsComplete: true,
       }),
@@ -4786,6 +4879,12 @@ test('watch details apply video metrics after transient failures', async ({ page
   await expect(page.locator('#player-likes')).toContainText('7,890');
   await expect(page.locator('#player-subs')).toHaveAttribute('data-subscriber-count', '45600');
   await expect(page.locator('#player-subs')).toHaveText('45,600 subscribers');
+  await expect(page.locator('.player-channel')).toHaveAttribute('href', '/@ResolvedFixture');
+  await expect(page.locator('.player-channel')).toHaveText('Resolved fixture channel');
+  await expect(page.locator('.player-channel-avatar')).toHaveAttribute(
+    'src',
+    '/channel/UCretrydetailsfixture0001/avatar',
+  );
 });
 
 test('native engine destroy removes owned listeners and is idempotent', async ({ page }) => {
@@ -8112,6 +8211,9 @@ test('watch page renders centralized startup playback and event-driven autoplay-
   );
   expect(startupPlaybackSource).not.toContain('video.muted = true;');
   expect(player).toContain("var stored = localStorage.getItem('autoplay-next');");
+  expect(player).toContain("localStorage.getItem('player-seamless-handoff')");
+  expect(player).toContain("connection && connection.saveData");
+  expect(player).toContain("seamlessHandoffPolicy === 'always' || !dataSaverEnabled()");
   expect(player).toContain("localStorage.getItem('player-audio-only') === '1'");
   expect(player).toContain("player.configure('streaming.audioOnly', audioOnlyEnabled);");
   expect(controls).toContain("makeOverflowRow(menuIconPaths.audioOnly, 'Audio only'");
@@ -8127,6 +8229,11 @@ test('watch page renders centralized startup playback and event-driven autoplay-
   expect(player).toContain("'/prefetch'");
   expect(player).toContain('if (items.length) prefetchPlaybackVideo(items[0]);');
   expect(player).toContain('function preparePlaybackHandoff(item, targetUrl)');
+  expect(player).toContain('function advanceQueueHead()');
+  expect(player).toContain("nextBtn.setAttribute('aria-keyshortcuts', 'Shift+N')");
+  expect(player).toContain('function playbackHandoffQualityHint()');
+  expect(player).toContain('initialBandwidthSampleCount: qualityHint.bandwidthSamples');
+  expect(player).toContain('startupTargetHeight: qualityHint.targetHeight');
   expect(player).toContain('return adoptedPlaybackHandoff ? undefined : loadVideo();');
   expect(player).toContain('if (adoptedPlaybackHandoff.isLive) {');
   expect(player).toContain("adoptedChat.dataset.mode = 'live';");
@@ -8137,6 +8244,9 @@ test('watch page renders centralized startup playback and event-driven autoplay-
   expect(queueMarkup).toContain('player-queue is-collapsed');
   expect(queueMarkup).toContain('id="player-queue-add"');
   expect(queueMarkup).toContain('id="player-queue-list"');
+  expect(queueMarkup).toContain('id="player-queue-context"');
+  expect(queueMarkup).toContain('id="player-queue-source"');
+  expect(queueMarkup).not.toContain('player-playlist-panel');
   expect(player).toContain("syncPlaybackQueue('reorder'");
   expect(player).toContain("syncPlaybackQueue('add', { videoId: videoId })");
   expect(playerRoutes).toContain("router.post('/queue', ensureAuth");
@@ -8211,6 +8321,7 @@ test('watch page renders centralized startup playback and event-driven autoplay-
 test('Up next starts collapsed, resets after navigation, and supports adding and reordering released videos', async ({ page }) => {
   const actions = [];
   const prefetchedVideoIds = [];
+  const handoffTokenRequests = [];
   let queue = {
     source: 'recommended',
     currentIndex: 0,
@@ -8245,6 +8356,15 @@ test('Up next starts collapsed, resets after navigation, and supports adding and
     prefetchedVideoIds.push(new URL(route.request().url()).pathname.split('/')[3]);
     await route.fulfill({ status: 204 });
   });
+  await page.route('**/watch/token?v=*', async route => {
+    handoffTokenRequests.push(route.request().url());
+    await route.fulfill({ status: 503, contentType: 'application/json', body: '{}' });
+  });
+  await page.route('**/watch?v=QUEUEITEM03', route => route.fulfill({
+    status: 200,
+    contentType: 'text/html',
+    body: '<!doctype html><title>Third video</title>',
+  }));
 
   await page.goto('/auth/login');
   await page.setContent([
@@ -8262,7 +8382,17 @@ test('Up next starts collapsed, resets after navigation, and supports adding and
     '<div id="player-stats"></div><pre id="player-desc-text"></pre></main>',
   ].join(''));
   await page.addScriptTag({ content: `
-    localStorage.setItem('autoplay-next', '0');
+    localStorage.setItem('autoplay-next', '1');
+    localStorage.setItem('player-seamless-handoff', 'auto');
+    window.__dataSaverConnection = {
+      saveData: true,
+      addEventListener: function () {},
+      removeEventListener: function () {}
+    };
+    Object.defineProperty(navigator, 'connection', {
+      configurable: true,
+      value: window.__dataSaverConnection
+    });
     window.__playerBootstrap = {
       videoId: 'PLAYERTEST1', streamToken: '', playerDrmServers: {}, playbackQueue: ${JSON.stringify(queue)},
       liveStatus: '', title: 'Queue fixture', channelTitle: 'Fixture channel',
@@ -8272,6 +8402,22 @@ test('Up next starts collapsed, resets after navigation, and supports adding and
   await loadWatchPlayerRuntime(page);
   await expect(page.locator('#player-container')).toHaveClass(/player-ready/, { timeout: 15_000 });
   await expect.poll(() => prefetchedVideoIds).toContain('QUEUEITEM02');
+  await expect(page.locator('.player-next-btn')).toBeVisible();
+  await expect(page.locator('.player-next-btn')).toHaveAttribute('aria-label', 'Next: Second video');
+  await expect(page.locator('.player-next-btn')).toHaveAttribute('title', 'Next: Second video (Shift+N)');
+  await expect(page.locator('.player-next-btn')).toHaveAttribute('data-video-id', 'QUEUEITEM02');
+  const transportSizes = await page.evaluate(() => {
+    const play = document.querySelector('.player-play-btn').getBoundingClientRect();
+    const next = document.querySelector('.player-next-btn').getBoundingClientRect();
+    const nextSvg = document.querySelector('.player-next-btn svg');
+    return {
+      play: { width: play.width, height: play.height },
+      next: { width: next.width, height: next.height },
+      nextViewBox: nextSvg.getAttribute('viewBox'),
+    };
+  });
+  expect(transportSizes.next).toEqual(transportSizes.play);
+  expect(transportSizes.nextViewBox).toBe('0 0 36 36');
 
   const surface = page.locator('#player-queue');
   await expect(surface).toHaveClass(/is-collapsed/);
@@ -8285,6 +8431,8 @@ test('Up next starts collapsed, resets after navigation, and supports adding and
   await expect.poll(() => actions.some(action => action.action === 'reorder')).toBe(true);
   await expect(page.locator('.player-queue-text strong').first()).toHaveText('Third video');
   await expect.poll(() => prefetchedVideoIds).toContain('QUEUEITEM03');
+  await expect(page.locator('.player-next-btn')).toHaveAttribute('aria-label', 'Next: Third video');
+  await expect(page.locator('.player-next-btn')).toHaveAttribute('data-video-id', 'QUEUEITEM03');
 
   await page.locator('#player-queue-input').fill('https://youtu.be/QUEUEITEM04');
   await page.locator('#player-queue-add button[type="submit"]').click();
@@ -8292,12 +8440,192 @@ test('Up next starts collapsed, resets after navigation, and supports adding and
   await expect(page.locator('.player-queue-item')).toHaveCount(3);
   await expect(page.locator('#player-queue-status')).toHaveText('Added to queue.');
 
+  // Auto honors browser Data Saver without suppressing the lightweight
+  // manifest/extraction prefetch above. An explicit Always choice overrides
+  // it and begins media handoff preparation immediately.
+  expect(handoffTokenRequests).toHaveLength(0);
+  await page.locator('.player-settings-btn').click();
+  const handoffRow = page.locator('.player-overflow-menu button').filter({ hasText: 'Seamless transitions' });
+  await expect(handoffRow).toContainText('Auto · saving data');
+  await handoffRow.click();
+  await page.locator('.player-handoff-menu button').filter({ hasText: 'Always seamless' }).click();
+  await expect.poll(() => handoffTokenRequests.length).toBe(1);
+  await expect.poll(() => page.evaluate(() => localStorage.getItem('player-seamless-handoff'))).toBe('always');
+
+  await page.locator('.player-overflow-menu button').filter({ hasText: 'Seamless transitions' }).click();
+  await page.locator('.player-handoff-menu button').filter({ hasText: 'Never preload' }).click();
+  await expect.poll(() => page.evaluate(() => localStorage.getItem('player-seamless-handoff'))).toBe('never');
+
   await page.evaluate(() => {
     window.dispatchEvent(new PageTransitionEvent('pagehide', { persisted: true }));
   });
   await expect(surface).toHaveClass(/is-collapsed/);
   await expect(page.locator('#player-queue-collapse')).toHaveAttribute('aria-expanded', 'false');
   await expect(page.locator('#player-queue-collapse')).toHaveText('+');
+
+  // The standard keyboard transport advances the same queue head even when
+  // Data Saver has deliberately disabled seamless media prebuffering.
+  await page.keyboard.press('Shift+N');
+  await page.waitForURL('**/watch?v=QUEUEITEM03');
+});
+
+test('playlist context renders its upcoming items in Up next without a duplicate list', async ({ page }) => {
+  const playlistId = 'PLqueuefixture';
+  const queueActions = [];
+  await page.route('**/watch/playlist-context?*', route => route.fulfill({
+    status: 200,
+    contentType: 'application/json',
+    body: JSON.stringify({
+      playlistId,
+      title: 'Queue fixture playlist',
+      currentIndex: 12,
+      totalItems: 30,
+      prevUrl: `/watch?v=QUEUEITEM01&list=${playlistId}&index=11`,
+      nextUrl: `/watch?v=QUEUEITEM02&list=${playlistId}&index=13`,
+      items: [
+        {
+          videoId: 'PLAYERTEST1', title: 'Current video', channelTitle: 'Fixture',
+          index: 12, available: true,
+          watchUrl: `/watch?v=PLAYERTEST1&list=${playlistId}&index=12`,
+        },
+        {
+          videoId: 'QUEUEITEM02', title: 'Second video', channelTitle: 'Fixture',
+          index: 13, available: true,
+          watchUrl: `/watch?v=QUEUEITEM02&list=${playlistId}&index=13`,
+        },
+        {
+          videoId: 'QUEUEITEM03', title: 'Third video', channelTitle: 'Fixture',
+          index: 14, available: true,
+          watchUrl: `/watch?v=QUEUEITEM03&list=${playlistId}&index=14`,
+        },
+      ],
+    }),
+  }));
+  await page.route('**/watch/queue', async route => {
+    const payload = route.request().postDataJSON();
+    queueActions.push(payload);
+    const items = payload.items || [];
+    await route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({
+        source: 'playlist',
+        items,
+        currentIndex: items.findIndex(item => item.videoId === 'PLAYERTEST1'),
+        updatedAt: Date.now(),
+      }),
+    });
+  });
+  await page.route('**/api/stream/*/prefetch', route => route.fulfill({ status: 204 }));
+  await page.route('**/watch/token?v=*', route => route.fulfill({
+    status: 503,
+    contentType: 'application/json',
+    body: '{}',
+  }));
+
+  await page.goto('/auth/login');
+  await page.setContent([
+    '<nav><span id="stream-via"></span><span id="load-timer"></span></nav>',
+    '<main><div class="player-embed" id="player-container">',
+    '<div class="player-loading"><div class="player-spinner"></div></div>',
+    '<video id="player" class="player-video" muted playsinline></video></div>',
+    '<aside class="player-queue is-collapsed" id="player-queue" aria-label="Playback queue">',
+    '<div class="player-queue-header"><div class="player-queue-heading"><div><strong>Up next</strong>',
+    '<span id="player-queue-count"></span></div><div class="player-queue-context" id="player-queue-context" hidden>',
+    '<a id="player-queue-source"></a><span id="player-queue-position"></span></div></div>',
+    '<div class="player-queue-actions"><button type="button" id="player-queue-collapse" aria-expanded="false">+</button>',
+    '<button type="button" id="player-queue-clear">Clear</button></div></div>',
+    '<div class="player-queue-body"><form id="player-queue-add"><input id="player-queue-input"><button type="submit">Add</button></form>',
+    '<div id="player-queue-status"></div><div id="player-queue-list"></div></div></aside>',
+    '<h1 class="player-title">Current video</h1><span class="player-channel">Fixture channel</span>',
+    '<div id="player-stats"></div><pre id="player-desc-text"></pre></main>',
+  ].join(''));
+  await page.addScriptTag({ content: `
+    window.__playerBootstrap = {
+      videoId: 'PLAYERTEST1', streamToken: '', playerDrmServers: {},
+      playbackQueue: {
+        source: 'recommended', currentIndex: 0, updatedAt: Date.now(),
+        items: [{ videoId: 'PLAYERTEST1', title: 'Current video', channelTitle: 'Fixture' }]
+      },
+      requestedPlaylistId: '${playlistId}', requestedPlaylistIndex: 12,
+      liveStatus: '', title: 'Current video', channelTitle: 'Fixture channel',
+      duration: 10, startTime: 0, savedPosition: 0, nativePlayerUrl: '/native-player-engine.js'
+    };
+  ` });
+  await loadWatchPlayerRuntime(page);
+
+  await expect.poll(() => queueActions.some(action => action.action === 'replace')).toBe(true);
+  await expect(page.locator('.player-playlist-panel')).toHaveCount(0);
+  await expect(page.locator('#player-playlist-slot')).toHaveCount(0);
+  await expect(page.locator('#player-queue-context')).not.toHaveAttribute('hidden', '');
+  await expect(page.locator('#player-queue-source')).toHaveText('Queue fixture playlist');
+  await expect(page.locator('#player-queue-source')).toHaveAttribute('href', `/playlist?list=${playlistId}`);
+  await expect(page.locator('#player-queue-position')).toHaveText('12 / 30');
+  await page.locator('#player-queue-collapse').click();
+  await expect(page.locator('.player-queue-item')).toHaveCount(2);
+  await expect(page.locator('.player-queue-text strong')).toHaveText(['Second video', 'Third video']);
+  await expect(page.locator('.player-queue-link').first()).toHaveAttribute(
+    'href', `/watch?v=QUEUEITEM02&list=${playlistId}&index=13`,
+  );
+});
+
+test('an already-loaded VOD handoff initializes its timeline without another metadata event', async ({ page }) => {
+  await page.goto('/auth/login');
+  await page.setContent([
+    '<nav><span id="stream-via"></span><span id="load-timer"></span></nav>',
+    '<main><div class="player-embed" id="player-container">',
+    '<div class="player-loading"><div class="player-spinner"></div></div>',
+    '<video id="player" class="player-video" muted playsinline></video></div>',
+    '<h1 class="player-title">Buffered VOD</h1><span class="player-channel">Fixture channel</span>',
+    '<div id="player-stats"></div><pre id="player-desc-text"></pre>',
+    '<div class="comments-section" hidden></div></main>',
+  ].join(''));
+  await page.addStyleTag({ path: 'public/style.css' });
+  await page.addScriptTag({ path: 'public/player-runtime-registry.js' });
+  await page.addScriptTag({ path: 'public/playback-session.js' });
+  await page.addScriptTag({ path: 'public/player-recovery-coordinator.js' });
+  await page.addScriptTag({ path: 'public/player-abr-controller.js' });
+  await page.addScriptTag({ path: 'public/native-player-engine.js' });
+  await page.addScriptTag({ path: 'public/player-runtime.js' });
+
+  await page.evaluate(async () => {
+    const video = document.getElementById('player');
+    const engine = new window.PlayerEngine(video, {
+      videoId: 'QUEUEITEM02',
+      streamToken: '',
+      background: true,
+    });
+    await engine.init();
+    await engine.load('/api/stream/PLAYERTEST1/dash.mpd?fixtureTemplate=timeline');
+    video.currentTime = 1.5;
+    window.__preparedPlaybackHandoff = {
+      ready: true,
+      videoId: 'QUEUEITEM02',
+      video,
+      engine,
+      isLive: false,
+      adopting: true,
+    };
+    window.__playerBootstrap = {
+      videoId: 'QUEUEITEM02', streamToken: '', playerDrmServers: {}, playbackQueue: null,
+      liveStatus: '', title: 'Buffered VOD', channelTitle: 'Fixture channel',
+      duration: 6, startTime: 0, savedPosition: 0, nativePlayerUrl: '/native-player-engine.js',
+    };
+  });
+
+  // The media metadata lifecycle completed before the watch controls attach.
+  // Adoption must initialize from current state rather than await another
+  // loadedmetadata event, which this element will not emit.
+  await page.addScriptTag({ path: 'public/player-page.js' });
+  await expect(page.locator('#player-container')).toHaveClass(/player-ready/, { timeout: 15_000 });
+  await page.locator('#player-container').hover();
+  await expect(page.locator('.player-seek-bar-container')).toBeVisible();
+  await expect(page.locator('.seek-segment')).toHaveCount(1);
+  await expect.poll(() => page.locator('.seek-track-row').evaluate(element => element.getBoundingClientRect().width))
+    .toBeGreaterThan(0);
+  await expect(page.locator('.player-time-display')).toContainText('/ 0:06');
+  await expect.poll(() => page.locator('.seek-bar-played').evaluate(element => parseFloat(element.style.width)))
+    .toBeGreaterThan(0);
 });
 
 test('Up next promotes an already-buffered livestream with its live player intact', async ({ page }) => {
@@ -8380,6 +8708,7 @@ test('Up next promotes an already-buffered livestream with its live player intac
   ].join(''));
   await page.addScriptTag({ content: `
     localStorage.setItem('autoplay-next', '1');
+    localStorage.setItem('player-quality', '720');
     window.__playerBootstrap = {
       videoId: 'PLAYERTEST1', streamToken: '', playerDrmServers: {}, playbackQueue: ${JSON.stringify(queue)},
       liveStatus: '', title: 'Queue handoff fixture', channelTitle: 'Fixture channel',
@@ -8406,6 +8735,18 @@ test('Up next promotes an already-buffered livestream with its live player intac
       isLive: handoff.isLive,
       engineIsLive: handoff.engine.isLive,
       playerIsLive: handoff.engine.getPlayer().isLive(),
+      qualityHint: handoff.qualityHint,
+      preparedHeight: handoff.preparedHeight,
+      qualityReady: handoff.qualityReady,
+      abrConfig: handoff.engine.getPlayer().getConfiguration().abr,
+      preloadRect: {
+        width: handoff.video.getBoundingClientRect().width,
+        height: handoff.video.getBoundingClientRect().height,
+      },
+      visiblePlayerRect: (() => {
+        const rect = document.getElementById('player').getBoundingClientRect();
+        return { width: rect.width, height: rect.height };
+      })(),
     };
   });
   expect(preparedState.videoId).toBe('QUEUEITEM02');
@@ -8413,13 +8754,28 @@ test('Up next promotes an already-buffered livestream with its live player intac
   expect(preparedState.isLive).toBe(true);
   expect(preparedState.engineIsLive).toBe(true);
   expect(preparedState.playerIsLive).toBe(true);
+  expect(preparedState.qualityHint.targetHeight).toBe(720);
+  expect(preparedState.preparedHeight).toBe(720);
+  expect(preparedState.abrConfig.ignoreViewportSize).toBe(true);
+  if (preparedState.qualityHint.bandwidthSamples > 0) {
+    expect(preparedState.qualityHint.bandwidthEstimate).toBeGreaterThan(0);
+    expect(preparedState.abrConfig.useNetworkInformation).toBe(false);
+    expect(preparedState.abrConfig.defaultBandwidthEstimate).toBe(preparedState.qualityHint.bandwidthEstimate);
+    expect(preparedState.abrConfig.initialBandwidthSampleCount).toBe(preparedState.qualityHint.bandwidthSamples);
+  }
+  expect(preparedState.qualityReady).toBe(true);
+  expect(preparedState.preloadRect.width).toBeCloseTo(preparedState.visiblePlayerRect.width, 0);
+  expect(preparedState.preloadRect.height).toBeCloseTo(preparedState.visiblePlayerRect.height, 0);
 
-  await page.locator('.player-queue-link').click();
+  await page.locator('.player-next-btn').click();
   await page.waitForURL('**/watch?v=QUEUEITEM02');
   await expect(page.locator('.player-time-display')).toHaveClass(/player-live/);
   await expect(page.locator('.player-time-display')).toContainText('Live');
   await expect(page.locator('#player-live-chat')).toHaveAttribute('data-mode', 'live');
   await expect(page.locator('#player-live-chat')).toBeVisible();
+  await expect.poll(() => page.evaluate(() => document.getElementById('player').paused)).toBe(false);
+  await expect(page.locator('.player-play-btn')).toHaveAttribute('aria-label', 'Pause');
+  await expect(page.locator('.player-play-btn path').first()).toHaveAttribute('d', /^M 12\.75 4\.5/);
   const promotedState = await page.evaluate(() => ({
     sameBufferedVideo: document.getElementById('player') === window.__preparedLiveHandoff.video,
     replacedCompletedVideo: document.getElementById('player') !== window.__oldQueueVideo,
@@ -8442,6 +8798,14 @@ test('Up next promotes an already-buffered livestream with its live player intac
 });
 
 test('SponsorBlock uses a dedicated player control with extension-compatible defaults', async ({ page }) => {
+  await page.route('**/api/stream/PLAYERTEST1/chapters**', route => route.fulfill({
+    status: 200,
+    contentType: 'application/json',
+    body: JSON.stringify([
+      { start_time: 0, end_time: 3, title: 'Opening' },
+      { start_time: 3, end_time: 6, title: 'Main' },
+    ]),
+  }));
   await page.route('**/api/sponsorblock/PLAYERTEST1', route => route.fulfill({
     status: 200,
     contentType: 'application/json',
@@ -8487,7 +8851,33 @@ test('SponsorBlock uses a dedicated player control with extension-compatible def
   await expect(page.locator('select[aria-label="Highlight behavior"]')).toHaveValue('manual');
   await expect(page.locator('select[aria-label="Chapter behavior"]')).toHaveValue('show');
   await expect(page.locator('select[aria-label="Intro behavior"]')).toHaveValue('disabled');
+  await page.evaluate(() => window._loadChapters());
+  await expect(page.locator('.seek-segment')).toHaveCount(2);
   await expect(page.locator('.sponsorblock-marker')).toHaveCount(3);
+  await expect(page.locator('.seek-segment > .sponsorblock-markers')).toHaveCount(2);
+
+  const sponsorPieces = page.locator('.sponsorblock-marker[data-segment-key="sponsor"]');
+  await expect(sponsorPieces).toHaveCount(2);
+  const sponsorGeometry = await sponsorPieces.evaluateAll(markers => markers.map(marker => {
+    const rect = marker.getBoundingClientRect();
+    const parent = marker.closest('.seek-segment');
+    const parentRect = parent.getBoundingClientRect();
+    return {
+      chapterIndex: Array.from(parent.parentElement.children).indexOf(parent),
+      insideChapter: rect.left >= parentRect.left - 0.5 && rect.right <= parentRect.right + 0.5,
+    };
+  }));
+  expect(sponsorGeometry).toEqual([
+    { chapterIndex: 0, insideChapter: true },
+    { chapterIndex: 1, insideChapter: true },
+  ]);
+
+  const firstChapter = page.locator('.seek-segment').first();
+  const markerHeight = await sponsorPieces.first().evaluate(marker => marker.getBoundingClientRect().height);
+  await firstChapter.hover();
+  await expect(firstChapter).toHaveClass(/seek-segment-hover/);
+  await expect.poll(() => sponsorPieces.first().evaluate(marker => marker.getBoundingClientRect().height))
+    .toBeGreaterThan(markerHeight * 1.5);
 
   await page.locator('.sponsorblock-category-details summary').click();
   await page.locator('select[aria-label="Intro behavior"]').selectOption('manual');
@@ -8663,6 +9053,68 @@ test('watch transcript lazily reuses caption tracks, copies agent Markdown, and 
   ].join('\n'));
   await page.locator('.player-transcript-cue').nth(1).click();
   await expect.poll(() => page.evaluate(() => document.getElementById('player').currentTime)).toBeGreaterThanOrEqual(3.79);
+});
+
+test('watch transcript refreshes stale caption metadata before reporting unavailable', async ({ page }) => {
+  const listRequests = [];
+  let cueRequests = 0;
+  await page.route('**/api/stream/PLAYERTEST1/subtitles**', route => {
+    const url = new URL(route.request().url());
+    if (url.pathname.endsWith('/subtitles')) {
+      listRequests.push(url.searchParams.get('refresh'));
+      return route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify([{ lang: 'en', name: 'English', auto: false }]),
+      });
+    }
+    cueRequests++;
+    if (cueRequests < 3) return route.fulfill({ status: 502, body: 'expired caption source' });
+    return route.fulfill({
+      status: 200,
+      contentType: 'text/vtt',
+      body: 'WEBVTT\n\n00:00:00.000 --> 00:00:10.000\nRecovered transcript\n',
+    });
+  });
+  await page.route('**/watch/details?v=PLAYERTEST1', route => route.fulfill({
+    status: 200,
+    contentType: 'application/json',
+    body: '{}',
+  }));
+  await page.goto('/auth/login');
+  await page.setContent([
+    '<nav><span id="stream-via"></span><span id="load-timer"></span></nav>',
+    '<main><div class="player-embed" id="player-container">',
+    '<div class="player-loading"><div class="player-spinner"></div></div>',
+    '<video id="player" class="player-video" muted playsinline></video></div>',
+    '<h1 class="player-title">Stale transcript fixture</h1>',
+    '<span class="player-channel">Fixture channel</span>',
+    '<div id="player-stats"></div><pre id="player-desc-text"></pre>',
+    '<details class="player-transcript" id="player-transcript" hidden>',
+    '<summary>Transcript</summary><div class="player-transcript-controls">',
+    '<label for="player-transcript-language">Language</label>',
+    '<select id="player-transcript-language"></select>',
+    '<button type="button" id="player-transcript-copy" disabled>Copy transcript</button></div>',
+    '<p id="player-transcript-status"></p><div id="player-transcript-list"></div>',
+    '</details></main>',
+  ].join(''));
+  await page.addScriptTag({ content: `
+    localStorage.setItem('autoplay-next', '0');
+    window.__playerBootstrap = {
+      videoId: 'PLAYERTEST1', streamToken: '', playerDrmServers: {},
+      liveStatus: '', title: 'Stale transcript fixture', channelTitle: 'Fixture channel',
+      duration: 10, startTime: 0, savedPosition: 0,
+      nativePlayerUrl: '/native-player-engine.js'
+    };
+  ` });
+  await loadWatchPlayerRuntime(page);
+
+  await expect(page.locator('#player-transcript')).toBeVisible();
+  await page.locator('#player-transcript summary').click();
+  await expect(page.locator('.player-transcript-text')).toHaveText('Recovered transcript');
+  await expect(page.locator('#player-transcript-status')).toHaveText('');
+  expect(cueRequests).toBe(3);
+  expect(listRequests).toEqual([null, '1']);
 });
 
 test('watch captions restore their enabled language after a page refresh', async ({ page }) => {
@@ -19818,6 +20270,68 @@ test('watch quality menu renders every progressive provider quality', async ({ p
   await page.locator('.player-overflow-menu button').filter({ hasText: 'Quality' }).evaluate(button => button.click());
   const labels = await page.locator('.player-quality-menu button:not(.player-back-btn) span').allTextContents();
   expect(labels).toEqual(['720p', '360p', '240p']);
+});
+
+test('a full refresh resumes from the exact playhead before the exit beacon commits', async ({ page }) => {
+  const staleServerPosition = 0.75;
+  const refreshPosition = 2.375;
+  const fixtureHtml = `<!doctype html>
+    <html><body>
+      <nav><span id="stream-via"></span><span id="load-timer"></span></nav>
+      <main><div class="player-embed" id="player-container" style="width:640px;height:360px">
+        <div class="player-loading"><div class="player-spinner"></div></div>
+        <video id="player" class="player-video" muted playsinline></video></div>
+        <h1 class="player-title">Refresh resume fixture</h1>
+        <span class="player-channel">Fixture channel</span>
+        <div id="player-stats"></div><pre id="player-desc-text"></pre>
+      </main>
+      <script>
+        localStorage.setItem('autoplay-next', '0');
+        window.__playerBootstrap = {
+          videoId: 'PLAYERTEST1', streamToken: '', playerDrmServers: {},
+          liveStatus: '', title: 'Refresh resume fixture', channelTitle: 'Fixture channel',
+          duration: 6, startTime: 0, savedPosition: ${staleServerPosition},
+          nativePlayerUrl: '/native-player-engine.js'
+        };
+      </script>
+      <script src="/player-runtime-registry.js"></script>
+      <script src="/playback-session.js"></script>
+      <script src="/player-recovery-coordinator.js"></script>
+      <script src="/player-abr-controller.js"></script>
+      <script src="/native-player-engine.js"></script>
+      <script>
+        window.__refreshLoadStartTimes = [];
+        const originalLoad = PlayerEngine.prototype.load;
+        PlayerEngine.prototype.load = function (url, startTime, mimeType) {
+          window.__refreshLoadStartTimes.push(startTime);
+          return originalLoad.call(this, url, startTime, mimeType);
+        };
+      </script>
+      <script src="/player-runtime.js"></script>
+      <script src="/player-page.js"></script>
+    </body></html>`;
+
+  await page.route('**/watch-refresh-fixture', route => route.fulfill({
+    status: 200,
+    contentType: 'text/html',
+    body: fixtureHtml,
+  }));
+  await page.goto('/watch-refresh-fixture');
+  await expect(page.locator('#player-container')).toHaveClass(/player-ready/, { timeout: 15_000 });
+  expect((await page.evaluate(() => window.__refreshLoadStartTimes))[0]).toBeCloseTo(staleServerPosition, 6);
+
+  await page.evaluate(position => {
+    const video = document.getElementById('player');
+    video.pause();
+    video.currentTime = position;
+  }, refreshPosition);
+  await expect.poll(() => page.evaluate(() => document.getElementById('player').currentTime))
+    .toBeCloseTo(refreshPosition, 2);
+
+  await page.reload();
+  await expect(page.locator('#player-container')).toHaveClass(/player-ready/, { timeout: 15_000 });
+  expect((await page.evaluate(() => window.__refreshLoadStartTimes))[0]).toBeCloseTo(refreshPosition, 2);
+  expect(await page.evaluate(() => sessionStorage.getItem('watch-refresh-position-v1:PLAYERTEST1'))).toBeNull();
 });
 
 test('native recovery honors a progressive MIME type for an extensionless proxy URL', async ({ page }) => {

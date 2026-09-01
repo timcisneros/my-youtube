@@ -216,13 +216,13 @@ async function cacheVideoDetailsFromInfo(videoId, info) {
 }
 
 function shouldEnrichVideoDetails(videoData, now = Date.now()) {
+  const channelIdentityResolved = Boolean(videoData.channelId);
   const handleResolved = videoData.channelHandleResolved === true
-    || Boolean(videoData.channelHandle)
-    || !videoData.channelId;
+    || Boolean(videoData.channelHandle);
   const subscriberCountResolved = videoData.subscriberCountResolved === true
     || videoData.subscriberCount != null;
   const publishedAtResolved = Number.isFinite(Date.parse(String(videoData.publishedAt || '')));
-  if (videoData.detailsComplete === true && handleResolved
+  if (videoData.detailsComplete === true && channelIdentityResolved && handleResolved
     && subscriberCountResolved && publishedAtResolved) return false;
   const attemptedAt = Number(videoData.enrichmentAttemptedAt) || 0;
   return attemptedAt === 0 || now - attemptedAt >= VIDEO_ENRICHMENT_RETRY_MS;
@@ -338,13 +338,17 @@ async function _enrichFromNextInner(videoData, forceRefresh = false) {
     if (snapshot.relatedVideos.length > 0) {
       void Promise.resolve(db.upsertRelatedVideos(videoData.videoId, snapshot.relatedVideos)).catch(() => {});
     }
-    if (snapshot.channelId && snapshot.channelHandle) {
-      void Promise.resolve(db.upsertChannel(
+    if (snapshot.channelId && snapshot.channelTitle) {
+      // The Watch Next owner block already contains the avatar alongside the
+      // subscriber count. Commit it before the details response reaches the
+      // browser so the immediately-following local avatar request cannot race
+      // a stale or sparse channel cache record.
+      await db.upsertChannel(
         snapshot.channelId,
         snapshot.channelTitle,
-        '',
+        snapshot.channelThumbnail,
         snapshot.channelHandle,
-      )).catch(() => {});
+      );
     }
     return snapshot.primaryFound && snapshot.secondaryFound;
   } catch (err) {

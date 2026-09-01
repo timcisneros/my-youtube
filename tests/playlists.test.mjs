@@ -291,10 +291,13 @@ describe('playlist parsing', () => {
     assert.match(playerViewSource, /if \(requestedPlaylistId\) setPlayerTimeout\(loadPlaylistContext, 0\)/);
     assert.doesNotMatch(playerViewSource, /\['feed', 'feedSession', 'feedStart', 'list', 'index'\]/);
     assert.match(playerViewSource, /resolvedPlaylistUrl\.searchParams\.set\('index', String\(data\.currentIndex\)\)/);
-    assert.match(playerViewSource, /row\.href = item\.watchUrl/);
-    assert.match(playerViewSource, /playlistWatchUrls\[items\[0\]\.videoId\]/);
+    assert.match(playerViewSource, /playlistQueueContext = \{/);
+    assert.match(playerViewSource, /playlistWatchUrls\[item\.videoId\] = item\.watchUrl/);
+    assert.match(playerViewSource, /playbackQueueItemUrl\(items\[0\]\)/);
     assert.match(playerViewSource, /queueItems = queueItems\.slice\(queueStart, queueStart \+ 100\)/);
-    assert.match(playerVideoContainerSource, /href="<%= item\.watchUrl %>"/);
+    assert.match(playerVideoContainerSource, /id="player-queue-context"/);
+    assert.match(playerVideoContainerSource, /id="player-queue-source"/);
+    assert.doesNotMatch(playerVideoContainerSource, /player-playlist-panel/);
     assert.match(playlistViewSource, /&list=<%= playlist\.playlistId %>&index=<%= v\.index %>/);
     assert.match(appSource, /window\.youtubeUrlToLocal = youtubeUrlToLocal/);
     assert.match(appSource, /\['list', 'index', 't'\]/);

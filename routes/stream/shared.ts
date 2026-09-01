@@ -607,7 +607,7 @@ const vttCache = new SharedLRUMap(100, 'vtt', {
   maxL1Bytes: runtimeConfig.streaming.captionCacheMaximumBytes,
   maxL1ValueBytes: runtimeConfig.streaming.captionMaximumBytes,
 });
-// Storyboard sheet cache: videoId -> array of YouTube URLs
+// Storyboard generation cache: videoId -> expiring URLs and sprite geometry
 const storyboardUrlCache = new LRUMap(500);
 // Live storyboard results, including short-lived misses, are shared so a cold
 // cluster does not repeat the same Innertube/yt-dlp fallback per worker.

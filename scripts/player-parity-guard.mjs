@@ -345,7 +345,9 @@ const hlsRoutes = readText('routes/stream/hls.ts');
 const hlsManifest = readText('lib/hls-manifest.ts');
 [
   ['async function refreshHlsEntry(videoId)', 'HLS routes must be able to rebuild missing or stale HLS cache entries'],
-  ['entry = await refreshHlsEntry(videoId);', 'top-level HLS manifest route must re-extract when the HLS cache is missing or expired'],
+  ['fetchExpiringHttpResource<HlsEntry>({', 'top-level HLS manifest route must use the shared signed-resource lifecycle'],
+  ['return cached && Date.now() < cached.expires ? cached : refreshHlsEntry(videoId);', 'top-level HLS manifest route must re-extract when the HLS cache is missing or expired'],
+  ['if (isExpiredResourceStatus(upstream.status))', 'nested HLS playlists and segments must classify stale signed URLs centrally'],
   ['body = rewriteHlsManifest(body, videoId, entry.url, token)', 'top-level HLS manifest rewrite must pass the stream token'],
   ['body = rewriteHlsManifest(body, req.params.videoId, url, token)', 'nested HLS manifest rewrite must pass the stream token'],
   ['appendHlsReloadParams(url, req.query)', 'HLS proxy must forward allowlisted LL-HLS delivery directives'],
@@ -356,9 +358,6 @@ const hlsManifest = readText('lib/hls-manifest.ts');
   ["params.set('kind', 'playlist');", 'HLS playlist proxy URLs must be distinguishable from cacheable media'],
   ['function appendHlsReloadParams', 'HLS reload directive handling must remain centralized and allowlisted'],
 ].forEach(([needle, message]) => assertIncludes('lib/hls-manifest.ts', hlsManifest, needle, message));
-if ((hlsRoutes.match(/upstream\.status === 403 \|\| upstream\.status === 404 \|\| upstream\.status === 410/g) || []).length < 2) {
-  fail('routes/stream/hls.ts: stale HLS master and media playlist 404s must invalidate cached YouTube HLS URLs');
-}
 
 const qualityMenu = readText('public/player-page.js');
 [

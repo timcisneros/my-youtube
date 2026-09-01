@@ -4,7 +4,7 @@
 import { mediaMetadataDatabase as db } from '../lib/database-repositories.js';
 import { cache, withYtSlot, CHANNEL_TTL, CHANNEL_HANDLE_TTL } from './shared.js';
 import { fetchChannelRSS } from './rss.js';
-import { getClientVersion } from '../extractors.js';
+import { getClientVersion, isYouTubeCdnUrl } from '../extractors.js';
 import { fetchWithBodyTimeout, readJsonBounded, readTextBounded } from '../lib/bounded-fetch.js';
 import { runBoundedSingleFlight } from '../lib/bounded-singleflight.js';
 import { normalizeChannelHandle } from '../lib/channel-handle.js';
@@ -20,6 +20,15 @@ const channelInfoInflight = new Map<string, Promise<{
 const channelInfoSingleFlight = { name: 'channel_info', maxEntries: 300 } as const;
 const channelHandleInflight = new Map<string, Promise<string | null>>();
 const channelHandleSingleFlight = { name: 'channel_handle', maxEntries: 300 } as const;
+
+function trustedChannelThumbnail(value: unknown): string {
+  if (typeof value !== 'string' || !isYouTubeCdnUrl(value)) return '';
+  try {
+    return new URL(value).protocol === 'https:' ? value : '';
+  } catch {
+    return '';
+  }
+}
 
 function publishBrowseChannelInfo(channelInfo) {
   if (!channelInfo?.title || !channelInfo?.thumbnail) return;
@@ -88,14 +97,17 @@ async function _getChannelInfo(channelId) {
     db.getSubByChannel(channelId),
   ]);
   const ch = storedChannel;
-  if (ch && ch.title && ch.thumbnail) {
-    cache.channelInfo.set(channelId, { data: ch, expires: Date.now() + CHANNEL_TTL });
-    return ch;
+  const storedThumbnail = trustedChannelThumbnail(ch?.thumbnail);
+  if (ch && ch.title && storedThumbnail) {
+    const data = { ...ch, thumbnail: storedThumbnail };
+    cache.channelInfo.set(channelId, { data, expires: Date.now() + CHANNEL_TTL });
+    return data;
   }
 
   // Try DB subscriptions table
-  if (sub && sub.title && sub.thumbnail) {
-    const data = { channelId, title: sub.title, thumbnail: sub.thumbnail, channelHandle: ch?.channelHandle || '' };
+  const subscriptionThumbnail = trustedChannelThumbnail(sub?.thumbnail);
+  if (sub && sub.title && subscriptionThumbnail) {
+    const data = { channelId, title: sub.title, thumbnail: subscriptionThumbnail, channelHandle: ch?.channelHandle || '' };
     await db.upsertChannel(channelId, data.title, data.thumbnail, data.channelHandle);
     cache.channelInfo.set(channelId, { data, expires: Date.now() + CHANNEL_TTL });
     return data;
@@ -103,13 +115,13 @@ async function _getChannelInfo(channelId) {
 
   // Fetch title and thumbnail in parallel
   const needsTitle = !(ch && ch.title) && !(sub && sub.title);
-  const needsThumb = !(ch && ch.thumbnail) && !(sub && sub.thumbnail);
+  const needsThumb = !storedThumbnail && !subscriptionThumbnail;
   const [fetchedTitle, fetchedThumb] = await Promise.all([
     needsTitle ? fetchChannelRSS(channelId).then(r => r.channelTitle).catch(() => '') : '',
     needsThumb ? fetchChannelThumbnail(channelId) : '',
   ]);
   const title = (ch && ch.title) || (sub && sub.title) || fetchedTitle || 'Unknown Channel';
-  const thumbnail = (ch && ch.thumbnail) || (sub && sub.thumbnail) || fetchedThumb;
+  const thumbnail = storedThumbnail || subscriptionThumbnail || trustedChannelThumbnail(fetchedThumb);
   const data = { channelId, title, thumbnail, channelHandle: ch?.channelHandle || '' };
   await db.upsertChannel(channelId, title, thumbnail, data.channelHandle);
   const ttl = thumbnail && title !== 'Unknown Channel' ? CHANNEL_TTL : CHANNEL_NEGATIVE_TTL;
@@ -119,7 +131,10 @@ async function _getChannelInfo(channelId) {
 
 async function getChannelInfo(channelId) {
   const cached = await cache.channelInfo.getAsync(channelId);
-  if (cached && Date.now() < cached.expires) return cached.data;
+  if (cached && Date.now() < cached.expires) {
+    const thumbnail = trustedChannelThumbnail(cached.data?.thumbnail);
+    if (thumbnail) return { ...cached.data, thumbnail };
+  }
   return runBoundedSingleFlight(channelInfoInflight, channelId, () => _getChannelInfo(channelId), channelInfoSingleFlight);
 }
 
@@ -167,4 +182,5 @@ export {
   getChannelInfo,
   publishBrowseChannelInfo,
   resolveChannelHandle,
+  trustedChannelThumbnail,
 };

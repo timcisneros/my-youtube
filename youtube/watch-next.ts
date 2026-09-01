@@ -31,6 +31,7 @@ interface WatchNextSnapshot {
   channelId: string;
   channelHandle: string;
   channelTitle: string;
+  channelThumbnail: string;
   subscriberCount: string | null;
   subscriberCountResolved: boolean;
   relatedVideos: RelatedVideo[];
@@ -240,6 +241,7 @@ function parseWatchNextSnapshot(data): WatchNextSnapshot {
     channelId: '',
     channelHandle: '',
     channelTitle: '',
+    channelThumbnail: '',
     subscriberCount: null,
     subscriberCountResolved: false,
     relatedVideos: [],
@@ -306,6 +308,12 @@ function parseWatchNextSnapshot(data): WatchNextSnapshot {
       snapshot.channelId = owner.navigationEndpoint?.browseEndpoint?.browseId || '';
       snapshot.channelHandle = channelHandleFromEndpoint(owner.navigationEndpoint);
       snapshot.channelTitle = textFromRuns(owner.title);
+      const ownerThumbnails = owner.thumbnail?.thumbnails;
+      if (Array.isArray(ownerThumbnails)) {
+        snapshot.channelThumbnail = [...ownerThumbnails]
+          .reverse()
+          .find(thumbnail => typeof thumbnail?.url === 'string' && thumbnail.url)?.url || '';
+      }
       snapshot.subscriberCount = compactCount(textFromRuns(owner.subscriberCountText));
       // An owner block is authoritative even when the channel hides its
       // subscriber total. This distinguishes a resolved hidden count from an
@@ -363,6 +371,7 @@ function mergeWatchNextSnapshots(
     if (fresh.channelId) merged.channelId = fresh.channelId;
     if (fresh.channelHandle) merged.channelHandle = fresh.channelHandle;
     if (fresh.channelTitle) merged.channelTitle = fresh.channelTitle;
+    if (fresh.channelThumbnail) merged.channelThumbnail = fresh.channelThumbnail;
     if (fresh.subscriberCountResolved) {
       merged.subscriberCountResolved = true;
       if (fresh.subscriberCount != null) merged.subscriberCount = fresh.subscriberCount;

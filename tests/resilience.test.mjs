@@ -38,6 +38,7 @@ import {
 } from '../youtube/video-details.js';
 import { getWatchNextSnapshot, mergeWatchNextSnapshots, parseWatchNextSnapshot } from '../youtube/watch-next.js';
 import { parseLiveChatResponse } from '../youtube/live-chat.js';
+import { trustedChannelThumbnail } from '../youtube/channel.js';
 import { cache as youtubeCache } from '../youtube/shared.js';
 import {
   isTransientUpstreamError,
@@ -65,6 +66,11 @@ import { loadOffsetPage } from '../lib/pagination.js';
 import { estimateDownloadBytes } from '../lib/download-storage.js';
 import { formatStatCount } from '../lib/stat-count.js';
 import { formatRelativeTime } from '../lib/relative-time.js';
+import {
+  fetchExpiringHttpResource,
+  isExpiredResourceStatus,
+  useExpiringResource,
+} from '../lib/expiring-resource.js';
 import { loadRuntimeConfig } from '../lib/runtime-config.js';
 import { DOWNLOAD_CANCELLATION_CHANNEL, publishDownloadCancellation } from '../lib/download-queue.js';
 import { watchQueueMetricEvents } from '../lib/queue-metrics-events.js';
@@ -699,6 +705,84 @@ describe('In-flight request deduplication', () => {
   });
 });
 
+describe('Expiring upstream resource lifecycle', () => {
+  it('disposes an expired HTTP generation and retries exactly once with a fresh locator', async () => {
+    const resolutions = [];
+    const invalidations = [];
+    let expiredResponse;
+    const result = await fetchExpiringHttpResource({
+      resolve: ({ forceRefresh, reason }) => {
+        resolutions.push({ forceRefresh, reason });
+        return { generation: forceRefresh ? 2 : 1 };
+      },
+      use: resource => {
+        if (resource.generation === 1) {
+          expiredResponse = new Response('expired', { status: 410 });
+          return expiredResponse;
+        }
+        return new Response('fresh', { status: 200 });
+      },
+      invalidate: (resource, context) => {
+        invalidations.push({ generation: resource.generation, reason: context.reason });
+      },
+    });
+
+    assert.strictEqual(result.resource.generation, 2);
+    assert.strictEqual(result.value.status, 200);
+    assert.strictEqual(result.refreshed, true);
+    assert.strictEqual(result.attempts, 2);
+    assert.strictEqual(expiredResponse.bodyUsed, true);
+    assert.deepStrictEqual(resolutions, [
+      { forceRefresh: false, reason: 'initial' },
+      { forceRefresh: true, reason: 'stale-result' },
+    ]);
+    assert.deepStrictEqual(invalidations, [{ generation: 1, reason: 'stale-result' }]);
+  });
+
+  it('can validate parsed resources and refresh an empty signed payload generation', async () => {
+    const result = await useExpiringResource({
+      resolve: ({ forceRefresh }) => ({ url: forceRefresh ? 'fresh.vtt' : 'expired.vtt' }),
+      use: resource => resource.url === 'fresh.vtt' ? 'WEBVTT' : '',
+      shouldRefresh: value => !value.startsWith('WEBVTT'),
+    });
+
+    assert.strictEqual(result.value, 'WEBVTT');
+    assert.strictEqual(result.resource.url, 'fresh.vtt');
+    assert.strictEqual(result.attempts, 2);
+  });
+
+  it('keeps sequence misses distinct from expired non-sequence resources', () => {
+    assert.strictEqual(isExpiredResourceStatus(403), true);
+    assert.strictEqual(isExpiredResourceStatus(404), true);
+    assert.strictEqual(isExpiredResourceStatus(410), true);
+    assert.strictEqual(isExpiredResourceStatus(416), false);
+    assert.strictEqual(isExpiredResourceStatus(404, { includeNotFound: false }), false);
+    assert.strictEqual(isExpiredResourceStatus(416, { includeRangeNotSatisfiable: true }), true);
+  });
+
+  it('never loops when the refreshed generation is also stale', async () => {
+    let resolutions = 0;
+    let uses = 0;
+    const result = await useExpiringResource({
+      resolve: ({ forceRefresh }) => {
+        resolutions++;
+        return { generation: forceRefresh ? 2 : 1 };
+      },
+      use: resource => {
+        uses++;
+        return { generation: resource.generation, stale: true };
+      },
+      shouldRefresh: value => value.stale,
+    });
+
+    assert.strictEqual(result.resource.generation, 2);
+    assert.strictEqual(result.value.generation, 2);
+    assert.strictEqual(result.attempts, 2);
+    assert.strictEqual(resolutions, 2);
+    assert.strictEqual(uses, 2);
+  });
+});
+
 describe('Bounded stream admission', () => {
   it('never replays a failed yt-dlp task after Redis admission succeeds', async () => {
     let taskCalls = 0;
@@ -1124,8 +1208,25 @@ describe('Video detail enrichment retry policy', () => {
     assert.strictEqual(shouldEnrichVideoDetails({
       videoId: 'dQw4w9WgXcQ', likeCount: null, viewCount: '10',
       publishedAt: '2026-08-01', descriptionLinks: [], detailsComplete: true,
+      channelId: 'UCcomplete', channelHandleResolved: true,
       subscriberCountResolved: true,
     }), false);
+  });
+
+  it('refreshes a legacy completed cache entry that predates channel identity', () => {
+    assert.strictEqual(shouldEnrichVideoDetails({
+      videoId: 'dQw4w9WgXcQ', detailsComplete: true,
+      channelHandleResolved: true, subscriberCountResolved: true,
+      publishedAt: '2026-08-01',
+    }), true);
+  });
+
+  it('does not trust a non-YouTube thumbnail from an older channel cache record', () => {
+    assert.strictEqual(trustedChannelThumbnail('https://example.com/avatar.jpg'), '');
+    assert.strictEqual(
+      trustedChannelThumbnail('https://yt3.googleusercontent.com/avatar.jpg'),
+      'https://yt3.googleusercontent.com/avatar.jpg',
+    );
   });
 
   it('refreshes a legacy completed cache entry that predates subscriber resolution', () => {
@@ -1181,6 +1282,10 @@ describe('Video detail enrichment retry policy', () => {
               videoSecondaryInfoRenderer: {
                 owner: { videoOwnerRenderer: {
                   title: { runs: [{ text: 'Creator' }] },
+                  thumbnail: { thumbnails: [
+                    { url: 'https://yt3.googleusercontent.com/small' },
+                    { url: 'https://yt3.googleusercontent.com/large' },
+                  ] },
                   navigationEndpoint: {
                     browseEndpoint: {
                       browseId: 'UCcreator',
@@ -1220,6 +1325,7 @@ describe('Video detail enrichment retry policy', () => {
     assert.strictEqual(snapshot.viewCountKind, 'lifetime');
     assert.strictEqual(snapshot.likeCount, '99');
     assert.strictEqual(snapshot.channelHandle, '@Creator.Name');
+    assert.strictEqual(snapshot.channelThumbnail, 'https://yt3.googleusercontent.com/large');
     assert.strictEqual(snapshot.descriptionLinks[0].channelHandle, '@OtherCreator');
     assert.strictEqual(snapshot.commentContinuation, 'COMMENTS_TOKEN');
     assert.strictEqual(snapshot.commentsState, 'available');
@@ -1981,7 +2087,7 @@ describe('Extraction performance coordination', () => {
     assert.match(dashSource, /mpdCache\.deleteAsync\(videoId\)/);
     assert.match(dashSource, /formatCache\.deleteAsync\(videoId\)/);
     assert.match(dashSource, /buildMPD\(videoId, \{[\s\S]*forceRefresh,[\s\S]*avoidHls,[\s\S]*avoidDash,[\s\S]*avoidProgressive,/);
-    assert.match(dashSource, /!sequence && \(upstream\.status === 404 \|\| upstream\.status === 416\)/);
+    assert.match(dashSource, /shouldRefreshResponse:[\s\S]*includeNotFound: !sequence,[\s\S]*includeRangeNotSatisfiable: !sequence/);
     assert.match(dashSource, /Retry-After', '1'/);
     assert.match(dashSource, /X-Stream-Source-Exhausted/);
     assert.match(dashSource, /status\(410\)/);
@@ -1991,10 +2097,11 @@ describe('Extraction performance coordination', () => {
     assert.match(strategySource, /options\.preferRich !== true[\s\S]*requestedExtractionRichness\(recovery, options\) >= RICH_EXTRACTION/);
     assert.match(strategySource, /satisfiesRequestedCapability[\s\S]*hasAdaptiveMedia\(info\)/);
     assert.match(extractionSource, /options\.preferRich[\s\S]*hasAdaptiveMedia\(info\)/);
-    assert.match(dashSource, /urlLookup\.deleteAsync\(`\$\{videoId\}:\$\{formatId\}`\)/);
+    assert.match(dashSource, /urlLookup\.deleteAsync\(lookupKey\)/);
     assert.match(dashSource, /extractFormats\(videoId, \{[\s\S]*forceRefresh: true/);
-    assert.match(proxySource, /await evictVideoCache\(videoId, String\(itag\)\)/);
-    assert.match(proxySource, /extractFormats\(videoId, \{[\s\S]*forceRefresh: true/);
+    assert.match(proxySource, /invalidate: \(\) => evictVideoCache\(videoId, String\(itag\)\)/);
+    assert.match(proxySource, /extractFormats\(videoId, \{ priority: 'playback', forceRefresh \}\)/);
+    assert.match(proxySource, /resolve: \(\{ forceRefresh \}\) => resolveProxyResource\(forceRefresh\)/);
     assert.match(hlsSource, /hlsCache\.deleteAsync\(videoId\)/);
     assert.match(hlsSource, /forceRefreshHlsEntry\(videoId\)/);
     assert.match(mpdSource, /selectStartupProbeFormats/);
@@ -2249,6 +2356,7 @@ describe('Remaining performance coordination', () => {
     const hlsSource = readFileSync(new URL('../routes/stream/hls.ts', import.meta.url), 'utf8');
     const hlsManifestSource = readFileSync(new URL('../lib/hls-manifest.ts', import.meta.url), 'utf8');
     const streamAssetsSource = readFileSync(new URL('../routes/stream/assets.ts', import.meta.url), 'utf8');
+    const expiringResourceSource = readFileSync(new URL('../lib/expiring-resource.ts', import.meta.url), 'utf8');
     const extractorSource = readFileSync(new URL('../extractors.ts', import.meta.url), 'utf8');
     const ytdlpExtractSource = readFileSync(new URL('../lib/ytdlp-extract.ts', import.meta.url), 'utf8');
     const extractionStrategySource = readFileSync(new URL('../lib/extraction-strategy.ts', import.meta.url), 'utf8');
@@ -2574,6 +2682,15 @@ describe('Remaining performance coordination', () => {
     assert.match(extractionSource, /capabilityKey/);
     assert.match(extractionSource, /extractionSatisfies/);
     assert.match(subtitlesSource, /preferCaptions: true/);
+    assert.match(subtitlesSource, /forceRefresh \|\| !hasCaptionTracks\(cachedInfo\)/);
+    assert.match(expiringResourceSource, /retry exactly once/);
+    assert.match(subtitlesSource, /useExpiringResource/);
+    assert.match(hlsSource, /fetchExpiringHttpResource/);
+    assert.match(proxySource, /fetchExpiringHttpResource/);
+    assert.match(streamAssetsSource, /fetchExpiringHttpResource/);
+    assert.match(streamAssetsSource, /VOD_STORYBOARD_TTL_MS/);
+    assert.match(streamAssetsSource, /urls\.some\(url => !isYouTubeCdnUrl\(url\)\)/);
+    assert.match(dashSource, /isExpiredResourceStatus/);
     assert.match(queueSource, /preferCaptions: job\.data\.preferCaptions === true \|\| options\.preferCaptions === true/);
     assert.doesNotMatch(subtitlesSource, /VTT_PREFETCH_LIMIT/);
     assert.match(hlsSource, /readBoundedHlsManifest/);
@@ -3062,7 +3179,10 @@ describe('SponsorBlock player integration', () => {
     const sponsorEnd = source.indexOf('// --- Thumbnail preview on seek bar hover ---', sponsorStart);
     assert.ok(sponsorStart >= 0 && sponsorEnd > sponsorStart);
     const sponsorSource = source.slice(sponsorStart, sponsorEnd);
-    assert.match(sponsorSource, /sponsorblock-markers/);
+    assert.match(source, /sponsorMarkers\.className = 'sponsorblock-markers'/);
+    assert.match(sponsorSource, /timelineSegment\.sponsorMarkers\.replaceChildren\(\)/);
+    assert.match(sponsorSource, /pieceStart = Math\.max\(start, timelineSegment\.start\)/);
+    assert.match(sponsorSource, /renderTimelineOverlays = renderMarkers/);
     assert.match(sponsorSource, /sponsorblock-control/);
     assert.match(sponsorSource, /rightPill\.insertBefore\(control, ccBtn\)/);
     assert.match(sponsorSource, /sponsorblock-manual-skip/);

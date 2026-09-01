@@ -2919,6 +2919,25 @@ function linkifyCommentText(text) {
   return text;
 }
 
+function commentMetaHtml(comment) {
+  var likeCount = String(comment && comment.likeCount || '0');
+  var publishedAt = comment && comment.publishedAt || '';
+  var publishedLabel = publishedAt && !isNaN(new Date(publishedAt))
+    ? new Date(publishedAt).toLocaleDateString()
+    : String(publishedAt || '');
+  var likeLabel = likeCount + (likeCount === '1' ? ' like' : ' likes');
+  return '<div class="comment-meta">' +
+    '<span class="comment-like-count" aria-label="' + escapeHtml(likeLabel) + '">' +
+      '<svg class="comment-like-icon" viewBox="0 0 24 24" width="14" height="14" aria-hidden="true" focusable="false">' +
+        '<path d="M1 21h4V9H1v12zm22-11c0-1.1-.9-2-2-2h-6.31l.95-4.57.03-.32c0-.41-.17-.79-.44-1.06L14.17 1 7.59 7.59C7.22 7.95 7 8.45 7 9v10c0 1.1.9 2 2 2h9c.83 0 1.54-.5 1.84-1.22l3.02-7.05c.09-.23.14-.47.14-.73v-2z" fill="none" stroke="currentColor" stroke-width="1.5"/>' +
+      '</svg><span>' + escapeHtml(likeCount) + '</span>' +
+    '</span>' +
+    (publishedLabel
+      ? '<span class="comment-meta-separator" aria-hidden="true">&middot;</span><span>' + escapeHtml(publishedLabel) + '</span>'
+      : '') +
+  '</div>';
+}
+
 function initComments() {
   var section = document.querySelector('.comments-section');
   if (!section || section.hidden) return;
@@ -3019,7 +3038,7 @@ function _initCommentsInner(section) {
         '<div class="comment-body">' +
           '<div class="comment-author">' + (c.authorUrl ? '<a href="' + escapeHtml(c.authorUrl) + '">' + escapeHtml(c.author) + '</a>' : escapeHtml(c.author)) + '</div>' +
           '<div class="comment-text">' + linkifyCommentText(c.text) + '</div>' +
-          '<div class="comment-meta">' + (c.likeCount || '0') + ' likes &middot; ' + (c.publishedAt && !isNaN(new Date(c.publishedAt)) ? new Date(c.publishedAt).toLocaleDateString() : (c.publishedAt || '')) + '</div>' +
+          commentMetaHtml(c) +
         '</div>';
       list.appendChild(div);
       if (c.replyContinuation) {
@@ -3047,7 +3066,7 @@ function _initCommentsInner(section) {
                 '<div class="comment-body">' +
                   '<div class="comment-author">' + (r.authorUrl ? '<a href="' + escapeHtml(r.authorUrl) + '">' + escapeHtml(r.author) + '</a>' : escapeHtml(r.author)) + '</div>' +
                   '<div class="comment-text">' + linkifyCommentText(r.text) + '</div>' +
-                  '<div class="comment-meta">' + (r.likeCount || '0') + ' likes &middot; ' + (r.publishedAt && !isNaN(new Date(r.publishedAt)) ? new Date(r.publishedAt).toLocaleDateString() : (r.publishedAt || '')) + '</div>' +
+                  commentMetaHtml(r) +
                 '</div>';
               replyContainer.appendChild(rdiv);
             }

@@ -1519,6 +1519,12 @@
         // much more expensive than one early conservative rendition, and real
         // segment samples promote quality immediately after playback begins.
         defaultBandwidthEstimate: DEFAULT_BANDWIDTH_ESTIMATE,
+        // A queued player may inherit a measured estimate from the playback
+        // session already using this connection. The successor's first real
+        // segment sample replaces this warm-start prior normally.
+        initialBandwidthSampleCount: 0,
+        startupTargetHeight: 0,
+        startupTargetIsManual: false,
         bandwidthUpgradeTarget: 0.85,
         bandwidthDowngradeTarget: 0.95,
         capLevelOnFPSDrop: true,
@@ -2568,7 +2574,7 @@
     this.destroyed = false;
     this._terminalQuiesced = false;
     this.bandwidth = engine._player.config.abr.defaultBandwidthEstimate || DEFAULT_BANDWIDTH_ESTIMATE;
-    this.bandwidthSamples = 0;
+    this.bandwidthSamples = Math.max(0, Number(engine._player.config.abr.initialBandwidthSampleCount) || 0);
     this.lastBandwidthSample = 0;
     this.bandwidthFast = 0;
     this.bandwidthSlow = 0;
@@ -6100,6 +6106,8 @@
       var manual = candidates.find(function (variant) { return variant.id === this.manualTrackId; }, this);
       if (manual) return manual;
     }
+    var startupTarget = startupTargetVariant(this, candidates);
+    if (startupTarget) return startupTarget;
     var chosen = this._chooseForBudget(candidates, 0.8);
     return chosen;
   };
@@ -7107,7 +7115,7 @@
     this.lastSwitchAt = 0;
     this.lastSwitchReason = 'startup';
     this.lastBandwidthSample = 0;
-    this.bandwidthSamples = 0;
+    this.bandwidthSamples = Math.max(0, Number(engine._player.config.abr.initialBandwidthSampleCount) || 0);
     this.bandwidthFast = 0;
     this.bandwidthSlow = 0;
     this.bandwidthFastAccumulator = 0;
@@ -9024,6 +9032,8 @@
       var manual = candidates.find(function (rep) { return rep.id === this.manualTrackId; }, this);
       if (manual) return manual;
     }
+    var startupTarget = startupTargetVariant(this, candidates);
+    if (startupTarget) return startupTarget;
     // Startup has no measured throughput yet. Use a conservative fraction of
     // the estimate, then let normal ABR promote once playback has real samples
     // and enough buffered media.
@@ -17389,6 +17399,21 @@
 
   function variantSelectable(provider, rep) {
     return capabilityAllowed(provider, rep) && !variantRestricted(provider, rep);
+  }
+
+  function startupTargetVariant(provider, candidates) {
+    var abr = provider && provider.engine && provider.engine._player
+      ? provider.engine._player.config.abr || {}
+      : {};
+    var targetHeight = Math.max(0, Number(abr.startupTargetHeight) || 0);
+    if (!abr.startupTargetIsManual || !targetHeight || !candidates || !candidates.length) return null;
+    var exact = candidates.filter(function (candidate) {
+      return Number(candidate.height) === targetHeight;
+    });
+    if (!exact.length) return null;
+    return exact.reduce(function (best, candidate) {
+      return isBetterCandidate(candidate, best) ? candidate : best;
+    }, null);
   }
 
   function restrictedVariantCount(provider, reps) {

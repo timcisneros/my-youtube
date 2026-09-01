@@ -16,11 +16,15 @@ import {
 import { extractFormats } from './extraction.js';
 import { bgDownloads } from './downloads.js';
 import { getDownloadedFormat } from '../../lib/download-files.js';
+import { fetchExpiringHttpResource } from '../../lib/expiring-resource.js';
+
+type ProxyResource = { url: string; cdnHeaders: Record<string, string> };
 
 // Check worker-local memory first, then the shared cache on a cold worker.
 async function resolveFormat(videoId, itag) {
   const lookup = await urlLookup.getAsync(`${videoId}:${itag}`);
-  if (lookup) return { url: lookup.url, cdnHeaders: lookup.headers || {} };
+  if (lookup && Date.now() < lookup.expires) return { url: lookup.url, cdnHeaders: lookup.headers || {} };
+  if (lookup) await urlLookup.deleteAsync(`${videoId}:${itag}`);
   return null;
 }
 
@@ -98,14 +102,6 @@ async function serveProgressiveVideo(req, res, options: {
     return selectProgressiveFormat(info.formats || [], options);
   };
 
-  let fmt = await resolveSelectedFormat();
-  if (!fmt || !fmt.url) {
-    const message = options.strictCompatibility
-      ? 'No H.264/AAC progressive MP4 is available for this video'
-      : 'No progressive format';
-    return res.status(404).json({ error: message });
-  }
-
   const requestSignal = streamRequestSignal(req, res);
   const requestUpstream = format => {
     const headers = { ...sanitizeHeaders(format.http_headers) };
@@ -116,14 +112,18 @@ async function serveProgressiveVideo(req, res, options: {
       signal: requestSignal,
     });
   };
-
-  let upstream = await requestUpstream(fmt);
-  if (upstream.status === 403 || upstream.status === 410) {
-    await upstream.body?.cancel().catch(() => {});
-    await evictVideoCache(videoId, String(fmt.format_id || ''));
-    fmt = await resolveSelectedFormat(true);
-    if (!fmt || !fmt.url) return res.status(404).json({ error: 'Progressive format unavailable after refresh' });
-    upstream = await requestUpstream(fmt);
+  const resolved = await fetchExpiringHttpResource({
+    resolve: ({ forceRefresh }) => resolveSelectedFormat(forceRefresh),
+    use: requestUpstream,
+    invalidate: format => evictVideoCache(videoId, String(format.format_id || '')),
+  });
+  const fmt = resolved.resource;
+  const upstream = resolved.value;
+  if (!fmt || !fmt.url || !upstream) {
+    const message = options.strictCompatibility
+      ? 'No H.264/AAC progressive MP4 is available for this video'
+      : 'No progressive format';
+    return res.status(404).json({ error: message });
   }
 
   if (upstream.status === 416) {
@@ -179,30 +179,34 @@ function mountProxyRoutes(router) {
       const { videoId, itag } = req.params;
       const requestSignal = streamRequestSignal(req, res);
 
-      // Resolve format URL + CDN headers (cached or fresh)
-      let fmtUrl, cdnHeaders = {};
-      const resolved = await resolveFormat(videoId, itag);
-      if (resolved) {
-        fmtUrl = resolved.url;
-        cdnHeaders = resolved.cdnHeaders;
-
-        // Proactive refresh: if cache entry is old, trigger background re-extraction
-        const cacheEntry = formatCache.get(videoId);
-        if (cacheEntry) {
-          const age = (cacheEntry.expires - Date.now());
-          // age is time remaining; if less than (TTL - PROACTIVE_REFRESH_AGE) remains, it's old
-          if (age < CACHE_TTL - PROACTIVE_REFRESH_AGE && !extractionInflight.has(videoId)) {
-            formatCache.delete(videoId);
-            extractFormats(videoId).catch(err => console.warn(`[proactive-refresh ${videoId}]`, err.message));
+      const resolveProxyResource = async (forceRefresh = false) => {
+        if (!forceRefresh) {
+          const cached = await resolveFormat(videoId, itag);
+          if (cached) {
+            // Proactive refresh keeps the next generation warm without taking
+            // ownership away from a request already using this URL.
+            const cacheEntry = formatCache.get(videoId);
+            if (cacheEntry) {
+              const age = cacheEntry.expires - Date.now();
+              if (age < CACHE_TTL - PROACTIVE_REFRESH_AGE && !extractionInflight.has(videoId)) {
+                formatCache.delete(videoId);
+                extractFormats(videoId).catch(err => console.warn(`[proactive-refresh ${videoId}]`, err.message));
+              }
+            }
+            return { url: cached.url, cdnHeaders: cached.cdnHeaders };
           }
         }
-      } else {
-        const info = await extractFormats(videoId);
+        const info = await extractFormats(videoId, { priority: 'playback', forceRefresh });
         const fmt = (info.formats || []).find(f => String(f.format_id) === String(itag));
-        if (!fmt || !fmt.url) return res.status(404).json({ error: 'Format not found' });
-        fmtUrl = fmt.url;
-        cdnHeaders = sanitizeHeaders(fmt.http_headers);
-      }
+        if (!fmt?.url) return null;
+        const resource = { url: fmt.url, cdnHeaders: sanitizeHeaders(fmt.http_headers) };
+        await urlLookup.setAsync(`${videoId}:${itag}`, {
+          url: resource.url,
+          headers: resource.cdnHeaders,
+          expires: Date.now() + CACHE_TTL,
+        });
+        return resource;
+      };
 
       // Check if requested bytes are available from background download cache
       const range = parseRange(req.headers.range);
@@ -226,32 +230,19 @@ function mountProxyRoutes(router) {
         }
       }
 
-      const headers = { ...cdnHeaders };
-      if (req.headers.range) {
-        headers['Range'] = req.headers.range;
-      }
-
-      let upstream = await fetchWithConnTimeout(fmtUrl, { headers, signal: requestSignal });
-
-      // If YouTube CDN rejected the URL (expired/throttled), evict caches and retry once
-      // Circuit breaker: deduplicate re-extraction when many users hit the same expired URL
-      if (upstream.status === 403 || upstream.status === 410) {
-        await upstream.body?.cancel().catch(() => {});
-        await evictVideoCache(videoId, String(itag));
-        const info = await extractFormats(videoId, {
-          priority: 'playback',
-          forceRefresh: true,
-        });
-        const fmt = (info.formats || []).find(f => String(f.format_id) === String(itag));
-        if (!fmt || !fmt.url) return res.status(404).json({ error: 'Format not found after refresh' });
-        fmtUrl = fmt.url;
-        cdnHeaders = sanitizeHeaders(fmt.http_headers);
-        await urlLookup.setAsync(`${videoId}:${itag}`, { url: fmtUrl, headers: cdnHeaders, expires: Date.now() + CACHE_TTL });
-        upstream = await fetchWithConnTimeout(fmtUrl, {
-          headers: { ...cdnHeaders, ...(req.headers.range ? { Range: req.headers.range } : {}) },
+      const resolvedUpstream = await fetchExpiringHttpResource<ProxyResource>({
+        resolve: ({ forceRefresh }) => resolveProxyResource(forceRefresh),
+        use: resource => fetchWithConnTimeout(resource.url, {
+          headers: {
+            ...resource.cdnHeaders,
+            ...(req.headers.range ? { Range: req.headers.range } : {}),
+          },
           signal: requestSignal,
-        });
-      }
+        }),
+        invalidate: () => evictVideoCache(videoId, String(itag)),
+      });
+      const upstream = resolvedUpstream.value;
+      if (!upstream) return res.status(404).json({ error: 'Format not found' });
 
       res.status(upstream.status);
       const fwd = ['content-type', 'content-length', 'content-range', 'accept-ranges'];

@@ -21,17 +21,39 @@ import {
 } from './shared.js';
 import { getCached, extractFormats } from './extraction.js';
 import { isPlayerFixtureVideo } from './player-fixture.js';
+import { fetchExpiringHttpResource } from '../../lib/expiring-resource.js';
 
-const liveStoryboardInflight = new Map<string, Promise<Record<string, unknown> | null>>();
+type LiveStoryboardSpec = {
+  urlTemplate: string;
+  thumbW: number;
+  thumbH: number;
+  cols: number;
+  rows: number;
+  createdAt?: number;
+  expires?: number;
+};
+type VodStoryboard = {
+  urls: string[];
+  cols: number;
+  rows: number;
+  thumbW: number;
+  thumbH: number;
+  interval: number;
+  totalFrames: number;
+};
+type StoryboardLocator = { url: string };
+const liveStoryboardInflight = new Map<string, Promise<LiveStoryboardSpec | null>>();
 const LIVE_STORYBOARD_TTL_MS = 30 * 60 * 1000;
 const LIVE_STORYBOARD_NEGATIVE_TTL_MS = 5 * 60 * 1000;
+const VOD_STORYBOARD_TTL_MS = 30 * 60 * 1000;
 const DURATION_STATUS_MAX_AGE_MS = Math.max(5_000, Number(operationalEnvironment.DURATION_STATUS_MAX_AGE_MS) || 30_000);
 
 // Cached wrapper around extractors.fetchLiveStoryboardSpec
-async function getLiveStoryboardSpec(videoId) {
-  const cached = await liveStoryboardCache.getAsync(videoId);
+async function getLiveStoryboardSpec(videoId, forceRefresh = false): Promise<LiveStoryboardSpec | null> {
+  if (forceRefresh) await liveStoryboardCache.deleteAsync(videoId);
+  const cached = forceRefresh ? null : await liveStoryboardCache.getAsync(videoId);
   if (cached && Date.now() < cached.expires) return cached.miss ? null : cached;
-  return dedup(liveStoryboardInflight, videoId, async () => {
+  return dedup(liveStoryboardInflight, `${forceRefresh ? 'refresh:' : ''}${videoId}`, async () => {
     try {
       const raw = await fetchLiveStoryboardSpec(videoId, {
         withRequestSlot: task => withYtSlot(task, 'background'),
@@ -46,7 +68,7 @@ async function getLiveStoryboardSpec(videoId) {
         });
         return null;
       }
-      const spec = { ...raw, createdAt: now, expires: now + LIVE_STORYBOARD_TTL_MS };
+      const spec: LiveStoryboardSpec = { ...raw, createdAt: now, expires: now + LIVE_STORYBOARD_TTL_MS };
       await liveStoryboardCache.setAsync(videoId, spec);
       return spec;
     } catch {
@@ -59,6 +81,48 @@ async function getLiveStoryboardSpec(videoId) {
       return null;
     }
   }, { name: 'stream_storyboards', maxEntries: 64 });
+}
+
+async function resolveVodStoryboard(videoId, forceRefresh = false): Promise<VodStoryboard | null> {
+  if (forceRefresh) storyboardUrlCache.delete(videoId);
+  const cached = forceRefresh ? null : storyboardUrlCache.get(videoId);
+  if (cached && Date.now() < cached.expires) return cached.data as VodStoryboard;
+
+  const info = await extractFormats(videoId, { priority: 'background', forceRefresh });
+  const formats = (info.formats || []).filter(format => (
+    format.protocol === 'mhtml' && format.fragments && format.fragments.length > 0
+  ));
+  if (!formats.length) return null;
+  const storyboard = formats.reduce((a, b) => ((a.height || 0) > (b.height || 0) ? a : b));
+  const cols = storyboard.columns || 10;
+  const rows = storyboard.rows || 10;
+  const framesPerSheet = cols * rows;
+  const urls = storyboard.fragments.map(fragment => String(fragment.url || fragment.path || ''));
+  // Storyboard metadata is cached extraction output, not a trusted proxy
+  // destination. Reject the generation as a whole so an invalid/missing URL
+  // cannot shift sheet indexes or become an SSRF primitive.
+  if (!urls.length || urls.some(url => !isYouTubeCdnUrl(url))) return null;
+  const fragmentDuration = storyboard.fragments[0]?.duration;
+  const totalFrames = fragmentDuration
+    ? Math.ceil((info.duration || 0) / (fragmentDuration / framesPerSheet))
+    : urls.length * framesPerSheet;
+  const data = {
+    urls,
+    cols,
+    rows,
+    thumbW: storyboard.width || 160,
+    thumbH: storyboard.height || 90,
+    interval: fragmentDuration
+      ? fragmentDuration / framesPerSheet
+      : info.duration ? info.duration / totalFrames : 2,
+    totalFrames,
+  };
+  storyboardUrlCache.set(videoId, {
+    data,
+    createdAt: Date.now(),
+    expires: Date.now() + VOD_STORYBOARD_TTL_MS,
+  });
+  return data;
 }
 
 // Parse chapter timestamps from video description text
@@ -206,39 +270,22 @@ function mountAssetRoutes(router) {
     try {
       const videoId = String(req.params.videoId);
       if (isPlayerFixtureVideo(videoId)) return res.status(204).end();
-      const info = getCached(videoId, { staleOk: true }) || await extractFormats(videoId);
-
-      // yt-dlp puts storyboard data in formats with protocol "mhtml" or in storyboards field
-      const sbFormats = (info.formats || []).filter(f =>
-        f.protocol === 'mhtml' && f.fragments && f.fragments.length > 0
-      );
-
-      if (sbFormats.length > 0) {
-        // VOD storyboard
-        const sb = sbFormats.reduce((a, b) => ((a.height || 0) > (b.height || 0) ? a : b));
-        const cols = sb.columns || 10;
-        const rows = sb.rows || 10;
-        const thumbW = sb.width || 160;
-        const thumbH = sb.height || 90;
-        const framesPerSheet = cols * rows;
-        const sheets = sb.fragments.map(f => f.url || f.path);
-        const fragDuration = sb.fragments[0] && sb.fragments[0].duration;
-        let interval, totalFrames;
-        if (fragDuration) {
-          interval = fragDuration / framesPerSheet;
-          totalFrames = Math.ceil((info.duration || 0) / interval);
-        } else {
-          totalFrames = sheets.length * framesPerSheet;
-          interval = info.duration ? info.duration / totalFrames : 2;
-        }
+      const vodStoryboard = await resolveVodStoryboard(videoId);
+      if (vodStoryboard) {
         return res.json({
-          sheets: sheets.map((_url, i) => `/api/stream/${videoId}/storyboard/${i}`),
-          cols, rows, thumbW, thumbH, interval, totalFrames
+          sheets: vodStoryboard.urls.map((_url, i) => `/api/stream/${videoId}/storyboard/${i}`),
+          cols: vodStoryboard.cols,
+          rows: vodStoryboard.rows,
+          thumbW: vodStoryboard.thumbW,
+          thumbH: vodStoryboard.thumbH,
+          interval: vodStoryboard.interval,
+          totalFrames: vodStoryboard.totalFrames,
         });
       }
 
       // The expensive live fallback is only valid for an active livestream.
       // A VOD without storyboard frames should remain a cheap 404.
+      const info = getCached(videoId, { staleOk: true }) || await extractFormats(videoId);
       const isCurrentLive = info.live_status === 'is_live' || info.is_live === true;
       const liveSpec = isCurrentLive ? await getLiveStoryboardSpec(videoId) : null;
       if (liveSpec) {
@@ -291,18 +338,27 @@ function mountAssetRoutes(router) {
       const { videoId, seq } = req.params;
       const seqNum = parseInt(seq, 10);
       if (isNaN(seqNum) || seqNum < 0) return res.status(400).end();
-      const spec = await getLiveStoryboardSpec(videoId);
-      if (!spec) return res.status(404).json({ error: 'No live storyboard' });
-      const url = spec.urlTemplate.replace('M$M', 'M' + seqNum);
-      // Validate domain
-      if (!isYouTubeCdnUrl(url)) return res.status(403).end();
-      const upstream = await fetchWithConnTimeout(url, {
-        headers: PROXY_HEADERS,
-        bodyIdleMs: 8000,
-        outboundPriority: 'background',
-        signal: streamRequestSignal(req, res),
-      }, 8000);
-      if (!upstream.ok) return res.status(upstream.status).end();
+      const resolved = await fetchExpiringHttpResource<StoryboardLocator>({
+        resolve: async ({ forceRefresh }) => {
+          const spec = await getLiveStoryboardSpec(videoId, forceRefresh);
+          if (!spec) return null;
+          const url = spec.urlTemplate.replace('M$M', 'M' + seqNum);
+          return isYouTubeCdnUrl(url) ? { url } : null;
+        },
+        use: resource => fetchWithConnTimeout(resource.url, {
+          headers: PROXY_HEADERS,
+          bodyIdleMs: 8000,
+          outboundPriority: 'background',
+          signal: streamRequestSignal(req, res),
+        }, 8000),
+        invalidate: async () => { await liveStoryboardCache.deleteAsync(videoId); },
+      });
+      const upstream = resolved.value;
+      if (!upstream) return res.status(404).json({ error: 'No live storyboard' });
+      if (!upstream.ok) {
+        await upstream.body?.cancel().catch(() => {});
+        return res.status(upstream.status).end();
+      }
       const ct = upstream.headers.get('content-type');
       if (ct) res.set('Content-Type', ct);
       res.set('Cache-Control', 'public, max-age=300');
@@ -320,27 +376,23 @@ function mountAssetRoutes(router) {
       const { videoId, index } = req.params;
       const idx = parseInt(index, 10);
 
-      // Get or cache the YouTube URLs
-      let urls = storyboardUrlCache.get(videoId)?.data;
-      if (!urls) {
-        const info = await extractFormats(videoId);
-        const sbFormats = (info.formats || []).filter(f =>
-          f.protocol === 'mhtml' && f.fragments && f.fragments.length > 0
-        );
-        if (sbFormats.length === 0) return res.status(404).json({ error: 'No storyboard' });
-        const sb = sbFormats.reduce((a, b) => ((a.height || 0) > (b.height || 0) ? a : b));
-        urls = sb.fragments.map(f => f.url || f.path);
-        storyboardUrlCache.set(videoId, { data: urls, createdAt: Date.now() });
-      }
-
-      if (idx < 0 || idx >= urls.length) return res.status(404).json({ error: 'Sheet not found' });
-
-      const upstream = await fetchWithConnTimeout(urls[idx], {
-        headers: PROXY_HEADERS,
-        bodyIdleMs: 8000,
-        outboundPriority: 'background',
-        signal: streamRequestSignal(req, res),
-      }, 8000);
+      const resolved = await fetchExpiringHttpResource<StoryboardLocator>({
+        resolve: async ({ forceRefresh }) => {
+          const storyboard = await resolveVodStoryboard(videoId, forceRefresh);
+          return storyboard && idx >= 0 && idx < storyboard.urls.length
+            ? { url: storyboard.urls[idx] }
+            : null;
+        },
+        use: resource => fetchWithConnTimeout(resource.url, {
+          headers: PROXY_HEADERS,
+          bodyIdleMs: 8000,
+          outboundPriority: 'background',
+          signal: streamRequestSignal(req, res),
+        }, 8000),
+        invalidate: () => { storyboardUrlCache.delete(videoId); },
+      });
+      const upstream = resolved.value;
+      if (!upstream) return res.status(404).json({ error: 'Sheet not found' });
       if (!upstream.ok) {
         await upstream.body?.cancel().catch(() => {});
         return res.status(upstream.status).end();

@@ -19,6 +19,8 @@ import {
 import { getCachedCaptions, extractFormats } from './extraction.js';
 import { hasCaptionTracks } from '../../lib/extraction-richness.js';
 import { runtimeConfig } from '../../lib/runtime-config.js';
+import { useExpiringResource } from '../../lib/expiring-resource.js';
+import type { ExtractionInfo } from '../../lib/ytdlp-extract.js';
 
 const execFileAsync = promisify(execFile);
 const MAX_VTT_BYTES = runtimeConfig.streaming.captionMaximumBytes;
@@ -124,27 +126,42 @@ async function fetchVtt(
   }
 
   return dedup(vttInflight, cacheKey, async () => {
-    let vtt: string | null = null;
-    try {
-      vtt = await fetchVttDirect(currentInfo, lang, currentIsAuto);
-      if (vtt) incrementMetric('subtitle_fetches_total', { backend: 'direct', result: 'success' });
-    } catch {
-      incrementMetric('subtitle_fetches_total', { backend: 'direct', result: 'error' });
-    }
-    // Compact extraction results intentionally retain signed caption URLs,
-    // which can expire before the video metadata itself. Refresh extraction
-    // once and retry the cheap direct path before starting a yt-dlp process.
-    if (!vtt && refreshInfo) {
-      try {
-        currentInfo = await refreshInfo();
+    // Caption metadata and its signed VTT URL are one expiring generation.
+    // Validate the parsed VTT result through the shared lifecycle so an empty,
+    // rejected, or expired source forces exactly one metadata generation.
+    const direct = await useExpiringResource<{ info: ExtractionInfo; isAuto: boolean }, string | null>({
+      resolve: async ({ forceRefresh }) => {
+        if (forceRefresh) {
+          if (!refreshInfo) return null;
+          currentInfo = await refreshInfo();
+        }
         currentIsAuto = !currentInfo?.subtitles?.[lang];
         isLive = currentInfo.live_status === 'is_live' || currentInfo.is_live === true;
-        vtt = await fetchVttDirect(currentInfo, lang, currentIsAuto);
-        incrementMetric('subtitle_fetches_total', { backend: 'direct_refresh', result: vtt ? 'success' : 'error' });
-      } catch {
-        incrementMetric('subtitle_fetches_total', { backend: 'direct_refresh', result: 'error' });
-      }
-    }
+        return selectVttTrack(currentInfo, lang, currentIsAuto)
+          ? { info: currentInfo, isAuto: currentIsAuto }
+          : null;
+      },
+      use: async (resource, context) => {
+        try {
+          const value = await fetchVttDirect(resource.info, lang, resource.isAuto);
+          incrementMetric('subtitle_fetches_total', {
+            backend: context.refreshed ? 'direct_refresh' : 'direct',
+            result: value ? 'success' : 'error',
+          });
+          return value;
+        } catch (error) {
+          incrementMetric('subtitle_fetches_total', {
+            backend: context.refreshed ? 'direct_refresh' : 'direct',
+            result: 'error',
+          });
+          throw error;
+        }
+      },
+      shouldRefresh: value => !value,
+      shouldRefreshError: () => true,
+    }).catch(() => ({ value: null, resource: null }));
+    let vtt = direct.value || null;
+    if (direct.resource) currentIsAuto = direct.resource.isAuto;
     if (!vtt) {
       vtt = await fetchVttViaDlp(videoId, lang, currentIsAuto);
       incrementMetric('subtitle_fetches_total', { backend: 'yt_dlp', result: vtt ? 'success' : 'error' });
@@ -243,7 +260,7 @@ function mountSubtitleRoutes(router) {
       }
       const forceRefresh = req.query.refresh === '1';
       const cachedInfo = getCachedCaptions(videoId);
-      const info = !hasCaptionTracks(cachedInfo)
+      const info = forceRefresh || !hasCaptionTracks(cachedInfo)
         ? await extractFormats(videoId, {
           priority: 'playback',
           forceRefresh,

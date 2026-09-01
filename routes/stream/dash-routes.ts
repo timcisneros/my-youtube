@@ -18,6 +18,9 @@ import * as segmentCache from '../../lib/segment-cache.js';
 import { incrementMetric } from '../../lib/performance-metrics.js';
 import { getDownloadedFormat, listDownloadedFormats } from '../../lib/download-files.js';
 import { buildFixtureMPD, isPlayerFixtureVideo, serveFixtureFormat, serveFixtureProgressive, serveFixtureTemplatePart } from './player-fixture.js';
+import { fetchExpiringHttpResource, isExpiredResourceStatus } from '../../lib/expiring-resource.js';
+
+type DashResource = { url: string; headers: Record<string, string>; expires: number };
 
 function mountDashRoutes(router) {
   const sourceGenerationUnavailable = (res, message) => {
@@ -219,64 +222,64 @@ function mountDashRoutes(router) {
       }
 
       const lookupKey = `${videoId}:${formatId}`;
-      let entry = await urlLookup.getAsync(lookupKey);
-      if (!entry) {
-        // A segment can land on a different worker than the manifest request.
-        // Rehydrate the adaptive source generation. A basic live extraction
-        // only contains HLS renditions and can never repair a DASH format ID,
-        // so explicitly wait for the rich extractor instead of turning a
-        // recoverable cache miss into a terminal 410.
-        const info = await extractFormats(videoId, {
-          priority: 'playback',
-          forceRefresh: true,
-          preferRich: true,
-        });
-        const fmt = (info.formats || []).find((f: { format_id }) => String(f.format_id) === String(formatId));
-        if (!fmt?.url) return sourceGenerationUnavailable(res, 'Format generation is no longer available');
-        entry = { url: fmt.url, headers: sanitizeHeaders(fmt.http_headers), expires: Date.now() + CACHE_TTL };
-        await urlLookup.setAsync(lookupKey, entry);
-      }
-
-      const headers = { ...(entry.headers || {}) };
-      if (req.headers.range) headers.Range = req.headers.range;
-      const upstreamUrl = new URL(entry.url);
-      if (sequence) upstreamUrl.searchParams.set('sq', sequence);
-
-      let upstream = await fetchWithConnTimeout(upstreamUrl.href, { headers, signal: requestSignal });
-
-      // A sequence-addressed live 404/416 normally means that this fragment is
-      // not published (or has just rolled out of the DVR window), not that the
-      // signed base URL expired. Re-extracting the entire stream in that case
-      // turns a transient segment miss into a multi-second playback outage.
-      const urlExpired = upstream.status === 403
-        || upstream.status === 410
-        || (!sequence && (upstream.status === 404 || upstream.status === 416));
-      if (urlExpired) {
-        await upstream.body?.cancel().catch(() => {});
-        await Promise.all([
-          formatCache.deleteAsync(videoId),
-          mpdCache.deleteAsync(videoId),
-          urlLookup.deleteAsync(`${videoId}:${formatId}`),
-        ]);
-        for (const [key] of urlLookup) {
-          if (key.startsWith(videoId + ':')) urlLookup.delete(key);
+      const resolveDashResource = async (forceRefresh: boolean) => {
+        if (!forceRefresh) {
+          const cached = await urlLookup.getAsync(lookupKey) as DashResource | undefined;
+          if (cached && Date.now() < cached.expires) return cached;
+          if (cached) await urlLookup.deleteAsync(lookupKey);
         }
+        // A segment can land on a different worker than the manifest request.
+        // Rehydrate the rich adaptive generation; a basic live extraction can
+        // contain HLS only and cannot repair this DASH format ID.
         const info = await extractFormats(videoId, {
           priority: 'playback',
           forceRefresh: true,
-          // Signed live DASH URLs commonly expire while the broadcast is
-          // still running. Their replacement must include the same adaptive
-          // format generation; the fast HLS-only result is not sufficient.
           preferRich: true,
         });
         const fmt = (info.formats || []).find((f: { format_id }) => String(f.format_id) === String(formatId));
-        if (!fmt?.url) return sourceGenerationUnavailable(res, 'Format generation is no longer available after refresh');
-        await urlLookup.setAsync(`${videoId}:${formatId}`, { url: fmt.url, headers: sanitizeHeaders(fmt.http_headers), expires: Date.now() + CACHE_TTL });
-        const retryHeaders: Record<string, string> = { ...sanitizeHeaders(fmt.http_headers) };
-        if (req.headers.range) retryHeaders.Range = req.headers.range as string;
-        const retryUrl = new URL(fmt.url);
-        if (sequence) retryUrl.searchParams.set('sq', sequence);
-        upstream = await fetchWithConnTimeout(retryUrl.href, { headers: retryHeaders, signal: requestSignal });
+        if (!fmt?.url) return null;
+        const resource: DashResource = {
+          url: fmt.url,
+          headers: sanitizeHeaders(fmt.http_headers),
+          expires: Date.now() + CACHE_TTL,
+        };
+        await urlLookup.setAsync(lookupKey, resource);
+        return resource;
+      };
+      const resolvedUpstream = await fetchExpiringHttpResource<DashResource>({
+        resolve: ({ forceRefresh }) => resolveDashResource(forceRefresh),
+        use: resource => {
+          const headers: Record<string, string> = { ...resource.headers };
+          if (req.headers.range) headers.Range = req.headers.range as string;
+          const upstreamUrl = new URL(resource.url);
+          if (sequence) upstreamUrl.searchParams.set('sq', sequence);
+          return fetchWithConnTimeout(upstreamUrl.href, { headers, signal: requestSignal });
+        },
+        shouldRefreshResponse: response => isExpiredResourceStatus(response.status, {
+          // A sequence-addressed live 404/416 means that the fragment is not
+          // published (or has rolled out), not that its signed base expired.
+          includeNotFound: !sequence,
+          includeRangeNotSatisfiable: !sequence,
+        }),
+        invalidate: async () => {
+          await Promise.all([
+            formatCache.deleteAsync(videoId),
+            mpdCache.deleteAsync(videoId),
+            urlLookup.deleteAsync(lookupKey),
+          ]);
+          for (const [key] of urlLookup) {
+            if (key.startsWith(videoId + ':')) urlLookup.delete(key);
+          }
+        },
+      });
+      const upstream = resolvedUpstream.value;
+      if (!upstream) {
+        return sourceGenerationUnavailable(
+          res,
+          resolvedUpstream.refreshed
+            ? 'Format generation is no longer available after refresh'
+            : 'Format generation is no longer available',
+        );
       }
 
       if (!upstream.ok && upstream.status !== 206) {

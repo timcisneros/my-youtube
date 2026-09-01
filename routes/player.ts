@@ -586,9 +586,10 @@ router.get('/details', ensureAuth, async (req, res) => {
     // fresh attempt instead of serving that known miss for the next minute.
     const subscriberCountUnresolved = video.subscriberCount == null
       && video.subscriberCountResolved !== true;
+    const channelIdentityUnresolved = !video.channelId || !video.channelTitle;
     const publishedAtUnresolved = !Number.isFinite(Date.parse(String(video.publishedAt || '')));
     await enrichFromNext(video, {
-      forceRefresh: subscriberCountUnresolved || publishedAtUnresolved
+      forceRefresh: channelIdentityUnresolved || subscriberCountUnresolved || publishedAtUnresolved
         || (video.detailsComplete !== true && Boolean(video.enrichmentAttemptedAt)),
     });
 

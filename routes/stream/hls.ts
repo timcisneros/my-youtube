@@ -8,6 +8,7 @@ import {
   trimLiveHlsManifest,
 } from '../../lib/hls-manifest.js';
 import { incrementMetric } from '../../lib/performance-metrics.js';
+import { fetchExpiringHttpResource, isExpiredResourceStatus } from '../../lib/expiring-resource.js';
 import {
   fetchWithConnTimeout,
   sanitizeHeaders,
@@ -38,6 +39,8 @@ const LIVE_HLS_MAX_DVR_SEGMENTS = Math.max(12, Math.min(
   360,
   Number(operationalEnvironment.LIVE_HLS_MAX_DVR_SEGMENTS) || 360,
 ));
+
+type HlsEntry = { url: string; headers: Record<string, string>; expires: number };
 
 async function refreshHlsEntryWithOptions(videoId, forceRefresh) {
   const info = await extractFormats(videoId, { priority: 'playback', forceRefresh });
@@ -90,35 +93,28 @@ function mountHlsRoutes(router) {
         res.set('Cache-Control', 'no-store');
         return res.send(buildFixtureHlsMaster(videoId, req.query));
       }
-      let entry = await hlsCache.getAsync(videoId);
-      if (!entry) {
-        entry = await refreshHlsEntry(videoId);
-        if (!entry) return res.status(404).json({ error: 'HLS not available' });
-      }
-      let upstream = await fetchWithConnTimeout(entry.url, {
-        headers: entry.headers,
-        outboundPriority: 'interactive',
-        signal: requestSignal,
-      });
-
-      // If the master manifest URL expired, re-extract fresh HLS URL and retry
-      if (upstream.status === 403 || upstream.status === 404 || upstream.status === 410) {
-        await upstream.body?.cancel().catch(() => {});
-        await Promise.all([
-          hlsCache.deleteAsync(videoId),
-          formatCache.deleteAsync(videoId),
-          mpdCache.deleteAsync(videoId),
-        ]);
-        const refreshed = await forceRefreshHlsEntry(videoId);
-        const hlsFmt = refreshed ? { manifest_url: refreshed.url, url: refreshed.url, http_headers: refreshed.headers } : null;
-        if (!hlsFmt) return res.status(404).json({ error: 'HLS not available after refresh' });
-        entry = refreshed;
-        upstream = await fetchWithConnTimeout(entry.url, {
+      const resolved = await fetchExpiringHttpResource<HlsEntry>({
+        resolve: async ({ forceRefresh }) => {
+          if (forceRefresh) return forceRefreshHlsEntry(videoId);
+          const cached = await hlsCache.getAsync(videoId) as HlsEntry | undefined;
+          return cached && Date.now() < cached.expires ? cached : refreshHlsEntry(videoId);
+        },
+        use: entry => fetchWithConnTimeout(entry.url, {
           headers: entry.headers,
           outboundPriority: 'interactive',
           signal: requestSignal,
-        });
-      }
+        }),
+        invalidate: async () => {
+          await Promise.all([
+            hlsCache.deleteAsync(videoId),
+            formatCache.deleteAsync(videoId),
+            mpdCache.deleteAsync(videoId),
+          ]);
+        },
+      });
+      const entry = resolved.resource;
+      const upstream = resolved.value;
+      if (!entry || !upstream) return res.status(404).json({ error: 'HLS not available' });
 
       if (!upstream.ok) {
         await upstream.body?.cancel().catch(() => {});
@@ -204,7 +200,7 @@ function mountHlsRoutes(router) {
       // request (from Shaka's HLS parser) triggers a fresh extraction via
       // the /hls.m3u8 route.  Return 410 to signal Shaka that this URL is
       // permanently gone — it will re-fetch the manifest and get new segment URLs.
-      if (upstream.status === 403 || upstream.status === 404 || upstream.status === 410) {
+      if (isExpiredResourceStatus(upstream.status)) {
         await upstream.body?.cancel().catch(() => {});
         await Promise.all([
           hlsCache.deleteAsync(videoId),
