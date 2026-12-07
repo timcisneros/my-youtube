@@ -26,11 +26,13 @@ let browserAuthPreferredUntil = 0;
 // `formats=incomplete` exposes sequence-addressed adaptive live URLs without
 // asking yt-dlp to enumerate an active stream's unbounded fragment generator.
 const YOUTUBE_INCOMPLETE_LIVE_FORMAT_ARGS = ['--extractor-args', 'youtube:formats=incomplete'];
+const AUTHENTICATED_REQUEST_ARGS = ['--socket-timeout', '8', '--retries', '0', '--extractor-retries', '0'];
 
 interface ExtractionAttemptOptions {
   signal?: AbortSignal;
   deadlineAt?: number;
   priority?: 'playback' | 'background' | 'prefetch';
+  preferCaptions?: boolean;
   bypassCircuitBreaker?: boolean;
 }
 
@@ -100,10 +102,17 @@ async function extractViaYtdlp(
     }
     const initialUsedBrowserCookies = initialArgs.includes('--cookies-from-browser');
     const initialUsedCookieFile = initialArgs.includes('--cookies');
+    // Give player challenges the remaining deadline and let the app coordinate retries.
+    const initialTimeout = initialUsedCookieFile
+      ? Math.max(1, options.deadlineAt ? options.deadlineAt - Date.now() : 75_000)
+      : remainingTimeout(options, 30_000);
+    const requestArgs = initialUsedCookieFile ? AUTHENTICATED_REQUEST_ARGS : [];
+    const deferAutomaticCaptions = initialUsedCookieFile && options.priority === 'playback' && !options.preferCaptions;
+    const captionArgs = deferAutomaticCaptions ? [] : ['--write-auto-subs'];
     try {
       const result = await execFileAsync(YTDLP_BIN, [
-        ...initialArgs, ...YOUTUBE_INCOMPLETE_LIVE_FORMAT_ARGS, '--write-auto-subs', '-j', '--', videoId
-      ], { timeout: remainingTimeout(options, 30000), signal: options.signal, maxBuffer: 50 * 1024 * 1024, encoding: 'buffer' });
+        ...initialArgs, ...requestArgs, ...YOUTUBE_INCOMPLETE_LIVE_FORMAT_ARGS, ...captionArgs, '-j', '--', videoId
+      ], { timeout: initialTimeout, signal: options.signal, maxBuffer: 50 * 1024 * 1024, encoding: 'buffer' });
       if (result.stderr.length) console.warn(`[${logTag} ${videoId}]`, result.stderr.toString().trim());
       stdout = result.stdout;
       usedBrowserCookies = initialUsedBrowserCookies;

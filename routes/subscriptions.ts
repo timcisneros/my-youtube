@@ -1,5 +1,6 @@
 import { Router } from 'express';
 import { ensureAuth } from '../auth.js';
+import { canManageYouTubeCookies } from '../lib/cookie-operator.js';
 import { getSubscriptionSearchPage, getSubscriptionsPage } from '../youtube/index.js';
 
 const router = Router();
@@ -14,6 +15,7 @@ router.get('/', ensureAuth, async (req, res) => {
     const page = await dataP;
     await res.streamContent('subscriptions', {
       ...page,
+      cookieOperator: canManageYouTubeCookies(req),
       searchQuery: req.query.q != null ? searchQuery : '',
     });
   } catch (err) {

@@ -3390,6 +3390,8 @@
           abandonPlaybackHandoff();
           return;
         }
+        // Reserve extraction slots for startup and skip speculative work for ongoing live playback.
+        if (currentPlaybackStarted && !isLivePlayback()) prefetchPlaybackVideo(items[0]);
         var targetUrl = playbackQueueItemUrl(items[0]);
         preparePlaybackHandoff(items[0], targetUrl);
       }
@@ -3514,7 +3516,6 @@
           playlistPosition.textContent = String(playlistQueueContext.currentIndex || 0)
             + ' / ' + String(playlistQueueContext.totalItems || playbackQueueState.items.length);
         }
-        if (items.length) prefetchPlaybackVideo(items[0]);
         prepareCurrentQueueHead();
         count.textContent = items.length ? '· ' + items.length : '';
         var clear = document.getElementById('player-queue-clear');

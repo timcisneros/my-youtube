@@ -18,7 +18,7 @@ edge_image_file=$state_dir/edge-image
 public_health_file=$state_dir/public-health-url
 lock_file=$state_dir/deploy.lock
 deploying=0
-handoff_complete=0
+gateway_switch_attempted=0
 
 fail() {
   printf '%s\n' "production release: $*" >&2
@@ -41,6 +41,7 @@ require_command flock
 [ -f "$compose_file" ] || fail "missing Compose file: $compose_file"
 [ -f "$env_file" ] || fail "missing production environment: $env_file"
 mkdir -p "$state_dir" "$nginx_state_dir" "$deploy_dir/backups"
+chmod 0755 "$nginx_state_dir"
 [ -n "${APP_IMAGE:-}" ] || [ ! -s "$app_image_file" ] || APP_IMAGE=$(cat "$app_image_file")
 [ -n "${EDGE_IMAGE:-}" ] || [ ! -s "$edge_image_file" ] || EDGE_IMAGE=$(cat "$edge_image_file")
 [ -n "${PUBLIC_HEALTH_URL:-}" ] || [ ! -s "$public_health_file" ] || PUBLIC_HEALTH_URL=$(cat "$public_health_file")
@@ -85,8 +86,8 @@ wait_for_service() {
   service_name=$1
   attempts=${2:-30}
   while [ "$attempts" -gt 0 ]; do
-    if compose exec -T "$service_name" node -e \
-      "fetch('http://127.0.0.1:3000/health/ready').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))" \
+    if compose exec -T "$service_name" curl --fail --silent --max-time 4 \
+      --output /dev/null http://127.0.0.1:3000/health/ready \
       >/dev/null 2>&1; then
       return 0
     fi
@@ -121,7 +122,8 @@ write_active_upstream() {
     printf '%s\n' 'upstream app_web {'
     printf '    server web_%s:3000;\n' "$slot"
     printf '%s\n' '    keepalive 64;' '}'
-  } >"$upstream_tmp"
+  } >"$upstream_tmp" || return
+  chmod 0644 "$upstream_tmp" || return
   mv "$upstream_tmp" "$nginx_state_dir/active-upstream.conf"
 }
 
@@ -132,11 +134,14 @@ ensure_gateway() {
   wait_for_edge
 }
 
-switch_gateway() {
-  slot=$1
-  write_active_upstream "$slot"
-  compose exec -T edge nginx -t >/dev/null
+reload_gateway() {
+  compose exec -T edge nginx -t >/dev/null || return
   compose exec -T edge nginx -s reload
+}
+
+switch_gateway() {
+  gateway_switch_attempted=1
+  write_active_upstream "$1" && reload_gateway
 }
 
 verify_public_health() {
@@ -161,9 +166,10 @@ rollback_after_failure() {
     printf '%s\n' "release failed and no previous release is recorded" >&2
     exit "$status"
   fi
-  if [ "$handoff_complete" -eq 1 ]; then
-    printf '%s\n' "release failed after handoff; restoring slot $active_slot ($current_release)" >&2
-    if wait_for_service "web_$active_slot" && switch_gateway "$active_slot" && verify_public_health; then
+  if [ "$gateway_switch_attempted" -eq 1 ]; then
+    printf '%s\n' "release failed during gateway handoff; restoring slot $active_slot ($current_release)" >&2
+    if write_active_upstream "$active_slot" && wait_for_service "web_$active_slot" \
+      && reload_gateway && verify_public_health; then
       printf '%s\n' "rollback completed" >&2
     else
       printf '%s\n' "automatic gateway rollback failed; inspect Compose logs" >&2
@@ -212,7 +218,6 @@ deploy_release() {
     ensure_gateway "$active_slot"
     switch_gateway "$target_slot"
   fi
-  handoff_complete=1
   verify_public_health
 
   if [ -n "$current_release" ]; then
@@ -228,7 +233,6 @@ deploy_release() {
   [ -z "${PUBLIC_HEALTH_URL:-}" ] || printf '%s\n' "$PUBLIC_HEALTH_URL" >"$public_health_file"
   deploying=0
   active_slot=$target_slot
-  handoff_complete=0
   trap - EXIT INT TERM
   printf '%s\n' "release $RELEASE_SHA is healthy; backup: $backup_name"
 }
@@ -238,21 +242,20 @@ manual_rollback() {
   [ -n "$active_slot" ] || fail "no active blue/green slot is recorded"
   rollback_slot=$(inactive_slot)
   rollback_release=$([ "$rollback_slot" = blue ] && printf '%s' "$blue_release" || printf '%s' "$green_release")
-  [ "$rollback_release" = "$previous_release" ] || fail "previous release is no longer present in the inactive slot"
+  [ "$rollback_release" = "$previous_release" ] || fail "inactive slot does not record the previous release"
   RELEASE_SHA=$previous_release; export RELEASE_SHA
   validate_release "$previous_release"
   compose config --quiet
   deploying=1
   trap rollback_after_failure EXIT INT TERM
-  wait_for_service "web_$rollback_slot"
+  # A failed deploy may have replaced this container without updating slot state.
+  start_slot "$rollback_slot"
   switch_gateway "$rollback_slot"
-  handoff_complete=1
   verify_public_health
   [ -z "$current_release" ] || printf '%s\n' "$current_release" >"$previous_file"
   printf '%s\n' "$previous_release" >"$current_file"
   printf '%s\n' "$rollback_slot" >"$active_slot_file"
   deploying=0
-  handoff_complete=0
   trap - EXIT INT TERM
   printf '%s\n' "rolled back to $previous_release on slot $rollback_slot"
 }

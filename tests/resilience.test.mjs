@@ -4,8 +4,8 @@ import http from 'node:http';
 import { EventEmitter } from 'node:events';
 import path from 'node:path';
 import os from 'node:os';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
-import { fork } from 'node:child_process';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { fork, spawnSync } from 'node:child_process';
 import Database from 'better-sqlite3';
 import { SharedLRUMap, resolveRedisUrls } from '../lib/cache.js';
 import * as extractionQueue from '../lib/extraction-queue.js';
@@ -413,6 +413,80 @@ describe('Innertube scheduled playback state', () => {
 });
 
 describe('yt-dlp YouTube challenge support', () => {
+  it('starts signed-in playback before the fallback and defers passive caption extraction', () => {
+    const directory = mkdtempSync(path.join(os.tmpdir(), 'configured-extractor-'));
+    try {
+      const binary = path.join(directory, 'yt-dlp');
+      const cookiePath = path.join(directory, 'cookies.txt');
+      const calls = path.join(directory, 'calls.jsonl');
+      writeFileSync(cookiePath, '# Netscape HTTP Cookie File\n');
+      writeFileSync(binary, `#!/usr/bin/env node
+const fs = require('node:fs');
+const args = process.argv.slice(2);
+if (args.includes('--version')) process.exit(0);
+fs.appendFileSync(process.env.EXTRACTOR_TEST_CALLS, JSON.stringify({
+  videoId: args.at(-1),
+  authenticated: args.includes('--cookies'),
+  captions: args.includes('--write-auto-subs'),
+}) + '\\n');
+if (!args.includes('--cookies')) process.exit(1);
+console.log(JSON.stringify({
+  live_status: 'is_live',
+  formats: [
+    { url: 'https://example.test/live-audio', protocol: 'https', acodec: 'mp4a', vcodec: 'none' },
+    { url: 'https://example.test/live-video', protocol: 'https', acodec: 'none', vcodec: 'avc1' },
+  ],
+  automatic_captions: args.includes('--write-auto-subs')
+    ? { en: [{ ext: 'vtt', url: 'https://example.test/captions' }] } : {},
+}));
+`, { mode: 0o700 });
+
+      const scenario = spawnSync(process.execPath, [
+        '--import', 'tsx', '--input-type=module', '--eval', `
+          import assert from 'node:assert/strict';
+          import { readFileSync } from 'node:fs';
+          globalThis.fetch = () => { throw new Error('Network disabled in extraction test'); };
+          const { extractWithStrategy } = await import('./lib/extraction-strategy.ts');
+          const { mountSubtitleRoutes } = await import('./routes/stream/subtitles.ts');
+          const videoId = 'LOFIPROBE01';
+          const route = new Map();
+          mountSubtitleRoutes({ get: (pathname, handler) => route.set(pathname, handler) });
+          const headers = new Map();
+          let payload;
+          await route.get('/:videoId/subtitles')({ params: { videoId }, query: {} }, {
+            set: (name, value) => headers.set(name, value),
+            json: value => { payload = value; },
+          });
+          assert.deepEqual(payload, []);
+          assert.equal(headers.get('Cache-Control'), 'private, no-store');
+
+          const run = work => work();
+          const playback = await extractWithStrategy(videoId, run, { priority: 'playback', deadlineMs: 4000 });
+          assert.equal(playback.formats.length, 2);
+          const requested = await extractWithStrategy('CAPPROBE001', run, {
+            priority: 'playback', preferCaptions: true, deadlineMs: 4000,
+          });
+          assert.equal(requested.automatic_captions.en[0].ext, 'vtt');
+          const calls = readFileSync(process.env.EXTRACTOR_TEST_CALLS, 'utf8')
+            .trim().split('\\n').map(line => JSON.parse(line));
+          assert.deepEqual(calls.filter(call => call.videoId === videoId), [
+            { videoId, authenticated: true, captions: false },
+          ]);
+          assert.ok(calls.some(call => call.videoId === 'CAPPROBE001' && call.authenticated && call.captions));
+        `,
+      ], {
+        cwd: new URL('..', import.meta.url),
+        env: { ...process.env, DATA_DIR: directory, REDIS_URL: '', QUEUE_REDIS_URL: '',
+          YTDLP_BIN: binary, COOKIES_FILE_PATH: cookiePath, YT_COOKIES_FROM_BROWSER: '', EXTRACTOR_TEST_CALLS: calls },
+        encoding: 'utf8',
+        timeout: 15000,
+      });
+      assert.strictEqual(scenario.status, 0, scenario.stderr || scenario.error?.message);
+    } finally {
+      rmSync(directory, { recursive: true, force: true });
+    }
+  });
+
   it('recognizes upstream authentication challenges with typographic punctuation', () => {
     assert.strictEqual(isYtdlpAuthenticationChallenge(
       'Sign in to confirm you’re not a bot. Use --cookies-from-browser for authentication.',
@@ -2720,7 +2794,7 @@ describe('Remaining performance coordination', () => {
     assert.match(thumbnailPreviewSource, /requestStoryboardOnInteraction/);
     assert.match(thumbnailPreviewSource, /storyboardLoadPromise/);
     assert.doesNotMatch(playerTemplateSource, /idleCb\(function \(\) \{ if \(window\._loadStoryboard\)/);
-    assert.match(cookieRouteSource, /router\.post\('\/refresh-auto', ensureAuth/);
+    assert.match(cookieRouteSource, /router\.use\(requireYouTubeCookieOperator\);[\s\S]*router\.post\('\/refresh-auto'/);
     assert.match(cookieRouteSource, /withYtdlpSlot/);
     assert.match(ytdlpSource, /cookie-file-refresh/);
     assert.match(ytdlpSource, /\.tmp-\$\{process\.pid\}-\$\{randomUUID\(\)\}/);

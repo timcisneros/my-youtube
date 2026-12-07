@@ -8,6 +8,7 @@ import { operationalEnvironment } from './runtime-config.js';
  * work is aborted.
  */
 import { extractViaInnertube } from '../extractors.js';
+import { ytdlpArgs } from '../ytdlp.js';
 import { extractViaYtdlp, extractViaYtdlpAlt } from './ytdlp-extract.js';
 import LRUMap from './lru-map.js';
 import type { ExtractionInfo, SlotRunner } from './ytdlp-extract.js';
@@ -229,6 +230,7 @@ async function extractWithStrategy(
     signal: controller.signal,
     deadlineAt,
     priority: options.priority || 'playback',
+    preferCaptions: options.preferCaptions === true,
     bypassCircuitBreaker: options.forceRefresh === true,
   } as const;
   const logTag = options.logTag || 'extract';
@@ -266,6 +268,22 @@ async function extractWithStrategy(
 
     const primaryStartedAt = Date.now();
     const interactivePlayback = (options.priority || 'playback') === 'playback';
+    const configuredSessionFirst = interactivePlayback && !options.forceRefresh
+      && !options.preferRich && !options.preferCaptions && ytdlpArgs().includes('--cookies');
+    if (configuredSessionFirst) {
+      options.onStep?.('yt-dlp');
+      const signedIn = await extractViaYtdlp(videoId, withSlot, logTag, attemptOptions);
+      if (usable(signedIn)) {
+        signedIn._extractionTimings = {
+          totalMs: Date.now() - startedAt,
+          primaryMs: Date.now() - primaryStartedAt,
+          fallbackMs: 0,
+          deadlineMs,
+        };
+        return rememberExtractionSource(videoId, options, signedIn);
+      }
+      if (controller.signal.aborted) return null;
+    }
     const primaryStrategies = [
       {
         delayMs: learnedHedgeDelay(
@@ -296,6 +314,7 @@ async function extractWithStrategy(
         },
       },
     ];
+    if (configuredSessionFirst) primaryStrategies.shift();
     // An unlearned force refresh already gave Innertube an exclusive attempt.
     // A learned yt-dlp source skips that redundant path for this generation.
     if (!options.forceRefresh) {

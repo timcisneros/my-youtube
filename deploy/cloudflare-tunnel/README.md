@@ -57,6 +57,12 @@ The persistent volume contains the database, sessions, downloads, and uploaded
 `cookies.txt`. Back it up before host migrations or destructive Docker volume
 maintenance.
 
+Set `YOUTUBE_COOKIE_OPERATOR_EMAILS` to the comma-separated verified Access
+email addresses allowed to manage the server's YouTube cookie file and run
+cookie-based account imports. An empty list leaves the management endpoints
+closed. On hosts without Cloudflare Access, provision a YouTube-only cookie
+file through the host's administrative access using `COOKIES_FILE_PATH`.
+
 ## 3. Validate the boundary
 
 Use a private browser session to open the root URL. Cloudflare Access should

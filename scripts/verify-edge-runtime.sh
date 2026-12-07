@@ -3,6 +3,7 @@ set -eu
 
 app_image=${1:?application image is required}
 edge_image=${2:?edge image is required}
+shift 2
 suffix="$$"
 network_name="my-youtube-edge-contract-$suffix"
 app_container="my-youtube-edge-app-$suffix"
@@ -23,7 +24,18 @@ docker run -d --name "$app_container" --network "$network_name" --network-alias 
   -e SESSION_SECRET=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef \
   -e PORT=3000 \
   "$app_image" >/dev/null
+mkdir "$temp_dir/runtime"
+printf '%s\n' 'upstream app_web { server web:3000; keepalive 64; }' \
+  >"$temp_dir/runtime/active-upstream.conf"
+cat >"$temp_dir/runtime/operator-cookie-boundary.conf" <<'NGINX'
+location ~* "^/(api/cookies(/|$)|api/subscriptions/(fetch|fetch-cookies)(/|$))" {
+    return 403;
+}
+NGINX
 docker run -d --name "$edge_container" --network "$network_name" \
+  --cap-drop ALL --cap-add CHOWN --cap-add KILL --cap-add NET_BIND_SERVICE \
+  --cap-add SETGID --cap-add SETUID --security-opt no-new-privileges \
+  -v "$temp_dir/runtime:/etc/nginx/runtime:ro" \
   -p 127.0.0.1::80 "$edge_image" >/dev/null
 
 edge_port=$(docker port "$edge_container" 80/tcp)
@@ -45,14 +57,82 @@ done
   exit 1
 }
 
-asset_path=$(docker run --rm --entrypoint sh "$edge_image" -c \
-  'find /srv/my-youtube/public/assets -type f -name app.js | head -n 1')
-[ -n "$asset_path" ]
-asset_url=${asset_path#/srv/my-youtube/public}
+docker exec "$app_container" yt-dlp --ignore-config --version |
+  grep -Eq '^[[:digit:]]{4}\.[[:digit:]]{2}\.[[:digit:]]{2}'
+docker exec -i "$app_container" node --input-type=module <<'NODE'
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
+import { pathToFileURL } from 'node:url';
+
+const directory = mkdtempSync(join(tmpdir(), 'ytdlp-process-tree-'));
+const fixture = join(directory, 'fixture.mp4');
+const childPidFile = join(directory, 'child.pid');
+writeFileSync(fixture, 'fixture');
+// A local file exercises the packaged launcher and an actual child process
+// without relying on YouTube or a signed-in session.
+const extraction = spawn('yt-dlp', [
+  '--ignore-config', '--enable-file-urls', '--force-generic-extractor',
+  '--exec', "before_dl:sh -c 'echo $$ > child.pid; exec sleep 60'",
+  '--output', 'output.mp4', pathToFileURL(fixture).href,
+], { cwd: directory, stdio: 'ignore' });
+const exit = once(extraction, 'exit');
+void exit.catch(() => {});
+let childPid;
+try {
+  const started = await Promise.race([
+    (async () => {
+      for (let attempt = 0; attempt < 100; attempt++) {
+        if (existsSync(childPidFile)) {
+          childPid = Number(readFileSync(childPidFile, 'utf8'));
+          if (childPid > 1) return true;
+        }
+        await delay(50);
+      }
+      return false;
+    })(),
+    exit.then(() => false),
+  ]);
+  assert.ok(started, 'yt-dlp did not start the fixture child');
+  const childStatus = `/proc/${childPid}/status`;
+  assert.ok(existsSync(childStatus), 'the fixture child should be running');
+  assert.ok(extraction.kill('SIGTERM'));
+  await exit;
+  for (let attempt = 0; existsSync(childStatus) && attempt < 40; attempt++) await delay(50);
+  assert.ok(!existsSync(childStatus), 'the child outlived the terminated extraction');
+} finally {
+  extraction.kill('SIGKILL');
+  if (childPid > 1 && existsSync(`/proc/${childPid}/status`)) process.kill(childPid, 'SIGKILL');
+  rmSync(directory, { force: true, recursive: true });
+}
+NODE
+
+for route in /api/cookies/export /api/subscriptions/fetch-cookies; do
+  status=$(curl --silent --show-error --output /dev/null --write-out '%{http_code}' \
+    "$origin$route")
+  [ "$status" = 403 ]
+done
+
+asset_version=$(docker run --rm --entrypoint sh "$edge_image" -c \
+  'sha256sum /srv/my-youtube/public/app.js' | cut -c 1-16)
+[ "${#asset_version}" -eq 16 ]
 curl --fail --silent --show-error --raw -H 'Accept-Encoding: br' \
-  -D "$temp_dir/asset.headers" -o "$temp_dir/asset.body" "$origin$asset_url"
+  -D "$temp_dir/asset.headers" -o "$temp_dir/asset.body" "$origin/assets/$asset_version/app.js"
 grep -qi '^Content-Encoding: br' "$temp_dir/asset.headers"
 grep -qi '^Cache-Control: public, max-age=31536000, immutable' "$temp_dir/asset.headers"
+
+for asset in "$@"; do
+  printf 'Checking retained runtime asset %s\n' "$asset"
+  curl --fail --silent --show-error -D "$temp_dir/asset.headers" \
+    -o "$temp_dir/asset.body" "$origin/$asset"
+  version=${asset#assets/}
+  [ "$(sha256sum "$temp_dir/asset.body" | cut -c 1-16)" = "${version%%/*}" ]
+  grep -qi '^Cache-Control: public, max-age=31536000, immutable' "$temp_dir/asset.headers"
+done
 
 invalid_status=$(curl --silent --output /dev/null --write-out '%{http_code}' \
   "$origin/assets/0000000000000000/app.js")

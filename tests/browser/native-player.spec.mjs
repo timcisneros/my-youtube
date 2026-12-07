@@ -8227,7 +8227,7 @@ test('watch page renders centralized startup playback and event-driven autoplay-
   expect(player).toContain("fetch('/watch/queue'");
   expect(player).toContain("syncPlaybackQueue('set-next', { item: candidate })");
   expect(player).toContain("'/prefetch'");
-  expect(player).toContain('if (items.length) prefetchPlaybackVideo(items[0]);');
+  expect(player).toContain('if (currentPlaybackStarted && !isLivePlayback()) prefetchPlaybackVideo(items[0]);');
   expect(player).toContain('function preparePlaybackHandoff(item, targetUrl)');
   expect(player).toContain('function advanceQueueHead()');
   expect(player).toContain("nextBtn.setAttribute('aria-keyshortcuts', 'Shift+N')");

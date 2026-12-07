@@ -17,23 +17,24 @@ import { acquireLock, releaseLock, renewLock } from '../lib/cache.js';
 import { parseSubscriptionHtmlOffThread, parseSubscriptionList } from '../lib/subscription-parser.js';
 import { projectPath } from '../lib/project-paths.js';
 import { importYouTubePlaylists } from '../lib/youtube-account-import.js';
-import { saveCookieFile } from '../lib/cookie-file.js';
+import { saveCookieFile, youtubeCookieFile } from '../lib/cookie-file.js';
+import { requireYouTubeCookieOperator } from '../lib/cookie-operator.js';
 
 const router = Router();
 const dataDir = projectPath('data');
 const browserFetchInflight = new Set<string>();
 
 // Export browser cookies to a temp file via yt-dlp, return path
-function exportCookies(browser: string): Promise<string> {
+async function exportCookies(browser: string): Promise<string> {
+  const cookiePath = path.join(dataDir, `cookies-${randomUUID()}.txt`);
+  await fs.writeFile(cookiePath, '# Netscape HTTP Cookie File\n', { mode: 0o600, flag: 'wx' });
   return new Promise((resolve, reject) => {
-    const cookiePath = path.join(dataDir, `cookies-${randomUUID()}.txt`);
     const child = spawn(resolveYtdlpBin(), [
       ...ytdlpBaseArgs(),
       '--cookies-from-browser', browser,
       '--cookies', cookiePath,
       '--skip-download', 'https://www.youtube.com/watch?v=dQw4w9WgXcQ'
-    ], { stdio: ['ignore', 'pipe', 'pipe'] });
-    let stderr = '';
+    ], { stdio: ['ignore', 'ignore', 'ignore'] });
     let done = false;
     const timer = setTimeout(() => {
       if (done) return;
@@ -42,7 +43,6 @@ function exportCookies(browser: string): Promise<string> {
       void fs.rm(cookiePath, { force: true }).catch(() => {});
       reject(new Error('Cookie export timed out. Browser keyring may be inaccessible.'));
     }, 15000);
-    child.stderr.on('data', (d) => { stderr += d; });
     child.on('error', (err) => {
       if (done) return;
       done = true;
@@ -54,11 +54,14 @@ function exportCookies(browser: string): Promise<string> {
       if (done) return;
       done = true;
       clearTimeout(timer);
-      void fs.access(cookiePath).then(() => {
+      void fs.readFile(cookiePath, 'utf8').then(async text => {
+        const cookies = youtubeCookieFile(text);
+        if (!cookies) throw new Error('Browser export contained no YouTube cookies');
+        await fs.writeFile(cookiePath, cookies, { mode: 0o600 });
         resolve(cookiePath);
-      }, () => {
-        const msg = stderr.trim().split('\n').pop() || 'Cookie export failed';
-        reject(new Error(msg));
+      }).catch(async error => {
+        await fs.rm(cookiePath, { force: true }).catch(() => {});
+        reject(error);
       });
     });
   });
@@ -143,7 +146,7 @@ async function fetchAccountFromBrowserSpecs(specs: string[], userId: string) {
 }
 
 // Fetch subscriptions from browser cookies
-router.post('/fetch', async (req, res) => {
+router.post('/fetch', requireYouTubeCookieOperator, async (req, res) => {
   if (!req.session.userId) return res.status(401).json({ error: 'Not logged in' });
   const available = await availableBrowsers();
   const requestedBrowser = typeof req.body?.browser === 'string' ? req.body.browser : '';
@@ -185,10 +188,10 @@ router.post('/fetch', async (req, res) => {
 });
 
 // Save uploaded cookies for playback, then import the full account from the same snapshot.
-router.post('/fetch-cookies', express.text({ type: '*/*', limit: '1mb' }), async (req, res) => {
+router.post('/fetch-cookies', requireYouTubeCookieOperator, express.text({ type: '*/*', limit: '1mb' }), async (req, res) => {
   if (!req.session.userId) return res.status(401).json({ error: 'Not logged in' });
-  const text = req.body;
-  if (!text || typeof text !== 'string' || !text.includes('youtube.com')) {
+  const text = youtubeCookieFile(req.body);
+  if (!text) {
     return res.status(400).json({ error: 'Invalid cookies.txt file — must contain youtube.com cookies' });
   }
   const fetchKey = String(req.session.userId);

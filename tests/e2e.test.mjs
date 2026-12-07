@@ -2,12 +2,15 @@ import { describe, it, before, after } from 'node:test';
 import assert from 'node:assert';
 import http from 'node:http';
 import { spawn } from 'node:child_process';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { stopChild } from './helpers/child-process.mjs';
 
 // Exercise the entire compiled playback path without depending on YouTube.
 const TEST_VIDEO_ID = 'PLAYERTEST1';
 const TEST_PORT = 13590;
+const GUEST_COOKIE_PORT = 13593;
 
 // ---------------------------------------------------------------------------
 // HTTP helper with cookie jar
@@ -49,6 +52,47 @@ async function httpReq(port, method, urlPath, opts = {}) {
   });
 }
 
+function startServer(port, playerFixtures, overrides = {}) {
+  const serverProcess = spawn('node', [path.join(import.meta.dirname, '..', 'dist', 'server.js')], {
+    env: {
+      ...process.env,
+      PORT: String(port),
+      SESSION_SECRET: 'test-secret-e2e',
+      NODE_ENV: 'test',
+      PLAYER_FIXTURES: playerFixtures ? '1' : '0',
+      REDIS_URL: '',
+      CACHE_REDIS_URL: '',
+      QUEUE_REDIS_URL: '',
+      DATABASE_URL: '',
+      SKIP_DATABASE_MIGRATIONS: '0',
+      ...overrides,
+    },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  const ready = new Promise((resolve, reject) => {
+    const timeout = setTimeout(() => reject(new Error('Server start timeout')), 15000);
+    let stderr = '';
+    serverProcess.stdout.on('data', (data) => {
+      if (data.toString().includes('my-youtube running')) {
+        clearTimeout(timeout);
+        resolve();
+      }
+    });
+    serverProcess.stderr.on('data', (data) => {
+      stderr += data.toString();
+    });
+    serverProcess.on('error', (err) => {
+      clearTimeout(timeout);
+      reject(err);
+    });
+    serverProcess.on('exit', (code) => {
+      clearTimeout(timeout);
+      reject(new Error(`Server exited with code ${code}: ${stderr}`));
+    });
+  });
+  return { serverProcess, ready };
+}
+
 // ---------------------------------------------------------------------------
 // End-to-end playback path tests
 // ---------------------------------------------------------------------------
@@ -57,47 +101,9 @@ describe('End-to-end playback path', { timeout: 120000 }, () => {
   let serverProcess;
 
   before(async () => {
-    // Start server as a child process
-    serverProcess = spawn('node', [path.join(import.meta.dirname, '..', 'dist', 'server.js')], {
-      env: {
-        ...process.env,
-        PORT: String(TEST_PORT),
-        SESSION_SECRET: 'test-secret-e2e',
-        NODE_ENV: 'test',
-        PLAYER_FIXTURES: '1',
-        REDIS_URL: '',
-        CACHE_REDIS_URL: '',
-        QUEUE_REDIS_URL: '',
-        DATABASE_URL: '',
-        SKIP_DATABASE_MIGRATIONS: '0',
-      },
-      stdio: ['ignore', 'pipe', 'pipe'],
-    });
-
-    // Wait for server to be ready
-    await new Promise((resolve, reject) => {
-      const timeout = setTimeout(() => reject(new Error('Server start timeout')), 15000);
-      let stderr = '';
-      serverProcess.stdout.on('data', (data) => {
-        if (data.toString().includes('my-youtube running')) {
-          clearTimeout(timeout);
-          resolve();
-        }
-      });
-      serverProcess.stderr.on('data', (data) => {
-        stderr += data.toString();
-      });
-      serverProcess.on('error', (err) => {
-        clearTimeout(timeout);
-        reject(err);
-      });
-      serverProcess.on('exit', (code) => {
-        if (code) {
-          clearTimeout(timeout);
-          reject(new Error(`Server exited with code ${code}: ${stderr}`));
-        }
-      });
-    });
+    const server = startServer(TEST_PORT, true);
+    serverProcess = server.serverProcess;
+    await server.ready;
   });
 
   after(async () => stopChild(serverProcess));
@@ -235,4 +241,36 @@ describe('End-to-end playback path', { timeout: 120000 }, () => {
       `Expected video/audio content-type, got ${ct}`
     );
   });
+});
+
+it('denies cookie management to a guest session', async t => {
+  const appRoot = await mkdtemp(path.join(tmpdir(), 'my-youtube-e2e-cookie-guest-'));
+  const { serverProcess, ready } = startServer(GUEST_COOKIE_PORT, false, {
+    APP_ROOT: appRoot,
+    COOKIES_FILE_PATH: path.join(appRoot, 'cookies.txt'),
+    YOUTUBE_COOKIE_OPERATOR_EMAILS: 'operator@example.test',
+  });
+  t.after(async () => {
+    await stopChild(serverProcess);
+    await rm(appRoot, { recursive: true, force: true });
+  });
+  await ready;
+  sessionCookie = '';
+  assert.strictEqual((await httpReq(GUEST_COOKIE_PORT, 'POST', '/auth/free')).status, 303);
+  assert.ok(sessionCookie);
+  for (const [method, pathname] of [
+    ['HEAD', '/api/cookies/export'],
+    ['GET', '/api/cookies/browsers'],
+    ['POST', '/api/cookies/upload'],
+    ['POST', '/api/cookies/refresh'],
+    ['POST', '/api/cookies/refresh-auto'],
+    ['POST', '/api/subscriptions/fetch'],
+    ['POST', '/api/subscriptions/fetch-cookies'],
+  ]) {
+    const response = await httpReq(GUEST_COOKIE_PORT, method, pathname, {
+      headers: { 'CF-Access-Authenticated-User-Email': 'operator@example.test' },
+    });
+    assert.strictEqual(response.status, 403, method + ' ' + pathname);
+    assert.strictEqual(response.headers['cache-control'], 'no-store');
+  }
 });
