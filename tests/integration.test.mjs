@@ -3225,10 +3225,11 @@ describe('HTTP endpoint smoke tests', () => {
   });
 
   it('accepts checkpoints after a skewed device and ignores an old server-relative report', async () => {
-    const login = await httpRequest(TEST_PORT, 'POST', '/auth/free');
+    const client = { 'X-Forwarded-For': '192.0.2.214' };
+    const login = await httpRequest(TEST_PORT, 'POST', '/auth/free', undefined, client);
     const cookie = login.headers['set-cookie']?.map(value => value.split(';')[0]).join('; ');
     assert.ok(cookie);
-    const headers = { Cookie: cookie };
+    const headers = { ...client, Cookie: cookie };
     const videoId = 'CLOCKTEST01';
     const url = `/api/watch-time/${videoId}`;
     try {
@@ -3250,14 +3251,18 @@ describe('HTTP endpoint smoke tests', () => {
       }, headers);
       assert.equal(stale.status, 200);
       assert.equal(JSON.parse(stale.body).applied, false);
-      assert.deepEqual(JSON.parse((await httpGet(TEST_PORT, url, headers)).body), { position: 90, duration: 300 });
+      const newer = await httpGet(TEST_PORT, url, headers);
+      assert.equal(newer.status, 200);
+      assert.deepEqual(JSON.parse(newer.body), { position: 90, duration: 300 });
 
       const slow = await httpRequest(TEST_PORT, 'POST', url, {
         position: 100, duration: 300, revision: revision - 3_600_000 * 1024,
       }, headers);
       assert.equal(slow.status, 200);
       assert.equal(JSON.parse(slow.body).applied, true);
-      assert.deepEqual(JSON.parse((await httpGet(TEST_PORT, url, headers)).body), { position: 100, duration: 300 });
+      const latest = await httpGet(TEST_PORT, url, headers);
+      assert.equal(latest.status, 200);
+      assert.deepEqual(JSON.parse(latest.body), { position: 100, duration: 300 });
     } finally {
       await db.setWatchTime('local', videoId, 0, 0, Date.now() * 1024 + 1023);
     }
