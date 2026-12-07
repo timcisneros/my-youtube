@@ -2566,8 +2566,8 @@ test('stalled PJAX page navigation falls back to a full document request', async
   await expect(page).toHaveURL(/\/channel\/stalled$/);
 });
 
-test('PJAX Today replacement removes the streamed skeleton under the real CSP', async ({ browser }) => {
-  const context = await browser.newContext({ bypassCSP: false });
+test('PJAX Today replacement removes the streamed skeleton under the real CSP', async ({ browser, baseURL }) => {
+  const context = await browser.newContext({ baseURL, bypassCSP: false });
   const page = await context.newPage();
   const cspErrors = [];
   page.on('console', message => {
@@ -2606,7 +2606,7 @@ test('PJAX Today replacement removes the streamed skeleton under the real CSP', 
   }));
 
   try {
-    await page.goto('http://127.0.0.1:3011/csp-today-start');
+    await page.goto('/csp-today-start');
     await page.click('#open-today');
     await expect(page.locator('main h1')).toHaveCount(1);
     await expect(page.locator('main .video-grid')).toHaveCount(1);
@@ -9016,8 +9016,8 @@ test('watch startup keeps native autoplay disabled until the final load is ready
   expect(startup.events.every(event => event.ready && !event.nativeAutoplay)).toBe(true);
 });
 
-test('watch transcript lazily reuses caption tracks, copies agent Markdown, and seeks without polling', async ({ page, context }) => {
-  await context.grantPermissions(['clipboard-read', 'clipboard-write'], { origin: 'http://127.0.0.1:3011' });
+test('watch transcript lazily reuses caption tracks, copies agent Markdown, and seeks without polling', async ({ page, context, baseURL }) => {
+  await context.grantPermissions(['clipboard-read', 'clipboard-write'], { origin: new URL(baseURL).origin });
   const captionRequests = [];
   await page.route('**/api/stream/PLAYERTEST1/subtitles**', route => {
     const url = new URL(route.request().url());
