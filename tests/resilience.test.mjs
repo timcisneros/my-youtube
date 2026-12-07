@@ -1,5 +1,5 @@
 import { describe, it, before, after } from 'node:test';
-import { readWatchPageSource } from './helpers/watch-page-source.mjs';
+import { readNativeEngineSource, readWatchPageSource } from './helpers/player-source.mjs';
 import assert from 'node:assert';
 import http from 'node:http';
 import { EventEmitter } from 'node:events';
@@ -2413,7 +2413,7 @@ describe('Remaining performance coordination', () => {
     const watchTimeServiceSource = readFileSync(new URL('../lib/watch-time-service.ts', import.meta.url), 'utf8');
     const playerVideoContainerSource = readFileSync(new URL('../views/player/video-container.ejs', import.meta.url), 'utf8');
     const styleSource = readFileSync(new URL('../public/style.css', import.meta.url), 'utf8');
-    const nativePlayerSource = readFileSync(new URL('../public/native-player-engine.js', import.meta.url), 'utf8');
+    const nativePlayerSource = readNativeEngineSource();
     const streamingHtmlSource = readFileSync(new URL('../lib/streaming-html.ts', import.meta.url), 'utf8');
     const sharedHeadSource = readFileSync(new URL('../views/partials/head.ejs', import.meta.url), 'utf8');
     const playerPageSource = readFileSync(new URL('../public/player-page.min.js', import.meta.url), 'utf8');

@@ -1,6 +1,6 @@
 import { buildSync } from 'esbuild';
 import { test, expect } from '@playwright/test';
-import { readWatchPageSource } from '../helpers/watch-page-source.mjs';
+import { readNativeEngineSource, readWatchPageSource } from '../helpers/player-source.mjs';
 import { readFileSync } from 'node:fs';
 
 async function setPlayerContent(page, html) {
@@ -552,7 +552,7 @@ test('live chat replay follows player time and requests the current playback off
 });
 
 test('HLS MPEG-TS transmuxing keeps Shaka references behind adapter boundary', () => {
-  const source = readFileSync('public/native-player-engine.js', 'utf8');
+  const source = readNativeEngineSource();
   const start = source.indexOf('NativeHlsProvider.prototype._transmuxTsSegment');
   const end = source.indexOf('NativeHlsProvider.prototype._recoverQuota', start);
   expect(start).toBeGreaterThan(-1);
@@ -9783,7 +9783,8 @@ test('service-worker reconnects an online navigation instead of booting stale ca
 });
 
 test('service-worker never serves user-owned runtime navigation HTML while offline', async ({ page, context }) => {
-  await page.goto('/offline');
+  const bootstrap = await page.goto('/offline');
+  expect(bootstrap?.status()).toBe(200);
   await page.evaluate(() => navigator.serviceWorker.ready);
   await page.waitForFunction(() => !!navigator.serviceWorker.controller);
 

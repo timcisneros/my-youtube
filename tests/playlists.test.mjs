@@ -1,5 +1,5 @@
 import { describe, it } from 'node:test';
-import { readWatchPageSource } from './helpers/watch-page-source.mjs';
+import { readWatchPageSource } from './helpers/player-source.mjs';
 import assert from 'node:assert';
 import { readFileSync } from 'node:fs';
 import { parseChannelBrowseMetadata } from '../youtube/channel-metadata.js';

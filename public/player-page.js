@@ -4323,6 +4323,7 @@
       1e3,
       Number(window.__playerLoadTransactionTimeoutMs) || 75e3
     );
+    var sessionSignal = playbackSession?.controller?.signal;
     function playerLoadAbortError() {
       var err = new Error("player-load-aborted");
       err.name = "AbortError";
@@ -4345,13 +4346,7 @@
         controller,
         signal: controller.signal
       };
-      if (playbackSession && playbackSession.controller) {
-        var sessionSignal = playbackSession.controller.signal;
-        if (sessionSignal.aborted) controller.abort();
-        else sessionSignal.addEventListener("abort", function() {
-          controller.abort();
-        }, { once: true });
-      }
+      if (sessionSignal?.aborted) controller.abort();
       return activePlayerLoadTransaction;
     }
     function boundPlayerLoadTransaction(promise, transaction) {
@@ -4378,10 +4373,10 @@
     function isPlayerLoadAbort(err, transaction) {
       return !!(err && err.name === "AbortError") || !isCurrentPlayerLoadTransaction(transaction);
     }
+    sessionSignal?.addEventListener("abort", abortCurrentLoad, { once: true });
     addPlayerCleanup(function() {
-      if (activePlayerLoadTransaction && !activePlayerLoadTransaction.signal.aborted) {
-        activePlayerLoadTransaction.controller.abort();
-      }
+      sessionSignal?.removeEventListener("abort", abortCurrentLoad);
+      abortCurrentLoad();
       activePlayerLoadTransaction = null;
     });
     function isIncompletePlayerManifestBody(error, url) {

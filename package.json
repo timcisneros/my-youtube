@@ -42,7 +42,7 @@
     "test:playlists": "tsx --test tests/playlists.test.mjs",
     "test:redis-cache": "tsx --test tests/cache-redis.test.mjs",
     "test:subscriptions": "tsx --test tests/subscriptions-api.test.mjs",
-    "test:all": "SQLITE_DATABASE_WORKER=0 tsx --test --test-concurrency=1 tests/integration.test.mjs tests/resilience.test.mjs tests/explore.test.mjs tests/playlists.test.mjs tests/extraction-richness.test.mjs tests/database-migrations.test.mjs tests/database-schema-plan.test.mjs tests/runtime-config.test.mjs tests/coordination-lock.test.mjs tests/playlist-refresh-queue.test.mjs tests/player-abr-controller.test.mjs tests/worker-heartbeat.test.mjs tests/cluster-lifecycle.test.mjs tests/production-release.test.mjs tests/backup-data.test.mjs tests/sqlite-database-worker.test.mjs tests/sqlite-session-store.test.mjs tests/sw-media-policy.test.mjs tests/playback-trace.test.mjs",
+    "test:all": "SQLITE_DATABASE_WORKER=0 tsx --test --test-concurrency=1 tests/integration.test.mjs tests/resilience.test.mjs tests/explore.test.mjs tests/playlists.test.mjs tests/extraction-richness.test.mjs tests/database-migrations.test.mjs tests/database-schema-plan.test.mjs tests/runtime-config.test.mjs tests/coordination-lock.test.mjs tests/playlist-refresh-queue.test.mjs tests/player-abr-controller.test.mjs tests/worker-heartbeat.test.mjs tests/cluster-lifecycle.test.mjs tests/production-release.test.mjs tests/backup-data.test.mjs tests/sqlite-database-worker.test.mjs tests/sqlite-session-store.test.mjs tests/sw-media-policy.test.mjs tests/playback-trace.test.mjs tests/watch-load-transactions.test.mjs",
     "eval:explore": "tsx scripts/explore-eval.ts",
     "optimize:explore": "tsx scripts/explore-optimize.ts",
     "typecheck": "tsc --noEmit",

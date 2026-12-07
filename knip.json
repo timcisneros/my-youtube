@@ -1,6 +1,7 @@
 {
   "$schema": "https://unpkg.com/knip@6/schema.json",
   "entry": [
+    "player/native-player-engine.js",
     "player/player-page.js",
     "public/sw-register.js",
     "public/playback-session.js",

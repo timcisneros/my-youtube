@@ -1,4 +1,5 @@
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
+import { readNativeEngineSource } from '../tests/helpers/player-source.mjs';
 
 function fail(message) {
   console.error(`[player-parity-guard] ${message}`);
@@ -155,7 +156,7 @@ listSourceFiles('.').forEach((path) => {
   }
 });
 
-const nativeEngine = readText('public/native-player-engine.js');
+const nativeEngine = readNativeEngineSource();
 const abrController = readText('public/player-abr-controller.js');
 [
   'PlayerEngine.prototype._fallbackToShaka',
@@ -166,7 +167,7 @@ const abrController = readText('public/player-abr-controller.js');
   'shaka-fallback',
   'window._shakaPlayer',
 ].forEach((needle) => {
-  assertNoAssetReference('public/native-player-engine.js', nativeEngine, needle, 'native engine must not contain retired Shaka fallback code');
+  assertNoAssetReference('player/native-engine', nativeEngine, needle, 'native engine must not contain retired Shaka fallback code');
 });
 
 [
@@ -271,7 +272,6 @@ const abrController = readText('public/player-abr-controller.js');
   ['vodEndOfStreamCount: this.vodEndOfStreamCount || 0', 'native MSE provider stats must expose explicit VOD end-of-stream closure'],
   ['function prepareVodStreamRefill(provider)', 'native MSE providers must reopen ended VODs for unbuffered replay and seeks'],
   ['function sourceBufferCoversPlayableEnd(sb, expectedEnd)', 'native MSE providers must verify playable tail coverage before closing VOD'],
-  ['this.muxedTsAudio\n        && this.audioSb\n        && !sourceBufferCoversPlayableEnd(this.audioSb, playableSegmentEnd(this.segments))', 'muxed HLS VOD must verify audio reaches the playable end before closing MSE'],
   ['function removeBufferAfter(sb, removeStart, guard)', 'HLS quota recovery must be able to evict non-critical forward buffer'],
   ['hlsQuotaDownswitchCount: this.hlsQuotaDownswitchCount || 0', 'HLS quota downswitches must be observable without permanently blacklisting a rendition'],
   ['function applyProviderPresentationState(provider, live, duration)', 'native adaptive providers must synchronize live-to-VOD state through one transition path'],
@@ -326,7 +326,11 @@ const abrController = readText('public/player-abr-controller.js');
   ["self.lastSwitchReason = 'startup-playlist-fallback';", 'first-party HLS startup variant fallback must be observable in stats'],
   ['/(range|manifest)-http-(403|404|410|416|5\\d\\d)|Failed to fetch|Load failed|network/i', 'refreshable HLS request classification must include media playlist HTTP failures'],
   ["new NativeUrlProvider(this, url, 'progressive', variants)", 'progressive URL provider must receive its atomic descriptor variants'],
-].forEach(([needle, message]) => assertIncludes('public/native-player-engine.js', nativeEngine, needle, message));
+].forEach(([needle, message]) => assertIncludes('player/native-engine', nativeEngine, needle, message));
+
+if (!/this\.muxedTsAudio\s*&& this\.audioSb\s*&& !sourceBufferCoversPlayableEnd\(this\.audioSb, playableSegmentEnd\(this\.segments\)\)/.test(nativeEngine)) {
+  fail('Muxed HLS VOD must verify audio reaches the playable end before closing MSE');
+}
 
 [
   ['function sampleDuration(state, elapsedMs, timeToFirstByteMs)', 'shared ABR must separate request latency from transfer throughput'],
@@ -335,7 +339,7 @@ const abrController = readText('public/player-abr-controller.js');
 ].forEach(([needle, message]) => assertIncludes('public/player-abr-controller.js', abrController, needle, message));
 
 assertNoAssetReference(
-  'public/native-player-engine.js',
+  'player/native-engine',
   nativeEngine,
   'hlsFmp4TimestampOffset(self, track, seg)',
   'first-party HLS fMP4 must not add playlist time on top of embedded tfdt timestamps'

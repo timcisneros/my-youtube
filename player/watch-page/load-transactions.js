@@ -9,6 +9,7 @@ export function createWatchLoadTransactions({
   var activePlayerLoadTransaction = null;
   var playerLoadTransactionTimeoutMs = Math.max(1000,
     Number(window.__playerLoadTransactionTimeoutMs) || 75000);
+  var sessionSignal = playbackSession?.controller?.signal;
 
   function playerLoadAbortError() {
     var err = new Error('player-load-aborted');
@@ -42,11 +43,7 @@ export function createWatchLoadTransactions({
       controller: controller,
       signal: controller.signal
     };
-    if (playbackSession && playbackSession.controller) {
-      var sessionSignal = playbackSession.controller.signal;
-      if (sessionSignal.aborted) controller.abort();
-      else sessionSignal.addEventListener('abort', function () { controller.abort(); }, { once: true });
-    }
+    if (sessionSignal?.aborted) controller.abort();
     return activePlayerLoadTransaction;
   }
 
@@ -85,10 +82,10 @@ export function createWatchLoadTransactions({
     return !!(err && err.name === 'AbortError') || !isCurrentPlayerLoadTransaction(transaction);
   }
 
+  sessionSignal?.addEventListener('abort', abortCurrentLoad, { once: true });
   addPlayerCleanup(function () {
-    if (activePlayerLoadTransaction && !activePlayerLoadTransaction.signal.aborted) {
-      activePlayerLoadTransaction.controller.abort();
-    }
+    sessionSignal?.removeEventListener('abort', abortCurrentLoad);
+    abortCurrentLoad();
     activePlayerLoadTransaction = null;
   });
 
