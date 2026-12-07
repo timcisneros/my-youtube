@@ -39,6 +39,8 @@ async function getThumbnailMetadata(videoIds: string[]): Promise<VideoCardMetada
     titles: raw.titles,
     channelTitles: raw.channelTitles,
     channelIds: raw.channelIds,
+    categoryIds: raw.categoryIds,
+    categoryTitles: raw.categoryTitles,
   };
 }
 

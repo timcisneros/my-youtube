@@ -7,7 +7,7 @@ import { emptyExploreCandidateSignals } from '../lib/explore-candidate-signals.j
 import { emptyExploreUserSignals, querySqliteExploreUserSignals } from '../lib/explore-user-signals.js';
 import { createSqliteReadWorker } from '../lib/sqlite-explore-reader.js';
 import { querySqliteRssVideosCursorPageForUser } from '../lib/sqlite-rss-videos.js';
-import type { DatabaseAPI, ExploreCandidateSignals, RSSChannelStatsRow, RSSVideoRow } from '../types.js';
+import type { ExploreCandidateSignals, RSSChannelStatsRow, RSSVideoRow } from '../types.js';
 
 const subscriptionCount = Math.max(10, Number(process.env.BACKEND_PERF_SUBSCRIPTIONS) || 1_000);
 const videosPerChannel = Math.max(2, Number(process.env.BACKEND_PERF_VIDEOS_PER_CHANNEL) || 12);
@@ -81,10 +81,11 @@ try {
     );
     CREATE TABLE video_durations (
       video_id TEXT PRIMARY KEY, duration REAL NOT NULL,
-      live_status TEXT NOT NULL DEFAULT 'not_live', view_count INTEGER
+      live_status TEXT NOT NULL DEFAULT 'not_live', view_count INTEGER,
+      category_id TEXT NOT NULL DEFAULT '', category_title TEXT NOT NULL DEFAULT ''
     );
     CREATE TABLE watch_time (
-      user_id TEXT, video_id TEXT, last_position REAL, duration REAL, updated_at TEXT,
+      user_id TEXT, video_id TEXT, last_position REAL, duration REAL, updated_at TEXT, watch_completion REAL,
       PRIMARY KEY(user_id, video_id)
     );
     CREATE INDEX idx_watch_time_user_updated ON watch_time(user_id, updated_at DESC);
@@ -121,7 +122,7 @@ try {
   const insertSub = db.prepare('INSERT INTO subscriptions VALUES (?, ?, ?)');
   const insertVideo = db.prepare('INSERT INTO rss_videos VALUES (?, ?, ?, ?, ?)');
   const insertChannelStats = db.prepare('INSERT INTO rss_channel_stats VALUES (?, ?, ?, ?)');
-  const insertWatchTime = db.prepare('INSERT OR REPLACE INTO watch_time VALUES (?, ?, ?, ?, ?)');
+  const insertWatchTime = db.prepare('INSERT OR REPLACE INTO watch_time (user_id, video_id, last_position, duration, updated_at) VALUES (?, ?, ?, ?, ?)');
   const insertEvent = db.prepare('INSERT INTO explore_events VALUES (?, ?, ?, ?, ?, ?, ?, ?)');
   const insertTag = db.prepare('INSERT INTO tags VALUES (?, ?, ?)');
   const insertDismissal = db.prepare('INSERT INTO dismissals VALUES (?, ?, ?)');
@@ -302,6 +303,7 @@ try {
   const syntheticWatchTimes = syntheticRssVideos.slice(0, Math.min(500, syntheticRssVideos.length)).map((video, index) => ({
     video_id: video.video_id,
     last_position: index % 5 === 0 ? 0 : 180 + (index % 100),
+    completion: index % 5 === 0 ? 1 : (180 + (index % 100)) / 600,
     duration: 600,
     updated_at: new Date(now - index * 60_000).toISOString(),
     channel_id: video.channel_id,
@@ -340,14 +342,13 @@ try {
       channelStats: syntheticChannelStats,
     }),
     getExploreWatchTimes: async () => syntheticWatchTimes,
-    getExploreSessionsForBackfill: async () => [],
     getRecentSubscriptionDates: async () => recentSubscriptionDates,
     getExploreUserSignals: async () => userSignals,
-    updateExploreSession: async () => {},
     getRelatedVideosForSources: async () => [],
     getExploreCandidateSignals: async () => candidateSignals,
+    getVideoTopics: async () => ({}),
     getCoWatchedVideos: async () => [],
-  } as unknown as DatabaseAPI;
+  } satisfies Parameters<typeof buildExploreVideosForBenchmark>[1];
   const runColdExploreBuild = () => buildExploreVideosForBenchmark(userId, exploreDatabase);
   const exploreColdBuild = await benchmarkAsync(runColdExploreBuild);
   const exploreTimerStartedAt = performance.now();

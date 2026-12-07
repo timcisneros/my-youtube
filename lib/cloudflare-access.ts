@@ -235,7 +235,7 @@ function bindCloudflareAccessSession(options: AccessSessionOptions = {}): Reques
       if (error) return next(error);
       req.session.userId = userId;
       req.session.cloudflareAccessSubject = identity.subject;
-      return next();
+      return req.session.save(next);
     });
   };
 }

@@ -9,6 +9,7 @@ import { Queue, QueueEvents, type Job } from 'bullmq';
 import { incrementMetric, observeMetric, setMetricGauge } from './performance-metrics.js';
 import LRUMap from './lru-map.js';
 import { runtimeConfig } from './runtime-config.js';
+import { queueProducerConnection, requireReadyQueueConnection } from './queue-redis.js';
 import { observeWorkerAvailability, type HeartbeatRedis } from './worker-heartbeat.js';
 
 type RssRefreshPriority = 'interactive' | 'background';
@@ -43,23 +44,6 @@ const RSS_REFRESH_JITTER_MS = runtimeConfig.queues.rssRefresh.jitterMs;
 
 function queueEnabled() {
   return runtimeConfig.workers.rssRefreshEnabled;
-}
-
-function queueConnection(urlValue: string) {
-  const url = new URL(urlValue);
-  return {
-    host: url.hostname,
-    port: parseInt(url.port, 10) || 6379,
-    password: url.password || undefined,
-    username: url.username || undefined,
-    db: url.pathname ? parseInt(url.pathname.slice(1), 10) || 0 : 0,
-    maxRetriesPerRequest: null,
-    enableOfflineQueue: false,
-    connectTimeout: QUEUE_CONNECT_TIMEOUT_MS,
-    retryStrategy(times: number) {
-      return times <= 2 ? Math.min(times * 200, 500) : null;
-    },
-  };
 }
 
 function withDeadline<T>(promise: Promise<T>, timeoutMs: number, label: string): Promise<T> {
@@ -182,7 +166,7 @@ async function initRssRefreshQueue() {
   let candidateQueue: Queue | null = null;
   let candidateEvents: QueueEvents | null = null;
   try {
-    const connection = queueConnection(redisUrl);
+    const connection = queueProducerConnection(redisUrl);
     candidateQueue = new Queue('rss-refresh', { connection });
     candidateEvents = new QueueEvents('rss-refresh', { connection });
     const handleError = (error: Error) => {
@@ -193,7 +177,10 @@ async function initRssRefreshQueue() {
     candidateEvents.on('completed', ({ jobId }) => recordJobResult(jobId, 'completed'));
     candidateEvents.on('failed', ({ jobId }) => recordJobResult(jobId, 'failed'));
     await withDeadline(
-      Promise.all([candidateQueue.waitUntilReady(), candidateEvents.waitUntilReady()]),
+      Promise.all([
+        candidateQueue.waitUntilReady().then(requireReadyQueueConnection),
+        candidateEvents.waitUntilReady().then(requireReadyQueueConnection),
+      ]),
       QUEUE_CONNECT_TIMEOUT_MS,
       'RSS BullMQ connection',
     );

@@ -19,6 +19,8 @@ const TOP_LEVEL_FIELDS = [
   'description', 'duration', 'language',
   'live_status', 'is_live', 'was_live', 'upload_date', 'timestamp', 'release_timestamp',
   'view_count', 'concurrent_view_count', 'like_count', 'channel_follower_count',
+  'category_id', 'category',
+  'topic_categories', 'topic_ids',
   '_unavailable', '_pending', '_overloaded', '_permanent', '_scheduledStart', '_extractedVia', '_extractionTimings',
 ] as const;
 
@@ -94,7 +96,7 @@ function compactExtractionResult(info) {
   const stringLimits = {
     id: 100, title: 1000, uploader: 500, uploader_id: 200, uploader_url: 1000,
     channel_id: 200, channel_url: 1000,
-    description: 20_000, language: 100, live_status: 100,
+    description: 20_000, language: 100, live_status: 100, category_id: 16, category: 120,
     upload_date: 20, _unavailable: 2_000, _scheduledStart: 100, _extractedVia: 200,
   };
   for (const [field, limit] of Object.entries(stringLimits)) {
@@ -103,6 +105,9 @@ function compactExtractionResult(info) {
   result.formats = compactFormats(info.formats);
   if (Array.isArray(info.tags)) result.tags = info.tags.slice(0, 50).map(value => String(value).slice(0, 200));
   if (Array.isArray(info.keywords)) result.keywords = info.keywords.slice(0, 50).map(value => String(value).slice(0, 200));
+  if (Array.isArray(info.categories)) result.categories = info.categories.slice(0, 5).map(value => String(value).slice(0, 120));
+  if (Array.isArray(info.topic_categories)) result.topic_categories = info.topic_categories.slice(0, 20).map(value => String(value).slice(0, 500));
+  if (Array.isArray(info.topic_ids)) result.topic_ids = info.topic_ids.slice(0, 20).map(value => String(value).slice(0, 120));
   if (info.subtitles) result.subtitles = compactSubtitleMap(info.subtitles);
   if (info.automatic_captions) result.automatic_captions = compactSubtitleMap(info.automatic_captions, true);
   if (Array.isArray(info.chapters)) {

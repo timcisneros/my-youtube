@@ -6,6 +6,8 @@ import { Queue, QueueEvents, type Job } from 'bullmq';
 import { incrementMetric, setMetricGauge } from './performance-metrics.js';
 import { watchQueueMetricEvents } from './queue-metrics-events.js';
 import { runtimeConfig } from './runtime-config.js';
+import { queueProducerConnection, requireReadyQueueConnection } from './queue-redis.js';
+import { findVideoQueueJob, videoQueueJobId } from './queue-job-id.js';
 import logger from './logger.js';
 import { sanitizePlaybackAttemptId } from './playback-trace.js';
 import {
@@ -22,7 +24,6 @@ import {
 
 let queue = null;
 let queueEvents = null;
-let connection = null;
 let queueReady = false;
 let queueCircuitUntil = 0;
 
@@ -109,21 +110,7 @@ async function initQueue() {
   let candidateQueue: Queue | null = null;
   let candidateEvents: QueueEvents | null = null;
   try {
-    const { default: _Redis } = await import('ioredis');
-    const url = new URL(queueRedisUrl);
-    connection = {
-      host: url.hostname,
-      port: parseInt(url.port, 10) || 6379,
-      password: url.password || undefined,
-      username: url.username || undefined,
-      db: url.pathname ? parseInt(url.pathname.slice(1), 10) || 0 : 0,
-      maxRetriesPerRequest: null,
-      enableOfflineQueue: false,
-      connectTimeout: QUEUE_CONNECT_TIMEOUT_MS,
-      retryStrategy(times) {
-        return times <= 2 ? Math.min(times * 200, 500) : null;
-      },
-    };
+    const connection = queueProducerConnection(queueRedisUrl);
     candidateQueue = new Queue('extraction', { connection });
     candidateEvents = new QueueEvents('extraction', { connection });
     const handleConnectionError = (err: Error) => {
@@ -136,7 +123,10 @@ async function initQueue() {
     candidateQueue.on('error', handleConnectionError);
     candidateEvents.on('error', handleConnectionError);
     await withDeadline(
-      Promise.all([candidateQueue.waitUntilReady(), candidateEvents.waitUntilReady()]),
+      Promise.all([
+        candidateQueue.waitUntilReady().then(requireReadyQueueConnection),
+        candidateEvents.waitUntilReady().then(requireReadyQueueConnection),
+      ]),
       QUEUE_CONNECT_TIMEOUT_MS,
       'BullMQ connection',
     );
@@ -176,7 +166,7 @@ async function enqueueExtraction(videoId, timeoutMs) {
     ? 'background'
     : 'playback';
   const priority = priorityName === 'playback' ? 1 : 10;
-  const jobId = `extract:${videoId}`;
+  let jobId = videoQueueJobId('extract', videoId);
   const playbackAttemptId = sanitizePlaybackAttemptId(options.playbackAttemptId);
 
   function mergedTrace(data) {
@@ -210,6 +200,15 @@ async function enqueueExtraction(videoId, timeoutMs) {
       });
       return null;
     }
+    job = await withDeadline(findVideoQueueJob(queue, 'extract', videoId), QUEUE_OPERATION_TIMEOUT_MS, 'BullMQ getJob');
+    if (job && options.forceRefresh) {
+      const state = await withDeadline(job.getState(), QUEUE_OPERATION_TIMEOUT_MS, 'BullMQ refresh state');
+      if (state === 'completed' || state === 'failed') {
+        await withDeadline(job.remove(), QUEUE_OPERATION_TIMEOUT_MS, 'BullMQ remove retained result');
+        job = undefined;
+      }
+    }
+    jobId = job?.id || jobId;
     const admissionOptions = {
       namespace: 'extraction',
       jobId,
@@ -252,14 +251,6 @@ async function enqueueExtraction(videoId, timeoutMs) {
     }
     admissionStatus = admission.status;
 
-    job = await withDeadline(queue.getJob(jobId), QUEUE_OPERATION_TIMEOUT_MS, 'BullMQ getJob');
-    if (job && options.forceRefresh) {
-      const state = await withDeadline(job.getState(), QUEUE_OPERATION_TIMEOUT_MS, 'BullMQ refresh state');
-      if (state === 'completed' || state === 'failed') {
-        await withDeadline(job.remove(), QUEUE_OPERATION_TIMEOUT_MS, 'BullMQ remove retained result');
-        job = undefined;
-      }
-    }
     if (!job) {
       try {
         job = await withDeadline(queue.add('extract', {
@@ -394,7 +385,7 @@ async function promoteExtraction(videoId) {
   if (!hasQueue()) return false;
   try {
     const job = await withDeadline<Job | undefined>(
-      queue.getJob(`extract:${videoId}`),
+      findVideoQueueJob(queue, 'extract', videoId),
       QUEUE_OPERATION_TIMEOUT_MS,
       'BullMQ promote getJob',
     );
@@ -409,7 +400,7 @@ async function promoteExtraction(videoId) {
     );
     const client = await admissionClient();
     const keys = queueAdmissionKeys('extraction');
-    await client?.zrem(keys.background, `extract:${videoId}`).catch(() => {});
+    await client?.zrem(keys.background, job.id || videoQueueJobId('extract', videoId)).catch(() => {});
     return true;
   } catch {
     return false;

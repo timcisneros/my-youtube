@@ -115,11 +115,12 @@ try {
     CREATE TABLE video_durations (
       video_id TEXT PRIMARY KEY, duration DOUBLE PRECISION NOT NULL,
       live_status TEXT NOT NULL DEFAULT 'not_live', tags TEXT NOT NULL DEFAULT '',
-      description TEXT NOT NULL DEFAULT '', view_count BIGINT
+      description TEXT NOT NULL DEFAULT '', view_count BIGINT,
+      category_id TEXT NOT NULL DEFAULT '', category_title TEXT NOT NULL DEFAULT ''
     );
     CREATE TABLE watch_time (
       user_id TEXT NOT NULL, video_id TEXT NOT NULL, last_position DOUBLE PRECISION NOT NULL,
-      duration DOUBLE PRECISION NOT NULL, updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      duration DOUBLE PRECISION NOT NULL, updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(), watch_completion DOUBLE PRECISION,
       PRIMARY KEY(user_id, video_id)
     );
     CREATE INDEX idx_watch_time_video ON watch_time(video_id);

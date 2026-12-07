@@ -104,14 +104,7 @@
     return duration - currentTime > Math.max(4, segmentDuration(state) * 2);
   }
 
-  function abrConfig(state) {
-    return state && state.engine && state.engine._player
-      ? state.engine._player.config.abr || {}
-      : {};
-  }
-
-  function effectiveBandwidthEstimate(state) {
-    var abr = abrConfig(state);
+  function effectiveBandwidthEstimate(state, abr = {}) {
     var connection = root.navigator && root.navigator.connection;
     if (state && !state.bandwidthSamples && abr.useNetworkInformation !== false && connection && connection.downlink) {
       return connection.downlink * 1000000;
@@ -121,9 +114,9 @@
       || constants.defaultBandwidthEstimate;
   }
 
-  function upgradeIsSafe(state, candidate, bufferAhead) {
+  function upgradeIsSafe(state, candidate, bufferAhead, abr) {
     if (!state || !candidate || !state.bandwidthSamples || bufferAhead <= 0.05) return false;
-    var estimate = effectiveBandwidthEstimate(state);
+    var estimate = effectiveBandwidthEstimate(state, abr);
     var bitrate = Number(candidate.bandwidth) || 0;
     if (!isFinite(estimate) || estimate <= 0 || bitrate <= 0) return false;
     var duration = segmentDuration(state);

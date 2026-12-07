@@ -1,7 +1,7 @@
 import { Router } from 'express';
 import { ensureAuth } from '../auth.js';
 import { systemPlaylistDatabase as db } from '../lib/database-repositories.js';
-import { cache } from '../youtube/shared.js';
+import { invalidateExploreCache } from '../youtube/explore-cache.js';
 import {
   WATCH_LATER_PLAYLIST_ID,
   addToWatchLater,
@@ -22,7 +22,7 @@ router.post('/', ensureAuth, async (req, res) => {
     channelTitle: channelTitle || '',
     channelId: channelId || '',
   });
-  await cache.exploreVideos.deleteAsync(req.session.userId);
+  await invalidateExploreCache(req.session.userId);
   res.json({ ok: true });
 });
 
@@ -30,7 +30,7 @@ router.delete('/', ensureAuth, async (req, res) => {
   const { videoId } = req.body;
   if (!videoId) return res.status(400).json({ error: 'videoId required' });
   await removeFromWatchLater(db, req.session.userId, videoId);
-  await cache.exploreVideos.deleteAsync(req.session.userId);
+  await invalidateExploreCache(req.session.userId);
   res.json({ ok: true });
 });
 

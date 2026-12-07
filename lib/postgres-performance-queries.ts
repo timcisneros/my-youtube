@@ -1,3 +1,4 @@
+import { watchCompletionSql } from './watch-progress.js';
 import { WATCH_LATER_PLAYLIST_ID } from './system-playlists.js';
 
 const POSTGRES_TODAY_ROWS_SQL = `
@@ -12,7 +13,8 @@ const POSTGRES_TODAY_ROWS_SQL = `
 
 const POSTGRES_TODAY_PAGE_SQL = `
   SELECT rv.channel_id, rv.video_id, rv.title, rv.published_at, s.title AS sub_title,
-    vd.duration, vd.live_status, vd.view_count, COUNT(*) OVER()::int AS _total
+    vd.duration, vd.live_status, vd.view_count, vd.category_id, vd.category_title,
+    COUNT(*) OVER()::int AS _total
   FROM rss_videos rv
   JOIN subscriptions s ON s.channel_id = rv.channel_id
   LEFT JOIN video_durations vd ON vd.video_id = rv.video_id
@@ -32,7 +34,7 @@ const POSTGRES_TODAY_COUNT_SQL = `
 
 const POSTGRES_TODAY_OLDER_CURSOR_SQL = `
   SELECT rv.channel_id, rv.video_id, rv.title, rv.published_at, s.title AS sub_title,
-    vd.duration, vd.live_status, vd.view_count
+    vd.duration, vd.live_status, vd.view_count, vd.category_id, vd.category_title
   FROM rss_videos rv
   JOIN subscriptions s ON s.channel_id = rv.channel_id
   LEFT JOIN video_durations vd ON vd.video_id = rv.video_id
@@ -46,7 +48,7 @@ const POSTGRES_TODAY_OLDER_CURSOR_SQL = `
 
 const POSTGRES_TODAY_NEWER_CURSOR_SQL = `
   SELECT rv.channel_id, rv.video_id, rv.title, rv.published_at, s.title AS sub_title,
-    vd.duration, vd.live_status, vd.view_count
+    vd.duration, vd.live_status, vd.view_count, vd.category_id, vd.category_title
   FROM rss_videos rv
   JOIN subscriptions s ON s.channel_id = rv.channel_id
   LEFT JOIN video_durations vd ON vd.video_id = rv.video_id
@@ -67,17 +69,18 @@ const POSTGRES_EXPLORE_CANDIDATE_SIGNALS_SQL = `
       INNER JOIN UNNEST($3::text[]) AS candidate(video_id) ON candidate.video_id = wt.video_id
       WHERE wt.user_id != $5
         AND wt.updated_at > NOW() - INTERVAL '1 hour' * $6
-        AND wt.duration > 0 AND (wt.last_position = 0 OR wt.last_position / wt.duration > 0.3)
+        AND wt.duration > 0 AND ${watchCompletionSql('wt')} > 0.3
       GROUP BY wt.video_id
     )
   SELECT 'video' AS entity_type, metadata.video_id AS entity_id,
     details.duration, details.live_status, details.view_count,
+    details.category_id, details.category_title,
     CASE WHEN rich.video_id IS NOT NULL THEN details.tags ELSE NULL END AS tags,
     CASE WHEN rich.video_id IS NOT NULL THEN details.description ELSE NULL END AS description,
     CASE WHEN candidate.video_id IS NOT NULL THEN
       GREATEST(0, COALESCE(rollup.engaged_users, 0) - CASE WHEN own_watch.video_id IS NOT NULL
         AND own_watch.duration > 0
-        AND (own_watch.last_position = 0 OR own_watch.last_position / own_watch.duration > 0.3)
+        AND ${watchCompletionSql('own_watch')} > 0.3
         THEN 1 ELSE 0 END)::int
       ELSE NULL::int END AS popularity,
     recent.recent_popularity,
@@ -99,6 +102,7 @@ const POSTGRES_EXPLORE_CANDIDATE_SIGNALS_SQL = `
   UNION ALL
   SELECT 'channel', candidate.channel_id,
     NULL::double precision, NULL::text, NULL::bigint, NULL::text, NULL::text,
+    NULL::text, NULL::text,
     NULL::int, NULL::int, NULL::int, NULL::int,
     GREATEST(0, COALESCE(rollup.subscriber_users, 0)
       - CASE WHEN own.channel_id IS NOT NULL THEN 1 ELSE 0 END)::int AS subscriber_count,

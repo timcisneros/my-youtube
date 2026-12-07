@@ -1,12 +1,14 @@
 import { Router } from 'express';
 import { ensureAuth } from '../auth.js';
 import { getTodayVideosPage } from '../youtube/index.js';
-import { createPlaybackQueue } from '../lib/playback-queue.js';
 
 const router = Router();
 
 router.get('/', ensureAuth, async (req, res) => {
-  const dataP = getTodayVideosPage(req.session.userId, req.query.cursor);
+  const todayCursor = typeof req.query.cursor === 'string' && req.query.cursor.length <= 512
+    ? req.query.cursor
+    : '';
+  const dataP = getTodayVideosPage(req.session.userId, todayCursor);
   await res.flushShell({ activeTab: 'today', showTodayLoading: true });
   try {
     const page = await dataP;
@@ -35,16 +37,13 @@ router.get('/', ensureAuth, async (req, res) => {
       channelIds: Object.fromEntries(page.videos
         .filter(video => video.channelId)
         .map(video => [video.videoId, video.channelId])),
+      categoryIds: {},
+      categoryTitles: {},
     };
-    req.session.playbackQueue = createPlaybackQueue('today', page.videos.map(video => ({
-      videoId: video.videoId,
-      title: video.title || cardMetadata.titles[video.videoId] || '',
-      channelTitle: video.channelTitle || cardMetadata.channelTitles[video.videoId] || '',
-      channelId: video.channelId || cardMetadata.channelIds[video.videoId] || '',
-    }))) || undefined;
     await res.streamContent('today', {
       ...page,
       cardMetadata,
+      todayCursor,
     });
   } catch (err) {
     console.error('Today error:', err.message);
@@ -53,6 +52,7 @@ router.get('/', ensureAuth, async (req, res) => {
       cardMetadata: {
         durationSeconds: {}, durations: {}, liveStatuses: {}, viewCounts: {},
         publishedAt: {}, titles: {}, channelTitles: {}, channelIds: {},
+        categoryIds: {}, categoryTitles: {},
       },
       prevCursor: null,
       nextCursor: null,

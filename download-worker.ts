@@ -28,6 +28,7 @@ import { isYouTubeCdnUrl } from './extractors.js';
 import logger from './lib/logger.js';
 import { acquireRedisSemaphore } from './lib/distributed-semaphore.js';
 import { releaseQueueJob } from './lib/queue-admission.js';
+import { videoQueueJobId } from './lib/queue-job-id.js';
 import { runtimeConfig } from './lib/runtime-config.js';
 import {
   DOWNLOAD_MAX_FORMAT_BYTES,
@@ -51,27 +52,21 @@ if (!runtimeConfig.storage.sharedFilesystem) {
   process.exit(1);
 }
 
-const redisUrl = new URL(queueRedisUrl);
 const connection = {
-  host: redisUrl.hostname,
-  port: parseInt(redisUrl.port, 10) || 6379,
-  password: redisUrl.password || undefined,
-  username: redisUrl.username || undefined,
-  db: redisUrl.pathname ? parseInt(redisUrl.pathname.slice(1), 10) || 0 : 0,
+  url: queueRedisUrl,
   maxRetriesPerRequest: null,
 };
 const cancellationRedis = new Redis(queueRedisUrl, {
   maxRetriesPerRequest: 1,
   enableOfflineQueue: false,
+  lazyConnect: true,
   connectTimeout: Math.max(500, runtimeConfig.redis.connectTimeoutMs),
 });
 const downloadStorageIdentity = await ensureDownloadStorageIdentity();
-const stopDownloadHeartbeat = startWorkerHeartbeat(cancellationRedis, 'downloads', {
-  identity: downloadStorageIdentity,
-});
 const cancellationSubscriber = new Redis(queueRedisUrl, {
   maxRetriesPerRequest: null,
   enableOfflineQueue: false,
+  lazyConnect: true,
   connectTimeout: Math.max(500, runtimeConfig.redis.connectTimeoutMs),
   retryStrategy(times) {
     return Math.min(times * 200, 2_000);
@@ -141,6 +136,7 @@ cancellationSubscriber.on('ready', () => {
 cancellationRedis.on('ready', () => {
   void recheckActiveDownloadCancellations();
 });
+await Promise.all([cancellationRedis.connect(), cancellationSubscriber.connect()]);
 await cancellationSubscriber.subscribe(DOWNLOAD_CANCELLATION_CHANNEL);
 
 async function downloadFormat(
@@ -336,7 +332,7 @@ async function processDownload(data: DownloadJobData) {
 if (db._ready !== undefined) await db._ready;
 
 const worker = new Worker<DownloadJobData>('downloads', async job => {
-  const jobId = String(job.id || `download:${job.data.videoId}`);
+  const jobId = job.id || videoQueueJobId('download', job.data.videoId);
   let releaseStorage: (() => Promise<void>) | null = null;
   try {
     const queueAgeMs = Date.now() - job.timestamp;
@@ -384,6 +380,9 @@ const worker = new Worker<DownloadJobData>('downloads', async job => {
 });
 worker.on('failed', (job, error) => logger.error('download worker job failed', { jobId: job?.id || '?', error: error.message }));
 worker.on('error', error => logger.error('download worker error', { error: error.message }));
+const stopDownloadHeartbeat = startWorkerHeartbeat(cancellationRedis, 'downloads', {
+  identity: downloadStorageIdentity,
+});
 logger.info('download worker listening', {
   queue: 'downloads',
   concurrency,

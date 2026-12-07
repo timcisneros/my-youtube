@@ -159,6 +159,9 @@ function normalizeInnertubePlayerResponse(data, isAllowedMediaUrl: MediaUrlValid
     description: videoDetails.shortDescription || '',
     uploader: videoDetails.author || '',
     channel_id: videoDetails.channelId || '',
+    categories: data?.microformat?.playerMicroformatRenderer?.category
+      ? [data.microformat.playerMicroformatRenderer.category]
+      : [],
     view_count: Number(videoDetails.viewCount) || undefined,
     concurrent_view_count: Number(videoDetails.concurrentViewCount) || undefined,
     release_timestamp: liveTimestamp(liveDetails.startTimestamp),

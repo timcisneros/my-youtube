@@ -1,14 +1,15 @@
 import { describe, it } from 'node:test';
-import { readWatchPageSource } from './helpers/player-source.mjs';
 import assert from 'node:assert';
 import { readFileSync } from 'node:fs';
+import { readWatchPageSource } from './helpers/watch-page-source.mjs';
 import { parseChannelBrowseMetadata } from '../youtube/channel-metadata.js';
 import {
   directExternalUrl,
   extractChannelAboutTokens,
   parseChannelAboutMetadata,
 } from '../youtube/channel-about.js';
-import { extractPlaylistId, parsePlaylistContinuationData, parsePlaylistInitialData, parsePlaylistPanelData, playlistContinuationCacheKey, sanitizePlaylistId } from '../youtube/playlists.js';
+import { extractPlaylistId, getPlaylistDetailsAtItem, parsePlaylistContinuationData, parsePlaylistInitialData, parsePlaylistPanelData, playlistContinuationCacheKey, sanitizePlaylistId } from '../youtube/playlists.js';
+import { cache } from '../youtube/shared.js';
 import { buildPlaylistContext, buildPlaylistWatchUrl } from '../lib/playlist-context.js';
 
 const playlistRouteSource = readFileSync(new URL('../routes/playlists.ts', import.meta.url), 'utf8');
@@ -285,6 +286,31 @@ describe('playlist parsing', () => {
     );
   });
 
+  it('follows YouTube continuation pages past the loaded position of a reordered queue', async (t) => {
+    const playlistId = 'PLreorderedContinuation';
+    const items = Array.from({ length: 9 }, (_, index) => ({
+      videoId: `P${String(index + 1).padStart(10, '0')}`, index: index + 1, available: true,
+    }));
+    const page = (start, end, nextPageToken) => ({
+      playlistId, title: 'Reordered playlist', items: items.slice(start, end), nextPageToken,
+    });
+    const expires = Date.now() + 60_000;
+    const second = playlistContinuationCacheKey(playlistId, 'second', 4);
+    const third = playlistContinuationCacheKey(playlistId, 'third', 7);
+    t.after(() => Promise.all([
+      cache.playlists.deleteAsync(playlistId),
+      cache.playlistContinuations.deleteAsync(second),
+      cache.playlistContinuations.deleteAsync(third),
+    ]));
+    await cache.playlists.setAsync(playlistId, { data: page(0, 3, 'second'), expires });
+    await cache.playlistContinuations.setAsync(second, { data: page(3, 6, 'third'), expires });
+    await cache.playlistContinuations.setAsync(third, { data: page(6, 9, null), expires });
+
+    const context = await getPlaylistDetailsAtItem(playlistId, items[1].videoId, 2, { afterIndex: 6 });
+    assert.deepStrictEqual(context.items.map(item => item.index), [1, 2, 3, 4, 5, 6, 7, 8, 9]);
+    assert.strictEqual(context.nextPageToken, null);
+  });
+
   it('preserves playlist context across watch entry points and navigation', () => {
     assert.match(playerRouteSource, /getPlaylistDetailsAtItem\(/);
     assert.match(playerRouteSource, /params\.set\('list', playlistId\)/);
@@ -296,6 +322,7 @@ describe('playlist parsing', () => {
     assert.match(playerViewSource, /playlistWatchUrls\[item\.videoId\] = item\.watchUrl/);
     assert.match(playerViewSource, /playbackQueueItemUrl\(items\[0\]\)/);
     assert.match(playerViewSource, /playableItems\.slice\(start, start \+ 100\)/);
+    assert.match(playerViewSource, /item\.index > through/);
     assert.match(playerVideoContainerSource, /id="player-queue-context"/);
     assert.match(playerVideoContainerSource, /id="player-queue-source"/);
     assert.doesNotMatch(playerVideoContainerSource, /player-playlist-panel/);

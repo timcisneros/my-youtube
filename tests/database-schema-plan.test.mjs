@@ -15,7 +15,7 @@ describe('database schema history', () => {
     assert.equal(currentSchemaVersion, databaseSchemaPlan.at(-1).id);
     assert.ok(databaseSchemaPlan.some(version => version.dialects.includes('sqlite')));
     assert.ok(databaseSchemaPlan.some(version => version.dialects.includes('postgres')));
-    assert.equal(currentServingSchemaVersion, 'watch-time-write-revision-v1');
+    assert.equal(currentServingSchemaVersion, 'watch-history-reset-v1');
     assert.equal(schemaMigrationAllowed('watch-time-write-revision-v1', 'expand'), true);
   });
 
@@ -29,7 +29,7 @@ describe('database schema history', () => {
   it('keeps contract migrations out of expand-only deployments', () => {
     const expanded = [
       ...databaseSchemaPlan,
-      { order: 110, id: 'remove-legacy-column-v1', dialects: ['sqlite', 'postgres'], compatibility: 'contract' },
+      { order: 180, id: 'remove-legacy-column-v1', dialects: ['sqlite', 'postgres'], compatibility: 'contract' },
     ];
     assert.doesNotThrow(() => validateDatabaseSchemaPlan(expanded));
     assert.equal(schemaCompatibilityAllowed('contract', 'expand'), false);

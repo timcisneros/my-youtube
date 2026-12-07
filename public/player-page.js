@@ -5416,8 +5416,9 @@
     var watchClockStartedAt = performance.now();
     var watchTimeRevision = 0;
     function nextWatchTimeRevision() {
-      var now = watchTimeServerMs ? watchTimeServerMs + performance.now() - watchClockStartedAt : Date.now();
-      watchTimeRevision = Math.max(watchTimeRevision + 1, Math.floor(now * 1024));
+      if (!watchTimeServerMs) return void 0;
+      var elapsedMs = performance.now() - watchClockStartedAt;
+      watchTimeRevision = Math.max(watchTimeRevision + 1, Math.floor((watchTimeServerMs + elapsedMs) * 1024));
       return watchTimeRevision;
     }
     function isReloadNavigation() {

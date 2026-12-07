@@ -32,4 +32,22 @@ describe('service worker media policy', () => {
     assert.equal(classify('https://example.test/api/comments').kind, 'api');
     assert.equal(classify('https://example.test/watch?v=VIDEO1234567').kind, 'other');
   });
+
+  it('finds the same offline watch document for a video opened from Explore or Today', () => {
+    const worker = {
+      URL,
+      self: { location: { origin: 'https://example.test' }, addEventListener() {} },
+      importScripts() {},
+    };
+    const workerSource = readFileSync(new URL('../public/sw.js', import.meta.url), 'utf8');
+    vm.runInNewContext(workerSource, worker, { filename: 'sw.js' });
+    assert.equal(
+      worker.navigationCacheUrl('/watch?v=VIDEO123456&exploreSession=session-1&_offline=1'),
+      'https://example.test/watch?v=VIDEO123456',
+    );
+    assert.equal(
+      worker.navigationCacheUrl('/watch?v=VIDEO123456&todayCursor=feed-page&_offline=1'),
+      'https://example.test/watch?v=VIDEO123456',
+    );
+  });
 });

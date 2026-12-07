@@ -1,8 +1,9 @@
 import { describe, it, before, after } from 'node:test';
 import assert from 'node:assert';
 import http from 'node:http';
-import { spawn } from 'node:child_process';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { execFileSync, spawn } from 'node:child_process';
+import { exportJWK, generateKeyPair, SignJWT } from 'jose';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { stopChild } from './helpers/child-process.mjs';
@@ -10,6 +11,8 @@ import { stopChild } from './helpers/child-process.mjs';
 // Exercise the entire compiled playback path without depending on YouTube.
 const TEST_VIDEO_ID = 'PLAYERTEST1';
 const TEST_PORT = 13590;
+const RESET_PORT = 13591;
+const IMPORT_PORT = 13592;
 const GUEST_COOKIE_PORT = 13593;
 const OFFLINE_BOOTSTRAP_PORT = 13594;
 
@@ -39,7 +42,7 @@ async function httpReq(port, method, urlPath, opts = {}) {
         const sc = res.headers['set-cookie'];
         if (sc) {
           for (const c of sc) {
-            const match = c.match(/connect\.sid=[^;]+/);
+            const match = c.match(/^(?:connect\.sid|__Host-my-youtube-session)=[^;]+/);
             if (match) sessionCookie = match[0];
           }
         }
@@ -53,10 +56,12 @@ async function httpReq(port, method, urlPath, opts = {}) {
   });
 }
 
-function startServer(port, playerFixtures, overrides = {}) {
-  const serverProcess = spawn('node', [path.join(import.meta.dirname, '..', 'dist', 'server.js')], {
+function startServer(port, appRoot, playerFixtures, fixtureEnvironment = {}, nodeOptions = []) {
+  sessionCookie = '';
+  const serverProcess = spawn('node', [...nodeOptions, path.join(import.meta.dirname, '..', 'dist', 'server.js')], {
     env: {
       ...process.env,
+      APP_ROOT: appRoot,
       PORT: String(port),
       SESSION_SECRET: 'test-secret-e2e',
       NODE_ENV: 'test',
@@ -66,10 +71,11 @@ function startServer(port, playerFixtures, overrides = {}) {
       QUEUE_REDIS_URL: '',
       DATABASE_URL: '',
       SKIP_DATABASE_MIGRATIONS: '0',
-      ...overrides,
+      ...fixtureEnvironment,
     },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
+
   const ready = new Promise((resolve, reject) => {
     const timeout = setTimeout(() => reject(new Error('Server start timeout')), 15000);
     let stderr = '';
@@ -94,26 +100,26 @@ function startServer(port, playerFixtures, overrides = {}) {
   return { serverProcess, ready };
 }
 
-it('serves the service-worker bootstrap while control requests are rate limited', async () => {
-  const directory = await mkdtemp(path.join(tmpdir(), 'my-youtube-offline-bootstrap-'));
-  const { serverProcess, ready } = startServer(OFFLINE_BOOTSTRAP_PORT, true, {
-    APP_ROOT: directory, CONTROL_RATE_BURST: '1', CONTROL_RATE_PER_SECOND: '0.1',
+it('serves the service-worker bootstrap while control requests are rate limited', async t => {
+  const appRoot = await mkdtemp(path.join(tmpdir(), 'my-youtube-offline-bootstrap-'));
+  const { serverProcess, ready } = startServer(OFFLINE_BOOTSTRAP_PORT, appRoot, true, {
+    CONTROL_RATE_BURST: '1', CONTROL_RATE_PER_SECOND: '0.1',
   });
-  try {
-    await ready;
-    const request = url => httpReq(OFFLINE_BOOTSTRAP_PORT, 'GET', url);
-    assert.strictEqual((await request('/auth/login')).status, 200);
-    assert.strictEqual((await request('/auth/login')).status, 429);
-    const paths = ['/offline', '/sw.js', '/sw-register.js', '/manifest.json', '/favicon.svg',
-      '/fonts/roboto.css', '/fonts/roboto-latin.woff2'];
-    for (const asset of paths) {
-      assert.strictEqual((await request(asset)).status, 200, asset);
-    }
-    assert.strictEqual((await request('/auth/login')).status, 429);
-  } finally {
+  t.after(async () => {
     await stopChild(serverProcess);
-    await rm(directory, { recursive: true, force: true });
+    await rm(appRoot, { recursive: true, force: true });
+  });
+
+  await ready;
+  const request = url => httpReq(OFFLINE_BOOTSTRAP_PORT, 'GET', url);
+  assert.strictEqual((await request('/auth/login')).status, 200);
+  assert.strictEqual((await request('/auth/login')).status, 429);
+  const assets = ['/offline', '/sw.js', '/sw-register.js', '/manifest.json', '/favicon.svg',
+    '/fonts/roboto.css', '/fonts/roboto-latin.woff2'];
+  for (const asset of assets) {
+    assert.strictEqual((await request(asset)).status, 200, asset);
   }
+  assert.strictEqual((await request('/auth/login')).status, 429);
 });
 
 // ---------------------------------------------------------------------------
@@ -122,14 +128,19 @@ it('serves the service-worker bootstrap while control requests are rate limited'
 
 describe('End-to-end playback path', { timeout: 120000 }, () => {
   let serverProcess;
+  let appRoot;
 
   before(async () => {
-    const server = startServer(TEST_PORT, true);
+    appRoot = await mkdtemp(path.join(tmpdir(), 'my-youtube-e2e-'));
+    const server = startServer(TEST_PORT, appRoot, true);
     serverProcess = server.serverProcess;
     await server.ready;
   });
 
-  after(async () => stopChild(serverProcess));
+  after(async () => {
+    await stopChild(serverProcess);
+    if (appRoot) await rm(appRoot, { recursive: true, force: true });
+  });
 
   it('POST /auth/free should create a session', async () => {
     const res = await httpReq(TEST_PORT, 'POST', '/auth/free');
@@ -210,6 +221,7 @@ describe('End-to-end playback path', { timeout: 120000 }, () => {
     const data = JSON.parse(res.body);
     assert.ok(data.database, 'Health should include database check');
     assert.strictEqual(data.database.status, 'ok', 'Database status should be ok');
+    assert.deepStrictEqual(data.session, { status: 'ok', backend: 'memory' });
   });
 
   it('should extract format and serve segment if DASH manifest available', { timeout: 60000 }, async () => {
@@ -266,11 +278,59 @@ describe('End-to-end playback path', { timeout: 120000 }, () => {
   });
 });
 
-it('denies cookie management to a guest session', async t => {
+it('keeps watch history cleared when an older player reports after a recommendation reset', async () => {
+  const appRoot = await mkdtemp(path.join(tmpdir(), 'my-youtube-e2e-reset-'));
+  const { serverProcess, ready } = startServer(RESET_PORT, appRoot, false);
+  const watchTimeUrl = `/api/watch-time/${TEST_VIDEO_ID}`;
+  const save = async (position, revision, playbackStartedAt) => {
+    const res = await httpReq(RESET_PORT, 'POST', watchTimeUrl, {
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        position, duration: 100, revision, serverClock: true, playbackStartedAt,
+        playedRanges: [[0, position]],
+      }),
+    });
+    assert.strictEqual(res.status, 200);
+    return JSON.parse(res.body).applied;
+  };
+  const getSavedProgress = async () => {
+    const res = await httpReq(RESET_PORT, 'GET', watchTimeUrl);
+    assert.strictEqual(res.status, 200);
+    return JSON.parse(res.body);
+  };
+
+  try {
+    await ready;
+    const readiness = await httpReq(RESET_PORT, 'GET', '/health/ready');
+    assert.strictEqual(readiness.status, 200);
+    assert.deepStrictEqual(JSON.parse(readiness.body).checks.session, { status: 'ok', backend: 'sqlite' });
+    assert.strictEqual((await httpReq(RESET_PORT, 'POST', '/auth/free')).status, 303);
+    assert.ok(sessionCookie);
+
+    const previousPlayer = Date.now() - 1_000;
+    assert.strictEqual(await save(75, previousPlayer * 1024, previousPlayer), true);
+    assert.strictEqual((await httpReq(RESET_PORT, 'POST', '/explore/reset')).status, 200);
+
+    assert.strictEqual(await save(75, previousPlayer * 1024), false);
+    assert.strictEqual(await save(75, Date.now() * 1024, previousPlayer), false);
+    assert.deepStrictEqual(await getSavedProgress(), { position: 0, duration: 0 });
+
+    const freshPlayer = Date.now();
+    assert.strictEqual(await save(10, freshPlayer * 1024, freshPlayer), true);
+    assert.deepStrictEqual(await getSavedProgress(), { position: 10, duration: 100 });
+  } finally {
+    await stopChild(serverProcess);
+    await rm(appRoot, { recursive: true, force: true });
+  }
+});
+
+it('keeps cookie management unavailable to public guests while allowing ordinary subscription imports', async t => {
   const appRoot = await mkdtemp(path.join(tmpdir(), 'my-youtube-e2e-cookie-guest-'));
-  const { serverProcess, ready } = startServer(GUEST_COOKIE_PORT, false, {
-    APP_ROOT: appRoot,
-    COOKIES_FILE_PATH: path.join(appRoot, 'cookies.txt'),
+  const cookiesPath = path.join(appRoot, 'cookies.txt');
+  const cookieFile = '# Netscape HTTP Cookie File\n.youtube.com\tTRUE\t/\tTRUE\t0\tfixture\toriginal\n';
+  await writeFile(cookiesPath, cookieFile, { mode: 0o600 });
+  const { serverProcess, ready } = startServer(GUEST_COOKIE_PORT, appRoot, false, {
+    COOKIES_FILE_PATH: cookiesPath,
     YOUTUBE_COOKIE_OPERATOR_EMAILS: 'operator@example.test',
   });
   t.after(async () => {
@@ -278,22 +338,156 @@ it('denies cookie management to a guest session', async t => {
     await rm(appRoot, { recursive: true, force: true });
   });
   await ready;
-  sessionCookie = '';
-  assert.strictEqual((await httpReq(GUEST_COOKIE_PORT, 'POST', '/auth/free')).status, 303);
-  assert.ok(sessionCookie);
-  for (const [method, pathname] of [
-    ['HEAD', '/api/cookies/export'],
+  const response = (method, target, body) => httpReq(GUEST_COOKIE_PORT, method, target, {
+    headers: { 'Content-Type': 'text/plain', 'CF-Access-Authenticated-User-Email': 'operator@example.test' },
+    body,
+  });
+  assert.strictEqual((await response('POST', '/auth/free')).status, 303);
+  for (const [method, route] of [
     ['GET', '/api/cookies/browsers'],
+    ['GET', '/api/cookies/export'],
     ['POST', '/api/cookies/upload'],
     ['POST', '/api/cookies/refresh'],
     ['POST', '/api/cookies/refresh-auto'],
     ['POST', '/api/subscriptions/fetch'],
     ['POST', '/api/subscriptions/fetch-cookies'],
   ]) {
-    const response = await httpReq(GUEST_COOKIE_PORT, method, pathname, {
-      headers: { 'CF-Access-Authenticated-User-Email': 'operator@example.test' },
-    });
-    assert.strictEqual(response.status, 403, method + ' ' + pathname);
-    assert.strictEqual(response.headers['cache-control'], 'no-store');
+    const denied = await response(method, route, method === 'POST' ? cookieFile : undefined);
+    assert.strictEqual(denied.status, 403, route);
+    assert.strictEqual(denied.headers['cache-control'], 'no-store');
+    assert.strictEqual(JSON.parse(denied.body).error, 'YouTube cookie operator access required');
   }
+  assert.strictEqual(await readFile(cookiesPath, 'utf8'), cookieFile);
+  const imported = await response('POST', '/api/subscriptions/import',
+    'Channel Id,Channel Url,Channel Title\nUCaaaaaaaaaaaaaaaaaaaaaa,,Guest Channel\n');
+  assert.strictEqual(imported.status, 200, imported.body);
+  const page = await response('GET', '/subscriptions');
+  assert.strictEqual(page.status, 200);
+  assert.match(page.body, /id="import-file"/);
+  assert.doesNotMatch(page.body, /id="(?:account-cookies-file|cookies-export-btn|cookie-refresh-btn)"/);
+});
+
+it('preserves saved cookies on failed imports and saved channels on partial imports', async t => {
+  const appRoot = await mkdtemp(path.join(tmpdir(), 'my-youtube-e2e-subscriptions-'));
+  let serverProcess;
+  t.after(async () => {
+    await stopChild(serverProcess);
+    await rm(appRoot, { recursive: true, force: true });
+  });
+
+  const bin = path.join(appRoot, 'bin');
+  const cookiesPath = path.join(appRoot, 'cookies.txt');
+  const channelsPath = path.join(appRoot, 'channels.html');
+  const storedCookies = '# Netscape HTTP Cookie File\n.youtube.com\tTRUE\t/\tTRUE\t0\tfixture\tstored\n';
+  const uploadedCookies = storedCookies.replace('stored', 'uploaded')
+    + '.example.test\tTRUE\t/\tTRUE\t0\tfixture\tunrelated\n'
+    + 'youtube.com.example.test\tFALSE\t/\tTRUE\t0\tfixture\tlookalike\n'
+    + '#HttpOnly_www.youtube.com\tFALSE\t/\tTRUE\t0\tfixture-https\thttponly\n';
+  const youtubeCookies = storedCookies.replace('stored', 'uploaded')
+    + '#HttpOnly_www.youtube.com\tFALSE\t/\tTRUE\t0\tfixture-https\thttponly\n';
+  await mkdir(bin);
+  await writeFile(cookiesPath, storedCookies);
+  await writeFile(channelsPath, '<html><title>Sign in</title><a href="https://accounts.google.com/ServiceLogin">Sign in</a></html>');
+  await writeFile(path.join(bin, 'curl'), `#!/bin/sh
+case " $* " in
+  *" https://www.youtube.com/feed/channels "*) cat "$TEST_SUBSCRIPTION_CHANNELS" ;;
+  *) exit 22 ;;
+esac
+`, { mode: 0o755 });
+  const issuer = 'https://fixture.cloudflareaccess.com';
+  const audience = 'my-youtube-cookie-test-audience';
+  const publicOrigin = 'https://video.example.test';
+  const operatorEmail = 'operator@example.test';
+  const keyId = 'cookie-test-key';
+  const { publicKey, privateKey } = await generateKeyPair('RS256');
+  const jwks = { keys: [{ ...await exportJWK(publicKey), kid: keyId, alg: 'RS256' }] };
+  const tokenFor = email => new SignJWT({ email })
+    .setProtectedHeader({ alg: 'RS256', kid: keyId })
+    .setIssuer(issuer).setAudience(audience).setSubject(email)
+    .setIssuedAt().setExpirationTime('5m').sign(privateKey);
+  const operator = await tokenFor(operatorEmail);
+  const viewer = await tokenFor('viewer@example.test');
+  const preload = path.join(appRoot, 'local-jwks.mjs');
+  await writeFile(preload, `
+    const fetchUpstream = globalThis.fetch;
+    globalThis.fetch = (input, options) => String(input) === ${JSON.stringify(issuer + '/cdn-cgi/access/certs')}
+      ? Promise.resolve(Response.json(${JSON.stringify(jwks)}))
+      : fetchUpstream(input, options);
+  `);
+  const serverEnv = {
+    NODE_ENV: 'production',
+    DEPLOYMENT_PROFILE: 'cloudflare-tunnel',
+    PUBLIC_BASE_URL: publicOrigin,
+    BIND_ADDRESS: '127.0.0.1',
+    TRUST_PROXY_HOPS: '1',
+    CLOUDFLARE_ACCESS_TEAM_DOMAIN: issuer,
+    CLOUDFLARE_ACCESS_AUD: audience,
+    YOUTUBE_COOKIE_OPERATOR_EMAILS: 'Operator@Example.Test',
+    SESSION_SECRET: 'isolated-cookie-operator-verification-secret',
+    SKIP_DATABASE_MIGRATIONS: '1',
+    COOKIES_FILE_PATH: cookiesPath,
+    PATH: `${bin}:${process.env.PATH}`,
+    TEST_SUBSCRIPTION_CHANNELS: channelsPath,
+  };
+  execFileSync(process.execPath, [path.join(import.meta.dirname, '..', 'dist', 'migrate.js')], {
+    env: { ...process.env, ...serverEnv, APP_ROOT: appRoot, DATABASE_URL: '', SKIP_DATABASE_MIGRATIONS: '0' },
+    timeout: 15_000,
+  });
+  const server = startServer(IMPORT_PORT, appRoot, false, serverEnv, ['--import', preload]);
+  serverProcess = server.serverProcess;
+  await server.ready;
+
+  const channelId = suffix => 'UC' + suffix.repeat(22);
+  const request = (method, route, body, token = operator, origin = publicOrigin) => httpReq(IMPORT_PORT, method, route, {
+    headers: {
+      'Content-Type': 'text/plain',
+      Accept: 'text/html',
+      'Cf-Access-Jwt-Assertion': token,
+      'X-Forwarded-Proto': 'https',
+      Origin: origin,
+    },
+    body,
+  });
+  const postText = (route, body) => request('POST', `/api/subscriptions/${route}`, body);
+  assert.strictEqual((await request('GET', '/api/cookies/export', undefined, viewer)).status, 403);
+  assert.strictEqual((await request('POST', '/api/cookies/upload', uploadedCookies, operator, 'https://other.example.test')).status, 403);
+  assert.strictEqual((await request('POST', '/api/cookies/upload', '.example.test\tTRUE\t/\tTRUE\t0\tfixture\tunrelated')).status, 400);
+  assert.strictEqual(await readFile(cookiesPath, 'utf8'), storedCookies);
+  const seeded = await postText('import', `Channel Id,Channel Url,Channel Title\n${channelId('a')},,Saved Channel\n`);
+  assert.strictEqual(seeded.status, 200, seeded.body);
+  const failed = await postText('fetch-cookies', uploadedCookies);
+  assert.strictEqual(failed.status, 500);
+  assert.match(JSON.parse(failed.body).error, /sign-in page/);
+  assert.strictEqual(await readFile(cookiesPath, 'utf8'), storedCookies);
+
+  const renderer = { channelRenderer: { channelId: channelId('b'), title: { simpleText: 'Fetched Channel' } } };
+  const continuation = { continuationItemRenderer: {
+    continuationEndpoint: { continuationCommand: { token: 'next-page' } },
+  } };
+  const writeChannels = contents => writeFile(channelsPath,
+    `<script>var ytInitialData = ${JSON.stringify({ contents })};</script>`);
+  await writeChannels([renderer, continuation]);
+  const partial = await postText('fetch-cookies', uploadedCookies);
+  assert.strictEqual(partial.status, 200, partial.body);
+  assert.strictEqual(JSON.parse(partial.body).partial, true);
+  assert.strictEqual(await readFile(cookiesPath, 'utf8'), youtubeCookies);
+  const exported = await request('GET', '/api/cookies/export');
+  assert.strictEqual(exported.status, 200);
+  assert.strictEqual(exported.body, youtubeCookies);
+
+  const partialPage = await request('GET', '/subscriptions');
+  assert.strictEqual(partialPage.status, 200);
+  assert.strictEqual(partialPage.headers['cache-control'], 'private, no-store');
+  assert.match(partialPage.body, /Saved Channel/);
+  assert.match(partialPage.body, /Fetched Channel/);
+  assert.match(partialPage.body, /id="cookies-export-btn"/);
+
+  await writeChannels([renderer]);
+  const complete = await postText('fetch-cookies', uploadedCookies);
+  assert.strictEqual(complete.status, 200, complete.body);
+  assert.strictEqual(JSON.parse(complete.body).partial, false);
+  const completePage = await request('GET', '/subscriptions');
+  assert.strictEqual(completePage.status, 200);
+  assert.doesNotMatch(completePage.body, /Saved Channel/);
+  assert.match(completePage.body, /Fetched Channel/);
 });

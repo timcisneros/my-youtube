@@ -56,7 +56,7 @@ server {
     add_header Referrer-Policy no-referrer always;
     add_header X-DNS-Prefetch-Control off always;
 
-    location ~ ^/assets/[0-9a-f]{16}/[A-Za-z0-9][A-Za-z0-9._-]*$ {
+    location ~ "^/assets/[0-9a-f]{16}/[A-Za-z0-9][A-Za-z0-9._-]*$" {
         root {{ app_dir }}/public;
         try_files $uri$my_youtube_encoding_suffix $uri =404;
         gzip off;
@@ -203,7 +203,7 @@ server {
         proxy_cache_lock on;
     }
 
-    location ~ ^/api/stream/[A-Za-z0-9_-]{11}/status$ {
+    location ~ "^/api/stream/[A-Za-z0-9_-]{11}/status$" {
         limit_req zone=general burst=20 nodelay;
         proxy_pass http://my_youtube;
         proxy_http_version 1.1;
@@ -231,7 +231,7 @@ server {
         chunked_transfer_encoding off;
     }
 
-    location ~ ^/api/stream/[A-Za-z0-9_-]{11}/prefetch$ {
+    location ~ "^/api/stream/[A-Za-z0-9_-]{11}/prefetch$" {
         limit_req zone=extraction burst=5 nodelay;
         proxy_pass http://my_youtube;
         proxy_http_version 1.1;

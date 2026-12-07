@@ -12,6 +12,7 @@ import { Redis } from 'ioredis';
 import { extractVideo } from './lib/extract.js';
 import logger from './lib/logger.js';
 import { releaseQueueJob } from './lib/queue-admission.js';
+import { videoQueueJobId } from './lib/queue-job-id.js';
 import { runtimeConfig } from './lib/runtime-config.js';
 import { startWorkerHeartbeat } from './lib/worker-heartbeat.js';
 
@@ -21,13 +22,8 @@ if (!queueRedisUrl) {
   process.exit(1);
 }
 
-const url = new URL(queueRedisUrl);
 const connection = {
-  host: url.hostname,
-  port: parseInt(url.port, 10) || 6379,
-  password: url.password || undefined,
-  username: url.username || undefined,
-  db: url.pathname ? parseInt(url.pathname.slice(1), 10) || 0 : 0,
+  url: queueRedisUrl,
   maxRetriesPerRequest: null,
 };
 
@@ -49,7 +45,7 @@ const worker = new Worker('extraction', async (job) => {
     preferCaptions = false,
     trace = {},
   } = job.data;
-  const jobId = String(job.id || `extract:${videoId}`);
+  const jobId = job.id || videoQueueJobId('extract', videoId);
   try {
     const queueAgeMs = Date.now() - job.timestamp;
     if (queueAgeMs > extractionJobMaxAgeMs) {

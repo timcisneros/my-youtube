@@ -195,6 +195,7 @@ router.get('/video-status', ensureAuth, async (req, res) => {
       id?: unknown; duration?: unknown; liveStatus?: unknown;
       viewCount?: unknown; viewCountKnown?: unknown; publishedAt?: unknown; title?: unknown;
       channelTitle?: unknown; channelId?: unknown;
+      categoryId?: unknown; categoryTitle?: unknown;
     };
     if (metadata.id !== videoId || typeof metadata.liveStatus !== 'string') return false;
     const duration = Number(metadata.duration) || 0;
@@ -212,6 +213,8 @@ router.get('/video-status', ensureAuth, async (req, res) => {
       title: typeof metadata.title === 'string' ? metadata.title : '',
       channelTitle: typeof metadata.channelTitle === 'string' ? metadata.channelTitle : '',
       channelId: typeof metadata.channelId === 'string' ? metadata.channelId : '',
+      categoryId: typeof metadata.categoryId === 'string' ? metadata.categoryId : '',
+      categoryTitle: typeof metadata.categoryTitle === 'string' ? metadata.categoryTitle : '',
     });
     if (isTimeSensitiveVideoStatus(metadata.liveStatus)) ensureMonitoring(videoId);
     else stopMonitoring(videoId);
@@ -252,6 +255,8 @@ router.get('/video-status', ensureAuth, async (req, res) => {
       title: stored.titles[videoId] || '',
       channelTitle: stored.channelTitles[videoId] || '',
       channelId: stored.channelIds[videoId] || '',
+      categoryId: stored.categoryIds[videoId] || '',
+      categoryTitle: stored.categoryTitles[videoId] || '',
     });
   }
   initializing = false;

@@ -6,6 +6,11 @@ const MAX_SUBSCRIPTION_HTML_BYTES = 10 * 1024 * 1024;
 const SUBSCRIPTION_PARSE_TIMEOUT_MS = Math.max(500,
   Number(operationalEnvironment.SUBSCRIPTION_PARSE_TIMEOUT_MS) || 5_000);
 
+type SubscriptionSnapshot = {
+  subscriptions: Subscription[];
+  complete: boolean;
+};
+
 function textFromRuns(value: unknown): string {
   if (!value || typeof value !== 'object') return '';
   const obj = value as Record<string, unknown>;
@@ -70,9 +75,10 @@ function subscriptionFromRenderer(renderer: Record<string, unknown>): Subscripti
   };
 }
 
-function parseSubscriptionList(data: unknown): Subscription[] {
+function parseSubscriptionSnapshot(data: unknown): SubscriptionSnapshot {
   const byId = new Map<string, Subscription>();
   const pending: unknown[] = [data];
+  let complete = true;
   while (pending.length > 0) {
     const node = pending.pop();
     if (!node || typeof node !== 'object') continue;
@@ -81,6 +87,10 @@ function parseSubscriptionList(data: unknown): Subscription[] {
       continue;
     }
     const obj = node as Record<string, unknown>;
+    if (obj.continuationItemRenderer || obj.continuationCommand || obj.nextContinuationData
+      || (Array.isArray(obj.continuations) && obj.continuations.length > 0)) {
+      complete = false;
+    }
     for (const key of ['channelRenderer', 'gridChannelRenderer', 'compactChannelRenderer']) {
       const renderer = obj[key];
       if (renderer && typeof renderer === 'object') {
@@ -91,14 +101,18 @@ function parseSubscriptionList(data: unknown): Subscription[] {
     const values = Object.values(obj);
     for (let i = values.length - 1; i >= 0; i--) pending.push(values[i]);
   }
-  return [...byId.values()];
+  return { subscriptions: [...byId.values()], complete };
 }
 
-function parseSubscriptionHtml(html: string): Subscription[] {
-  return parseSubscriptionList(extractInitialData(html));
+function parseSubscriptionList(data: unknown): Subscription[] {
+  return parseSubscriptionSnapshot(data).subscriptions;
 }
 
-function parseSubscriptionHtmlOffThread(html: string): Promise<Subscription[]> {
+function parseSubscriptionHtml(html: string): SubscriptionSnapshot {
+  return parseSubscriptionSnapshot(extractInitialData(html));
+}
+
+function parseSubscriptionHtmlOffThread(html: string): Promise<SubscriptionSnapshot> {
   if (Buffer.byteLength(html) > MAX_SUBSCRIPTION_HTML_BYTES) {
     return Promise.reject(new Error('YouTube subscription response exceeded the 10 MB limit.'));
   }
@@ -108,27 +122,27 @@ function parseSubscriptionHtmlOffThread(html: string): Promise<Subscription[]> {
   return new Promise((resolve, reject) => {
     const worker = new Worker(workerUrl, { workerData: html });
     let settled = false;
-    const finish = (error?: Error, subscriptions?: Subscription[]) => {
+    const finish = (result: Error | SubscriptionSnapshot) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
       void worker.terminate();
-      if (error) reject(error);
-      else resolve(subscriptions || []);
+      if (result instanceof Error) reject(result);
+      else resolve(result);
     };
     const timer = setTimeout(() => {
       finish(new Error('YouTube subscription response parsing timed out.'));
     }, SUBSCRIPTION_PARSE_TIMEOUT_MS);
     timer.unref?.();
-    worker.once('message', (message: { subscriptions?: Subscription[]; error?: string }) => {
-      if (message?.error) finish(new Error(message.error));
-      else finish(undefined, message?.subscriptions || []);
+    worker.once('message', (message: { snapshot: SubscriptionSnapshot } | { error: string }) => {
+      if ('error' in message) finish(new Error(message.error));
+      else finish(message.snapshot);
     });
     worker.once('error', error => finish(error));
     worker.once('exit', code => {
-      if (!settled && code !== 0) finish(new Error(`Subscription parser worker exited with code ${code}`));
+      if (!settled) finish(new Error(`Subscription parser worker exited without a result (code ${code}).`));
     });
   });
 }
 
-export { parseSubscriptionHtml, parseSubscriptionHtmlOffThread, parseSubscriptionList };
+export { parseSubscriptionHtml, parseSubscriptionHtmlOffThread, parseSubscriptionList, type SubscriptionSnapshot };

@@ -89,10 +89,12 @@ const mediaMetadataDatabase = pickRepository([
   'getLiveStatus',
   'getSubByChannel',
   'getThumbnailMetadata',
+  'getVideoTopics',
   'getVideoDisplayMetadata',
   'setVideoDescription',
   'setVideoMetadata',
   'setVideoTags',
+  'setVideoTopics',
   'upsertChannel',
   'upsertRelatedVideos',
 ] as const);
@@ -128,9 +130,9 @@ const exploreDatabase = pickRepository([
   'getCoWatchedVideos',
   'getExploreCandidateSignals',
   'getExploreRssSnapshotForUser',
-  'getExploreSessionsForBackfill',
   'getExploreUserSignals',
   'getExploreWatchTimes',
+  'getVideoTopics',
   'getRecentExploreSessions',
   'getRecentSubscriptionDates',
   'getRelatedVideosForSources',
@@ -140,7 +142,6 @@ const exploreDatabase = pickRepository([
   'logExploreReturn',
   'resetRecommendations',
   'startExploreSession',
-  'updateExploreSession',
 ] as const);
 
 const feedDatabase = pickRepository([

@@ -971,6 +971,12 @@ function _applyThumbnailMetadata(metadata) {
       channel.dataset.metadataFill = 'false';
     }
   });
+  if (metadata.categoryId) {
+    document.querySelectorAll('.video-card[data-video-id="' + videoId + '"]').forEach(function (card) {
+      card.dataset.uploadCategoryId = metadata.categoryId;
+      if (metadata.categoryTitle) card.dataset.uploadCategoryTitle = metadata.categoryTitle;
+    });
+  }
   persistDownloadCardMetadata(videoId);
 }
 function _applyVideoBadgeState(videoId, duration, liveStatus) {
@@ -1145,7 +1151,9 @@ function _fetchDurations(ids, badgeMap) {
         publishedAt: d.published_at,
         title: d.title,
         channelTitle: d.channel_title,
-        channelId: d.channel_id
+        channelId: d.channel_id,
+        categoryId: d.category_id,
+        categoryTitle: d.category_title
       });
       if (d.live_status === 'is_live' || d.live_status === 'is_upcoming') _monitorVideoStatuses();
     } catch (err) {}
@@ -3381,6 +3389,7 @@ function initViewportImpressions() {
   grid.dataset.impBound = '1';
   if (!('IntersectionObserver' in window)) return;
   var pending = {};
+  var visibility = new WeakMap();
   var flushTimer = null;
   function flush() {
     var items = [];
@@ -3394,33 +3403,52 @@ function initViewportImpressions() {
       keepalive: true
     }).catch(function () {});
   }
-  var observer = new IntersectionObserver(function (entries) {
-    entries.forEach(function (entry) {
-      if (!entry.isIntersecting) return;
-      var card = entry.target;
-      var href = card.getAttribute('href');
-      if (!href) return;
-      var m = href.match(/[?&]v=([A-Za-z0-9_-]+)/);
-      if (!m) return;
-      var videoId = m[1];
-      pending[videoId] = {
-        videoId: videoId,
-        channelId: card.dataset.channelId || '',
-        position: parseInt(card.dataset.explorePos, 10) || 0
-      };
-      observer.unobserve(card);
-    });
+  function queueVisibleCard(card, startedAt) {
+    var href = card.getAttribute('href');
+    if (!href) return;
+    var m = href.match(/[?&]v=([A-Za-z0-9_-]+)/);
+    if (!m) return;
+    var videoId = m[1];
+    pending[videoId] = {
+      videoId: videoId,
+      channelId: card.dataset.channelId || '',
+      position: parseInt(card.dataset.explorePos, 10) || 0,
+      requestId: grid.dataset.recommendationRequestId || '',
+      sessionId: grid.dataset.sessionId || '',
+      surface: grid.dataset.recommendationSurface || 'explore',
+      shelf: grid.dataset.recommendationShelf || 'main',
+      topicKey: grid.dataset.recommendationTopic || '',
+      visibleMs: Math.max(750, Date.now() - startedAt)
+    };
+    observer.unobserve(card);
+    visibility.delete(card);
     clearTimeout(flushTimer);
     flushTimer = setTimeout(flush, 2000);
+  }
+  var observer = new IntersectionObserver(function (entries) {
+    entries.forEach(function (entry) {
+      var card = entry.target;
+      var state = visibility.get(card);
+      if (!entry.isIntersecting || (entry.intersectionRatio != null && entry.intersectionRatio < 0.5)) {
+        if (state) clearTimeout(state.timer);
+        visibility.delete(card);
+        return;
+      }
+      if (state) return;
+      var startedAt = Date.now();
+      var timer = setTimeout(function () { queueVisibleCard(card, startedAt); }, 750);
+      visibility.set(card, { timer: timer, startedAt: startedAt });
+    });
   }, { threshold: 0.5 });
   grid.querySelectorAll('.video-card[data-explore-pos]').forEach(function (card) {
     observer.observe(card);
   });
+  window.addEventListener('pagehide', flush, { once: true });
 }
 
 // Explore click tracking — log clicks on Explore video cards for CTR-based scoring
 function initExploreClickTracking() {
-  var grid = document.querySelector('.video-grid');
+  var grid = document.querySelector('.video-grid[data-recommendation-surface="explore"]');
   if (!grid || grid.dataset.clickTrackBound) return;
   grid.dataset.clickTrackBound = '1';
 
@@ -3451,9 +3479,8 @@ function initExploreClickTracking() {
     }
   } catch (_e) { /* ignore */ }
 
-  grid.addEventListener('click', function (e) {
-    // Skip dismiss, boost, queue, and mute button clicks
-    if (e.target.closest('.dismiss-btn') || e.target.closest('.boost-btn') || e.target.closest('.watch-later-btn') || e.target.closest('.mute-btn')) return;
+  function trackExploreCardClick(e) {
+    if (e.defaultPrevented || e.target.closest('button')) return;
     var card = e.target.closest('.video-card');
     if (!card) return;
     var href = card.getAttribute('href');
@@ -3465,16 +3492,22 @@ function initExploreClickTracking() {
     var sessionId = grid.dataset.sessionId || '';
     var payload = { videoId: videoId, channelId: channelId };
     if (sessionId) payload.sessionId = sessionId;
-    // Store click info for bounce/return detection
-    try {
-      sessionStorage.setItem('lastExploreClick', JSON.stringify({ videoId: videoId, channelId: channelId, timestamp: Date.now() }));
-    } catch (_e2) { /* ignore */ }
+    // Bounce and return tracking follows navigation in this tab.
+    if (e.button === 0 && !e.ctrlKey && !e.metaKey && !e.shiftKey && !e.altKey) {
+      try {
+        sessionStorage.setItem('lastExploreClick', JSON.stringify({ videoId: videoId, channelId: channelId, timestamp: Date.now() }));
+      } catch (_e2) { /* ignore */ }
+    }
     fetch('/api/explore-events', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
       keepalive: true
     }).catch(function () {});
+  }
+  grid.addEventListener('click', trackExploreCardClick);
+  grid.addEventListener('auxclick', function (e) {
+    if (e.button === 1) trackExploreCardClick(e);
   });
 }
 
@@ -3775,6 +3808,7 @@ if (document.readyState === 'loading') {
   initRating();
   initTopicFilters();
   initResetRecommendations();
+  initExploreClickTracking();
   initViewportImpressions();
   loadThumbnails();
   loadDurations();

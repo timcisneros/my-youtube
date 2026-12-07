@@ -8,6 +8,8 @@
   var _titles = _cardMetadata.titles || {};
   var _channelTitles = _cardMetadata.channelTitles || {};
   var _channelIds = _cardMetadata.channelIds || {};
+  var _categoryIds = _cardMetadata.categoryIds || {};
+  var _categoryTitles = _cardMetadata.categoryTitles || {};
   var _rawTitle = typeof title !== 'undefined' ? String(title || '').trim() : '';
   var _sourceTitle = _rawTitle && _rawTitle !== vid && _rawTitle !== 'Untitled video' ? _rawTitle : '';
   var _sourceChannel = typeof channel !== 'undefined' ? String(channel || '').trim() : '';
@@ -15,7 +17,7 @@
   var _cardChannel = _sourceChannel || _channelTitles[vid] || '';
   var _cardPublished = _publishedAt[vid] || (typeof published !== 'undefined' ? published : '');
 %>
-<a href="<%= typeof watchHref !== 'undefined' ? watchHref : '/watch?v=' + vid %>" class="video-card"<%= typeof cardAttrs !== 'undefined' ? ' ' + cardAttrs : '' %>>
+<a href="<%= typeof watchHref !== 'undefined' ? watchHref : '/watch?v=' + vid %>" class="video-card" data-video-id="<%= vid %>"<% if (_categoryIds[vid]) { %> data-upload-category-id="<%= _categoryIds[vid] %>" data-upload-category-title="<%= _categoryTitles[vid] || '' %>"<% } %><%= typeof cardAttrs !== 'undefined' ? ' ' + cardAttrs : '' %>>
   <div class="video-thumb-wrap">
     <img data-src="/api/stream/<%= vid %>/thumb" alt="" class="video-thumb lazy-thumb" width="320" height="180">
     <% if (_liveStatuses[vid] === 'is_live') { %><span class="video-badge live" data-video-id="<%= vid %>" data-live-status="is_live">LIVE</span><% } else if (_liveStatuses[vid] === 'is_upcoming') { %><span class="video-badge upcoming" data-video-id="<%= vid %>" data-live-status="is_upcoming">UPCOMING</span><% } else { %><span class="video-duration" data-video-id="<%= vid %>" data-live-status="<%= _liveStatuses[vid] || 'not_live' %>"<% if (_durationSeconds[vid]) { %> data-duration-seconds="<%= _durationSeconds[vid] %>"<% } %>><%= _durations[vid] || '' %></span><% } %>

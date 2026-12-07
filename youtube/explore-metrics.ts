@@ -136,6 +136,7 @@ interface DiversityVideo {
   title: string;
   channelId: string;
   reason?: string;
+  topicKeys?: string[];
 }
 
 function jaccardDistance(setA: Set<string>, setB: Set<string>): number {
@@ -159,16 +160,20 @@ export function ensureTopicDiversity<T extends DiversityVideo>(
   lambda: number = 0.7,
   _minClusters: number = 3,
 ): T[] {
-  if (videos.length <= topN) return videos;
+  if (videos.length <= 1 || topN <= 1) return videos;
 
   const candidates = videos.slice(0, Math.max(topN * 2, 20)); // pool to pick from
-  const rest = videos.slice(topN);
+  const rest = videos.slice(candidates.length);
 
-  // Tokenize each candidate; fall back to channelId for short titles
+  // Prefer normalized multi-label topics. Fall back to title tokens and then
+  // channel identity while older metadata is being enriched.
   const tokenSets: Map<number, Set<string>> = new Map();
   for (let i = 0; i < candidates.length; i++) {
+    const topicKeys = candidates[i].topicKeys?.filter(Boolean) || [];
     const tokens = tokenize(candidates[i].title);
-    tokenSets.set(i, tokens.length >= 3
+    tokenSets.set(i, topicKeys.length
+      ? new Set(topicKeys)
+      : tokens.length >= 3
       ? new Set(tokens)
       : new Set([`__ch_${candidates[i].channelId}`]));
   }
@@ -214,10 +219,10 @@ export function ensureTopicDiversity<T extends DiversityVideo>(
 
   // Build result: re-ranked top N + unchanged rest
   const reranked = selected.map(i => candidates[i]);
-  // Append any remaining from the original top pool that weren't selected
+  // Append every unselected pool item exactly once in its original order.
   const selectedSet = new Set(selected);
-  for (let i = 0; i < Math.min(topN, candidates.length); i++) {
-    if (!selectedSet.has(i)) rest.unshift(candidates[i]);
+  for (let i = 0; i < candidates.length; i++) {
+    if (!selectedSet.has(i)) rest.push(candidates[i]);
   }
 
   return [...reranked, ...rest];

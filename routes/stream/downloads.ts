@@ -377,6 +377,8 @@ function cleanupBgDownload(key) {
   discardDownloadProgress(videoId);
   if (getVideoDownloads(videoId).size === 0) {
     downloadRequirements.delete(videoId);
+  }
+  if (!hasActiveDownload(videoId)) {
     void releaseDownloadStorage(videoId).catch(error => {
       console.warn(`[bg-cache] storage reservation release failed for ${videoId}:`, error.message);
     });
@@ -429,6 +431,8 @@ function mountDownloadRoutes(router: import('express').Router) {
       viewCount: viewCountKnown ? Number(cardMetadata.viewCounts[videoId]) : null,
       viewCountKnown,
       publishedAt: cardMetadata.publishedAt[videoId] || '',
+      categoryId: cardMetadata.categoryIds[videoId] || '',
+      categoryTitle: cardMetadata.categoryTitles[videoId] || '',
     };
 
     res.json({

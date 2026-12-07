@@ -276,15 +276,18 @@ class SharedLRUMap extends LRUMap {
    * Async get — checks L1, then Redis on miss. Populates L1 on Redis hit.
    * Returns the value or undefined.
    */
-  async getAsync(key) {
+  async getAsync(key, { skipLocal = false } = {}) {
     // L1 check (sync, fast path)
     const l1 = super.get(key);
     if (l1 !== undefined) {
       if (!l1?.expires || Date.now() < l1.expires) {
-        incrementMetric('cache_requests_total', { namespace: this._ns || 'local', result: 'l1_hit' });
-        return l1;
+        if (!skipLocal) {
+          incrementMetric('cache_requests_total', { namespace: this._ns || 'local', result: 'l1_hit' });
+          return l1;
+        }
+      } else {
+        this.deleteLocal(key);
       }
-      this.deleteLocal(key);
     }
 
     // A synchronous delete intentionally updates L1 immediately while its

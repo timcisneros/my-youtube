@@ -11,6 +11,13 @@ import { refreshVideoMetadata } from '../lib/duration-metadata.js';
 import { publishVideoStatus } from '../lib/video-status-topic.js';
 import { publishVideoDetails } from '../lib/video-details-topic.js';
 import { channelHandleFromUrl } from '../lib/channel-handle.js';
+import { normalizeYouTubeVideoCategory } from '../lib/youtube-video-categories.js';
+import {
+  DERIVED_TOPIC_MODEL_VERSION,
+  UPSTREAM_TOPIC_MODEL_VERSION,
+  deriveVideoTopics,
+  extractUpstreamVideoTopics,
+} from '../lib/video-topics.js';
 
 const inFlightVideoDetails = new Map<string, ReturnType<typeof fetchInitialVideoDetails>>();
 const inFlightEnrichment = new Map<string, Promise<unknown>>();
@@ -27,6 +34,7 @@ function mergeVideoDetailSources(primary, extraction) {
   const merged = { ...extraction, ...primary };
   const textFields = [
     'title', 'description', 'channelTitle', 'channelId', 'channelHandle', 'publishedAt',
+    'categoryId', 'categoryTitle',
   ];
   for (const field of textFields) {
     if (!primary[field] && extraction[field]) merged[field] = extraction[field];
@@ -40,6 +48,9 @@ function mergeVideoDetailSources(primary, extraction) {
     || merged.subscriberCount != null;
   if (!Array.isArray(primary.descriptionLinks) && Array.isArray(extraction.descriptionLinks)) {
     merged.descriptionLinks = extraction.descriptionLinks;
+  }
+  if ((!Array.isArray(primary.topics) || primary.topics.length === 0) && Array.isArray(extraction.topics)) {
+    merged.topics = extraction.topics.map(topic => ({ ...topic }));
   }
   // The extraction result owns playability/live state and is refreshed with
   // the stream. A stale oEmbed/Watch Next status must not turn a live video
@@ -125,7 +136,10 @@ async function fetchInitialVideoDetails(videoId) {
   // Check DB for live status (persisted from previous extractions)
   const liveStatus = await db.getLiveStatus(videoId) || undefined;
 
-  const data = { videoId, title, description: '', channelTitle, channelId, publishedAt: '', viewCount: null, likeCount: null, liveStatus };
+  const data = {
+    videoId, title, description: '', channelTitle, channelId, publishedAt: '',
+    viewCount: null, likeCount: null, liveStatus, categoryId: '', categoryTitle: '',
+  };
   // Short TTL — full details will overwrite when fetched
   await cache.videoDetails.setAsync(videoId, { data, expires: Date.now() + 5 * 60 * 1000 });
   return data;
@@ -155,6 +169,24 @@ async function cacheVideoDetailsFromInfo(videoId, info) {
     : info.view_count != null ? String(info.view_count) : null;
   const likeCount = info.like_count != null ? String(info.like_count) : null;
   const subscriberCount = info.channel_follower_count != null ? String(info.channel_follower_count) : null;
+  const categoryInputPresent = Object.prototype.hasOwnProperty.call(info, 'category_id')
+    || Object.prototype.hasOwnProperty.call(info, 'category')
+    || Object.prototype.hasOwnProperty.call(info, 'categories');
+  const category = normalizeYouTubeVideoCategory({
+    id: info.category_id,
+    title: info.category || (Array.isArray(info.categories) ? info.categories[0] : ''),
+  });
+  const upstreamTopics = extractUpstreamVideoTopics({
+    topicCategories: info.topic_categories || info.topicCategories,
+    relevantTopicIds: info.topic_ids || info.relevantTopicIds,
+    topicDetails: info.topicDetails,
+  });
+  const derivedTopics = deriveVideoTopics({
+    title,
+    tags: info.tags || info.keywords,
+    description,
+    uploadCategoryTitle: category.categoryTitle,
+  });
 
   // Save channel info to DB so the channel page can find it later
   if (channelId && channelTitle) {
@@ -171,7 +203,7 @@ async function cacheVideoDetailsFromInfo(videoId, info) {
   const persistedDuration = duration != null ? duration : 0;
   const numericViewCount = viewCount === null ? null : Number(viewCount);
   const hasViewCount = numericViewCount !== null && Number.isFinite(numericViewCount) && numericViewCount >= 0;
-  if (duration != null || liveStatus !== 'not_live' || hasViewCount || publishedAt) {
+  if (duration != null || liveStatus !== 'not_live' || hasViewCount || publishedAt || categoryInputPresent) {
     const metadataViewCount = hasViewCount ? Math.floor(numericViewCount) : null;
     void Promise.resolve(db.setVideoMetadata(
       videoId,
@@ -179,7 +211,13 @@ async function cacheVideoDetailsFromInfo(videoId, info) {
       liveStatus,
       metadataViewCount,
       publishedAt,
-      { title, channelTitle, channelId },
+      {
+        title, channelTitle, channelId,
+        ...(categoryInputPresent ? {
+          categoryId: category.categoryId,
+          categoryTitle: category.categoryTitle,
+        } : {}),
+      },
     ))
       .then(() => publishVideoStatus({
         id: videoId,
@@ -190,6 +228,8 @@ async function cacheVideoDetailsFromInfo(videoId, info) {
         title,
         channelTitle,
         channelId,
+        categoryId: category.categoryId,
+        categoryTitle: category.categoryTitle,
       }))
       .catch(() => {});
   }
@@ -200,12 +240,31 @@ async function cacheVideoDetailsFromInfo(videoId, info) {
   if (description) {
     void Promise.resolve(db.setVideoDescription(videoId, description.slice(0, 2000))).catch(() => {});
   }
+  if (upstreamTopics.length) {
+    void Promise.resolve(db.setVideoTopics(
+      videoId,
+      upstreamTopics,
+      'youtube',
+      UPSTREAM_TOPIC_MODEL_VERSION,
+    )).catch(() => {});
+  }
+  if (derivedTopics.length) {
+    void Promise.resolve(db.setVideoTopics(
+      videoId,
+      derivedTopics,
+      'derived',
+      DERIVED_TOPIC_MODEL_VERSION,
+    )).catch(() => {});
+  }
   const data = {
     videoId, title, description, channelTitle, channelId, channelHandle,
     publishedAt, viewCount, likeCount, subscriberCount,
     viewCountKind: isLive ? 'concurrent' : 'lifetime',
     subscriberCountResolved: subscriberCount != null,
     duration, liveStatus,
+    categoryId: category.categoryId,
+    categoryTitle: category.categoryTitle,
+    topics: [...upstreamTopics, ...derivedTopics],
   };
   // Live streams get a short TTL — viewer count changes constantly
   const ttl = isLive ? LIVE_VIDEO_DETAILS_TTL_MS : VIDEO_DETAILS_TTL;
@@ -317,6 +376,8 @@ function mergeRefreshedVideoDetails(cachedVideo, snapshot, metadata) {
     if (!video.title && metadata.title) video.title = metadata.title;
     if (!video.channelTitle && metadata.channelTitle) video.channelTitle = metadata.channelTitle;
     if (!video.channelId && metadata.channelId) video.channelId = metadata.channelId;
+    if (!video.categoryId && metadata.categoryId) video.categoryId = metadata.categoryId;
+    if (!video.categoryTitle && metadata.categoryTitle) video.categoryTitle = metadata.categoryTitle;
   }
   return video;
 }

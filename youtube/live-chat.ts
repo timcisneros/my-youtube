@@ -14,6 +14,13 @@ import { getWatchNextSnapshot } from './watch-next.js';
 
 type LiveChatMode = 'live' | 'replay';
 
+class LiveChatContinuationRejectedError extends Error {
+  constructor(status: number) {
+    super(`YouTube live chat returned ${status}`);
+    this.name = 'LiveChatContinuationRejectedError';
+  }
+}
+
 type LiveChatBadgeType = 'owner' | 'moderator' | 'member' | 'verified' | 'top-fan' | 'other';
 
 interface LiveChatAuthorBadge {
@@ -423,6 +430,9 @@ async function requestLiveChatPage(
     });
     if (!response.ok) {
       await response.body?.cancel().catch(() => {});
+      if (response.status === 400 || response.status === 410) {
+        throw new LiveChatContinuationRejectedError(response.status);
+      }
       throw new Error(`YouTube live chat returned ${response.status}`);
     }
     const data = await readJsonBounded(response, 4 * 1024 * 1024, 'live-chat-response-too-large');
@@ -487,33 +497,29 @@ async function getLiveChatPage(options: {
   }
 
   const key = createHash('sha256')
-    .update(`${options.mode}|${initialContinuation ? 'bootstrap' : 'poll'}|${continuation}|${options.mode === 'replay' ? Math.floor(offsetMs / 1_000) : ''}`)
+    .update(`${options.videoId}|${options.mode}|${initialContinuation ? 'bootstrap' : 'poll'}|${continuation}|${options.mode === 'replay' ? Math.floor(offsetMs / 1_000) : ''}`)
     .digest('base64url');
-  try {
-    return await runBoundedSingleFlight(
-      liveChatInflight,
-      key,
-      () => initialContinuation
-        ? requestInitialLiveChatPage(continuation, options.mode)
-        : requestLiveChatPage(continuation, options.mode, offsetMs),
-      liveChatSingleFlight,
-    );
-  } catch (error) {
-    // Initial continuations can expire in the shared Watch Next cache. Refresh
-    // the producer once and retry only when YouTube supplies a new token.
-    if (initialContinuation) {
-      const refreshed = await getWatchNextSnapshot(options.videoId, { forceRefresh: true }).catch(() => null);
-      if (refreshed?.liveChatContinuation
-        && refreshed.liveChatContinuation !== initialContinuation) {
-        return requestInitialLiveChatPage(refreshed.liveChatContinuation, options.mode);
+  return runBoundedSingleFlight(liveChatInflight, key, async () => {
+    try {
+      return initialContinuation
+        ? await requestInitialLiveChatPage(continuation, options.mode)
+        : await requestLiveChatPage(continuation, options.mode, offsetMs);
+    } catch (error) {
+      // Cached bootstrap tokens and active live continuations can both expire.
+      if (initialContinuation || (options.mode === 'live' && error instanceof LiveChatContinuationRejectedError)) {
+        const refreshed = await getWatchNextSnapshot(options.videoId, { forceRefresh: true }).catch(() => null);
+        if (refreshed?.liveChatContinuation && refreshed.liveChatContinuation !== continuation) {
+          return requestInitialLiveChatPage(refreshed.liveChatContinuation, options.mode);
+        }
       }
+      throw error;
     }
-    throw error;
-  }
+  }, liveChatSingleFlight);
 }
 
 export {
   getLiveChatPage,
+  LiveChatContinuationRejectedError,
   parseLiveChatResponse,
 };
 export type { LiveChatPage };

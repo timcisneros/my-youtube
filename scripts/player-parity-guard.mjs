@@ -1,5 +1,4 @@
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
-import { readNativeEngineSource } from '../tests/helpers/player-source.mjs';
 
 function fail(message) {
   console.error(`[player-parity-guard] ${message}`);
@@ -156,7 +155,8 @@ listSourceFiles('.').forEach((path) => {
   }
 });
 
-const nativeEngine = readNativeEngineSource();
+const nativeEngineSource = 'player/native-player-engine.js';
+const nativeEngine = listSourceFiles('player').map(readText).join('\n');
 const abrController = readText('public/player-abr-controller.js');
 [
   'PlayerEngine.prototype._fallbackToShaka',
@@ -167,7 +167,7 @@ const abrController = readText('public/player-abr-controller.js');
   'shaka-fallback',
   'window._shakaPlayer',
 ].forEach((needle) => {
-  assertNoAssetReference('player/native-engine', nativeEngine, needle, 'native engine must not contain retired Shaka fallback code');
+  assertNoAssetReference(nativeEngineSource, nativeEngine, needle, 'native engine must not contain retired Shaka fallback code');
 });
 
 [
@@ -177,7 +177,7 @@ const abrController = readText('public/player-abr-controller.js');
   ['var hlsUrl = stampUri(this, url);', 'HLS playback sources must stamp stream-tokened API URLs before provider selection'],
   ['if (shouldUseFirstPartyHls(hlsUrl) || !canPlayNativeHls(this.video))', 'internal HLS playback sources must prefer the first-party HLS provider'],
   ['function shouldUseFirstPartyHls(url)', 'native engine must identify internal HLS streams that need first-party refresh/retry control'],
-  ['new NativeHlsProvider(this, hlsUrl)', 'MSE HLS provider must receive the stamped HLS URL'],
+  ['new NativeHlsProvider(this._providerHost, hlsUrl)', 'MSE HLS provider must receive the stamped HLS URL'],
   ["var queryIndex = withoutHash.indexOf('?');", 'stream token stamping must preserve existing query-string separators'],
   ["return path + '?' + parts.join('&') + hash;", 'stream token restamping must not turn ?u= into &u= on HLS proxy URLs'],
   ['if (!segments.length && targetDuration > 0) timeline = (mediaSequence + skippedSegmentCount) * targetDuration;', 'HLS live and delta playlists must advance the playback timeline from the first represented media sequence'],
@@ -187,7 +187,7 @@ const abrController = readText('public/player-abr-controller.js');
   ['LOW_LATENCY_BUFFER_AHEAD', 'LL-HLS must use a latency-preserving forward buffer'],
   ['this.liveWindowDriftRecoveryCount = 0;', 'first-party HLS must track live-window drift recovery attempts'],
   ['this.vodEndOfStreamCount = 0;', 'native MSE providers must track explicit VOD end-of-stream closure'],
-  ['this.engine._assetUri = this.playlistUrl;', 'first-party HLS must expose an adaptive asset URI for quality menu detection'],
+  ['this.host.setAssetUri(this.playlistUrl);', 'first-party HLS must expose an adaptive asset URI for quality menu detection'],
   ['var target = this._defaultLiveStartTime();', 'first-party HLS startup must begin far enough behind live edge to avoid immediate underrun'],
   ['NativeHlsProvider.prototype._defaultLiveStartTime = function ()', 'first-party HLS must compute a stable default live start time'],
   ['return this.live ? Math.max(goal, LIVE_BUFFER_AHEAD) : goal;', 'first-party HLS live streams must use the live buffer target'],
@@ -196,7 +196,7 @@ const abrController = readText('public/player-abr-controller.js');
   ['var abrUpgradeIsSafe = AbrController.upgradeIsSafe;', 'native providers must share one upgrade safety policy'],
   ['this.variantSwitchInFlight = false;', 'first-party HLS must serialize rendition metadata transitions'],
   ['self._appendedVideoInitKey = videoInitKey;', 'first-party HLS must append the selected rendition initialization segment'],
-  ['NativeHlsProvider.prototype._maybeRefreshLiveLowBuffer = function (ahead)', 'first-party HLS must refresh live playlists immediately when live-edge buffer is low'],
+  ['NativeHlsProvider.prototype._maybeRefreshLiveLowBuffer = maybeRefreshHlsLiveLowBuffer;', 'first-party HLS must wire low-buffer playlist refresh'],
   ['NativeHlsProvider.prototype._recoverLiveWindowDrift = function (ahead)', 'first-party HLS must recover when a live playlist window moves past the buffered edge'],
   ["this.lastError = 'hls-live-window-drift';", 'first-party HLS live-window drift recovery must be observable in stats'],
   ['liveLowBufferRefreshCount: this.liveLowBufferRefreshCount || 0', 'first-party HLS stats must expose low-buffer live refreshes'],
@@ -278,9 +278,9 @@ const abrController = readText('public/player-abr-controller.js');
   ['function jumpDeclaredManifestGap(provider, type)', 'native adaptive providers must traverse only manifest-authorized large timeline gaps'],
   ['function allSegmentsDeclaredGap(segments)', 'first-party HLS must recognize renditions whose manifests forbid every media request'],
   ['this.suppressedAudioGapTrack = audioOnlyGaps;', 'first-party HLS must not create an empty audio SourceBuffer that blocks playable video'],
-  ['NativeHlsProvider.prototype._reconcileTrackLifecycle = function (generation)', 'first-party HLS must generation-guard rendition reactivation after transient all-gap windows'],
-  ['NativeHlsProvider.prototype._beginTrackTransition = function (reason)', 'first-party HLS quality and audio switches must use a shared transition transaction'],
-  ['NativeHlsProvider.prototype._rollbackTrackTransition = function (transaction)', 'first-party HLS track transitions must restore the prior manifest and SourceBuffer state on failure'],
+  ['NativeHlsProvider.prototype._reconcileTrackLifecycle = reconcileHlsTrackLifecycle;', 'first-party HLS must generation-guard rendition reactivation after transient all-gap windows'],
+  ['NativeHlsProvider.prototype._beginTrackTransition = beginHlsTrackTransition;', 'first-party HLS quality and audio switches must use a shared transition transaction'],
+  ['NativeHlsProvider.prototype._rollbackTrackTransition = rollbackHlsTrackTransition;', 'first-party HLS track transitions must restore the prior manifest and SourceBuffer state on failure'],
   ['function clearSourceBuffer(sb)', 'explicit rendition switches must clear the complete future SourceBuffer range'],
   ['sourceBuffer.changeType(mimeType);', 'first-party HLS must change SourceBuffer types before cross-codec rendition appends'],
   ["new Error('hls-' + kind + '-sourcebuffer-rebuild-failed')", 'first-party HLS must rebuild SourceBuffers when changeType is unavailable'],
@@ -325,21 +325,21 @@ const abrController = readText('public/player-abr-controller.js');
   ["self.lastSwitchReason = 'startup-master-refresh';", 'first-party HLS master refresh must be observable in stats'],
   ["self.lastSwitchReason = 'startup-playlist-fallback';", 'first-party HLS startup variant fallback must be observable in stats'],
   ['/(range|manifest)-http-(403|404|410|416|5\\d\\d)|Failed to fetch|Load failed|network/i', 'refreshable HLS request classification must include media playlist HTTP failures'],
-  ["new NativeUrlProvider(this, url, 'progressive', variants)", 'progressive URL provider must receive its atomic descriptor variants'],
-].forEach(([needle, message]) => assertIncludes('player/native-engine', nativeEngine, needle, message));
+  ["new NativeUrlProvider(this._providerHost, url, 'progressive', variants)", 'progressive URL provider must receive its atomic descriptor variants'],
+].forEach(([needle, message]) => assertIncludes(nativeEngineSource, nativeEngine, needle, message));
 
-if (!/this\.muxedTsAudio\s*&& this\.audioSb\s*&& !sourceBufferCoversPlayableEnd\(this\.audioSb, playableSegmentEnd\(this\.segments\)\)/.test(nativeEngine)) {
-  fail('Muxed HLS VOD must verify audio reaches the playable end before closing MSE');
+if (!/this\.muxedTsAudio\s+&& this\.audioSb\s+&& !sourceBufferCoversPlayableEnd\(this\.audioSb, playableSegmentEnd\(this\.segments\)\)/.test(nativeEngine)) {
+  fail('player/hls-provider.js: muxed HLS VOD must verify audio reaches the playable end before closing MSE');
 }
 
 [
   ['function sampleDuration(state, elapsedMs, timeToFirstByteMs)', 'shared ABR must separate request latency from transfer throughput'],
-  ['function upgradeIsSafe(state, candidate, bufferAhead)', 'shared ABR upgrades must fit within the current starvation budget'],
+  ['function upgradeIsSafe(state, candidate, bufferAhead, abr)', 'shared ABR upgrades must fit within the current starvation budget'],
   ['function automaticSwitchHasRunway(state)', 'shared ABR must prevent terminal rendition churn'],
 ].forEach(([needle, message]) => assertIncludes('public/player-abr-controller.js', abrController, needle, message));
 
 assertNoAssetReference(
-  'player/native-engine',
+  nativeEngineSource,
   nativeEngine,
   'hlsFmp4TimestampOffset(self, track, seg)',
   'first-party HLS fMP4 must not add playlist time on top of embedded tfdt timestamps'

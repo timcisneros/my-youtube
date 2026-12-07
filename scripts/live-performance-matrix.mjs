@@ -99,6 +99,8 @@ const outageAfterSeconds = smoke ? 2 : boundedInteger('LIVE_MATRIX_OUTAGE_AFTER_
 const outageDurationSeconds = smoke ? 3 : boundedInteger('LIVE_MATRIX_OUTAGE_DURATION_SECONDS', 20, 5, 120);
 const outputDir = path.resolve(process.env.LIVE_MATRIX_OUTPUT_DIR || 'tmp/live-canary/matrix');
 const canaryPath = path.resolve('scripts/live-performance-canary.mjs');
+const watchQuery = process.env.LIVE_CANARY_WATCH_QUERY || '';
+const fixtureRunId = `${process.pid}-${Date.now()}`;
 
 const scenarios = [];
 if (browsers.includes('chromium')) {
@@ -197,11 +199,22 @@ if (process.argv.includes('--preflight')) {
 
 mkdirSync(outputDir, { recursive: true });
 
+function scenarioWatchQuery(scenario) {
+  const query = new URLSearchParams(watchQuery);
+  if (query.get('fixtureQuality') !== '1080' && query.get('fixtureQuality') !== 'adaptive') return watchQuery;
+  // Each local fixture session starts its finite live window on the first MPD request.
+  const prefix = (query.get('fixtureLiveKey') || 'matrix').slice(0, 40);
+  query.set('fixtureLiveKey', `${prefix}-${fixtureRunId}-${scenario.name}`);
+  query.set('fixtureQuality', scenario.requireTarget ? '1080' : 'adaptive');
+  return query.toString();
+}
+
 function runScenario(scenario) {
   const output = path.join(outputDir, `${scenario.name}.json`);
   const env = {
     ...process.env,
     LIVE_CANARY_VIDEO_ID: scenario.videoId || primaryVideoId,
+    LIVE_CANARY_WATCH_QUERY: scenarioWatchQuery(scenario),
     LIVE_CANARY_DURATION_SECONDS: String(scenario.duration),
     LIVE_CANARY_FANOUT_VIEWERS: String(fanoutViewers),
     LIVE_CANARY_FANOUT_SECONDS: String(smoke ? 5 : 20),

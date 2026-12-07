@@ -1,3 +1,4 @@
+import { watchCompletionSql } from './watch-progress.js';
 import type { RSSChannelStatsRow, RSSData, RSSVideoRow } from '../types.js';
 import { WATCH_LATER_PLAYLIST_ID } from './system-playlists.js';
 
@@ -11,6 +12,7 @@ interface SQLiteExploreRssSnapshotArgs {
   candidateLimit: number;
   watchMaxAgeDays: number;
   deepCutBefore: string;
+  excludedWatchVideoIds?: readonly string[];
 }
 
 const sqliteCandidateStatementCache = new WeakMap<object, { all(...params: unknown[]): unknown[] }>();
@@ -23,14 +25,15 @@ const SQLITE_EXPLORE_RSS_CANDIDATES_SQL = `
   LEFT JOIN watch_time wt
     ON wt.user_id = ? AND wt.video_id = rv.video_id
     AND wt.updated_at > datetime('now', '-' || ? || ' days')
+    AND wt.video_id NOT IN (SELECT value FROM json_each(?))
   WHERE rv.channel_rank <= ?
     AND NOT EXISTS (SELECT 1 FROM tags t WHERE t.user_id = ? AND t.video_id = rv.video_id)
     AND NOT EXISTS (SELECT 1 FROM dismissals d WHERE d.user_id = ? AND d.video_id = rv.video_id)
     AND NOT EXISTS (SELECT 1 FROM channel_mutes m WHERE m.user_id = ? AND m.channel_id = rv.channel_id)
     AND (
       wt.video_id IS NULL OR wt.duration <= 0
-      OR (wt.last_position != 0 AND wt.last_position / wt.duration < 0.5)
-      OR ((wt.last_position = 0 OR wt.last_position / wt.duration > 0.9) AND (
+      OR ${watchCompletionSql('wt')} < 0.5
+      OR (${watchCompletionSql('wt')} >= 0.9 AND (
         EXISTS (SELECT 1 FROM channel_boosts b WHERE b.user_id = ? AND b.channel_id = rv.channel_id)
         OR EXISTS (SELECT 1 FROM local_playlist_items watch_later
           WHERE watch_later.user_id = ?
@@ -111,6 +114,7 @@ function querySqliteExploreRssSnapshot(
     args.userId,
     args.userId,
     args.watchMaxAgeDays,
+    JSON.stringify(args.excludedWatchVideoIds ?? []),
     args.perChannelLimit,
     args.userId,
     args.userId,

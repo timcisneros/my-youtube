@@ -14,7 +14,7 @@ describe('subscription page parsing', () => {
     assert.match(source, /<details class="advanced-import">\s*<summary>Other import methods<\/summary>/);
     assert.equal((source.match(/id="account-cookies-file"/g) || []).length, 1);
     assert.doesNotMatch(source, /id="(?:cookies-file|cookie-upload-file)"/);
-    assert.match(source, /This saves them for playback and imports the full account/);
+    assert.match(source, /The upload is saved for playback after import/);
     assert.match(source, /Subscriptions only: import a CSV or OPML export/);
   });
 

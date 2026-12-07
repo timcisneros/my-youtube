@@ -1,7 +1,11 @@
 import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
 import { readFileSync } from 'node:fs';
+import { createServer } from 'node:net';
+import { once } from 'node:events';
 import { resolve } from 'node:path';
 import { describe, it } from 'node:test';
+import { promisify } from 'node:util';
 import {
   loadRuntimeConfig,
   validatedOperationalEnvironment,
@@ -31,6 +35,34 @@ describe('central runtime configuration', () => {
     assert.deepEqual(config.workers.requiredCapabilities, ['playlist-refresh']);
   });
 
+  it('keeps the download queue unavailable after Redis closes during startup', async t => {
+    const endpoint = createServer(socket => {
+      socket.on('error', () => socket.destroy());
+      socket.once('data', () => socket.end());
+    });
+    t.after(() => endpoint.close());
+    endpoint.listen(0, '127.0.0.1');
+    await once(endpoint, 'listening');
+    await promisify(execFile)(process.execPath, ['--import', 'tsx', '--input-type=module', '-e', `
+      import assert from 'node:assert/strict';
+      import { closeDownloadQueue, hasDownloadQueue, initDownloadQueue } from './lib/download-queue.ts';
+      try {
+        assert.equal(await initDownloadQueue(), false);
+        assert.equal(hasDownloadQueue(), false);
+      } finally {
+        await closeDownloadQueue();
+      }
+    `], {
+      cwd: repositoryRoot,
+      env: {
+        ...process.env,
+        QUEUE_REDIS_URL: `redis://127.0.0.1:${endpoint.address().port}`,
+        REDIS_CONNECT_TIMEOUT_MS: '2500',
+      },
+      timeout: 8_000,
+    });
+  });
+
   it('prevents operational modules from bypassing the validated environment boundary', () => {
     const productionFiles = [
       'auth.ts',
@@ -38,6 +70,15 @@ describe('central runtime configuration', () => {
       'db-pg.ts',
       'download-worker.ts',
       'extraction-worker.ts',
+      'lib/database/postgres-schema.ts',
+      'lib/database/postgres/connection.ts',
+      'lib/database/sqlite-schema.ts',
+      'lib/database/sqlite/connection.ts',
+      'lib/server/lifecycle.ts',
+      'lib/server/request-middleware.ts',
+      'lib/server/sessions.ts',
+      'routes/health.ts',
+      'routes/player-telemetry.ts',
       'server.ts',
     ];
     for (const relativePath of productionFiles) {

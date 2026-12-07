@@ -7,7 +7,7 @@ import { createRequire } from 'node:module';
 import { promisify } from 'util';
 import { randomUUID } from 'node:crypto';
 import { acquireLock, releaseLock, renewLock } from './lib/cache.js';
-import { cookieFilePath } from './lib/cookie-file.js';
+import { cookieFilePath, saveCookieFile } from './lib/cookie-file.js';
 const execFileAsync = promisify(execFile);
 const require = createRequire(import.meta.url);
 let developmentYtdlpBin = '';
@@ -167,20 +167,12 @@ async function refreshCookiesFile(options: CookieRefreshOptions = {}) {
         '--cookies', tmpPath,
         '--skip-download', '--', 'dQw4w9WgXcQ'
       ], { timeout: 15000, signal: options.signal });
+    await fs.promises.writeFile(tmpPath, '# Netscape HTTP Cookie File\n', { mode: 0o600, flag: 'wx' });
     if (options.withSlot) await options.withSlot(task, { priority: 'background', signal: options.signal });
     else await task();
     try {
       await fs.promises.access(tmpPath);
-      // Sanitize: yt-dlp sometimes concatenates multiple cookie entries on one line.
-      // Keep only lines with exactly 7 tab-separated fields (valid Netscape format)
-      // and comment/blank lines.
-      const raw = await fs.promises.readFile(tmpPath, 'utf8');
-      const clean = raw.split('\n').filter(line => {
-        if (!line || line.startsWith('#') || line.startsWith('//')) return true;
-        return line.split('\t').length === 7;
-      }).join('\n');
-      await fs.promises.writeFile(tmpPath, clean);
-      await fs.promises.rename(tmpPath, COOKIES_FILE);
+      await saveCookieFile(await fs.promises.readFile(tmpPath, 'utf8'));
       console.log(`[ytdlp] cookies.txt refreshed from ${available[0]}`);
       return true;
     } catch (error) {

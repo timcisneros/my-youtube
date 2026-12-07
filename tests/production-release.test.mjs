@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { chmodSync, copyFileSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { chmodSync, copyFileSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { test } from 'node:test';
@@ -28,6 +28,15 @@ function createHarness() {
   const dockerMock = `#!/bin/sh
 printf '%s|%s|%s\\n' "\${RELEASE_SHA:-unset}" "\${DATABASE_MIGRATION_PHASE:-unset}" "$*" >> "$RELEASE_TEST_LOG"
 case " $* " in
+  *" up -d --no-deps web_blue "*) printf '%s\\n' "$WEB_BLUE_RELEASE" > "$RELEASE_TEST_LOG.web_blue" ;;
+  *" up -d --no-deps web_green "*) printf '%s\\n' "$WEB_GREEN_RELEASE" > "$RELEASE_TEST_LOG.web_green" ;;
+esac
+case " $* " in
+  *" exec -T edge nginx -s reload "*)
+    if [ "\${FAIL_GATEWAY_RELOAD:-}" = 1 ]; then exit 1; fi
+    ;;
+esac
+case " $* " in
   *" exec -T web_blue "*|*" exec -T web_green "*|*" exec -T edge "*)
     if [ -n "\${FAIL_RELEASE:-}" ] && [ "\${RELEASE_SHA:-}" = "$FAIL_RELEASE" ]; then
       exit 1
@@ -39,6 +48,13 @@ exit 0
   writeFileSync(join(binaryDirectory, 'docker'), dockerMock);
   writeFileSync(join(binaryDirectory, 'flock'), '#!/bin/sh\nexit 0\n');
   writeFileSync(join(binaryDirectory, 'sleep'), '#!/bin/sh\nexit 0\n');
+  writeFileSync(join(binaryDirectory, 'curl'), `#!/bin/sh
+if [ "\${FAIL_PUBLIC_HEALTH_ONCE:-}" = 1 ] && [ ! -e "$RELEASE_TEST_LOG.health-failed" ]; then
+  : > "$RELEASE_TEST_LOG.health-failed"
+  exit 22
+fi
+exit 0
+`, { mode: 0o755 });
   chmodSync(join(binaryDirectory, 'docker'), 0o755);
   chmodSync(join(binaryDirectory, 'flock'), 0o755);
   chmodSync(join(binaryDirectory, 'sleep'), 0o755);
@@ -48,6 +64,7 @@ exit 0
     PATH: `${binaryDirectory}:${process.env.PATH}`,
     APP_IMAGE: 'registry.example/my-youtube/app',
     EDGE_IMAGE: 'registry.example/my-youtube/edge',
+    PUBLIC_HEALTH_URL: 'http://release.fixture.invalid',
     RELEASE_TEST_LOG: join(root, 'release.log'),
   };
 
@@ -66,6 +83,9 @@ exit 0
     },
     state(name) {
       return readFileSync(join(root, '.release-state', name), 'utf8').trim();
+    },
+    runningRevision(slot) {
+      return readFileSync(join(root, `release.log.web_${slot}`), 'utf8').trim();
     },
     log() {
       return readFileSync(join(root, 'release.log'), 'utf8');
@@ -124,6 +144,58 @@ test('production release leaves the active slot untouched after candidate readin
   assert.doesNotMatch(brokenLog, /nginx -s reload/);
 });
 
+test('production release restores the active upstream file when Nginx reload fails', () => {
+  const harness = createHarness();
+  const healthy = 'a'.repeat(40);
+  const candidate = 'b'.repeat(40);
+  harness.run('deploy', healthy);
+  const before = harness.log().length;
+
+  assert.throws(() => harness.run('deploy', candidate, { FAIL_GATEWAY_RELOAD: '1' }), error => {
+    assert.match(error.stderr, /restoring slot blue/);
+    assert.match(error.stderr, /automatic gateway rollback failed/);
+    return true;
+  });
+  assert.equal(harness.state('current'), healthy);
+  assert.equal(harness.state('active-slot'), 'blue');
+  assert.match(harness.state('nginx/active-upstream.conf'), /server web_blue:3000/);
+  assert.equal(harness.log().slice(before).match(/nginx -s reload/g)?.length, 2);
+});
+
+test('manual rollback restores the current upstream file when Nginx reload fails', () => {
+  const harness = createHarness();
+  const previous = 'a'.repeat(40);
+  const current = 'b'.repeat(40);
+  harness.run('deploy', previous);
+  harness.run('deploy', current);
+
+  assert.throws(() => harness.run('rollback', current, { FAIL_GATEWAY_RELOAD: '1' }));
+  assert.equal(harness.state('current'), current);
+  assert.equal(harness.state('previous'), previous);
+  assert.equal(harness.state('active-slot'), 'green');
+  assert.match(harness.state('nginx/active-upstream.conf'), /server web_green:3000/);
+});
+
+test('manual rollback starts the recorded image after a failed deploy replaced its slot', t => {
+  const harness = createHarness();
+  t.after(() => rmSync(harness.root, { recursive: true, force: true }));
+  const previous = '1'.repeat(40);
+  const current = '2'.repeat(40);
+  const candidate = '3'.repeat(40);
+  harness.run('deploy', previous);
+  harness.run('deploy', current);
+
+  assert.throws(() => harness.run('deploy', candidate, { FAIL_PUBLIC_HEALTH_ONCE: '1' }));
+  assert.equal(harness.runningRevision('blue'), candidate);
+  assert.equal(harness.state('blue-release'), previous);
+  assert.equal(harness.state('active-slot'), 'green');
+
+  harness.run('rollback', current);
+  assert.equal(harness.runningRevision('blue'), previous);
+  assert.equal(harness.state('current'), previous);
+  assert.equal(harness.state('active-slot'), 'blue');
+});
+
 test('contract migrations retire the old generation before both slots are reseeded', () => {
   const harness = createHarness();
   const first = 'c'.repeat(40);
@@ -146,9 +218,13 @@ test('production workflow gates deployment on a real edge-to-app contract', () =
   assert.match(workflow, /edge-contract:[\s\S]*verify-edge-runtime\.sh/);
   assert.match(workflow, /deploy:[\s\S]*needs: \[prepare, publish, edge-contract\]/);
   assert.match(workflow, /Seed retained runtime assets from the healthy release/);
+  assert.match(workflow, /node scripts\/seed-runtime-assets\.mjs "\$STABLE_EDGE_IMAGE"/);
+  assert.match(workflow, /RETAINED_ASSETS: \$\{\{ needs\.publish\.outputs\.retained_assets \}\}/);
+  assert.match(verifier, /Checking retained runtime asset/);
   assert.match(workflow, /Retain this healthy edge generation for the next release/);
   assert.match(workflow, /deploy\/nginx-compose\.conf/);
   assert.match(verifier, /Accept-Encoding: br/);
+  assert.match(verifier, /server web:3000;[\s\S]*active-upstream\.conf[\s\S]*\$temp_dir\/runtime:\/etc\/nginx\/runtime:ro/);
   assert.match(verifier, /\/api\/stream\/PLAYERTEST1\/dash\.mpd/);
   assert.match(verifier, /Range: bytes=0-1023/);
 });

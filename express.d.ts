@@ -3,6 +3,8 @@ declare module 'express-session' {
     userId: string;
     cloudflareAccessSubject?: string;
     playbackQueue?: ReturnType<typeof import('./lib/playback-queue.js').activatePlaybackQueue>;
+    watchPlaybackAttemptId?: string;
+    watchPlaybackStartedAt?: number;
   }
 }
 

@@ -5,6 +5,7 @@
   streamToken,
   cookieOperator: typeof cookieOperator !== 'undefined' && cookieOperator,
   playbackAttemptId: typeof playbackAttemptId !== 'undefined' ? playbackAttemptId : '',
+  exploreSessionId: typeof exploreSessionId !== 'undefined' ? exploreSessionId : '',
   inlineMPD: typeof inlineMPD !== 'undefined' ? inlineMPD : '',
   playerDrmServers: typeof playerDrmServers !== 'undefined' ? playerDrmServers : {},
   downloadedHeight: typeof downloadedHeight !== 'undefined' ? downloadedHeight : 0,
@@ -29,6 +30,8 @@
   duration: video.duration || 0,
   startTime: startTime || 0,
   savedPosition: typeof savedPosition !== 'undefined' ? savedPosition : 0,
+  watchTimeServerMs: typeof watchTimeServerMs !== 'undefined' ? watchTimeServerMs : 0,
+  watchHistoryResetRevision: typeof watchHistoryResetRevision !== 'undefined' ? watchHistoryResetRevision : null,
   nativePlayerUrl: runtimeAssetUrl('native-player-engine.min.js'),
   liveChatWorkerUrl: runtimeAssetUrl('live-chat-worker.js'),
 }).replace(/</g, '\\u003c') %></template>

@@ -557,11 +557,12 @@ async function samplePlayback(context) {
     });
     startupPhase = 'video element';
     await page.locator('video').waitFor({ state: 'attached', timeout: startupTimeout(30_000) });
-  await page.evaluate(() => {
-    const video = document.querySelector('video');
-    video.muted = true;
-    return video.play().catch(() => {});
-  });
+    await page.evaluate(() => {
+      const video = document.querySelector('video');
+      video.muted = true;
+      // The timed readiness checks below own the deadline, even if play stays pending.
+      void video.play().catch(() => {});
+    });
     startupPhase = 'variant discovery';
     await page.waitForFunction(() => {
     const player = window._playerEngine?.getPlayer?.() || window._player;

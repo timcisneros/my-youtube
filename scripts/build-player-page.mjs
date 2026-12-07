@@ -12,9 +12,9 @@ import { buildSync, transformSync } from 'esbuild';
 
 const root = path.resolve(import.meta.dirname, '..');
 const playerPageEntry = 'player/player-page.js';
-const nativeEngineEntry = 'player/native-player-engine.js';
 const outputPath = path.join(root, 'public', 'player-page.js');
 const minOutputPath = path.join(root, 'public', 'player-page.min.js');
+const nativeEntry = 'player/native-player-engine.js';
 const nativeOutputPath = path.join(root, 'public', 'native-player-engine.js');
 const nativeMinOutputPath = path.join(root, 'public', 'native-player-engine.min.js');
 const telemetryOutputPath = path.join(root, 'public', 'player-telemetry.js');
@@ -47,24 +47,25 @@ function minify(source, sourcefile) {
   }).code;
 }
 
-// Keep one classic-script download per runtime for streamed pages and offline caches.
-function bundleBrowserScript(entryPoint) {
+function bundleClassicScript(entry) {
   return buildSync({
     absWorkingDir: root,
-    entryPoints: [entryPoint],
+    entryPoints: [entry],
     bundle: true,
     format: 'iife',
     platform: 'browser',
     target: 'es2020',
     legalComments: 'none',
     write: false,
-    banner: { js: `/* Generated from ${entryPoint} by pnpm run build:player-page. */` },
+    banner: { js: `/* Generated from ${entry} by pnpm run build:player-page. */` },
   }).outputFiles[0].text;
 }
 
-const output = bundleBrowserScript(playerPageEntry);
+// Keep the classic-script URLs for streaming navigation and offline caches.
+// Each module graph shares one versioned download and execution order.
+const output = bundleClassicScript(playerPageEntry);
 const minOutput = minify(output, 'player-page.js');
-const nativeOutput = bundleBrowserScript(nativeEngineEntry);
+const nativeOutput = bundleClassicScript(nativeEntry);
 const telemetryOutput = fs.readFileSync(telemetryOutputPath, 'utf8');
 const telemetryMinOutput = minify(telemetryOutput, 'player-telemetry.js');
 const nativeMinOutput = minify(nativeOutput, 'native-player-engine.js');

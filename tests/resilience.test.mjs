@@ -1,7 +1,7 @@
 import { describe, it, before, after } from 'node:test';
-import { readNativeEngineSource, readWatchPageSource } from './helpers/player-source.mjs';
 import assert from 'node:assert';
 import http from 'node:http';
+import { readWatchPageSource } from './helpers/watch-page-source.mjs';
 import { EventEmitter } from 'node:events';
 import path from 'node:path';
 import os from 'node:os';
@@ -31,6 +31,7 @@ import { mapExploreUserSignalRows } from '../lib/explore-user-signals.js';
 import { acquireRedisSemaphore } from '../lib/distributed-semaphore.js';
 import { isMetricsRequestAuthorized } from '../lib/metrics-access.js';
 import { getTodayVideosPage, paginateTodayVideos } from '../youtube/today.js';
+import { collectAllRefreshCandidates } from '../youtube/feed-refresh.js';
 import { rssResponseMatchesChannel } from '../youtube/rss.js';
 import {
   mergeRefreshedVideoDetails,
@@ -38,7 +39,7 @@ import {
   shouldEnrichVideoDetails,
 } from '../youtube/video-details.js';
 import { getWatchNextSnapshot, mergeWatchNextSnapshots, parseWatchNextSnapshot } from '../youtube/watch-next.js';
-import { parseLiveChatResponse } from '../youtube/live-chat.js';
+import { LiveChatContinuationRejectedError, parseLiveChatResponse } from '../youtube/live-chat.js';
 import { trustedChannelThumbnail } from '../youtube/channel.js';
 import { cache as youtubeCache } from '../youtube/shared.js';
 import {
@@ -67,6 +68,16 @@ import { loadOffsetPage } from '../lib/pagination.js';
 import { estimateDownloadBytes } from '../lib/download-storage.js';
 import { formatStatCount } from '../lib/stat-count.js';
 import { formatRelativeTime } from '../lib/relative-time.js';
+import {
+  getYouTubeVideoCategory,
+  listAssignableYouTubeVideoCategories,
+  normalizeYouTubeVideoCategory,
+} from '../lib/youtube-video-categories.js';
+import {
+  deriveVideoTopics,
+  extractUpstreamVideoTopics,
+  normalizeTopicKey,
+} from '../lib/video-topics.js';
 import {
   fetchExpiringHttpResource,
   isExpiredResourceStatus,
@@ -166,6 +177,8 @@ describe('Central runtime configuration', () => {
   it('keeps security, persistence, and worker topology reads behind the validated contract', () => {
     const criticalSources = [
       '../auth.ts', '../db.ts', '../db-pg.ts', '../lib/cache.ts', '../lib/client-ip.ts',
+      '../lib/database/postgres/connection.ts',
+      '../lib/database/sqlite/connection.ts',
       '../lib/cloudflare-access.ts', '../lib/video-sharing.ts', '../lib/extraction-queue.ts',
       '../lib/download-queue.ts', '../lib/rss-refresh-queue.ts', '../lib/status-connection-limiter.ts',
       '../routes/stream/player-fixture.ts', '../routes/stream/shared.ts',
@@ -583,6 +596,107 @@ describe('Lightweight video status metadata', () => {
     assert.strictEqual(ended.duration, 3600);
     assert.strictEqual(ended.viewCount, 98765);
   });
+
+  it('preserves YouTube category identity across API and title-only player responses', () => {
+    const fromApi = parseVideoMetadataResponse(videoId, {
+      snippet: { categoryId: '28' },
+      videoDetails: { lengthSeconds: '120' },
+      microformat: { playerMicroformatRenderer: { category: 'Science & Technology' } },
+    });
+    const fromPlayer = parseVideoMetadataResponse(videoId, {
+      videoDetails: { lengthSeconds: '120' },
+      microformat: { playerMicroformatRenderer: { category: 'Gaming' } },
+    });
+    assert.deepStrictEqual(
+      { id: fromApi.categoryId, title: fromApi.categoryTitle },
+      { id: '28', title: 'Science & Technology' },
+    );
+    assert.deepStrictEqual(
+      { id: fromPlayer.categoryId, title: fromPlayer.categoryTitle },
+      { id: '20', title: 'Gaming' },
+    );
+  });
+
+  it('keeps upstream topics multi-label and separate from the upload category', () => {
+    const parsed = parseVideoMetadataResponse(videoId, {
+      snippet: { categoryId: '28' },
+      topicDetails: {
+        topicCategories: [
+          'https://en.wikipedia.org/wiki/Software',
+          'https://en.wikipedia.org/wiki/Artificial_intelligence',
+        ],
+      },
+      videoDetails: {
+        lengthSeconds: '120',
+        title: 'Build an AI application with TypeScript',
+        keywords: ['programming', 'software'],
+      },
+      microformat: { playerMicroformatRenderer: { category: 'Science & Technology' } },
+    });
+    assert.strictEqual(parsed.categoryId, '28');
+    assert.ok(parsed.topics.some(topic => topic.topicKey === 'software' && topic.source === 'youtube'));
+    assert.ok(parsed.topics.some(topic => topic.topicKey === 'artificial-intelligence'));
+    assert.ok(parsed.topics.some(topic => topic.topicKey === 'technology' && topic.source === 'derived'));
+  });
+});
+
+describe('YouTube video category contract', () => {
+  it('uses stable IDs, keeps the uploader taxonomy distinct, and preserves unknown upstream IDs', () => {
+    assert.deepStrictEqual(normalizeYouTubeVideoCategory({ title: 'How to & Style' }), {
+      categoryId: '26',
+      categoryTitle: 'How to & Style',
+    });
+    assert.deepStrictEqual(normalizeYouTubeVideoCategory({ id: '099' }), {
+      categoryId: '99',
+      categoryTitle: '',
+    });
+    assert.strictEqual(getYouTubeVideoCategory('34')?.assignable, false);
+    assert.strictEqual(getYouTubeVideoCategory('23')?.title, 'Comedy');
+    assert.ok(listAssignableYouTubeVideoCategories().every(category => category.assignable));
+  });
+
+  it('retains the category title exposed by an Innertube player response', () => {
+    const normalized = normalizeInnertubePlayerResponse({
+      videoDetails: { lengthSeconds: '30', title: 'Categorized video' },
+      microformat: { playerMicroformatRenderer: { category: 'Education' } },
+      streamingData: { formats: [], adaptiveFormats: [] },
+    }, () => true);
+    assert.deepStrictEqual(normalized.categories, ['Education']);
+  });
+});
+
+describe('personalized video topic contract', () => {
+  it('normalizes upstream concepts and derives multiple confidence-scored interests', () => {
+    const upstream = extractUpstreamVideoTopics({
+      topicCategories: ['https://en.wikipedia.org/wiki/Computer_programming'],
+      relevantTopicIds: ['/m/07c1v'],
+    });
+    assert.deepStrictEqual(upstream.map(topic => topic.topicKey), ['computer-programming', 'technology']);
+    const derived = deriveVideoTopics({
+      title: 'Programming tutorial: a music visualizer',
+      tags: ['software', 'piano music'],
+      description: 'A coding tutorial for musicians.',
+      uploadCategoryTitle: 'Science & Technology',
+    });
+    assert.ok(derived.some(topic => topic.topicKey === 'technology'));
+    assert.ok(derived.some(topic => topic.topicKey === 'music'));
+    assert.ok(derived.some(topic => topic.topicKey === 'education'));
+    assert.strictEqual(normalizeTopicKey('Film & Television'), 'film-and-television');
+  });
+
+  it('preserves alias boundaries, phrase matching, and one vote per field', () => {
+    assert.deepStrictEqual(deriveVideoTopics({ title: 'carpet cars2', tags: ['video', 'game'] }), []);
+    assert.deepStrictEqual(
+      deriveVideoTopics({ title: 'ＣＡＲ／car', tags: ['CAR', 'car magazine'], description: 'car show' })
+        .map(({ topicKey, confidence }) => [topicKey, confidence]),
+      [['vehicles', 0.88]],
+    );
+    assert.deepStrictEqual(
+      deriveVideoTopics({ title: 'retro videogaming', tags: ['classic video game'] })
+        .map(({ topicKey, confidence }) => [topicKey, confidence]),
+      [['gaming', 0.3]],
+    );
+  });
 });
 
 describe('Deployment asset caching', () => {
@@ -598,7 +712,7 @@ describe('Deployment asset caching', () => {
     for (const config of [nginx, ansibleNginx]) {
       assert.ok(config.includes('~^[0-9a-f]+$ "public, max-age=31536000, immutable"'));
       assert.match(config, /location = \/style\.css[\s\S]*?Cache-Control \$[A-Za-z0-9_]+ always;/);
-      assert.match(config, /location ~ \^\/assets\/\[0-9a-f\]\{16\}\//);
+      assert.match(config, /location ~ "\^\/assets\/\[0-9a-f\]\{16\}\//);
     }
     assert.ok(varnish.includes('^/assets/[0-9a-f]{16}/'));
     const playerBuild = readFileSync(new URL('../scripts/build-player-page.mjs', import.meta.url), 'utf8');
@@ -1023,7 +1137,7 @@ describe('Bounded SQLite read worker', () => {
     database.exec(`
       CREATE TABLE subscriptions (user_id TEXT, channel_id TEXT, title TEXT);
       CREATE TABLE rss_videos (channel_id TEXT, video_id TEXT, title TEXT, published_at TEXT, channel_rank INTEGER);
-      CREATE TABLE watch_time (user_id TEXT, video_id TEXT, updated_at TEXT, duration REAL, last_position REAL);
+      CREATE TABLE watch_time (user_id TEXT, video_id TEXT, updated_at TEXT, duration REAL, last_position REAL, watch_completion REAL);
       CREATE TABLE tags (user_id TEXT, video_id TEXT);
       CREATE TABLE dismissals (user_id TEXT, video_id TEXT);
       CREATE TABLE channel_mutes (user_id TEXT, channel_id TEXT);
@@ -1262,7 +1376,7 @@ describe('Video detail enrichment retry policy', () => {
   });
 
   it('uses root handle routes while retaining channel IDs only as the fallback path', () => {
-    const serverSource = readFileSync(new URL('../server.ts', import.meta.url), 'utf8');
+    const routeMounts = readFileSync(new URL('../lib/server/production-routes.ts', import.meta.url), 'utf8');
     const routeSource = readFileSync(new URL('../routes/channel.ts', import.meta.url), 'utf8');
     const playerSource = readWatchPageSource();
     const subscriptionSource = readFileSync(new URL('../views/subscriptions.ejs', import.meta.url), 'utf8');
@@ -1270,7 +1384,7 @@ describe('Video detail enrichment retry policy', () => {
     const linkifySource = playerSource;
     const appSource = readFileSync(new URL('../public/app.js', import.meta.url), 'utf8');
 
-    assert.match(serverSource, /app\.use\('\/', channelHandleRouter\)/);
+    assert.match(routeMounts, /app\.use\('\/', channelHandleRouter\)/);
     assert.match(routeSource, /channelHandleRouter\.get\('\/:channelHandle'/);
     assert.match(playerSource, /d\.channelHandle \? '\/' \+ d\.channelHandle : '\/channel\/' \+ d\.channelId/);
     assert.match(subscriptionSource, /ch\.channelHandle \? '\/' \+ ch\.channelHandle : '\/channel\/' \+ ch\.channelId/);
@@ -1828,6 +1942,22 @@ describe('Redis workload isolation', () => {
 });
 
 describe('Today pagination', () => {
+  it('does not treat the refresh scan window as a hard subscription ceiling', async () => {
+    const candidates = Array.from({ length: 4_501 }, (_value, index) => ({
+      channelId: `channel-${index}`,
+      fetchedAt: null,
+    }));
+    const requestedLimits = [];
+    const collected = await collectAllRefreshCandidates((limit) => {
+      requestedLimits.push(limit);
+      return candidates.slice(0, limit);
+    }, 2_000);
+
+    assert.deepStrictEqual(requestedLimits, [2_000, 4_000, 6_000]);
+    assert.deepStrictEqual(collected.map(candidate => candidate.channelId),
+      candidates.map(candidate => candidate.channelId));
+  });
+
   it('serves an empty first page without requiring upstream work', async () => {
     const result = await getTodayVideosPage(`resilience-empty-${Date.now()}`, null);
     assert.deepStrictEqual(result.videos, []);
@@ -1904,6 +2034,42 @@ describe('Shared live-chat producer', () => {
     assert.ok(viewerPages.every(pages => pages[0]?.messages[0]?.id === 'shared-message'));
     assert.ok(viewerPages.every(pages => pages[0]?.continuation === null), 'continuations stay producer-owned');
     for (const unsubscribe of unsubscribers) unsubscribe();
+  });
+
+  it('bootstraps again when an active continuation expires', { timeout: 7_000 }, async () => {
+    await closeLiveChatBrokers();
+    const continuations = [];
+    const recovered = Promise.withResolvers();
+    setLiveChatPageLoaderForTest(async ({ continuation }) => {
+      continuations.push(continuation);
+      if (continuation === 'expired') throw new LiveChatContinuationRejectedError(410);
+      const firstPage = continuations.length === 1;
+      return {
+        mode: 'live',
+        status: 'active',
+        continuation: firstPage ? 'expired' : 'fresh-continuation',
+        timeoutMs: firstPage ? 1000 : 10_000,
+        removedIds: [],
+        messages: [{ id: firstPage ? 'initial' : 'recovered', message: 'Fixture chat' }],
+      };
+    });
+    const unsubscribe = await subscribeLiveChat('CHATRECOV01', page => {
+      if (page.messages[0]?.id === 'recovered') recovered.resolve();
+    });
+    let timer;
+    try {
+      await Promise.race([
+        recovered.promise,
+        new Promise((_, reject) => {
+          timer = setTimeout(() => reject(new Error('Live chat did not recover')), 5000);
+        }),
+      ]);
+      assert.deepStrictEqual(continuations, ['', 'expired', '']);
+    } finally {
+      clearTimeout(timer);
+      unsubscribe();
+      await closeLiveChatBrokers();
+    }
   });
 });
 
@@ -2001,7 +2167,7 @@ describe('Production control-plane routing', () => {
   it('routes WebSocket/SSE controls before media regexes and applies extraction limits to prefetch', () => {
     for (const relativePath of ['../nginx.conf', '../deploy/ansible/templates/nginx-site.j2']) {
       const source = readFileSync(new URL(relativePath, import.meta.url), 'utf8');
-      const statusIndex = source.indexOf('location ~ ^/api/stream/[A-Za-z0-9_-]{11}/status$');
+      const statusIndex = source.indexOf('location ~ "^/api/stream/[A-Za-z0-9_-]{11}/status$"');
       const durationIndex = source.indexOf('location = /api/stream/durations-live');
       const prefetchIndex = source.indexOf('/prefetch$');
       const mediaIndex = source.indexOf('location ~ ^/api/stream/ {');
@@ -2015,7 +2181,7 @@ describe('Production control-plane routing', () => {
 
   it('bounds duration SSE work and keeps media bytes outside the control-plane limiter', () => {
     const assets = readFileSync(new URL('../routes/stream/assets.ts', import.meta.url), 'utf8');
-    const server = readFileSync(new URL('../server.ts', import.meta.url), 'utf8');
+    const requestMiddleware = readFileSync(new URL('../lib/server/request-middleware.ts', import.meta.url), 'utf8');
     assert.match(assets, /DURATION_STATUS_MAX_AGE_MS/);
     assert.match(assets, /acquireStatusConnection\(req\.ip, 'duration_sse'\)/);
     assert.match(assets, /resolveVideoMetadata\(refreshIds, 3, \{[\s\S]*mode: 'lightweight'/);
@@ -2024,18 +2190,27 @@ describe('Production control-plane routing', () => {
     assert.match(assets, /THUMBNAIL_PUBLICATION_RETRY_MS/);
     assert.match(assets, /publishedAtCheckedAt/);
     assert.doesNotMatch(assets, /while \(extractionInflight/);
-    assert.match(server, /isStreamDataPlanePath\(req\.path\)/);
-    assert.doesNotMatch(server, /req\.path\.startsWith\('\/api\/stream'\)/);
+    assert.match(requestMiddleware, /isStreamDataPlanePath\(req\.path\)/);
+    assert.doesNotMatch(requestMiddleware, /req\.path\.startsWith\('\/api\/stream'\)/);
   });
 
   it('uses one PostgreSQL window-count query on ordinary pages and installs trigram search', () => {
-    const source = readFileSync(new URL('../db-pg.ts', import.meta.url), 'utf8');
-    assert.ok((source.match(/COUNT\(\*\) OVER \(\)/g) || []).length >= 4);
-    assert.match(source, /CREATE EXTENSION IF NOT EXISTS pg_trgm/);
-    assert.match(source, /gin_trgm_ops/);
-    assert.match(source, /pageFromWindowRows/);
-    assert.match(source, /idx_local_playlist_items_page/);
-    assert.match(source, /pg_advisory_xact_lock[\s\S]*MAX\(position\)/);
+    const [subscriptions, feeds, downloads, playlists] = ['subscriptions', 'feeds', 'downloads', 'playlists'].map(name =>
+      readFileSync(new URL(`../lib/database/postgres/${name}.ts`, import.meta.url), 'utf8'));
+    const schema = readFileSync(new URL('../lib/database/postgres-schema.ts', import.meta.url), 'utf8');
+    const feedSql = readFileSync(new URL('../lib/postgres-performance-queries.ts', import.meta.url), 'utf8');
+    assert.match(subscriptions, /COUNT\(\*\) OVER \(\)/);
+    assert.match(downloads, /COUNT\(\*\) OVER \(\)/);
+    assert.ok((playlists.match(/COUNT\(\*\) OVER \(\)/g) || []).length >= 2);
+    assert.match(feeds, /POSTGRES_TODAY_PAGE_SQL,/);
+    assert.match(feedSql, /const POSTGRES_TODAY_PAGE_SQL = `[\s\S]*?COUNT\(\*\) OVER\(\)/);
+    for (const source of [subscriptions, feeds, downloads, playlists]) {
+      assert.match(source, /\bpageFromWindowRows(?:<\w+>)?\(/);
+    }
+    assert.match(schema, /CREATE EXTENSION IF NOT EXISTS pg_trgm/);
+    assert.match(schema, /gin_trgm_ops/);
+    assert.match(schema, /idx_local_playlist_items_page/);
+    assert.match(playlists, /pg_advisory_xact_lock[\s\S]*MAX\(position\)/);
   });
 });
 
@@ -2209,6 +2384,7 @@ describe('Bounded extraction transport', () => {
       uploader_id: '@CreatorName',
       uploader_url: 'https://www.youtube.com/@CreatorName',
       description: 'x'.repeat(30_000),
+      categories: ['Science & Technology'],
       formats,
       subtitles: { es: [{ ext: 'vtt', url: 'signed-caption-url' }] },
       automatic_captions: { en: [{ ext: 'vtt', url: 'signed-auto-url' }], fr: [{ ext: 'vtt' }] },
@@ -2223,6 +2399,7 @@ describe('Bounded extraction transport', () => {
     assert.strictEqual(compact.description.length, 20_000);
     assert.strictEqual(compact.uploader_id, '@CreatorName');
     assert.strictEqual(compact.uploader_url, 'https://www.youtube.com/@CreatorName');
+    assert.deepStrictEqual(compact.categories, ['Science & Technology']);
     assert.strictEqual(compact.subtitles.es[0].url, 'signed-caption-url');
     assert.strictEqual(compact.automatic_captions.en[0].url, 'signed-auto-url');
     assert.deepStrictEqual(Object.keys(compact.automatic_captions), ['en']);
@@ -2377,7 +2554,13 @@ describe('Remaining performance coordination', () => {
 
   it('uses async database reads, cross-worker caches, bounded Today work, and metadata deduplication', () => {
     const dbSource = readFileSync(new URL('../db.ts', import.meta.url), 'utf8');
-    const pgSource = readFileSync(new URL('../db-pg.ts', import.meta.url), 'utf8');
+    const sqliteFeedSource = readFileSync(new URL('../lib/database/sqlite/feeds.ts', import.meta.url), 'utf8');
+    const sqliteRecommendationSource = readFileSync(new URL('../lib/database/sqlite/recommendations.ts', import.meta.url), 'utf8');
+    const pgSource = name => readFileSync(new URL(`../lib/database/postgres/${name}.ts`, import.meta.url), 'utf8');
+    const pgFeedSource = pgSource('feeds');
+    const pgConnectionSource = pgSource('connection');
+    const sqliteSchemaSource = readFileSync(new URL('../lib/database/sqlite-schema.ts', import.meta.url), 'utf8');
+    const postgresSchemaSource = readFileSync(new URL('../lib/database/postgres-schema.ts', import.meta.url), 'utf8');
     const cacheSource = readFileSync(new URL('../lib/cache.ts', import.meta.url), 'utf8');
     const queueSource = readFileSync(new URL('../lib/extraction-queue.ts', import.meta.url), 'utf8');
     const rssQueueSource = readFileSync(new URL('../lib/rss-refresh-queue.ts', import.meta.url), 'utf8');
@@ -2394,6 +2577,11 @@ describe('Remaining performance coordination', () => {
     const activityViewSource = readFileSync(new URL('../views/activity.ejs', import.meta.url), 'utf8');
     const rssSource = readFileSync(new URL('../youtube/rss.ts', import.meta.url), 'utf8');
     const exploreSource = readFileSync(new URL('../youtube/explore.ts', import.meta.url), 'utf8');
+    const exploreBuildSource = readFileSync(new URL('../youtube/explore/build.ts', import.meta.url), 'utf8');
+    const exploreCatalogSource = readFileSync(new URL('../youtube/explore/catalog.ts', import.meta.url), 'utf8');
+    const exploreCandidateSource = readFileSync(new URL('../youtube/explore/candidates.ts', import.meta.url), 'utf8');
+    const exploreFeedbackSource = readFileSync(new URL('../youtube/explore/feedback.ts', import.meta.url), 'utf8');
+    const explorePipelineSource = [exploreSource, exploreBuildSource, exploreCatalogSource, exploreCandidateSource, exploreFeedbackSource].join('\n');
     const youtubeSharedSource = readFileSync(new URL('../youtube/shared.ts', import.meta.url), 'utf8');
     const streamSharedSource = readFileSync(new URL('../routes/stream/shared.ts', import.meta.url), 'utf8');
     const dashSource = readFileSync(new URL('../routes/stream/dash-routes.ts', import.meta.url), 'utf8');
@@ -2413,11 +2601,15 @@ describe('Remaining performance coordination', () => {
     const watchTimeServiceSource = readFileSync(new URL('../lib/watch-time-service.ts', import.meta.url), 'utf8');
     const playerVideoContainerSource = readFileSync(new URL('../views/player/video-container.ejs', import.meta.url), 'utf8');
     const styleSource = readFileSync(new URL('../public/style.css', import.meta.url), 'utf8');
-    const nativePlayerSource = readNativeEngineSource();
+    const nativePlayerSource = readFileSync(new URL('../player/native-player-engine.js', import.meta.url), 'utf8');
     const streamingHtmlSource = readFileSync(new URL('../lib/streaming-html.ts', import.meta.url), 'utf8');
     const sharedHeadSource = readFileSync(new URL('../views/partials/head.ejs', import.meta.url), 'utf8');
     const playerPageSource = readFileSync(new URL('../public/player-page.min.js', import.meta.url), 'utf8');
     const serverSource = readFileSync(new URL('../server.ts', import.meta.url), 'utf8');
+    const serverLifecycleSource = readFileSync(new URL('../lib/server/lifecycle.ts', import.meta.url), 'utf8');
+    const serverSessionSource = readFileSync(new URL('../lib/server/sessions.ts', import.meta.url), 'utf8');
+    const healthRouteSource = readFileSync(new URL('../routes/health.ts', import.meta.url), 'utf8');
+    const watchTimeRouteSource = readFileSync(new URL('../routes/watch-time.ts', import.meta.url), 'utf8');
     const segmentCacheSource = readFileSync(new URL('../lib/segment-cache.ts', import.meta.url), 'utf8');
     const metricsSource = readFileSync(new URL('../lib/performance-metrics.ts', import.meta.url), 'utf8');
     const playerBuildSource = readFileSync(new URL('../scripts/build-player-page.mjs', import.meta.url), 'utf8');
@@ -2458,7 +2650,7 @@ describe('Remaining performance coordination', () => {
     const varnishSource = readFileSync(new URL('../deploy/varnish.vcl', import.meta.url), 'utf8');
     const packageSource = readFileSync(new URL('../package.json', import.meta.url), 'utf8');
 
-    assert.match(dbSource, /export default api as DatabaseAPI/);
+    assert.match(dbSource, /export default api;/);
     assert.match(cacheSource, /enableOfflineQueue: false/);
     assert.match(cacheSource, /redis && redis\.status === 'ready'/);
     assert.match(cacheSource, /CACHE_REDIS_URL/);
@@ -2535,24 +2727,24 @@ describe('Remaining performance coordination', () => {
     assert.match(subscriptionRouteSource, /getSubscriptionSearchPage/);
     assert.match(subscriptionRouteSource, /req\.query\.cursor/);
     assert.doesNotMatch(subscriptionRouteSource, /req\.query\.page/);
-    assert.match(dbSource, /CREATE TABLE IF NOT EXISTS rss_videos/);
-    assert.match(dbSource, /CREATE TABLE IF NOT EXISTS rss_channel_stats/);
-    assert.match(dbSource, /deleteMissingRssVideos/);
-    assert.match(dbSource, /deleteMissingRssActivities/);
-    assert.match(pgSource, /DELETE FROM rss_videos/);
-    assert.match(pgSource, /DELETE FROM subscription_activities/);
-    assert.match(dbSource, /idx_watch_time_user_updated/);
-    assert.match(exploreSource, /getExploreRssSnapshotForUser/);
-    assert.match(exploreSource, /getExploreCandidateSignals/);
-    assert.match(exploreSource, /getExploreUserSignals/);
-    assert.doesNotMatch(exploreSource, /db\.getDurations\(/);
-    assert.match(exploreSource, /durationSeconds/);
-    assert.match(dbSource, /queryUserSignals/);
-    assert.match(dbSource, /queryRssVideos/);
-    assert.match(dbSource, /queryRssVideoPage/);
-    assert.match(dbSource, /queryRssVideoCursorPage/);
-    assert.doesNotMatch(dbSource, /function backfillRssVideos/);
-    assert.doesNotMatch(dbSource, /function backfillRssChannelStats/);
+    assert.match(sqliteSchemaSource, /CREATE TABLE IF NOT EXISTS rss_videos/);
+    assert.match(sqliteSchemaSource, /CREATE TABLE IF NOT EXISTS rss_channel_stats/);
+    assert.match(sqliteFeedSource, /deleteMissingRssVideos/);
+    assert.match(sqliteFeedSource, /deleteMissingRssActivities/);
+    assert.match(pgFeedSource, /DELETE FROM rss_videos/);
+    assert.match(pgFeedSource, /DELETE FROM subscription_activities/);
+    assert.match(sqliteSchemaSource, /idx_watch_time_user_updated/);
+    assert.match(exploreBuildSource, /getExploreRssSnapshotForUser/);
+    assert.match(exploreCandidateSource, /getExploreCandidateSignals/);
+    assert.match(exploreFeedbackSource, /getExploreUserSignals/);
+    assert.doesNotMatch(explorePipelineSource, /db\.getDurations\(/);
+    assert.match(exploreBuildSource, /durationSeconds/);
+    assert.match(sqliteRecommendationSource, /queryUserSignals/);
+    assert.match(sqliteFeedSource, /queryRssVideos/);
+    assert.match(sqliteFeedSource, /queryRssVideoPage/);
+    assert.match(sqliteFeedSource, /queryRssVideoCursorPage/);
+    assert.doesNotMatch(sqliteFeedSource, /function backfillRssVideos/);
+    assert.doesNotMatch(sqliteFeedSource, /function backfillRssChannelStats/);
     assert.match(sqliteReadWorkerSource, /operation === 'user-signals'/);
     assert.match(sqliteReadWorkerSource, /operation === 'explore-rss-snapshot'/);
     assert.match(sqliteReadWorkerSource, /querySqliteRssVideosForUser/);
@@ -2560,15 +2752,17 @@ describe('Remaining performance coordination', () => {
     assert.match(sqliteReadReaderSource, /SQLITE_EXPLORE_WORKER_MAX_PENDING/);
     assert.match(sqliteReadReaderSource, /sqlite_read_queue_depth/);
     assert.match(sqliteReadReaderSource, /dispatchNext/);
-    assert.doesNotMatch(dbSource, /workerResult\s*\|\|\s*querySqlite/);
-    assert.doesNotMatch(exploreSource, /db\.getAllTaggedVideoIds/);
-    assert.doesNotMatch(exploreSource, /db\.getDismissedVideoIds/);
-    assert.match(exploreSource, /cache\.exploreVideos\.getAsync/);
-    assert.match(exploreSource, /const subscribedChannels = new Set/);
-    assert.match(exploreSource, /getExploreWatchTimes\(userId, 365, EXPLORE_PERSONAL_HISTORY_LIMIT\)/);
-    assert.match(exploreSource, /channelBehaviors/);
-    assert.match(dbSource, /CREATE TABLE IF NOT EXISTS explore_user_channel_rollups/);
-    assert.doesNotMatch(dbSource, /trg_explore_impression_insert AFTER INSERT/);
+    assert.doesNotMatch(sqliteFeedSource, /workerResult\s*\|\|\s*querySqlite/);
+    assert.doesNotMatch(sqliteRecommendationSource, /workerResult\s*\|\|\s*querySqlite/);
+    assert.doesNotMatch(explorePipelineSource, /db\.getAllTaggedVideoIds/);
+    assert.doesNotMatch(explorePipelineSource, /db\.getDismissedVideoIds/);
+    assert.match(exploreSource, /cache\.exploreVideos : cache\.exploreSessionVideos/);
+    assert.match(exploreSource, /feedCache\.getAsync/);
+    assert.match(exploreCatalogSource, /const subscribedChannels = new Set/);
+    assert.match(exploreBuildSource, /getExploreWatchTimes\(userId, 365, EXPLORE_PERSONAL_HISTORY_LIMIT\)/);
+    assert.match(exploreFeedbackSource, /channelBehaviors/);
+    assert.match(sqliteSchemaSource, /CREATE TABLE IF NOT EXISTS explore_user_channel_rollups/);
+    assert.doesNotMatch(sqliteSchemaSource, /trg_explore_impression_insert AFTER INSERT/);
     assert.match(durationSource, /duration-meta:/);
     assert.match(durationSource, /metadataInflight/);
     assert.match(durationSource, /metadataNegativeCache/);
@@ -2601,7 +2795,7 @@ describe('Remaining performance coordination', () => {
     assert.doesNotMatch(downloadsSource, /urlLookup|hlsCache|vttCache/);
     assert.doesNotMatch(swSource, /cache\.put\(navigationCacheUrl\(url\)/);
     assert.match(swSource, /Authenticated navigation HTML contains user-owned/);
-    assert.match(serverSource, /private, no-store/);
+    assert.match(serverSessionSource, /private, no-store/);
     assert.match(playlistSource, /playlistContinuationCacheKey/);
     assert.match(playlistSource, /playlistContinuations\.getAsync/);
     assert.match(playlistSource, /PLAYLIST_CONTINUATION_MAX_TOKEN_LENGTH/);
@@ -2652,7 +2846,7 @@ describe('Remaining performance coordination', () => {
     assert.match(idbSource, /getDownloadRecords/);
     assert.match(idbSource, /getPreparedDownloadPage/);
     assert.match(idbSource, /getPreparedDownloadRecords/);
-    assert.match(pgSource, /FROM UNNEST\(\$2::text\[\]/);
+    assert.match(pgSource('subscriptions'), /FROM UNNEST\(\$2::text\[\]/);
     assert.match(downloadsSource, /bgDownloadsByVideo/);
     assert.match(downloadsSource, /getVideoDownloads/);
     assert.match(downloadsSource, /const videoMetadata =/);
@@ -2699,16 +2893,16 @@ describe('Remaining performance coordination', () => {
     assert.doesNotMatch(appSource, /while \(bufferBytes >= CHUNK_SIZE\)/);
     assert.match(loggerSource, /stdoutBlocked/);
     assert.match(loggerSource, /sampledInfo/);
-    assert.match(pgSource, /getExploreWatchTimes/);
-    assert.match(pgSource, /idx_watch_time_video_updated/);
-    assert.match(pgSource, /database_pool_waiting_requests/);
-    assert.match(pgSource, /database_pool_acquire_duration_ms/);
-    assert.match(pgSource, /MAX\(updated_at\) AS recent_match/);
-    assert.match(pgSource, /claimMaintenanceLease/);
-    assert.doesNotMatch(dbSource, /deleteStaleRssVideos/);
-    assert.doesNotMatch(pgSource, /deleteStaleRssVideos/);
-    assert.match(dbSource, /CREATE TABLE IF NOT EXISTS subscription_activities/);
-    assert.match(pgSource, /CREATE TABLE IF NOT EXISTS subscription_activities/);
+    assert.match(pgSource('watch-history'), /getExploreWatchTimes/);
+    assert.match(postgresSchemaSource, /idx_watch_time_video_updated/);
+    assert.match(pgConnectionSource, /database_pool_waiting_requests/);
+    assert.match(pgConnectionSource, /database_pool_acquire_duration_ms/);
+    assert.match(pgSource('recommendations'), /MAX\(updated_at\) AS recent_match/);
+    assert.match(pgSource('maintenance'), /claimMaintenanceLease/);
+    assert.doesNotMatch(sqliteFeedSource, /deleteStaleRssVideos/);
+    assert.doesNotMatch(pgFeedSource, /deleteStaleRssVideos/);
+    assert.match(sqliteSchemaSource, /CREATE TABLE IF NOT EXISTS subscription_activities/);
+    assert.match(postgresSchemaSource, /CREATE TABLE IF NOT EXISTS subscription_activities/);
     assert.match(maintenanceSource, /pruneInBatches/);
     assert.match(maintenanceSource, /claimMaintenanceLease\('database-prune-v1'/);
     assert.match(playerRouteSource, /runtimeAssetUrl\('player-page\.min\.js'\)/);
@@ -2795,18 +2989,18 @@ describe('Remaining performance coordination', () => {
     assert.match(thumbnailPreviewSource, /requestStoryboardOnInteraction/);
     assert.match(thumbnailPreviewSource, /storyboardLoadPromise/);
     assert.doesNotMatch(playerTemplateSource, /idleCb\(function \(\) \{ if \(window\._loadStoryboard\)/);
-    assert.match(cookieRouteSource, /router\.use\(requireYouTubeCookieOperator\);[\s\S]*router\.post\('\/refresh-auto'/);
+    assert.match(cookieRouteSource, /router\.use\(requireYouTubeCookieOperator\)[\s\S]*router\.post\('\/refresh-auto'/);
     assert.match(cookieRouteSource, /withYtdlpSlot/);
     assert.match(ytdlpSource, /cookie-file-refresh/);
     assert.match(ytdlpSource, /\.tmp-\$\{process\.pid\}-\$\{randomUUID\(\)\}/);
     assert.match(ytdlpSource, /browserDiscoveryInflight/);
     assert.doesNotMatch(ytdlpSource, /readdirSync/);
-    assert.match(exploreSource, /const stale = cached\?\.data/);
-    assert.match(exploreSource, /renewLock\(lockKey, token, leaseMs\)/);
-    assert.doesNotMatch(exploreSource, /if \(!token\)[\s\S]{0,700}return _buildExploreVideos/);
+    assert.match(exploreSource, /expires: freshUntil \+ EXPLORE_STALE_GRACE_MS/);
+    assert.match(exploreSource, /renewLock\(lockKey, token, EXPLORE_LOCK_LEASE_MS\)/);
+    assert.doesNotMatch(exploreSource, /if \(!token\)[\s\S]{0,700}return buildExploreVideos/);
     assert.match(rssSource, /Math\.pow\(1\.6, attempt\+\+\)/);
-    assert.match(serverSource, /await persistWatchTime\(/);
-    assert.doesNotMatch(serverSource, /WATCH_TIME_WRITE_DELAY_MS|WATCH_TIME_WRITE_CONCURRENCY|watchTimeWriteChains/);
+    assert.match(watchTimeRouteSource, /await persistWatchTime\(/);
+    assert.doesNotMatch(watchTimeRouteSource, /WATCH_TIME_WRITE_DELAY_MS|WATCH_TIME_WRITE_CONCURRENCY|watchTimeWriteChains/);
     assert.match(watchTimeServiceSource, /await db\.setWatchTime\(/);
     assert.match(watchTimeServiceSource, /normalizeWatchTimeRevision/);
     assert.match(playerPageSource, /pagehide/);
@@ -2833,9 +3027,9 @@ describe('Remaining performance coordination', () => {
     assert.match(clusterSource, /CLUSTER_WORKER_SLOT/);
     assert.match(clusterSource, /shuttingDown/);
     assert.match(clusterSource, /type: 'shutdown'/);
-    assert.match(serverSource, /closeStreamInfrastructure/);
-    assert.match(serverSource, /closeWorkerHeartbeatClient/);
-    assert.match(serverSource, /app\.get\('\/health\/ready'/);
+    assert.match(serverLifecycleSource, /closeStreamInfrastructure/);
+    assert.match(serverLifecycleSource, /closeWorkerHeartbeatClient/);
+    assert.match(healthRouteSource, /app\.get\('\/health\/ready'/);
     assert.match(workerHeartbeatSource, /worker-heartbeats:/);
     assert.match(workerHeartbeatSource, /zremrangebyscore/);
     assert.match(databaseRepositoriesSource, /const playbackDatabase = pickRepository/);
@@ -2852,8 +3046,8 @@ describe('Remaining performance coordination', () => {
     assert.match(downloadWorkerSource, /recheckActiveDownloadCancellations/);
     assert.doesNotMatch(downloadWorkerSource, /setInterval\([\s\S]{0,300}cancelKey/);
     assert.match(downloadQueueSource, /redis\.call\('publish', ARGV\[2\], ARGV\[3\]\)/);
-    assert.match(serverSource, /Redis session storage is required when CLUSTER_WORKER_COUNT > 1/);
-    assert.match(serverSource, /scheduleStaleDownloadPartCleanup/);
+    assert.match(serverSessionSource, /Redis session storage is required when CLUSTER_WORKER_COUNT > 1/);
+    assert.match(serverLifecycleSource, /scheduleStaleDownloadPartCleanup/);
     assert.match(composeSource, /condition: service_completed_successfully/);
     assert.doesNotMatch(composeSource, /minio\/minio/);
     assert.match(packageSource, /benchmark:backend/);
@@ -2871,8 +3065,8 @@ describe('Remaining performance coordination', () => {
     assert.match(pgQuerySource, /POSTGRES_EXPLORE_USER_SIGNALS_SQL/);
     assert.match(pgQuerySource, /POSTGRES_TODAY_OLDER_CURSOR_SQL/);
     assert.match(pgQuerySource, /POSTGRES_TODAY_NEWER_CURSOR_SQL/);
-    assert.match(pgSource, /getRssVideosCursorPageForUser/);
-    assert.match(pgSource, /POSTGRES_TODAY_ROWS_SQL/);
+    assert.match(pgFeedSource, /getRssVideosCursorPageForUser/);
+    assert.match(pgFeedSource, /POSTGRES_TODAY_ROWS_SQL/);
   });
 
   it('releases segment collection reservations for reuse', () => {
@@ -3182,7 +3376,7 @@ describe('User-visible loading deadlines', () => {
     assert.doesNotMatch(embedView, /setTimeout\(/);
     assert.match(runtime, /new Session\(/);
     assert.match(embed, /window\.PlayerRuntime\.create\(/);
-    assert.match(player, /window\.PlayerRuntime\?\.create\(/);
+    assert.match(player, /window\.PlayerRuntime(?:\?\.|\.)create\(/);
     assert.doesNotMatch(embed, /new window\.PlaybackSession\(/);
     assert.doesNotMatch(player, /new window\.PlaybackSession\(/);
     assert.match(player, /playbackSession\.bound\([^,]+, 'source-load'\)/);

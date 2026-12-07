@@ -35,6 +35,25 @@ if (!process.env.DATABASE_URL) {
       } catch {}
     });
 
+    it('rolls back tag and rating writes in the same transaction', async () => {
+      const transactionUser = `${TEST_USER}-transaction`;
+      const rollback = new Error('abort cross-feature update');
+      try {
+        await assert.rejects(db.runInSavepoint(async () => {
+          await db.addTag(transactionUser, TEST_VIDEO, 'architecture');
+          await db.rateVideo(transactionUser, TEST_VIDEO, 1);
+          assert.deepEqual(await db.getTags(transactionUser, TEST_VIDEO), ['architecture']);
+          assert.equal(await db.getVideoRating(transactionUser, TEST_VIDEO), 1);
+          throw rollback;
+        }), error => error === rollback);
+        assert.deepEqual(await db.getTags(transactionUser, TEST_VIDEO), []);
+        assert.equal(await db.getVideoRating(transactionUser, TEST_VIDEO), 0);
+      } finally {
+        await db.removeTag(transactionUser, TEST_VIDEO, 'architecture');
+        await db.unrateVideo(transactionUser, TEST_VIDEO);
+      }
+    });
+
     describe('addTag / getTags / removeTag', () => {
       it('should add a tag and return it in getTags', async () => {
         const result = await db.addTag(TEST_USER, TEST_VIDEO, 'TestTag');

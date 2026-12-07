@@ -9,6 +9,8 @@ type VideoStatusMetadata = {
   title?: string;
   channelTitle?: string;
   channelId?: string;
+  categoryId?: string;
+  categoryTitle?: string;
 };
 
 function videoStatusTopic(videoId: string) {

@@ -1,7 +1,8 @@
-import { buildSync } from 'esbuild';
 import { test, expect } from '@playwright/test';
-import { readNativeEngineSource, readWatchPageSource } from '../helpers/player-source.mjs';
+import { execFileSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
+import { buildSync } from 'esbuild';
+import { readWatchPageSource } from '../helpers/watch-page-source.mjs';
 
 async function setPlayerContent(page, html) {
   await page.setContent(html);
@@ -10,14 +11,14 @@ async function setPlayerContent(page, html) {
   await page.addScriptTag({ path: 'public/native-player-engine.js' });
 }
 
-async function loadWatchPlayerRuntime(page) {
+async function loadWatchPlayerRuntime(page, { minified = false } = {}) {
   await page.addScriptTag({ path: 'public/player-runtime-registry.js' });
   await page.addScriptTag({ path: 'public/playback-session.js' });
   await page.addScriptTag({ path: 'public/player-recovery-coordinator.js' });
   await page.addScriptTag({ path: 'public/player-abr-controller.js' });
   await page.addScriptTag({ path: 'public/native-player-engine.js' });
   await page.addScriptTag({ path: 'public/player-runtime.js' });
-  await page.addScriptTag({ path: 'public/player-page.js' });
+  await page.addScriptTag({ path: minified ? 'public/player-page.min.js' : 'public/player-page.js' });
 }
 
 async function blockShakaScript(page) {
@@ -59,6 +60,62 @@ async function expectFirstPartyNativePlayback(page, expected = {}) {
   expect(state.transmuxerProvider).not.toBe('shaka-ts');
   return state;
 }
+
+test('live chat appears when playback discovers a live stream after incomplete status metadata', async ({ page }) => {
+  await page.route(url => url.pathname === '/watch/details', route => route.fulfill({
+    json: { detailsComplete: true },
+  }));
+  await page.goto('/auth/login');
+  await page.setContent(`
+    <main id="player-media-row">
+      <section id="player-live-chat" data-mode="replay" hidden></section>
+      <section class="comments-section"></section>
+    </main>
+  `);
+  const bundle = buildSync({
+    entryPoints: ['player/watch-page/details.js'], bundle: true, format: 'iife',
+    globalName: 'WatchDetailsTest', write: false,
+  }).outputFiles[0].text;
+  await page.addScriptTag({ content: bundle });
+
+  const result = await page.evaluate(async () => {
+    window.EventSource = class extends EventTarget { close() {} };
+    const chat = document.getElementById('player-live-chat');
+    const initializedModes = [];
+    window.initLiveChat = () => {
+      if (chat.hidden || chat.dataset.chatInitialized) return;
+      chat.dataset.chatInitialized = '1';
+      initializedModes.push(chat.dataset.mode);
+      window._cleanupLiveChat = () => { delete chat.dataset.chatInitialized; };
+    };
+    let live = false;
+    const details = window.WatchDetailsTest.createWatchDetails({
+      bootstrap: { videoId: 'PLAYERTEST1', title: 'Fixture' },
+      videoId: 'PLAYERTEST1', signal: new AbortController().signal,
+      isStreamLive: () => live, setPageTimeout: setTimeout,
+      setPlayerGlobal: (name, value) => { window[name] = value; },
+      listen: () => {}, addPlayerCleanup: () => {},
+    });
+    const applyUpdate = data => {
+      window._detailsSource.dispatchEvent(new MessageEvent('details', { data: JSON.stringify(data) }));
+    };
+    await details.loadDetails();
+    const coldChatHidden = chat.hidden;
+    live = true;
+    details.onPlaybackReady();
+    applyUpdate({ detailsComplete: true });
+    const liveChat = { hidden: chat.hidden, mode: chat.dataset.mode };
+    applyUpdate({ liveStatus: 'was_live', detailsComplete: true });
+    return { coldChatHidden, liveChat, finalMode: chat.dataset.mode, initializedModes };
+  });
+
+  expect(result).toEqual({
+    coldChatHidden: true,
+    liveChat: { hidden: false, mode: 'live' },
+    finalMode: 'replay',
+    initializedModes: ['live', 'replay'],
+  });
+});
 
 test('live chat renders proxied, text-safe messages and stops at the broadcast end', async ({ page }) => {
   let requests = 0;
@@ -552,18 +609,19 @@ test('live chat replay follows player time and requests the current playback off
 });
 
 test('HLS MPEG-TS transmuxing keeps Shaka references behind adapter boundary', () => {
-  const source = readNativeEngineSource();
-  const start = source.indexOf('NativeHlsProvider.prototype._transmuxTsSegment');
-  const end = source.indexOf('NativeHlsProvider.prototype._recoverQuota', start);
+  const provider = readFileSync('player/hls-provider.js', 'utf8');
+  const transmuxer = readFileSync('player/mpeg-ts.js', 'utf8');
+  const start = provider.indexOf('NativeHlsProvider.prototype._transmuxTsSegment');
+  const end = provider.indexOf('NativeHlsProvider.prototype._recoverQuota', start);
   expect(start).toBeGreaterThan(-1);
   expect(end).toBeGreaterThan(start);
-  expect(source.slice(start, end)).not.toContain('shaka.');
-  expect(source).toContain('function createTsTransmuxerAdapter');
-  expect(source).toContain('window.__nativeTsTransmuxerFactory');
-  expect(source).not.toContain('function ShakaTsTransmuxerAdapter');
-  expect(source).not.toContain('function createShakaTsTransmuxerAdapter');
-  expect(source).not.toContain("provider = 'shaka-ts'");
-  expect(source).toContain('hls-first-party-ts-transmuxer-unavailable');
+  expect(provider.slice(start, end)).not.toContain('shaka.');
+  expect(transmuxer).toContain('function createTsTransmuxerAdapter');
+  expect(transmuxer).toContain('window.__nativeTsTransmuxerFactory');
+  expect(transmuxer).not.toContain('function ShakaTsTransmuxerAdapter');
+  expect(transmuxer).not.toContain('function createShakaTsTransmuxerAdapter');
+  expect(transmuxer).not.toContain("provider = 'shaka-ts'");
+  expect(provider + transmuxer).toContain('hls-first-party-ts-transmuxer-unavailable');
 });
 
 test('HLS MPEG-TS transmuxing prefers injected first-party adapter without loading Shaka', async ({ page }) => {
@@ -1264,7 +1322,7 @@ test('adaptive providers requeue failed media after server recovery', async ({ p
     const engine = { destroyed: false, lastGoodTime: 4 };
     const hls = {
       destroyed: false,
-      engine,
+      host: window.createNativeProviderHostForTest(engine),
       video,
       recoveryCount: 0,
       lastError: '',
@@ -1276,7 +1334,7 @@ test('adaptive providers requeue failed media after server recovery', async ({ p
     };
     const dash = {
       destroyed: false,
-      engine,
+      host: window.createNativeProviderHostForTest(engine),
       video,
       recoveryCount: 0,
       lastError: '',
@@ -1714,7 +1772,7 @@ test('native DASH media-error refresh regroups once per URL storm before escalat
     const seg = { state: 'failed', appended: false };
     const provider = {
       destroyed: false,
-      engine: {},
+      host: window.createNativeProviderHostForTest({}),
       mediaErrorRegroupCount: 0,
       mediaErrorRegroupAt: 0,
     };
@@ -1769,7 +1827,7 @@ test('native HLS active-variant state is derived from a single pointer', async (
     }
     const provider = {
       audioOnly: false,
-      engine: { _player: { config: { abr: {} } } },
+      host: window.createNativeProviderHostForTest({ _player: { config: { abr: {} } } }),
       getVariantTracks: hls.getVariantTracks,
       getActiveVariantTrack: hls.getActiveVariantTrack,
       variants: makeVariants(),
@@ -2399,7 +2457,7 @@ test('Explore thumbnails use full document navigation for streamed watch pages',
   await page.goto('/auth/login');
   await page.setContent([
     '<nav><span class="nav-status"><span id="stream-via"></span><span id="load-timer"></span></span></nav>',
-    '<main><div class="video-grid" data-session-id="test-session">',
+    '<main><div class="video-grid" data-session-id="test-session" data-recommendation-surface="explore">',
     '<a id="explore-card" class="video-card" data-channel-id="channel" data-explore-pos="0" href="/watch?v=EXPLOREVID1">Explore video</a>',
     '</div></main>',
   ].join(''));
@@ -2408,6 +2466,265 @@ test('Explore thumbnails use full document navigation for streamed watch pages',
   await page.click('#explore-card');
   await expect(page.locator('#explore-watch')).toHaveText('Explore watch');
   expect(watchRequestTypes).toEqual(['document']);
+});
+
+test('Explore carries the clicked session into playback progress reporting', async ({ page }) => {
+  const serverTime = Date.now();
+  const sessionId = `${serverTime.toString(36)}-browser-attribution`;
+  const href = `/watch?v=PLAYERTEST1&exploreSession=${sessionId}`;
+  await page.route(`**${href}`, route => route.fulfill({
+    contentType: 'text/html',
+    body: `<main>
+      <div id="player-container" class="player-embed"><video id="player" muted playsinline></video></div>
+      <h1 class="player-title">Explore playback fixture</h1>
+      <template id="player-bootstrap">${JSON.stringify({
+        videoId: 'PLAYERTEST1', exploreSessionId: sessionId, streamToken: '',
+        title: 'Explore playback fixture', playerDrmServers: {}, watchTimeServerMs: serverTime,
+      })}</template>
+    </main>`,
+  }));
+  await page.route('**/api/explore-events', route => route.fulfill({ json: { ok: true } }));
+  await page.route('**/api/watch-time/PLAYERTEST1', route => route.fulfill({ json: { ok: true } }));
+  await page.goto('/auth/login');
+  await page.setContent(`
+    <main><div class="video-grid" data-session-id="${sessionId}" data-recommendation-surface="explore">
+      <a class="video-card" data-channel-id="fixture-channel" href="${href.replace('&', '&amp;')}">Explore video</a>
+    </div></main>`);
+  await page.addScriptTag({ path: 'public/app.js' });
+
+  await expect(page.locator('.video-grid')).toHaveAttribute('data-click-track-bound', '1');
+  // Verify the click request before tearing down its document.
+  await page.locator('.video-grid').evaluate(grid => {
+    grid.addEventListener('click', event => event.preventDefault(), { once: true });
+  });
+  const clicked = page.waitForResponse(response => new URL(response.url()).pathname === '/api/explore-events');
+  await page.getByRole('link', { name: 'Explore video' }).click();
+  const clickResponse = await clicked;
+  expect(clickResponse.status()).toBe(200);
+  expect(clickResponse.request().postDataJSON()).toMatchObject({ videoId: 'PLAYERTEST1', sessionId });
+  await page.goto(href);
+  await expect(page).toHaveURL(new RegExp(`exploreSession=${sessionId}$`));
+  await loadWatchPlayerRuntime(page);
+  await expect(page.locator('#player-container')).toHaveClass(/player-ready/, { timeout: 15_000 });
+  await page.waitForFunction(() => document.getElementById('player').currentTime > 0.2);
+
+  const saved = page.waitForResponse(response => new URL(response.url()).pathname === '/api/watch-time/PLAYERTEST1'
+    && response.request().method() === 'POST');
+  await page.evaluate(async () => {
+    const localNow = Date.now;
+    Date.now = () => localNow() + 3_600_000;
+    const video = document.getElementById('player');
+    video.pause();
+    video.currentTime = video.duration * 0.85;
+    if (video.seeking) await new Promise(resolve => video.addEventListener('seeked', resolve, { once: true }));
+    window.dispatchEvent(new PageTransitionEvent('pagehide'));
+  });
+  const watchResponse = await saved;
+  expect(watchResponse.status()).toBe(200);
+  const report = watchResponse.request().postDataJSON();
+  expect(report.exploreSessionId).toBe(sessionId);
+  expect(report.serverClock).toBe(true);
+  expect(report.playbackStartedAt).toBe(serverTime);
+  expect(report.revision / 1024).toBeGreaterThanOrEqual(serverTime);
+  expect(report.revision / 1024).toBeLessThan(Date.now() + 1000);
+  expect(report.position / report.duration).toBeCloseTo(0.85);
+  const playedSeconds = report.playedRanges.reduce((seconds, [start, end]) => seconds + (end - start), 0);
+  expect(playedSeconds).toBeGreaterThan(0);
+  expect(playedSeconds / report.duration).toBeLessThan(0.3);
+});
+
+test('an ordinary video saves measured completion when playback ends', async ({ page }) => {
+  await page.route('**/api/watch-time/PLAYERTEST1', route => route.fulfill({ json: { ok: true } }));
+  await page.goto('/auth/login');
+  await page.setContent(`<main>
+    <div id="player-container" class="player-embed"><video id="player" muted playsinline></video></div>
+    <h1 class="player-title">Ordinary playback fixture</h1>
+    <template id="player-bootstrap">${JSON.stringify({
+      videoId: 'PLAYERTEST1', streamToken: '', title: 'Ordinary playback fixture', playerDrmServers: {},
+    })}</template>
+  </main>`);
+  await page.evaluate(() => localStorage.setItem('autoplay-next', '0'));
+  const saved = page.waitForResponse(response => new URL(response.url()).pathname === '/api/watch-time/PLAYERTEST1'
+    && response.request().method() === 'POST');
+  await loadWatchPlayerRuntime(page);
+  await expect(page.locator('#player-container')).toHaveClass(/player-ready/, { timeout: 15_000 });
+  await page.waitForFunction(() => document.getElementById('player').ended);
+  const report = (await saved).request().postDataJSON();
+  expect(report.exploreSessionId).toBeUndefined();
+  expect(report.position).toBeCloseTo(report.duration);
+  const playedSeconds = report.playedRanges.reduce((seconds, [start, end]) => seconds + (end - start), 0);
+  expect(playedSeconds / report.duration).toBeGreaterThan(0.9);
+});
+
+test('the watch bundle reports periodic progress and clears its timer on cleanup', async ({ page }) => {
+  const serverTime = Date.now();
+  await page.route('**/api/watch-time/PLAYERTEST1', route => route.fulfill({ json: { ok: true } }));
+  await page.goto('/auth/login');
+  await page.setContent(`<main>
+    <div id="player-container" class="player-embed"><video id="player" muted playsinline></video></div>
+    <template id="player-bootstrap">${JSON.stringify({
+      videoId: 'PLAYERTEST1', streamToken: '', title: 'Periodic progress fixture', watchTimeServerMs: serverTime,
+    })}</template>
+  </main>`);
+  await page.evaluate(() => {
+    localStorage.setItem('autoplay-next', '0');
+    const setInterval = window.setInterval.bind(window);
+    const clearInterval = window.clearInterval.bind(window);
+    const watchTimers = new Map();
+    window.__watchTimers = watchTimers;
+    window.setInterval = (callback, delay, ...args) => {
+      if (delay !== 30_000) return setInterval(callback, delay, ...args);
+      const id = setInterval(() => {}, delay);
+      watchTimers.set(id, callback);
+      return id;
+    };
+    window.clearInterval = id => {
+      watchTimers.delete(id);
+      clearInterval(id);
+    };
+  });
+  await loadWatchPlayerRuntime(page, { minified: true });
+  await expect(page.locator('#player-container')).toHaveClass(/player-ready/, { timeout: 15_000 });
+
+  const saved = page.waitForRequest(request => new URL(request.url()).pathname === '/api/watch-time/PLAYERTEST1'
+    && request.method() === 'POST');
+  const timerId = await page.evaluate(() => {
+    const video = document.getElementById('player');
+    Object.defineProperties(video, {
+      paused: { value: false },
+      duration: { value: 100 },
+      currentTime: { value: 6, writable: true },
+      played: { get: () => ({ length: 1, start: () => 0, end: () => video.currentTime }) },
+    });
+    const timerId = window._watchTimeSaveTimer;
+    const save = window.__watchTimers.get(timerId);
+    save();
+    video.currentTime = 32;
+    save();
+    return timerId;
+  });
+  expect((await saved).postDataJSON()).toMatchObject({
+    position: 32, duration: 100, serverClock: true, playbackStartedAt: serverTime, playedRanges: [[0, 32]],
+  });
+  const timerCleared = await page.evaluate(timerId => {
+    window._cleanupPlayer();
+    return !window.__watchTimers.has(timerId) && window._watchTimeSaveTimer === null;
+  }, timerId);
+  expect(timerCleared).toBe(true);
+});
+
+test('interrupting watch setup removes seek listeners before playback starts', async ({ page }) => {
+  await page.goto('/auth/login');
+  await page.setContent(`<main>
+    <div id="player-container" class="player-embed"><video id="player" muted playsinline></video></div>
+    <template id="player-bootstrap">${JSON.stringify({ videoId: 'PLAYERTEST1', title: 'Interrupted watch startup' })}</template>
+  </main>`);
+  await page.evaluate(() => {
+    const seekListeners = new Set();
+    const tracked = name => name === 'mousemove' || name === 'mouseup';
+    const add = document.addEventListener.bind(document);
+    const remove = document.removeEventListener.bind(document);
+    document.addEventListener = (name, handler, options) => {
+      if (tracked(name)) seekListeners.add(handler);
+      return add(name, handler, options);
+    };
+    document.removeEventListener = (name, handler, options) => {
+      if (tracked(name)) seekListeners.delete(handler);
+      return remove(name, handler, options);
+    };
+    const container = document.getElementById('player-container');
+    const observer = new MutationObserver(() => {
+      if (!container.querySelector('.player-seek-bar-container') || seekListeners.size < 2) return;
+      observer.disconnect();
+      const engine = window._playerEngine;
+      const countBeforeDisposal = seekListeners.size;
+      window.PlayerRuntimeRegistry.dispose('navigation-during-watch-setup');
+      window.__interruptedWatch = {
+        countBeforeDisposal, remaining: seekListeners.size, engineDestroyed: engine.destroyed,
+      };
+    });
+    observer.observe(container, { childList: true, subtree: true });
+  });
+  await loadWatchPlayerRuntime(page, { minified: true });
+  await expect.poll(() => page.evaluate(() => window.__interruptedWatch)).toEqual({
+    countBeforeDisposal: 2, remaining: 0, engineDestroyed: true,
+  });
+});
+
+test('watch details cannot update a successor page after runtime disposal', async ({ page }) => {
+  await page.goto('/auth/login');
+  await page.setContent(`<main>
+    <div id="player-container" class="player-embed"><video id="player" muted playsinline></video></div>
+    <h1 class="player-title">First page</h1>
+    <template id="player-bootstrap">${JSON.stringify({ videoId: 'PLAYERTEST1', title: 'First page' })}</template>
+  </main>`);
+  await page.evaluate(() => {
+    const fetch = window.fetch.bind(window);
+    window.fetch = (url, options) => {
+      if (String(url) !== '/watch/details?v=PLAYERTEST1') return fetch(url, options);
+      window.__detailsRequestSignal = options?.signal;
+      // Model a response already handed to the consumer when navigation occurs.
+      return new Promise(resolve => {
+        window.__resolveDetails = () => resolve(Response.json({ title: 'Stale title' }));
+      });
+    };
+  });
+  await loadWatchPlayerRuntime(page, { minified: true });
+  await page.waitForFunction(() => Boolean(window.__resolveDetails));
+  const result = await page.evaluate(async () => {
+    const details = window._loadDetails();
+    window.PlayerRuntimeRegistry.dispose('navigation-with-pending-details');
+    document.querySelector('main').innerHTML = '<h1 class="player-title">Successor</h1>';
+    document.title = 'Successor';
+    window.__resolveDetails();
+    await details;
+    return {
+      aborted: window.__detailsRequestSignal?.aborted === true,
+      title: document.title,
+      heading: document.querySelector('.player-title').textContent,
+    };
+  });
+  expect(result).toEqual({ aborted: true, title: 'Successor', heading: 'Successor' });
+});
+
+test('watch downloads report progress and close their status stream on navigation', async ({ page }) => {
+  await page.route('**/api/stream/PLAYERTEST1/cache?token=*', route => route.fulfill({ json: { ok: true } }));
+  await page.goto('/auth/login');
+  await page.setContent(`<main>
+    <div id="player-container" class="player-embed"><video id="player" muted playsinline></video></div>
+    <h1 class="player-title">Download fixture</h1>
+    <template id="player-bootstrap">${JSON.stringify({ videoId: 'PLAYERTEST1', title: 'Download fixture' })}</template>
+  </main>`);
+  await page.evaluate(() => {
+    const EventSource = window.EventSource;
+    window.__downloadStreams = [];
+    window.EventSource = class extends EventTarget {
+      constructor(url, options) {
+        super();
+        if (!String(url).startsWith('/api/events/download/')) return new EventSource(url, options);
+        this.closed = false;
+        window.__downloadStreams.push(this);
+      }
+      close() { this.closed = true; }
+    };
+  });
+  await loadWatchPlayerRuntime(page, { minified: true });
+  await page.waitForFunction(() => window.__downloadStreams.length === 1);
+  await page.locator('.player-settings-btn').click();
+  const posted = page.waitForRequest(request => new URL(request.url()).pathname === '/api/stream/PLAYERTEST1/cache'
+    && request.method() === 'POST');
+  await page.locator('#download-btn').click();
+  expect((await posted).postDataJSON()).toMatchObject({ title: 'Download fixture' });
+  await page.waitForFunction(() => window.__downloadStreams.length === 2);
+  await page.evaluate(() => {
+    window.__downloadStreams[1].dispatchEvent(new MessageEvent('progress', { data: '{"percent":40}' }));
+  });
+  await expect(page.locator('#download-btn')).toContainText('40%');
+  const closed = await page.evaluate(() => {
+    window.PlayerRuntimeRegistry.dispose('watch-download-navigation');
+    return window.__downloadStreams.map(stream => stream.closed);
+  });
+  expect(closed).toEqual([true, true]);
 });
 
 test('PJAX navigation waits for an in-flight page runtime before initializing', async ({ page }) => {
@@ -3301,7 +3618,7 @@ test('native DASH stats expose service-worker segment cache hits and misses', as
     const video = document.getElementById('player');
     const engine = new window.PlayerEngine(video, { videoId: 'OFFLINE02', streamToken: 'test-token' });
     const provider = {
-      engine,
+      host: window.createNativeProviderHostForTest(engine),
       video,
       controllers: [],
       requestGeneration: 0,
@@ -3397,7 +3714,7 @@ test('native HLS stats expose service-worker manifest and segment cache state', 
     const engine = new window.PlayerEngine(video, { videoId: 'HLSOFFLINE01', streamToken: 'test-token' });
     const hls = window.NativeHlsProviderForTest;
     const provider = {
-      engine,
+      host: window.createNativeProviderHostForTest(engine),
       video,
       playlistUrl: '/api/stream/HLSOFFLINE01/hls.m3u8',
       name: 'native-hls',
@@ -3553,7 +3870,7 @@ test('queued playback warm-starts ABR and honors a manual startup quality before
       { id: '1080', height: 1080, bandwidth: 3_500_000 },
     ];
     const provider = {
-      engine,
+      host: window.createNativeProviderHostForTest(engine),
       bandwidth: 5_000_000,
       bandwidthSamples: 0,
       manualTrackId: null,
@@ -3809,7 +4126,7 @@ test('native live playback policy returns catch-up speed to real time at the pro
     const engine = new window.PlayerEngine(video, { videoId: 'TESTVIDEO01', streamToken: 'test-token' });
     const player = engine.getPlayer();
     const provider = {
-      engine,
+      host: window.createNativeProviderHostForTest(engine),
       live: true,
       atLiveEdge: false,
       liveCatchupRateResetCount: 0,
@@ -3872,7 +4189,7 @@ test('native DASH calibrates an approximate sequence target to the actual CMAF t
       activeVideo: {
         _dynamicTemplateInfo: { segmentDuration: 5_000_000, timescale: 1_000_000 },
       },
-      engine: { _telemetry: { record(type, detail) { events.push({ type, detail }); } } },
+      host: window.createNativeProviderHostForTest({ _telemetry: { record(type, detail) { events.push({ type, detail }); } } }),
     };
     const aligned = window.NativeDashProviderForTest._alignLiveBufferedTarget.call(provider);
     const repeated = window.NativeDashProviderForTest._alignLiveBufferedTarget.call(provider);
@@ -4056,7 +4373,7 @@ test('native provider seek lifecycle clamps live targets and records seek stats'
       seekCancelCount: 0,
       seekAbortCount: 0,
       lastSeekTarget: 0,
-      engine: engineFor(dashStates, dashEvents),
+      host: window.createNativeProviderHostForTest(engineFor(dashStates, dashEvents)),
       _tick(force) { this.ticked = force; },
       beginSeek: window.NativeDashProviderForTest.beginSeek,
       _onSeek: window.NativeDashProviderForTest._onSeek,
@@ -4088,7 +4405,7 @@ test('native provider seek lifecycle clamps live targets and records seek stats'
       seekCancelCount: 0,
       seekAbortCount: 0,
       lastSeekTarget: 0,
-      engine: engineFor(hlsStates, hlsEvents),
+      host: window.createNativeProviderHostForTest(engineFor(hlsStates, hlsEvents)),
       _appending: true,
       _tick(force) { this.ticked = force; },
       beginSeek: window.NativeHlsProviderForTest.beginSeek,
@@ -4757,9 +5074,9 @@ test('watch page renders centralized non-blocking metadata and playlist startup'
   const route = readFileSync('routes/player.ts', 'utf8');
   const player = readWatchPageSource();
 
-  expect(route).toContain('const [initialVideo, fetchedPlaylist, bootstrap, downloadedFormats] = await Promise.all([');
-  expect(route).toContain('resolveWithin(videoP, INITIAL_PLAYER_DETAILS_WAIT_MS),');
+  expect(route).toMatch(/await Promise\.all\(\[\s+resolveWithin\(videoP, INITIAL_PLAYER_DETAILS_WAIT_MS\),/);
   expect(route).toContain('resolveWithin(playlistP, PLAYER_OPTIONAL_DATA_WAIT_MS),');
+  expect(route).toContain('resolveWithin(todayP, PLAYER_OPTIONAL_DATA_WAIT_MS),');
   expect(route).toContain('resolveWithin(bootstrapP, PLAYER_OPTIONAL_DATA_WAIT_MS),');
   expect(route).toContain('resolveWithin(downloadedFormatsP, PLAYER_OPTIONAL_DATA_WAIT_MS),');
   expect(route).toContain('let video = initialVideo;');
@@ -4784,7 +5101,12 @@ test('watch details apply a publication date without erasing existing views or l
   await page.route('**/watch/details?v=DATEONLY001', route => route.fulfill({
     status: 200,
     contentType: 'application/json',
-    body: JSON.stringify({ publishedAt: '2026-08-01T12:00:00.000Z', liveStatus: 'not_live' }),
+    body: JSON.stringify({
+      publishedAt: '2026-08-01T12:00:00.000Z',
+      liveStatus: 'not_live',
+      categoryId: '28',
+      categoryTitle: 'Science & Technology',
+    }),
   }));
   await page.goto('/auth/login');
   await page.setContent([
@@ -4796,6 +5118,7 @@ test('watch details apply a publication date without erasing existing views or l
     '<span class="stat-item player-views" id="player-views" data-view-count="123" data-live-status="not_live">123</span>',
     '<span class="stat-item player-likes" id="player-likes" data-like-count="45">45</span>',
     '<span class="stat-item player-date" id="player-date" data-published=""></span>',
+    '<a class="stat-item player-category" id="player-category" hidden></a>',
     '</span><pre id="player-desc-text"></pre></main>',
   ].join(''));
   await page.addScriptTag({ content: `
@@ -4808,12 +5131,16 @@ test('watch details apply a publication date without erasing existing views or l
     };
   ` });
   await loadWatchPlayerRuntime(page);
+  await expect(page).toHaveTitle('Date-only fixture');
   await page.evaluate(() => window._loadDetails());
 
   await expect(page.locator('#player-date')).toHaveAttribute('data-published', '2026-08-01T12:00:00.000Z');
   await expect(page.locator('#player-date')).toHaveText('date rendered');
   await expect(page.locator('#player-views')).toContainText('123');
   await expect(page.locator('#player-likes')).toContainText('45');
+  await expect(page.locator('#player-category')).toHaveText('Upload category: Science & Technology');
+  await expect(page.locator('#player-category')).toHaveAttribute('href', '/explore?uploadCategory=28');
+  await expect(page.locator('#player-category')).toBeVisible();
 });
 
 test('watch details remove a stale live count when no concurrent count is available', async ({ page }) => {
@@ -4901,6 +5228,7 @@ test('watch details apply video metrics after transient failures', async ({ page
   // media playback and still refreshes after a transient upstream failure.
   await expect.poll(() => attempts).toBe(2);
   await expect(page.locator('.player-title')).toHaveText('Resolved cold-load title');
+  await expect(page).toHaveTitle('Resolved cold-load title');
   await expect(page.locator('#player-desc-text')).toHaveText('Resolved cold-load description');
   await expect(page.locator('#player-views')).toContainText('123,456 watching');
   await expect(page.locator('#player-likes')).toContainText('7,890');
@@ -5686,7 +6014,7 @@ test('native networking engine routes DASH DRM licenses through LICENSE requests
       if (type === 'LICENSE') request.headers['X-Native-License'] = '1';
     });
     const provider = {
-      engine,
+      host: window.createNativeProviderHostForTest(engine),
       drmInfo: { keySystem: 'com.example.drm', licenseServerUrl: '/license-test' },
       drmLicenseRequestCount: 0,
       lastDrmError: '',
@@ -5769,7 +6097,7 @@ test('native timeline region events are emitted once and reflected in stats', as
     const events = [];
     engine.getPlayer().addEventListener('timelineregionadded', event => events.push(event.detail));
     const provider = {
-      engine,
+      host: window.createNativeProviderHostForTest(engine),
       video,
       name: 'native-dash',
       manifestUrl: '/manifest.mpd',
@@ -5827,7 +6155,7 @@ test('native startup chooses a non-fuzzy initial representation within bandwidth
     const engine = new window.PlayerEngine(video, { videoId: 'TESTVIDEO01', streamToken: 'test-token' });
     engine.getPlayer().configure('abr.useNetworkInformation', false);
     const provider = {
-      engine,
+      host: window.createNativeProviderHostForTest(engine),
       video,
       blacklisted: {},
       manualTrackId: null,
@@ -5949,7 +6277,7 @@ test('native DASH startup honors explicit minimum height before viewport fallbac
     engine.getPlayer().configure('abr.restrictions.minHeight', 360);
     const makeProvider = videoReps => {
       const provider = {
-        engine,
+        host: window.createNativeProviderHostForTest(engine),
         video,
         blacklisted: {},
         manualTrackId: null,
@@ -6005,7 +6333,7 @@ test('native DASH applies bandwidth restrictions and exposes restricted tracks',
       streaming: { retryParameters: { maxAttempts: 5, baseDelay: 10, backoffFactor: 3 } },
     });
     const provider = {
-      engine,
+      host: window.createNativeProviderHostForTest(engine),
       video,
       name: 'native-dash',
       manifestUrl: '/manifest.mpd',
@@ -6076,7 +6404,7 @@ test('native ABR uses viewport cap and measured bandwidth', async ({ page }) => 
     const engine = new window.PlayerEngine(video, { videoId: 'TESTVIDEO01', streamToken: 'test-token' });
     engine.getPlayer().configure('abr.useNetworkInformation', false);
     const provider = {
-      engine,
+      host: window.createNativeProviderHostForTest(engine),
       video,
       blacklisted: {},
       manualTrackId: null,
@@ -6126,7 +6454,7 @@ test('native ABR upgrades and downgrades with buffer-aware cooldown', async ({ p
     const engine = new window.PlayerEngine(video, { videoId: 'TESTVIDEO01', streamToken: 'test-token' });
     let bufferAhead = 20;
     const provider = {
-      engine,
+      host: window.createNativeProviderHostForTest(engine),
       video,
       blacklisted: {},
       manualTrackId: null,
@@ -6167,7 +6495,7 @@ test('native ABR upgrades and downgrades with buffer-aware cooldown', async ({ p
     provider.lastSwitchAt = performance.now();
     provider._maybeSwitchAuto();
     const highResolutionProvider = {
-      engine,
+      host: window.createNativeProviderHostForTest(engine),
       video,
       live: true,
       blacklisted: {},
@@ -6460,7 +6788,7 @@ test('native ABR upgrades safely with dual bandwidth estimates and drops decode-
     window.NativeDashProviderForTest._recordBandwidthSample.call(latencyAdjusted, 27_533, 115, 65);
 
     const dash = {
-      engine,
+      host: window.createNativeProviderHostForTest(engine),
       video,
       activeVideo: { id: '720', height: 720, bandwidth: 1_800_000 },
       videoReps: [
@@ -6582,7 +6910,7 @@ test('native capability probing keeps non-smooth variants manual while excluding
     const video = document.getElementById('player');
     const engine = new window.PlayerEngine(video, { videoId: 'TESTVIDEO01', streamToken: 'test-token' });
     const provider = {
-      engine,
+      host: window.createNativeProviderHostForTest(engine),
       video,
       name: 'native-dash',
       blacklisted: {},
@@ -6632,7 +6960,7 @@ test('native startup prefers smooth efficient codec family over non-smooth AV1',
     const video = document.getElementById('player');
     const engine = new window.PlayerEngine(video, { videoId: 'TESTVIDEO01', streamToken: 'test-token' });
     const provider = {
-      engine,
+      host: window.createNativeProviderHostForTest(engine),
       video,
       blacklisted: {},
       manualTrackId: null,
@@ -6668,7 +6996,7 @@ test('native ABR stays within codec family when possible and exposes capability 
     const video = document.getElementById('player');
     const engine = new window.PlayerEngine(video, { videoId: 'TESTVIDEO01', streamToken: 'test-token' });
     const provider = {
-      engine,
+      host: window.createNativeProviderHostForTest(engine),
       video,
       blacklisted: {},
       manualTrackId: null,
@@ -6732,7 +7060,7 @@ test('manual native quality selection disables ABR and updates active track', as
     const video = document.getElementById('player');
     const engine = new window.PlayerEngine(video, { videoId: 'TESTVIDEO01', streamToken: 'test-token' });
     const provider = {
-      engine,
+      host: window.createNativeProviderHostForTest(engine),
       video,
       videoReps: [
         { id: '360', height: 360, bandwidth: 800_000 },
@@ -6787,7 +7115,7 @@ test('manual native quality selection queues behind in-flight DASH and HLS switc
     function exercise(api, kind) {
       const engine = new window.PlayerEngine(video, { videoId: 'TESTVIDEO01', streamToken: 'test-token' });
       const provider = {
-        engine,
+        host: window.createNativeProviderHostForTest(engine),
         video,
         destroyed: false,
         blacklisted: {},
@@ -6867,13 +7195,13 @@ test('native request cancellation invalidates an in-flight DASH quality transiti
     sourceBuffer.changeType = () => {};
     const provider = {
       destroyed: false,
-      engine: {
+      host: window.createNativeProviderHostForTest({
         _player: {
           config: { abr: { enabled: true } },
           emit() {},
         },
         _telemetry: { record() {} },
-      },
+      }),
       video,
       videoSb: sourceBuffer,
       audioSb: null,
@@ -6963,13 +7291,13 @@ test('native request cancellation reconciles a DASH init append already inside S
     const emitted = [];
     const provider = {
       destroyed: false,
-      engine: {
+      host: window.createNativeProviderHostForTest({
         _player: {
           config: { abr: { enabled: true }, streaming: {} },
           emit(name) { emitted.push(name); },
         },
         _telemetry: { record() {} },
-      },
+      }),
       video,
       videoSb: sourceBuffer,
       audioSb: null,
@@ -7115,10 +7443,10 @@ test('native request cancellation reconciles an in-flight DASH period init appen
     });
     const provider = {
       destroyed: false,
-      engine: {
+      host: window.createNativeProviderHostForTest({
         _player: { config: { abr: { enabled: true }, streaming: {} }, emit() {} },
         _telemetry: { record() {} },
-      },
+      }),
       video,
       videoSb: sourceBuffer,
       audioSb: null,
@@ -7281,10 +7609,10 @@ test('native DASH reconciliation rebuilds a SourceBuffer when changeType is reje
     };
     const provider = {
       destroyed: false,
-      engine: {
+      host: window.createNativeProviderHostForTest({
         _player: { config: { abr: { enabled: true }, streaming: {} }, emit() {} },
         _telemetry: { record() {} },
-      },
+      }),
       video,
       mediaSource,
       videoSb: oldBuffer,
@@ -7385,7 +7713,7 @@ test('manual native quality selection releases stale DASH control ownership afte
       segments: [],
     };
     const provider = {
-      engine,
+      host: window.createNativeProviderHostForTest(engine),
       video,
       activeVideo: previous,
       videoReps: [previous, target],
@@ -7477,13 +7805,13 @@ test('manual native quality selection rolls back failed DASH initialization befo
     const emitted = [];
     const provider = {
       destroyed: false,
-      engine: {
+      host: window.createNativeProviderHostForTest({
         _player: {
           config: { abr: { enabled: false } },
           emit(name) { emitted.push(name); },
         },
         _telemetry: { record() {} },
-      },
+      }),
       video,
       videoSb: sourceBuffer,
       audioSb: null,
@@ -7570,10 +7898,10 @@ test('manual native quality selection restores DASH init after a non-clearing ro
     const emitted = [];
     const provider = {
       destroyed: false,
-      engine: {
+      host: window.createNativeProviderHostForTest({
         _player: { config: { abr: { enabled: false } }, emit(name) { emitted.push(name); } },
         _telemetry: { record() {} },
-      },
+      }),
       video,
       videoSb: sourceBuffer,
       audioSb: null,
@@ -7673,10 +8001,10 @@ test('manual native quality selection installs the DASH init active at the playh
     const emitted = [];
     const provider = {
       destroyed: false,
-      engine: {
+      host: window.createNativeProviderHostForTest({
         _player: { config: { abr: { enabled: false } }, emit(name) { emitted.push(name); } },
         _telemetry: { record() {} },
-      },
+      }),
       video,
       videoSb: sourceBuffer,
       audioSb: null,
@@ -8042,7 +8370,7 @@ test('native HLS presentation state waits for active audio before finalizing liv
       audioEndList: false,
       activeAudio: { duration: 6, endList: false },
       liveToVodTransitionCount: 0,
-      engine: { setLive(value) { liveStates.push(value); } },
+      host: window.createNativeProviderHostForTest({ setLive(value) { liveStates.push(value); } }),
       _syncPresentationState: window.NativeHlsProviderForTest._syncPresentationState,
     };
     provider._syncPresentationState();
@@ -8346,6 +8674,105 @@ test('watch page renders centralized startup playback and event-driven autoplay-
   expect(controls).not.toContain("localStorage.setItem('autoplay',");
 });
 
+test('Up next keeps Clear ahead of obsolete queue responses and deferred autoplay', async ({ page }) => {
+  const current = { videoId: 'PLAYERTEST1', title: 'Current video' };
+  const manual = { videoId: 'QUEUEITEM02', title: 'Manual video' };
+  const another = { videoId: 'QUEUEITEM03', title: 'Other manual video' };
+  const first = { videoId: 'QUEUEITEM04', title: 'First suggestion' };
+  const replacement = { videoId: 'QUEUEITEM05', title: 'Replacement suggestion' };
+  const writes = [];
+  const navigations = [];
+  await page.route('**/watch?v=QUEUEITEM*', route => {
+    if (route.request().isNavigationRequest()) navigations.push(route.request().url());
+    return route.fulfill({ status: 200, contentType: 'text/html', body: '<title>Unexpected autoplay</title>' });
+  });
+  let queue = { source: 'recommended', items: [current], currentIndex: 0 };
+  let allowRemove;
+  let allowClear;
+  const removeGate = new Promise(resolve => { allowRemove = resolve; });
+  const clearGate = new Promise(resolve => { allowClear = resolve; });
+  await page.route('**/watch/queue', async route => {
+    const { action, item, videoId } = route.request().postDataJSON();
+    writes.push(action);
+    if (action === 'set-next') {
+      queue.items = queue.items.filter(entry => !entry.automatic);
+      if (item) queue.items.splice(1, 0, { ...item, automatic: true });
+    } else if (action === 'add') {
+      queue.items.push(videoId === manual.videoId ? manual : another);
+    } else if (action === 'remove') {
+      await removeGate;
+      queue.items = queue.items.filter(entry => entry.videoId !== videoId);
+    } else if (action === 'clear') {
+      await clearGate;
+      queue.items = [current];
+    }
+    await route.fulfill({ json: queue });
+  });
+  await page.route('**/watch/details?*', route => route.fulfill({ json: {} }));
+  await page.route('**/watch/token?v=*', route => route.fulfill({ status: 503, json: {} }));
+  await page.route('**/api/stream/QUEUEITEM*/**', route => route.fulfill({ status: 204 }));
+
+  await page.goto('/auth/login');
+  await page.evaluate(() => localStorage.setItem('autoplay-next', '1'));
+  await page.setContent(`<main>
+    <div id="player-container" class="player-embed"><video id="player" muted playsinline></video></div>
+    <aside id="player-queue"><button id="player-queue-collapse">Expand</button><button id="player-queue-clear">Clear</button>
+      <span id="player-queue-count"></span><form id="player-queue-add"><input id="player-queue-input"><button type="submit">Add</button></form>
+      <div id="player-queue-status"></div><div id="player-queue-list"></div>
+    </aside><h1 class="player-title">Queue fixture</h1>
+    <template id="player-bootstrap">${JSON.stringify({
+      videoId: current.videoId, streamToken: '', title: current.title, playerDrmServers: {}, playbackQueue: queue,
+    })}</template></main>`);
+  await loadWatchPlayerRuntime(page);
+  await expect(page.locator('#player-container')).toHaveClass(/player-ready/, { timeout: 15_000 });
+  const rows = page.locator('.player-queue-item');
+  const queueIds = () => rows.evaluateAll(elements => elements.map(element => element.dataset.videoId));
+  const recommend = candidate => page.evaluate(item => window._setRecommendedNextVideo(item), candidate);
+  const add = async item => {
+    await page.locator('#player-queue-input').fill(item.videoId);
+    await page.getByRole('button', { name: 'Add', exact: true }).click();
+    await expect(rows.filter({ hasText: item.title })).toHaveCount(1);
+  };
+
+  await recommend(first);
+  await expect.poll(queueIds).toEqual([first.videoId]);
+  await add(manual);
+  await recommend(replacement);
+  await expect.poll(queueIds).toEqual([replacement.videoId, manual.videoId]);
+  await recommend(null);
+  await expect.poll(queueIds).toEqual([manual.videoId]);
+  await expect(page.locator('.player-next-btn')).toHaveAttribute('data-video-id', manual.videoId);
+  await add(another);
+
+  await page.getByRole('button', { name: 'Remove Manual video from queue' }).click();
+  await expect.poll(() => writes.at(-1)).toBe('remove');
+  await page.evaluate(() => {
+    const video = document.getElementById('player');
+    video.pause();
+    Object.defineProperties(video, {
+      ended: { configurable: true, value: true },
+      currentTime: { configurable: true, writable: true, value: video.duration },
+    });
+    video.dispatchEvent(new Event('ended'));
+  });
+  await page.getByRole('button', { name: 'Clear', exact: true }).click();
+  try {
+    await expect(rows).toHaveCount(0);
+    expect(writes.at(-1)).toBe('remove');
+    allowRemove();
+    await expect.poll(() => writes.at(-1)).toBe('clear');
+    await expect(rows).toHaveCount(0);
+    expect(navigations).toEqual([]);
+  } finally {
+    allowRemove();
+    allowClear();
+  }
+  await recommend(replacement);
+  await expect(rows).toHaveCount(0);
+  await expect(page.locator('.player-next-btn')).toBeHidden();
+  expect(navigations).toEqual([]);
+});
+
 test('Up next prefetch waits for VOD playback and stays idle during a livestream', async ({ page }) => {
   const bundle = buildSync({
     entryPoints: ['player/watch-page/queue.js'], bundle: true, format: 'iife',
@@ -8547,6 +8974,64 @@ test('Up next starts collapsed, resets after navigation, and supports adding and
   // Data Saver has deliberately disabled seamless media prebuffering.
   await page.keyboard.press('Shift+N');
   await page.waitForURL('**/watch?v=QUEUEITEM03');
+});
+
+test('playlist context retries a failed background continuation when autoplay needs it', async ({ page }) => {
+  const playlistId = 'PLqueueRetryFixture';
+  const current = { videoId: 'PLAYERTEST1', title: 'Current item', available: true, index: 6 };
+  const next = { videoId: 'QUEUEITEM07', title: 'Next item', available: true, index: 7,
+    watchUrl: `/watch?v=QUEUEITEM07&list=${playlistId}&index=7` };
+  const attempts = [];
+  let releaseFailure;
+  const failureGate = new Promise(resolve => { releaseFailure = resolve; });
+  await page.route('**/watch/playlist-context?*', async route => {
+    attempts.push(new URL(route.request().url()).searchParams.get('after'));
+    if (attempts.length === 1) {
+      await failureGate;
+      await route.abort();
+      return;
+    }
+    await route.fulfill({ json: { playlistId, items: [current, next], currentIndex: 6, nextPageToken: null } });
+  });
+  await page.route('**/watch/queue', route => route.fulfill({ json: {
+    source: 'playlist', playlistId, playlistEdited: true, playlistLoadedThrough: 7,
+    items: [current, next], currentIndex: 0,
+  } }));
+  await page.route('**/watch/details?*', route => route.fulfill({ json: {} }));
+  await page.route('**/watch/token?v=*', route => route.fulfill({ status: 503, json: {} }));
+  await page.route('**/watch?v=QUEUEITEM07*', route => route.fulfill({
+    status: 200, contentType: 'text/html', body: '<title>Next item</title>',
+  }));
+  await page.goto('/auth/login');
+  await page.evaluate(() => localStorage.setItem('autoplay-next', '1'));
+  await page.setContent(`<main>
+    <div id="player-container" class="player-embed"><video id="player" muted playsinline></video></div>
+    <h1 class="player-title">Current item</h1>
+    <template id="player-bootstrap">${JSON.stringify({
+      videoId: current.videoId, streamToken: '', title: current.title, playerDrmServers: {},
+      requestedPlaylistId: playlistId, requestedPlaylistIndex: 6,
+      playbackQueue: { source: 'playlist', playlistId, playlistEdited: true, playlistLoadedThrough: 6,
+        items: [current], currentIndex: 0 },
+    })}</template>
+  </main>`);
+  try {
+    await loadWatchPlayerRuntime(page);
+    await expect(page.locator('#player-container')).toHaveClass(/player-ready/, { timeout: 15_000 });
+    await expect.poll(() => attempts).toEqual(['6']);
+    await page.evaluate(() => {
+      const video = document.getElementById('player');
+      video.pause();
+      Object.defineProperties(video, {
+        ended: { configurable: true, value: true },
+        currentTime: { configurable: true, writable: true, value: video.duration },
+      });
+      video.dispatchEvent(new Event('ended'));
+    });
+  } finally {
+    releaseFailure();
+  }
+  await page.waitForURL('**/watch?v=QUEUEITEM07*');
+  expect(attempts).toEqual(['6', '6']);
 });
 
 test('playlist context renders its upcoming items in Up next without a duplicate list', async ({ page }) => {
@@ -9373,6 +9858,68 @@ test('watch captions retry a transient cue failure with a refreshed source', asy
   await expect(page.locator('.yt-cc-toggle')).toHaveClass(/yt-cc-active/);
   expect(cueRequests).toHaveLength(2);
   expect(cueRequests[1].refresh).toBe('1');
+});
+
+test('watch captions use the renewed stream token for listings and cues', async ({ page }) => {
+  const tracks = [{ lang: 'en', name: 'English', auto: false }];
+  const renewedToken = 'renewed-stream-token';
+  const renewedDuringCue = 'renewed-during-cue';
+  let expectedToken = 'initial-stream-token';
+  let nextToken = renewedToken;
+  await page.route('**/watch/token?v=PLAYERTEST1', route => {
+    expectedToken = nextToken;
+    return route.fulfill({ json: { token: nextToken } });
+  });
+  await page.route('**/api/stream/PLAYERTEST1/subtitles**', async route => {
+    const url = new URL(route.request().url());
+    if (url.searchParams.get('token') !== expectedToken) return route.fulfill({ status: 401 });
+    if (url.pathname.endsWith('/subtitles')) return route.fulfill({ json: tracks });
+    if (nextToken === renewedToken) {
+      nextToken = renewedDuringCue;
+      await page.evaluate(() => window._playerEngine._refreshToken());
+      return route.fulfill({ status: 401 });
+    }
+    return route.fulfill({
+      contentType: 'text/vtt',
+      body: 'WEBVTT\n\n00:00:00.000 --> 00:00:10.000\nCaptions after renewal\n',
+    });
+  });
+  await page.route('**/watch/details?v=PLAYERTEST1', route => route.fulfill({ json: {} }));
+  await page.goto('/auth/login');
+  await page.setContent([
+    '<nav><span id="stream-via"></span><span id="load-timer"></span></nav>',
+    '<main><div class="player-embed" id="player-container">',
+    '<div class="player-loading"><div class="player-spinner"></div></div>',
+    '<video id="player" class="player-video" muted playsinline></video></div>',
+    '<h1 class="player-title">Caption token fixture</h1>',
+    '<span class="player-channel">Fixture channel</span>',
+    '<div id="player-stats"></div><pre id="player-desc-text"></pre></main>',
+  ].join(''));
+  await page.evaluate(token => {
+    localStorage.removeItem('player-captions-v1');
+    localStorage.setItem('autoplay-next', '0');
+    window.__playerBootstrap = {
+      videoId: 'PLAYERTEST1', streamToken: token, playerDrmServers: {},
+      liveStatus: '', title: 'Caption token fixture', channelTitle: 'Fixture channel',
+      duration: 10, startTime: 0, savedPosition: 0,
+      nativePlayerUrl: '/native-player-engine.js',
+    };
+  }, expectedToken);
+  await loadWatchPlayerRuntime(page, { minified: true });
+
+  await expect(page.locator('#player-container')).toHaveClass(/player-ready/, { timeout: 15_000 });
+  await expect.poll(() => page.evaluate(() => window._subtitleList)).toEqual(tracks);
+  const afterRenewal = await page.evaluate(async () => {
+    await window._playerEngine._refreshToken();
+    return {
+      token: window._playerEngine.streamToken,
+      tracks: await window._loadSubtitles({ forceRefresh: true }),
+    };
+  });
+  expect(afterRenewal).toEqual({ token: renewedToken, tracks });
+  await page.locator('.yt-cc-toggle').click();
+  await expect(page.locator('.custom-caption-container')).toContainText('Captions after renewal');
+  expect(expectedToken).toBe(renewedDuringCue);
 });
 
 test('watch caption controller owns native HLS rendering without duplicate provider fetches', async ({ page }) => {
@@ -10264,6 +10811,7 @@ test('thumbnail metadata stream fills view counts and live viewer counts', async
     window.EventSource = FakeEventSource;
     window.IntersectionObserver = ImmediateIntersectionObserver;
     document.body.innerHTML = '<span class="video-duration" data-video-id="VIEWCOUNT01">4:00</span>'
+      + '<a class="video-card" data-video-id="VIEWCOUNT01"></a>'
       + '<div class="video-time" data-video-id="VIEWCOUNT01"></div>'
       + '<div class="video-views" data-video-id="VIEWCOUNT01" data-view-count-known="false"></div>'
       + '<span class="video-title-name" data-video-id="VIEWCOUNT01" data-metadata-fill="true"></span>'
@@ -10280,7 +10828,8 @@ test('thumbnail metadata stream fills view counts and live viewer counts', async
           view_count: 123456, view_count_known: true,
           published_at: '2026-08-01T12:00:00.000Z',
           title: 'Recovered title', channel_title: 'Recovered channel',
-          channel_id: 'UCrecoveredBrowserCard'
+          channel_id: 'UCrecoveredBrowserCard', category_id: '28',
+          category_title: 'Science & Technology'
         });
         var vod = document.querySelector('.video-views').textContent;
         var published = document.querySelector('.video-time');
@@ -10296,6 +10845,8 @@ test('thumbnail metadata stream fills view counts and live viewer counts', async
           title: document.querySelector('.video-title-name[data-metadata-fill="false"]:not(.authoritative)').textContent,
           channel: document.querySelector('.video-channel-name').textContent,
           channelId: document.querySelector('.video-channel-name').dataset.channelId,
+          categoryId: document.querySelector('.video-card').dataset.uploadCategoryId,
+          categoryTitle: document.querySelector('.video-card').dataset.uploadCategoryTitle,
           authoritativeTitle: document.querySelector('.authoritative').textContent,
           live: document.querySelector('.video-views').textContent,
           badge: document.querySelector('[data-video-id="VIEWCOUNT01"]').textContent
@@ -10311,6 +10862,8 @@ test('thumbnail metadata stream fills view counts and live viewer counts', async
   expect(state.title).toBe('Recovered title');
   expect(state.channel).toBe('Recovered channel');
   expect(state.channelId).toBe('UCrecoveredBrowserCard');
+  expect(state.categoryId).toBe('28');
+  expect(state.categoryTitle).toBe('Science & Technology');
   expect(state.authoritativeTitle).toBe('Feed title');
   expect(state.live).toBe('4,321 watching');
   expect(state.badge).toBe('LIVE');
@@ -10460,7 +11013,7 @@ test('native provider seek lifecycle clamps buffered targets without scheduler c
         : window.NativeDashProviderForTest;
       const provider = {
         video: makeVideo(),
-        engine: engine(states, events),
+        host: window.createNativeProviderHostForTest(engine(states, events)),
         destroyed: false,
         live: false,
         liveWindow: null,
@@ -10597,7 +11150,7 @@ test('native provider seek lifecycle clamps rapid seek generations to the latest
       };
       const provider = {
         video: makeVideo(),
-        engine,
+        host: window.createNativeProviderHostForTest(engine),
         destroyed: false,
         live: false,
         liveWindow: null,
@@ -10775,13 +11328,13 @@ test('native buffer milestones emit startup and seek readiness telemetry', async
       firstPlayableRange: null,
       seekBufferPending: true,
       seekBufferReadyCount: 0,
-      engine: {
+      host: window.createNativeProviderHostForTest({
         _telemetry: {
           record(type, payload) {
             events.push({ type, payload: payload || null });
           },
         },
-      },
+      }),
       _bufferAheadGoal() { return 30; },
     };
 
@@ -10836,11 +11389,11 @@ test('native startup readiness follows a pending resume target before the media 
         startupBufferMs: 0,
         seekBufferPending: false,
         firstPlayableRange: null,
-        engine: {
+        host: window.createNativeProviderHostForTest({
           _pendingLoadStartTime: 40,
           _telemetry: { record() {} },
           _markStartupReady() { readyCount += 1; return true; },
-        },
+        }),
         _bufferAheadGoal() { return 30; },
         _startupBufferGoal() { return 2; },
       };
@@ -10888,10 +11441,10 @@ test('native startup readiness follows the sliding live playable window', async 
       startupBufferMs: 0,
       seekBufferPending: false,
       firstPlayableRange: null,
-      engine: {
+      host: window.createNativeProviderHostForTest({
         _telemetry: { record() {} },
         _markStartupReady() { readyCount += 1; return true; },
-      },
+      }),
       _effectiveLiveWindow() { return this.liveWindow; },
       _bufferAheadGoal() { return 30; },
       _startupBufferGoal() { return 2; },
@@ -10957,7 +11510,7 @@ test('native startup chooses concurrent initialization for independent audio and
       audioInitSegment: { url: '/audio-init', range: null },
       activeAudio: { id: 'audio' },
       segments: [],
-      engine,
+      host: window.createNativeProviderHostForTest(engine),
       _fetchRange(url) {
         window.__startupOrder.push('fetch-' + url.slice(1));
         return new Promise(resolve => setTimeout(() => resolve(new ArrayBuffer(1)), url.includes('video') ? 30 : 10));
@@ -10982,7 +11535,7 @@ test('native startup chooses concurrent initialization for independent audio and
       duration: 6,
       activeVideo: { id: 'video', mimeType: 'video/mp4', codecs: 'avc1.42c01f', initData: new ArrayBuffer(1) },
       audio: { id: 'audio', mimeType: 'audio/mp4', codecs: 'mp4a.40.2', initData: new ArrayBuffer(1) },
-      engine,
+      host: window.createNativeProviderHostForTest(engine),
       _prepareRep(rep) { return Promise.resolve(rep); },
       _tick() {},
       _scheduleManifestRefresh() {},
@@ -11007,7 +11560,7 @@ test('native HLS low-latency playlist honors advertised live-edge startup and bo
     const engine = new window.PlayerEngine(video, { videoId: 'TESTVIDEO01', streamToken: '' });
     const provider = {
       video,
-      engine,
+      host: window.createNativeProviderHostForTest(engine),
       live: true,
       lowLatencyPlaylist: true,
       liveWindow: { start: 100, end: 200 },
@@ -11028,7 +11581,7 @@ test('native HLS low-latency playlist honors advertised live-edge startup and bo
     };
     const normalProvider = {
       video,
-      engine,
+      host: window.createNativeProviderHostForTest(engine),
       live: true,
       lowLatencyPlaylist: false,
       liveWindow: { start: 100, end: 200 },
@@ -11119,7 +11672,7 @@ test('native HLS derives and applies a startup target for a nonzero long live ti
       seekBufferPending: false,
       targetDuration: 5,
       serverControl: null,
-      engine: { _pendingLoadStartTime: null },
+      host: window.createNativeProviderHostForTest({ _pendingLoadStartTime: null }),
       _targetLiveLatency: hls._targetLiveLatency,
       _defaultLiveStartTime: hls._defaultLiveStartTime,
       _ensureLiveStartupTarget: hls._ensureLiveStartupTarget,
@@ -11304,7 +11857,7 @@ test('native streaming config controls buffer targets and rebuffer readiness', a
       seekBufferReadyCount: 0,
       startupBufferComplete: true,
       firstPlayableRange: null,
-      engine,
+      host: window.createNativeProviderHostForTest(engine),
       _bufferAheadGoal: window.NativeDashProviderForTest._bufferAheadGoal,
       _rebufferingGoal: window.NativeDashProviderForTest._rebufferingGoal,
       _seekBufferGoal: window.NativeDashProviderForTest._seekBufferGoal,
@@ -11348,7 +11901,7 @@ test('native streaming bufferingGoal limits scheduled segment candidates', async
     const provider = {
       video,
       live: false,
-      engine,
+      host: window.createNativeProviderHostForTest(engine),
       activeVideo: {
         segments: [
           { id: 'near-video', start: 0, end: 1 },
@@ -11407,7 +11960,7 @@ test('native streaming bufferBehind controls trimming and can disable it', async
       video,
       videoSb,
       audioSb,
-      engine,
+      host: window.createNativeProviderHostForTest(engine),
       _bufferBehindGoal: window.NativeDashProviderForTest._bufferBehindGoal,
       _trim: window.NativeDashProviderForTest._trim,
     };
@@ -11468,7 +12021,7 @@ test('native manifest availabilityWindowOverride narrows exposed live range only
     const engine = new window.PlayerEngine(video, { videoId: 'TESTVIDEO01', streamToken: 'test-token' });
     const provider = {
       video,
-      engine,
+      host: window.createNativeProviderHostForTest(engine),
       live: true,
       liveWindow: { start: 0, end: 60 },
       liveLatency: 0,
@@ -11523,13 +12076,13 @@ test('native request cancellation aborts in-flight scheduler work and records te
       activeRanges: { video: true, audio: true },
       requestGeneration: 7,
       requestCancellationCount: 0,
-      engine: {
+      host: window.createNativeProviderHostForTest({
         _telemetry: {
           record(type, payload) {
             events.push({ type, payload });
           },
         },
-      },
+      }),
     };
 
     window.NativeDashProviderForTest._abortRequests.call(provider);
@@ -11573,9 +12126,9 @@ test('native media scheduler respects max concurrent request limit', async ({ pa
       destroyed: false,
       startupBufferComplete: true,
       activeRanges: {},
-      engine: {
+      host: window.createNativeProviderHostForTest({
         _telemetry: { record(type, payload) { events.push({ type, payload }); } },
-      },
+      }),
       _bufferAheadGoal() { return 30; },
       _maxConcurrentMediaRequests() { return 2; },
       _drainAppendQueue: window.NativeDashProviderForTest._drainAppendQueue,
@@ -11633,7 +12186,7 @@ test('native media scheduler respects startup-critical video and audio bandwidth
       startupBufferComplete: false,
       seekBufferPending: false,
       activeRanges: {},
-      engine: { _telemetry: { record() {} } },
+      host: window.createNativeProviderHostForTest({ _telemetry: { record() {} } }),
       _bufferAheadGoal() { return 30; },
       _maxConcurrentMediaRequests() { return 3; },
       _drainAppendQueue: window.NativeDashProviderForTest._drainAppendQueue,
@@ -11712,7 +12265,7 @@ test('native media scheduler respects resume boundaries with a short buffered ta
       startupBufferComplete: false,
       seekBufferPending: true,
       lastSeekTarget: resumeTime,
-      engine: { _pendingLoadStartTime: resumeTime },
+      host: window.createNativeProviderHostForTest({ _pendingLoadStartTime: resumeTime }),
       _bufferAheadGoal() { return 30; },
     };
     const dashVideo = { id: 'dv', kind: 'video', segments: segments('dv') };
@@ -11759,7 +12312,7 @@ test('native load honors startTime when seeking fires asynchronously', async ({ 
     const provider = {
       video,
       destroyed: false,
-      engine: { _pendingLoadStartTime: 40 },
+      host: window.createNativeProviderHostForTest({ _pendingLoadStartTime: 40 }),
       seekRange() { return { start: 0, end: 120 }; },
     };
     let viewerSeekCount = 0;
@@ -11805,10 +12358,10 @@ test('native media scheduler appends fetched segments in timeline order', async 
     const provider = {
       video,
       schedulerDrainCount: 0,
-      engine: {
+      host: window.createNativeProviderHostForTest({
         _player: { emit() {} },
         _telemetry: { record(type, payload) { events.push({ type, payload }); } },
-      },
+      }),
       _schedulerQueueDepth: window.NativeDashProviderForTest._schedulerQueueDepth,
       _appendSegmentData(activeRep, sb, seg) {
         appended.push(seg.id);
@@ -12344,7 +12897,7 @@ test('native URL runtime error enters server recovery and reloads with a fresh t
     engine._startServerProbe = function () {};
     const native = window.NativeUrlProviderForTest;
     const provider = {
-      engine,
+      host: window.createNativeProviderHostForTest(engine),
       video,
       url: '/api/stream/URLRECOVERY/proxy/18?token=old-token',
       mode: 'progressive',
@@ -12719,7 +13272,7 @@ test('native DASH quota pressure trims and retries append before fallback', asyn
     const videoSb = makeSourceBuffer(true);
     const audioSb = makeSourceBuffer(false);
     const provider = {
-      engine,
+      host: window.createNativeProviderHostForTest(engine),
       video,
       videoSb,
       audioSb,
@@ -12812,7 +13365,7 @@ test('native DASH quota recovery replays period init before media after init quo
     });
     const provider = {
       destroyed: false,
-      engine: { _telemetry: { record() {} } },
+      host: window.createNativeProviderHostForTest({ _telemetry: { record() {} } }),
       video,
       videoSb,
       audioSb,
@@ -12884,7 +13437,7 @@ test('native DASH stall recovery repairs buffers without changing quality', asyn
     const engine = new window.PlayerEngine(video, { videoId: 'TESTVIDEO01', streamToken: 'test-token' });
     engine._telemetry.record = function () {};
     const provider = {
-      engine,
+      host: window.createNativeProviderHostForTest(engine),
       video,
       stallReports: 0,
       stallRecoveryStage: 0,
@@ -13030,7 +13583,7 @@ test('native DASH append failure rebuilds native buffers before fallback', async
       ],
     };
     const provider = {
-      engine,
+      host: window.createNativeProviderHostForTest(engine),
       video,
       videoSb: makeSourceBuffer(),
       audioSb: makeSourceBuffer(),
@@ -13112,7 +13665,7 @@ test('native DASH video append exhaustion stays native with explicit terminal re
     function makeProvider(engine, video) {
       return {
         name: 'native-dash',
-        engine,
+        host: window.createNativeProviderHostForTest(engine),
         video,
         manifestUrl: '/manifest.mpd',
         appendFailures: 0,
@@ -13175,7 +13728,7 @@ test('native DASH audio append exhaustion stays native with explicit terminal re
     engine._providerName = 'native-dash';
     const provider = {
       name: 'native-dash',
-      engine,
+      host: window.createNativeProviderHostForTest(engine),
       video,
       manifestUrl: '/manifest.mpd',
       appendFailures: 1,
@@ -13234,7 +13787,7 @@ test('native DASH stall exhaustion stays native with explicit terminal reason', 
     engine._providerName = 'native-dash';
     const provider = {
       name: 'native-dash',
-      engine,
+      host: window.createNativeProviderHostForTest(engine),
       video,
       manifestUrl: '/manifest.mpd',
       stallReports: 2,
@@ -13334,7 +13887,7 @@ test('native HLS quota pressure trims and retries append before fallback', async
     const videoSb = makeSourceBuffer(true);
     const audioSb = makeSourceBuffer(false);
     const provider = {
-      engine,
+      host: window.createNativeProviderHostForTest(engine),
       video,
       sb: videoSb,
       audioSb,
@@ -13406,10 +13959,10 @@ test('native request cancellation fences stale HLS append ownership from a repla
       activeAudio: null,
       controllers: [],
       activeRanges: {},
-      engine: {
+      host: window.createNativeProviderHostForTest({
         _player: { emit() {} },
         _telemetry: { record() {} },
-      },
+      }),
       appendFailures: 0,
       stallReports: 0,
       stallRecoveryStage: 0,
@@ -13497,10 +14050,10 @@ test('native request cancellation fences stale DASH append ownership from a repl
       activeRanges: {},
       requestCancellationCount: 0,
       videoSwitchInFlight: false,
-      engine: {
+      host: window.createNativeProviderHostForTest({
         _player: { emit() {} },
         _telemetry: { record() {} },
-      },
+      }),
       appendFailures: 0,
       stallReports: 2,
       stallRecoveryStage: 2,
@@ -13692,7 +14245,7 @@ test('native DASH period rebuild drains queued SourceBuffer mutations before rep
         },
         addSourceBuffer() { return replacement; },
       },
-      engine: { _telemetry: { record() {} } },
+      host: window.createNativeProviderHostForTest({ _telemetry: { record() {} } }),
       periodTransitionCount: 0,
       sourceBufferRebuildAttemptCount: 0,
       sourceBufferRebuildSuccessCount: 0,
@@ -13764,7 +14317,7 @@ test('native DASH period rebuild restores the prior SourceBuffer topology when r
           return restoredBuffer;
         },
       },
-      engine: { _telemetry: { record() {} } },
+      host: window.createNativeProviderHostForTest({ _telemetry: { record() {} } }),
       videoReps: [],
       audioReps: [],
     };
@@ -13941,7 +14494,7 @@ test('native HLS MPEG-TS muxed quota recovery resumes audio first and completes 
       );
       const audioSb = makeSourceBuffer(quotaTrack === 'audio' ? 2 : -1);
       const provider = {
-        engine: { _telemetry: { record() {} } },
+        host: window.createNativeProviderHostForTest({ _telemetry: { record() {} } }),
         video,
         sb: videoSb,
         audioSb,
@@ -14128,7 +14681,7 @@ test('native HLS MPEG-TS invalidates an in-flight muxed quota retry before stale
     const videoSb = makeSourceBuffer(2);
     const audioSb = makeSourceBuffer(-1);
     const provider = {
-      engine: { _telemetry: { record() {} } },
+      host: window.createNativeProviderHostForTest({ _telemetry: { record() {} } }),
       video,
       sb: videoSb,
       audioSb,
@@ -14309,7 +14862,7 @@ test('native HLS stall recovery repairs buffers without changing quality', async
     engine._telemetry.record = function () {};
     const activeVariant = { id: '720', height: 720 };
     const provider = {
-      engine,
+      host: window.createNativeProviderHostForTest(engine),
       video,
       stallReports: 0,
       stallRecoveryStage: 0,
@@ -14411,7 +14964,7 @@ test('watchdog-confirmed adaptive stalls recover despite a nominal buffered rang
 
     function makeHlsProvider() {
       return {
-        engine,
+        host: window.createNativeProviderHostForTest(engine),
         video,
         stallReports: 0,
         stallRecoveryStage: 0,
@@ -14428,7 +14981,7 @@ test('watchdog-confirmed adaptive stalls recover despite a nominal buffered rang
 
     function makeDashProvider() {
       return {
-        engine,
+        host: window.createNativeProviderHostForTest(engine),
         video,
         stallReports: 0,
         stallRecoveryStage: 0,
@@ -14583,7 +15136,7 @@ test('native HLS append failure rebuilds native buffers before fallback', async 
     const engine = new window.PlayerEngine(video, { videoId: 'TESTVIDEO01', streamToken: 'test-token' });
     engine._telemetry.record = function () {};
     const provider = {
-      engine,
+      host: window.createNativeProviderHostForTest(engine),
       video,
       sb: makeSourceBuffer(),
       audioSb: makeSourceBuffer(),
@@ -14707,7 +15260,7 @@ test('native request cancellation invalidates stale DASH and HLS recovery transa
     };
     const dashProvider = {
       destroyed: false,
-      engine: { _telemetry: { record() {} }, _player: { config: { abr: { enabled: true } } } },
+      host: window.createNativeProviderHostForTest({ _telemetry: { record() {} }, _player: { config: { abr: { enabled: true } } } }),
       video,
       videoSb: dashBuffer,
       audioSb: null,
@@ -14742,7 +15295,7 @@ test('native request cancellation invalidates stale DASH and HLS recovery transa
     const hlsProvider = {
       destroyed: false,
       trackTransitionInFlight: null,
-      engine: { _telemetry: { record() {} } },
+      host: window.createNativeProviderHostForTest({ _telemetry: { record() {} } }),
       video,
       sb: hlsBuffer,
       audioSb: null,
@@ -14850,7 +15403,7 @@ test('native HLS jumps small gaps and leaves large gaps alone', async ({ page })
     const engine = new window.PlayerEngine(video, { videoId: 'TESTVIDEO01', streamToken: 'test-token' });
     engine._telemetry.record = function () {};
     const provider = {
-      engine,
+      host: window.createNativeProviderHostForTest(engine),
       video,
       gapJumpCount: 0,
       lastGapSize: 0,
@@ -14904,7 +15457,7 @@ test('native HLS jumps small gaps and declared large gaps only when manifests au
     const engine = new window.PlayerEngine(video, { videoId: 'TESTVIDEO01', streamToken: 'test-token' });
     engine._telemetry.record = function () {};
     const hls = {
-      engine,
+      host: window.createNativeProviderHostForTest(engine),
       video,
       destroyed: false,
       segments: [
@@ -14930,7 +15483,7 @@ test('native HLS jumps small gaps and declared large gaps only when manifests au
       end(i) { return i === 0 ? 1 : 5; },
     };
     const audioGapHls = {
-      engine,
+      host: window.createNativeProviderHostForTest(engine),
       video,
       destroyed: false,
       segments: [{ start: 0, end: 5 }],
@@ -14950,7 +15503,7 @@ test('native HLS jumps small gaps and declared large gaps only when manifests au
 
     currentTime = 0.97;
     const dash = {
-      engine,
+      host: window.createNativeProviderHostForTest(engine),
       video,
       destroyed: false,
       activeVideo: { segments: [{ start: 0, end: 1 }, { start: 2, end: 5 }] },
@@ -15002,7 +15555,7 @@ test('native HLS append recovery stays native with explicit video terminal reaso
     engine._providerName = 'native-hls';
     const provider = {
       name: 'native-hls',
-      engine,
+      host: window.createNativeProviderHostForTest(engine),
       video,
       playlistUrl: '/master.m3u8',
       appendFailures: 0,
@@ -15108,7 +15661,7 @@ test('native HLS audio append exhaustion stays native with explicit terminal rea
     engine._providerName = 'native-hls';
     const provider = {
       name: 'native-hls',
-      engine,
+      host: window.createNativeProviderHostForTest(engine),
       video,
       playlistUrl: '/master.m3u8',
       appendFailures: 1,
@@ -15168,7 +15721,7 @@ test('native HLS stall exhaustion stays native with explicit terminal reason', a
     engine._providerName = 'native-hls';
     const provider = {
       name: 'native-hls',
-      engine,
+      host: window.createNativeProviderHostForTest(engine),
       video,
       playlistUrl: '/master.m3u8',
       stallReports: 2,
@@ -15236,7 +15789,7 @@ test('native HLS fatal media error stays native with explicit terminal reason', 
     engine._providerName = 'native-hls';
     const provider = {
       name: 'native-hls',
-      engine,
+      host: window.createNativeProviderHostForTest(engine),
       video,
       playlistUrl: '/master.m3u8',
       appendFailures: 0,
@@ -15299,7 +15852,7 @@ test('native HLS fatal HTTP error stays native with status', async ({ page }) =>
     engine._providerName = 'native-hls';
     const provider = {
       name: 'native-hls',
-      engine,
+      host: window.createNativeProviderHostForTest(engine),
       video,
       playlistUrl: '/master.m3u8',
       appendFailures: 0,
@@ -15366,7 +15919,7 @@ test('native HLS capability-aware selection skips unsupported variants', async (
         { id: 'bad-720', kind: 'video', mimeType: 'video/mp4', codecs: 'avc1.42c01f', bandwidth: 1_000_000, width: 1280, height: 720, capability: { probed: true, supported: false, smooth: false, powerEfficient: false } },
         { id: 'good-360', kind: 'video', mimeType: 'video/mp4', codecs: 'avc1.42c01f', bandwidth: 600_000, width: 640, height: 360, capability: { probed: true, supported: true, smooth: true, powerEfficient: true } },
       ],
-      engine: { _player: { config: { abr: { restrictions: { minHeight: 360 }, defaultBandwidthEstimate: 3_000_000 } } } },
+      host: window.createNativeProviderHostForTest({ _player: { config: { abr: { restrictions: { minHeight: 360 }, defaultBandwidthEstimate: 3_000_000 } } } }),
       _isCapabilityAllowed: window.NativeHlsProviderForTest._isCapabilityAllowed,
       _candidateVariants: window.NativeHlsProviderForTest._candidateVariants,
       _viewportMaxHeight() { return 720; },
@@ -15400,7 +15953,7 @@ test('native HLS manual quality selection ignores unsupported tracks', async ({ 
     const unsupported = { id: '720', kind: 'video', mimeType: 'video/mp4', codecs: 'avc1.42c01f', bandwidth: 1_800_000, height: 720, active: false, capability: { probed: true, supported: false, smooth: false, powerEfficient: false } };
     const engine = new window.PlayerEngine(video, { videoId: 'TESTVIDEO01', streamToken: 'test-token' });
     const provider = {
-      engine,
+      host: window.createNativeProviderHostForTest(engine),
       video,
       variants: [active, unsupported],
       activeVariant: active,
@@ -15439,7 +15992,7 @@ test('native HLS keeps ABR-restricted tracks available for manual selection', as
     const engine = new window.PlayerEngine(video, { videoId: 'TESTVIDEO01', streamToken: 'test-token' });
     engine.getPlayer().configure('abr.restrictions.maxHeight', 360);
     const provider = {
-      engine,
+      host: window.createNativeProviderHostForTest(engine),
       video,
       variants: [active, restricted],
       activeVariant: active,
@@ -16083,7 +16636,7 @@ test('native DASH parser supports inherited SegmentBase index ranges and sidx ex
     const calls = [];
     await window.NativeDashProviderForTest._prepareRep.call({
       requestGeneration: 0,
-      engine: { _enterServerDown() {} },
+      host: window.createNativeProviderHostForTest({ _enterServerDown() {} }),
       _fetchRange(url, range) {
         calls.push({ url, range });
         return Promise.resolve(range.start === 0 ? new Uint8Array([1, 2]).buffer : sidxBox([
@@ -16224,7 +16777,7 @@ test('native DASH parser exposes the complete bounded sequence-addressed DVR win
       video,
       live: true,
       liveWindow: out.liveWindow,
-      engine: { _pendingLoadStartTime: null },
+      host: window.createNativeProviderHostForTest({ _pendingLoadStartTime: null }),
       dashSourceBufferConfigUncertain: false,
       dashControlTransitionInFlight: null,
       _bufferAheadGoal() { return 30; },
@@ -16774,7 +17327,7 @@ test('native DASH exposes audio tracks and switches audio without touching video
     let resolveTick;
     const switched = new Promise(resolve => { resolveTick = resolve; });
     const provider = {
-      engine,
+      host: window.createNativeProviderHostForTest(engine),
       video,
       audio: audio1,
       audioReps: [audio1, audio2],
@@ -16863,13 +17416,13 @@ test('native request cancellation preserves the latest queued DASH audio transit
     const emitted = [];
     const provider = {
       destroyed: false,
-      engine: {
+      host: window.createNativeProviderHostForTest({
         _player: {
           config: { abr: { enabled: true } },
           emit(name) { emitted.push(name); },
         },
         _telemetry: { record() {} },
-      },
+      }),
       video,
       videoSb: null,
       audioSb: sourceBuffer,
@@ -16968,13 +17521,13 @@ test('native DASH exposes audio tracks and rolls back a failed switch before met
     const emitted = [];
     const provider = {
       destroyed: false,
-      engine: {
+      host: window.createNativeProviderHostForTest({
         _player: {
           config: { abr: { enabled: true } },
           emit(name) { emitted.push(name); },
         },
         _telemetry: { record() {} },
-      },
+      }),
       video,
       videoSb: null,
       audioSb: sourceBuffer,
@@ -17078,7 +17631,7 @@ test('native DASH appends period init and changes type at codec boundary', async
       appendWindow: { start: 4, end: 8 },
     };
     const provider = {
-      engine,
+      host: window.createNativeProviderHostForTest(engine),
       video,
       videoSb,
       videoMime: 'video/mp4; codecs="avc1.42c01f"',
@@ -17192,7 +17745,7 @@ test('native DASH rebuilds source buffer at codec boundary when changeType is un
       appendWindow: { start: 4, end: 8 },
     };
     const provider = {
-      engine,
+      host: window.createNativeProviderHostForTest(engine),
       video,
       mediaSource,
       videoSb: oldSb,
@@ -17281,7 +17834,7 @@ test('native DASH unsupported period codec transition stays native with explicit
     };
     const provider = {
       name: 'native-dash',
-      engine,
+      host: window.createNativeProviderHostForTest(engine),
       video,
       manifestUrl: '/manifest.mpd',
       videoSb: { changeType() {} },
@@ -17410,7 +17963,7 @@ test('adapter merges native DASH text tracks with controller captions', async ({
     const video = document.getElementById('player');
     const engine = new window.PlayerEngine(video, { videoId: 'TESTVIDEO01', streamToken: 'test-token' });
     const provider = {
-      engine,
+      host: window.createNativeProviderHostForTest(engine),
       textReps: [
         { id: 'dash-en', language: 'en', label: 'DASH English', mimeType: 'text/vtt', roles: ['subtitle'], accessibility: [], url: '/captions/en.vtt', supported: true },
         { id: 'dash-ttml', language: 'es', label: 'DASH Spanish', mimeType: 'application/ttml+xml', roles: ['subtitle'], accessibility: [], url: '/captions/es.ttml', supported: true },
@@ -17481,7 +18034,7 @@ test('adapter routes native DASH sidecar text through caption controller', async
     Object.defineProperty(video, 'currentTime', { configurable: true, get() { return 1; } });
     const engine = new window.PlayerEngine(video, { videoId: 'TESTVIDEO01', streamToken: 'test-token' });
     const provider = {
-      engine,
+      host: window.createNativeProviderHostForTest(engine),
       textReps: [
         { id: 'dash-en', source: 'native-dash', language: 'en', label: 'DASH English', mimeType: 'text/vtt', roles: ['subtitle'], accessibility: [], url: '/captions/native-en.vtt', supported: true },
       ],
@@ -17566,7 +18119,7 @@ test('native DASH sidecar VTT renders cues without Shaka text pipeline', async (
     Object.defineProperty(video, 'currentTime', { configurable: true, get() { return 1; } });
     const engine = new window.PlayerEngine(video, { videoId: 'TESTVIDEO01', streamToken: 'test-token' });
     const provider = {
-      engine,
+      host: window.createNativeProviderHostForTest(engine),
       video,
       name: 'native-dash',
       textReps: [
@@ -17677,7 +18230,7 @@ test('native DASH sidecar TTML renders cues without Shaka text pipeline', async 
     Object.defineProperty(video, 'currentTime', { configurable: true, get() { return 1; } });
     const engine = new window.PlayerEngine(video, { videoId: 'TESTVIDEO01', streamToken: 'test-token' });
     const provider = {
-      engine,
+      host: window.createNativeProviderHostForTest(engine),
       video,
       name: 'native-dash',
       textReps: [
@@ -17750,7 +18303,7 @@ test('native HLS subtitle VTT renders cues through the native overlay', async ({
     Object.defineProperty(video, 'currentTime', { configurable: true, get() { return 1; } });
     const engine = new window.PlayerEngine(video, { videoId: 'TESTVIDEO01', streamToken: 'test-token' });
     const provider = {
-      engine,
+      host: window.createNativeProviderHostForTest(engine),
       video,
       name: 'native-hls',
       subtitleRenditions: [
@@ -17821,7 +18374,7 @@ test('native HLS subtitle TTML renders cues through the native overlay', async (
     Object.defineProperty(video, 'currentTime', { configurable: true, get() { return 2; } });
     const engine = new window.PlayerEngine(video, { videoId: 'TESTVIDEO01', streamToken: 'test-token' });
     const provider = {
-      engine,
+      host: window.createNativeProviderHostForTest(engine),
       video,
       name: 'native-hls',
       subtitleRenditions: [
@@ -17889,7 +18442,7 @@ test('native text track fetch failures are non-fatal and do not fall back', asyn
     Object.defineProperty(video, 'currentTime', { configurable: true, get() { return 1; } });
     const engine = new window.PlayerEngine(video, { videoId: 'TESTVIDEO01', streamToken: 'test-token' });
     const provider = {
-      engine,
+      host: window.createNativeProviderHostForTest(engine),
       video,
       name: 'native-dash',
       activeVideo: { id: 'v1', height: 720, bandwidth: 1200000, mimeType: 'video/mp4', codecs: 'avc1.42c01f' },
@@ -18250,7 +18803,7 @@ test('native DASH live refresh merges a sliding window without fallback', async 
       manifestRefreshFailed: false,
       recoveryCount: 0,
       lastError: '',
-      engine: { streamToken: '', _telemetry: { record() {} } },
+      host: window.createNativeProviderHostForTest({ streamToken: '', _telemetry: { record() {} } }),
       _tick() { this.ticked = true; },
       _updateLiveWindowFromReps: window.NativeDashProviderForTest._updateLiveWindowFromReps,
       _evictExpiredLiveSegmentState: window.NativeDashProviderForTest._evictExpiredLiveSegmentState,
@@ -18381,7 +18934,7 @@ test('native DASH live refresh advances stable number templates locally', async 
       manifestNetworkRefreshCount: 0,
       localManifestAdvanceCount: 0,
       manifestRefreshFailed: true,
-      engine: { _telemetry: { record() {} } },
+      host: window.createNativeProviderHostForTest({ _telemetry: { record() {} } }),
       _updateLiveWindowFromReps: window.NativeDashProviderForTest._updateLiveWindowFromReps,
       _evictExpiredLiveSegmentState: window.NativeDashProviderForTest._evictExpiredLiveSegmentState,
       _tick() { this.ticked = true; },
@@ -18433,7 +18986,7 @@ test('native DASH live fixture never rewinds advancing startup playback', async 
       startupBufferComplete: false,
       followLiveEdge: true,
       explicitDvrRewind: false,
-      engine: { _telemetry: { record() {} } },
+      host: window.createNativeProviderHostForTest({ _telemetry: { record() {} } }),
       _updateLiveWindowFromReps() {},
       _effectiveLiveWindow() { return this.liveWindow; },
       _targetLiveLatency() { return 12; },
@@ -18492,12 +19045,12 @@ test('native DASH live refresh publishes newly appearing caption tracks', async 
       manifestRefreshFailed: false,
       recoveryCount: 0,
       lastError: '',
-      engine: {
+      host: window.createNativeProviderHostForTest({
         streamToken: '',
         setLive() {},
         _telemetry: { record() {} },
         _player: { emit(name) { events.push(name); } },
-      },
+      }),
       _tick() {},
       _updateLiveWindowFromReps: window.NativeDashProviderForTest._updateLiveWindowFromReps,
       _evictExpiredLiveSegmentState: window.NativeDashProviderForTest._evictExpiredLiveSegmentState,
@@ -18566,11 +19119,11 @@ test('native DASH live refresh keeps single-flight windows monotonic', async ({ 
       staleManifestResponseCount: 0,
       recoveryCount: 0,
       lastError: '',
-      engine: {
+      host: window.createNativeProviderHostForTest({
         streamToken: '',
         setLive() {},
         _telemetry: { record() {} },
-      },
+      }),
       _tick() {},
       _updateLiveWindowFromReps: window.NativeDashProviderForTest._updateLiveWindowFromReps,
       _evictExpiredLiveSegmentState: window.NativeDashProviderForTest._evictExpiredLiveSegmentState,
@@ -18648,11 +19201,11 @@ test('native DASH media recovery waits for a causally newer manifest refresh', a
       staleManifestResponseCount: 0,
       recoveryCount: 0,
       lastError: '',
-      engine: {
+      host: window.createNativeProviderHostForTest({
         streamToken: '',
         setLive() {},
         _telemetry: { record() {} },
-      },
+      }),
       _tick() {},
       _updateLiveWindowFromReps: window.NativeDashProviderForTest._updateLiveWindowFromReps,
       _evictExpiredLiveSegmentState: window.NativeDashProviderForTest._evictExpiredLiveSegmentState,
@@ -18670,7 +19223,7 @@ test('native DASH media recovery waits for a causally newer manifest refresh', a
       manifestRefreshReason: '',
       lastError: '',
       lastHttpStatus: 0,
-      engine: { _telemetry: { record() {} } },
+      host: window.createNativeProviderHostForTest({ _telemetry: { record() {} } }),
       _refreshPlaybackManifest() {
         staleRecoveryCalls++;
         return Promise.resolve(staleRecoveryCalls === 1
@@ -18757,11 +19310,11 @@ test('native DASH refresh transitions a completed dynamic presentation to static
       liveToVodTransitionCount: 0,
       staleManifestResponseCount: 0,
       lastError: '',
-      engine: {
+      host: window.createNativeProviderHostForTest({
         streamToken: '',
         setLive(value) { engineLiveStates.push(value); },
         _telemetry: { record() {} },
-      },
+      }),
       _tick() { this.ticked = true; },
       _updateLiveWindowFromReps: window.NativeDashProviderForTest._updateLiveWindowFromReps,
       _evictExpiredLiveSegmentState: window.NativeDashProviderForTest._evictExpiredLiveSegmentState,
@@ -18848,7 +19401,7 @@ ${includeCodecPeriod ? `<Period id="p1" start="PT2S" duration="PT2S">
       manifestRefreshFailed: false,
       recoveryCount: 0,
       lastError: '',
-      engine: { streamToken: '', _telemetry: { record() {} } },
+      host: window.createNativeProviderHostForTest({ streamToken: '', _telemetry: { record() {} } }),
       _tick() { this.ticked = true; },
       _updateLiveWindowFromReps: window.NativeDashProviderForTest._updateLiveWindowFromReps,
       _evictExpiredLiveSegmentState: window.NativeDashProviderForTest._evictExpiredLiveSegmentState,
@@ -18925,7 +19478,7 @@ test('native live adapters expose live range and seek to live edge through lifec
       lastSeekTarget: 0,
       liveLatency: 0,
       atLiveEdge: false,
-      engine: engineFor(dashStates),
+      host: window.createNativeProviderHostForTest(engineFor(dashStates)),
       isLive() { return true; },
       getLiveRange: window.NativeDashProviderForTest.getLiveRange,
       seekToLiveEdge: window.NativeDashProviderForTest.seekToLiveEdge,
@@ -18960,7 +19513,7 @@ test('native live adapters expose live range and seek to live edge through lifec
       lastSeekTarget: 0,
       liveLatency: 0,
       atLiveEdge: false,
-      engine: engineFor(hlsStates),
+      host: window.createNativeProviderHostForTest(engineFor(hlsStates)),
       isLive() { return true; },
       getLiveRange: window.NativeHlsProviderForTest.getLiveRange,
       seekToLiveEdge: window.NativeHlsProviderForTest.seekToLiveEdge,
@@ -19057,12 +19610,12 @@ test('native DASH preserves an intentional DVR rewind until live edge is request
       lastSeekTarget: 0,
       liveLatency: 6,
       atLiveEdge: true,
-      engine: {
+      host: window.createNativeProviderHostForTest({
         _serverDown: false,
         _setState(value) { states.push(value); },
         _telemetry: { record() {} },
         _player: { config: { streaming: { seekBufferGoal: 3 }, manifest: {} } },
-      },
+      }),
       _effectiveLiveWindow: window.NativeDashProviderForTest._effectiveLiveWindow,
       _availabilityWindowOverride: window.NativeDashProviderForTest._availabilityWindowOverride,
       _updateLiveWindowFromReps() {},
@@ -19130,7 +19683,7 @@ test('native DASH jumps small buffered gaps before stall fallback', async ({ pag
     engine._telemetry.record = function (type, extra) { events.push({ type, extra }); };
     const provider = {
       video,
-      engine,
+      host: window.createNativeProviderHostForTest(engine),
       gapJumpCount: 0,
       lastGapSize: 0,
       lastError: '',
@@ -19185,7 +19738,7 @@ test('native DASH does not jump large buffered gaps', async ({ page }) => {
       },
     });
     const engine = new window.PlayerEngine(video, { videoId: 'TESTVIDEO01', streamToken: 'test-token' });
-    const provider = { video, engine, gapJumpCount: 0, lastGapSize: 0, _tick() {}, _jumpSmallGap: window.NativeDashProviderForTest._jumpSmallGap };
+    const provider = { video, host: window.createNativeProviderHostForTest(engine), gapJumpCount: 0, lastGapSize: 0, _tick() {}, _jumpSmallGap: window.NativeDashProviderForTest._jumpSmallGap };
     return { jumped: provider._jumpSmallGap(), currentTime: video.currentTime, gapJumpCount: provider.gapJumpCount };
   });
 
@@ -19217,7 +19770,7 @@ test('native DASH applies append windows and skips expired live segments', async
     const engine = new window.PlayerEngine(video, { videoId: 'TESTVIDEO01', streamToken: 'test-token' });
     engine._telemetry.record = function () {};
     const sb = makeSourceBuffer();
-    const provider = { engine, videoSb: sb, audioSb: sb, quotaRecoveries: 0, lastError: '', _recoverQuota() { return Promise.reject(new Error('no-quota')); } };
+    const provider = { host: window.createNativeProviderHostForTest(engine), videoSb: sb, audioSb: sb, quotaRecoveries: 0, lastError: '', _recoverQuota() { return Promise.reject(new Error('no-quota')); } };
     const seg = { start: 4, end: 6, appendWindow: { start: 4, end: 8 } };
     const reps = [{ segments: [{ start: 0, end: 2, state: 'appended', appended: true }, { start: 2, end: 4, state: 'pending', appended: false }] }];
     const liveProvider = { liveWindow: { start: 3, end: 8 }, videoReps: reps, audioReps: [], _evictExpiredLiveSegmentState: window.NativeDashProviderForTest._evictExpiredLiveSegmentState };
@@ -19290,7 +19843,7 @@ test('native DASH ClearKey DRM initializes EME and answers license messages', as
         },
       });
       const provider = {
-        engine,
+        host: window.createNativeProviderHostForTest(engine),
         video,
         name: 'native-dash',
         manifestUrl: '/clearkey.mpd',
@@ -19423,7 +19976,7 @@ test('native DASH configured Widevine DRM initializes EME and requests licenses 
         if (type === 'LICENSE') request.headers['X-Widevine-Filter'] = '1';
       });
       const provider = {
-        engine,
+        host: window.createNativeProviderHostForTest(engine),
         video,
         name: 'native-dash',
         manifestUrl: '/widevine.mpd',
@@ -19504,7 +20057,7 @@ test('native DASH DRM generateRequest failure stays native with explicit termina
     const engine = new window.PlayerEngine(video, { videoId: 'TESTVIDEO01', streamToken: 'test-token' });
     const player = engine.getPlayer();
     const provider = {
-      engine,
+      host: window.createNativeProviderHostForTest(engine),
       video,
       name: 'native-dash',
       manifestUrl: '/drm.mpd',
@@ -19581,7 +20134,7 @@ test('native DASH DRM license update failure stays native with explicit terminal
     let resolveTerminal;
     const terminalPromise = new Promise(resolve => { resolveTerminal = resolve; });
     const provider = {
-      engine,
+      host: window.createNativeProviderHostForTest(engine),
       video,
       name: 'native-dash',
       manifestUrl: '/drm.mpd',
@@ -19925,7 +20478,7 @@ test('native DASH media retry count honors streaming retry parameters', async ({
       streaming: { retryParameters: { maxAttempts: 3, baseDelay: 1, backoffFactor: 1 } },
     });
     const provider = {
-      engine,
+      host: window.createNativeProviderHostForTest(engine),
       requestGeneration: 0,
       controllers: [],
       segmentCacheHitCount: 0,
@@ -19973,7 +20526,7 @@ test('native DASH does not retry a server-confirmed exhausted generation', async
       streaming: { retryParameters: { maxAttempts: 4, baseDelay: 1, backoffFactor: 1 } },
     });
     const provider = {
-      engine,
+      host: window.createNativeProviderHostForTest(engine),
       requestGeneration: 0,
       controllers: [],
       segmentCacheHitCount: 0,
@@ -20353,10 +20906,12 @@ test('watch quality menu renders every progressive provider quality', async ({ p
   expect(labels).toEqual(['720p', '360p', '240p']);
 });
 
-test('a full refresh resumes from the exact playhead before the exit beacon commits', async ({ page }) => {
-  const staleServerPosition = 0.75;
+test('a full refresh preserves the playhead until recommendations are reset', async ({ page }) => {
+  let serverPosition = 0.75;
+  let resetRevision = 0;
+  const playerStartedAt = Date.now() - 10_000;
   const refreshPosition = 2.375;
-  const fixtureHtml = `<!doctype html>
+  const fixtureHtml = () => `<!doctype html>
     <html><body>
       <nav><span id="stream-via"></span><span id="load-timer"></span></nav>
       <main><div class="player-embed" id="player-container" style="width:640px;height:360px">
@@ -20371,7 +20926,8 @@ test('a full refresh resumes from the exact playhead before the exit beacon comm
         window.__playerBootstrap = {
           videoId: 'PLAYERTEST1', streamToken: '', playerDrmServers: {},
           liveStatus: '', title: 'Refresh resume fixture', channelTitle: 'Fixture channel',
-          duration: 6, startTime: 0, savedPosition: ${staleServerPosition},
+          duration: 6, startTime: 0, savedPosition: ${serverPosition},
+          watchTimeServerMs: ${playerStartedAt}, watchHistoryResetRevision: ${resetRevision},
           nativePlayerUrl: '/native-player-engine.js'
         };
       </script>
@@ -20395,11 +20951,11 @@ test('a full refresh resumes from the exact playhead before the exit beacon comm
   await page.route('**/watch-refresh-fixture', route => route.fulfill({
     status: 200,
     contentType: 'text/html',
-    body: fixtureHtml,
+    body: fixtureHtml(),
   }));
   await page.goto('/watch-refresh-fixture');
   await expect(page.locator('#player-container')).toHaveClass(/player-ready/, { timeout: 15_000 });
-  expect((await page.evaluate(() => window.__refreshLoadStartTimes))[0]).toBeCloseTo(staleServerPosition, 6);
+  expect((await page.evaluate(() => window.__refreshLoadStartTimes))[0]).toBeCloseTo(serverPosition, 6);
 
   await page.evaluate(position => {
     const video = document.getElementById('player');
@@ -20412,6 +20968,13 @@ test('a full refresh resumes from the exact playhead before the exit beacon comm
   await page.reload();
   await expect(page.locator('#player-container')).toHaveClass(/player-ready/, { timeout: 15_000 });
   expect((await page.evaluate(() => window.__refreshLoadStartTimes))[0]).toBeCloseTo(refreshPosition, 2);
+  expect(await page.evaluate(() => sessionStorage.getItem('watch-refresh-position-v1:PLAYERTEST1'))).toBeNull();
+
+  resetRevision = Date.now() * 1024;
+  serverPosition = 0;
+  await page.reload();
+  await expect(page.locator('#player-container')).toHaveClass(/player-ready/, { timeout: 15_000 });
+  expect((await page.evaluate(() => window.__refreshLoadStartTimes))[0] ?? 0).toBe(0);
   expect(await page.evaluate(() => sessionStorage.getItem('watch-refresh-position-v1:PLAYERTEST1'))).toBeNull();
 });
 
@@ -21656,19 +22219,17 @@ test('native HLS fixture plays through MSE without Shaka fallback', async ({ pag
   await page.evaluate(() => document.getElementById('player').play());
   await page.waitForFunction(() => document.getElementById('player').currentTime > 0, null, { timeout: 10_000 });
 
-  // The fetch counter advances before its asynchronous SourceBuffer append.
-  const settled = await page.waitForFunction(() => {
-    const stats = window.__player.getStats();
-    return stats.mediaFetchCompletedCount > 0 && stats.schedulerDrainCount === stats.mediaFetchCompletedCount
-      ? stats : null;
-  }, null, { timeout: 10_000 });
-  const stats = await settled.jsonValue();
-  await settled.dispose();
+  const stats = await page.evaluate(() => window.__player.getStats());
   expect(stats.provider).toBe('native-hls');
   expect(stats.mode).toBe('hls');
   expect(stats.activeVariant.height).toBeGreaterThanOrEqual(360);
   expect(stats.playlistRefreshCount).toBeGreaterThan(0);
+  expect(stats.mediaFetchCompletedCount).toBeGreaterThan(0);
   expect(stats.mediaFetchCompletedCount).toBeLessThanOrEqual(2);
+  await expect.poll(() => page.evaluate(() => {
+    const current = window.__player.getStats();
+    return current.schedulerDrainCount > 0 && current.schedulerDrainCount === current.mediaFetchCompletedCount;
+  })).toBe(true);
   await expectFirstPartyNativePlayback(page, { provider: 'native-hls', mode: 'hls' });
   expect(shakaRequests).toHaveLength(0);
 });
@@ -22129,7 +22690,7 @@ test('manual native quality selection rolls back failed HLS variant state and fu
       playlistEpochByUrl: { '/old.m3u8': { id: 2, timelineOffset: 40, discontinuityOffset: 1 } },
       mediaSource: { readyState: 'open', addSourceBuffer() {}, removeSourceBuffer() {} },
       video: { currentTime: 0, buffered: { length: 0, start() { return 0; }, end() { return 0; } } },
-      engine: { _player: { config: { abr: { enabled: true } }, emit(name) { emitted.push(name); } } },
+      host: window.createNativeProviderHostForTest({ _player: { config: { abr: { enabled: true } }, emit(name) { emitted.push(name); } } }),
       _abortRequests() {},
       _chooseAudioRendition: window.NativeHlsProviderForTest._chooseAudioRendition,
       _beginTrackTransition: window.NativeHlsProviderForTest._beginTrackTransition,
@@ -22167,7 +22728,7 @@ test('manual native quality selection rolls back failed HLS variant state and fu
       epochKeys: Object.keys(provider.playlistEpochByUrl),
       epochId: provider.playlistEpochByUrl['/old.m3u8'] && provider.playlistEpochByUrl['/old.m3u8'].id,
       manualTrackId: provider.manualTrackId,
-      abrEnabled: provider.engine._player.config.abr.enabled,
+      abrEnabled: provider.host.abrConfig.enabled,
       emitted,
       rollbackCount: provider.trackTransitionRollbackCount || 0,
       rollbackFailures: provider.trackTransitionRollbackFailureCount || 0,
@@ -22474,7 +23035,7 @@ test('native HLS never lets EXT-X-START move live startup behind the safe edge',
         liveWindow: { start: 100, end: 200 },
         manifestStartTime,
         startupLiveTarget: null,
-        engine: { _pendingLoadStartTime: pendingLoadStartTime },
+        host: window.createNativeProviderHostForTest({ _pendingLoadStartTime: pendingLoadStartTime }),
         _defaultLiveStartTime() { return 194; },
       };
       return {
@@ -23369,7 +23930,7 @@ test('native HLS sliding live fixture holds split video and audio epoch refreshe
       playlistEpochHoldCount: 0,
       manifestCompatibilityWarnings: [],
       _preloadHintSegments: {},
-      engine: { _player: { config: { abr: { enabled: true } }, emit() {} } },
+      host: window.createNativeProviderHostForTest({ _player: { config: { abr: { enabled: true } }, emit() {} } }),
       _refreshContentSteering() { this.refreshCycle = (this.refreshCycle || 0) + 1; return Promise.resolve(false); },
       _applyContentSteeringToActiveVariant() { return null; },
       _fetchReloadPlaylist(url) {
@@ -23489,7 +24050,7 @@ test('native HLS stages split-rendition manifests until the delayed sibling is r
       playlistEpochByUrl: {},
       manifestCompatibilityWarnings: [],
       _preloadHintSegments: {},
-      engine: { _player: { config: { abr: { enabled: true } }, emit() {} } },
+      host: window.createNativeProviderHostForTest({ _player: { config: { abr: { enabled: true } }, emit() {} } }),
       _refreshContentSteering() { return Promise.resolve(false); },
       _applyContentSteeringToActiveVariant() { return null; },
       _fetchReloadPlaylist(url) {
@@ -23724,7 +24285,7 @@ test('native HLS MPEG-TS segment parse failure enters recovery instead of termin
     const track = { kind: 'video', id: 'video', sb: { updating: false }, segments: [segment] };
     const provider = {
       name: 'native-hls',
-      engine,
+      host: window.createNativeProviderHostForTest(engine),
       video,
       playlistUrl: '/master.m3u8',
       isTsPlaylist: true,
@@ -23860,6 +24421,45 @@ test('native HLS MPEG-TS extensionless fixture detects its container from media 
   expect(stats.hlsContainerMismatchCount).toBe(0);
   expect(stats.fallbackReason).toBe('');
   expect(shakaRequests).toHaveLength(0);
+});
+
+test('native HLS plays packed AAC audio served with a transport stream suffix', async ({ page }) => {
+  const adts = execFileSync('ffmpeg', [
+    '-v', 'error', '-f', 'lavfi', '-i', 'sine=frequency=440:sample_rate=48000',
+    '-t', '6', '-c:a', 'aac', '-f', 'adts', 'pipe:1',
+  ]);
+  const owner = Buffer.from('com.apple.streaming.transportStreamTimestamp\0');
+  const timestamp = Buffer.alloc(8);
+  timestamp.writeBigUInt64BE(0x100000000n + 90000n);
+  const frameHeader = Buffer.alloc(10);
+  frameHeader.write('PRIV');
+  frameHeader.writeUInt32BE(owner.length + timestamp.length, 4);
+  const tag = Buffer.concat([frameHeader, owner, timestamp]);
+  const id3Header = Buffer.from([0x49, 0x44, 0x33, 3, 0, 0, 0, 0, 0, tag.length]);
+  const packedAudio = Buffer.concat([id3Header, tag, adts]);
+
+  await page.route(url => url.pathname.endsWith('/hls-ts/a64.ts'), route => route.fulfill({
+    contentType: 'audio/aac',
+    body: packedAudio,
+  }));
+  await page.goto('/auth/login');
+  await setPlayerContent(page, '<video id="player" muted playsinline></video>');
+  await page.evaluate(async () => {
+    const video = document.getElementById('player');
+    video.canPlayType = () => '';
+    const engine = new window.PlayerEngine(video, { videoId: 'PLAYERTEST1', streamToken: '' });
+    window.__player = engine.getPlayer();
+    await engine.init();
+    await engine.load('/api/stream/PLAYERTEST1/hls.m3u8?fixtureHls=ts-groups');
+    void video.play().catch(() => {});
+  });
+  await page.waitForFunction(() => {
+    const stats = window.__player.getStats();
+    return stats.transmuxedAudioSegmentCount > 0 && document.getElementById('player').currentTime > 1;
+  }, null, { timeout: 10_000 });
+  await expectNativePlayback(page, { provider: 'native-hls', mode: 'hls', transmuxerProvider: 'first-party-ts' });
+  const stats = await page.evaluate(() => window.__player.getStats());
+  expect(stats.fatalError).toBe('');
 });
 
 test('native HLS MPEG-TS mixed-container fixture transitions from fMP4 at a discontinuity', async ({ page }) => {
@@ -24312,12 +24912,12 @@ test('native HLS media groups expose cancellable rapid alternate-audio transitio
       playlistCursorByUrl: {},
       playlistResetCandidateByUrl: {},
       playlistEpochByUrl: {},
-      engine: {
+      host: window.createNativeProviderHostForTest({
         _player: {
           config: { abr: { enabled: true } },
           emit(name) { emitted.push(name); },
         },
-      },
+      }),
       _abortRequests() { return 0; },
       _beginTrackTransition: hls._beginTrackTransition,
       _isTrackTransitionCurrent: hls._isTrackTransitionCurrent,

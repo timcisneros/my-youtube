@@ -32,7 +32,7 @@
             title: v.title,
             channel: v.channelTitle,
             published: v.publishedAt,
-            watchHref: '/watch?v=' + encodeURIComponent(v.videoId)
+            watchHref: '/watch?v=' + encodeURIComponent(v.videoId) + '&todayCursor=' + encodeURIComponent(todayCursor)
           }) %>
         <% } %>
       </div>

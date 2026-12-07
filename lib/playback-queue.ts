@@ -17,6 +17,10 @@ type PlaybackQueueItem = {
 
 type PlaybackQueueState = {
   source: PlaybackQueueSource;
+  playbackAttemptId?: string;
+  playlistId?: string;
+  playlistEdited?: true;
+  playlistLoadedThrough?: number | null;
   items: PlaybackQueueItem[];
   currentIndex: number;
   updatedAt: number;
@@ -82,8 +86,19 @@ function normalizePlaybackQueue(value: unknown): PlaybackQueueState | null {
   if (!items.length || !Number.isFinite(updatedAt)
     || updatedAt < Date.now() - PLAYBACK_QUEUE_MAX_AGE_MS) return null;
   const rawIndex = Math.floor(Number(state.currentIndex));
+  const playlistId = source === 'playlist' ? boundedText(state.playlistId, 128) : '';
+  const cursor = state.playlistLoadedThrough;
+  let playlistLoadedThrough: number | null | undefined;
+  if (cursor === null) playlistLoadedThrough = null;
+  else if (typeof cursor === 'number' && Number.isSafeInteger(cursor) && cursor > 0) playlistLoadedThrough = cursor;
+  const playbackAttemptId = typeof state.playbackAttemptId === 'string'
+    && /^[a-f0-9]{24}$/.test(state.playbackAttemptId) ? state.playbackAttemptId : undefined;
   return {
     source,
+    ...(playbackAttemptId ? { playbackAttemptId } : {}),
+    ...(playlistId ? { playlistId } : {}),
+    ...(source === 'playlist' && state.playlistEdited === true ? { playlistEdited: true as const } : {}),
+    ...(playlistId && playlistLoadedThrough !== undefined ? { playlistLoadedThrough } : {}),
     items,
     currentIndex: Number.isFinite(rawIndex)
       ? Math.max(-1, Math.min(items.length - 1, rawIndex))
@@ -152,6 +167,7 @@ function activatePlaybackQueue(
 
 function setRecommendedQueueNext(value: unknown, currentVideoId: string, candidate: unknown) {
   const state = activatePlaybackQueue(value, currentVideoId);
+  if (state.playlistEdited && candidate !== null) return state;
   const item = normalizePlaybackQueueItem(candidate);
   if (candidate !== null && (!item || item.videoId === currentVideoId)) return state;
   const upcoming = state.items.slice(state.currentIndex + 1);
@@ -170,6 +186,7 @@ function removePlaybackQueueItem(value: unknown, currentVideoId: string, videoId
   const index = state.items.findIndex(item => item.videoId === videoId);
   if (index <= state.currentIndex) return state;
   state.items.splice(index, 1);
+  if (state.source === 'playlist') state.playlistEdited = true;
   state.updatedAt = Date.now();
   return state;
 }
@@ -185,11 +202,14 @@ function addPlaybackQueueItem(value: unknown, currentVideoId: string, candidate:
       const explicit = { ...state.items[existingIndex], ...item };
       delete explicit.automatic;
       state.items[existingIndex] = explicit;
-      state.updatedAt = Date.now();
+      if (state.source === 'playlist') state.playlistEdited = true;
     }
     return state;
   }
-  if (state.items.length < MAX_PLAYBACK_QUEUE_ITEMS) state.items.push(item);
+  if (state.items.length < MAX_PLAYBACK_QUEUE_ITEMS) {
+    state.items.push(item);
+    if (state.source === 'playlist') state.playlistEdited = true;
+  }
   state.updatedAt = Date.now();
   return state;
 }
@@ -214,6 +234,7 @@ function reorderPlaybackQueueItems(value: unknown, currentVideoId: string, order
     if (!seen.has(item.videoId)) ordered.push(item);
   }
   state.items = state.items.slice(0, state.currentIndex + 1).concat(ordered);
+  if (state.source === 'playlist') state.playlistEdited = true;
   state.updatedAt = Date.now();
   return state;
 }
@@ -232,20 +253,96 @@ function clearPlaybackQueue(value: unknown, currentVideoId: string) {
     videoId: currentVideoId, title: '', channelTitle: '', channelId: '',
   };
   return {
-    source: 'recommended' as const,
+    source: state.playlistId ? 'playlist' : 'recommended',
+    ...(state.playbackAttemptId ? { playbackAttemptId: state.playbackAttemptId } : {}),
+    ...(state.playlistId ? {
+      playlistId: state.playlistId, playlistEdited: true as const, playlistLoadedThrough: null,
+    } : {}),
     items: [current],
     currentIndex: 0,
+    updatedAt: Date.now(),
+  } satisfies PlaybackQueueState;
+}
+
+function indexedPlaylistItems(values: unknown) {
+  if (!Array.isArray(values)) return [];
+  return values.slice(0, MAX_PLAYBACK_QUEUE_CANDIDATES)
+    .filter((item): item is { index: number; videoId: string } => (
+      item && typeof item.videoId === 'string' && Number.isSafeInteger(item.index) && item.index > 0
+    ))
+    .sort((left, right) => left.index - right.index);
+}
+
+function extendPlaylistPlaybackQueue(state: PlaybackQueueState, values: unknown): PlaybackQueueState {
+  const through = state.playlistLoadedThrough;
+  if (typeof through !== 'number') return state;
+  const candidates = indexedPlaylistItems(values);
+  if (!candidates.length || candidates[0].index > through + 1) return state;
+
+  const seen = new Set(state.items.map(item => item.videoId));
+  const added: PlaybackQueueItem[] = [];
+  const capacity = MAX_PLAYBACK_QUEUE_ITEMS - (state.items.length - state.currentIndex);
+  let loadedThrough = through;
+  for (const candidate of candidates) {
+    if (candidate.index <= loadedThrough) continue;
+    const item = normalizePlaybackQueueItem(candidate);
+    if (item && !seen.has(item.videoId)) {
+      if (added.length >= capacity) break;
+      added.push(item);
+      seen.add(item.videoId);
+    }
+    loadedThrough = candidate.index;
+  }
+  if (loadedThrough === through) return state;
+  const trim = Math.max(0, state.items.length + added.length - MAX_PLAYBACK_QUEUE_ITEMS);
+  return {
+    ...state,
+    items: [...state.items.slice(trim), ...added],
+    currentIndex: state.currentIndex - trim,
+    playlistLoadedThrough: loadedThrough,
     updatedAt: Date.now(),
   };
 }
 
+function activatePlaylistPlaybackQueue(
+  state: PlaybackQueueState | null,
+  playlistId: string,
+  currentVideoId: string,
+  items: unknown,
+  currentItem: unknown,
+): PlaybackQueueState {
+  const continuesPlaylist = state?.source === 'playlist'
+    && (!state.playlistId || state.playlistId === playlistId)
+    && state.items.some(item => item.videoId === currentVideoId);
+  if (continuesPlaylist && (state.playlistEdited || !state.playlistId || !items)) {
+    const active = activatePlaybackQueue(state, currentVideoId, currentItem);
+    // Older session queues have no playlist ID or edit flag. Keep their
+    // existing sequence when the selected video is already in that queue.
+    return extendPlaylistPlaybackQueue({
+      ...active,
+      playlistId,
+      playlistEdited: state.playlistEdited || (!state.playlistId ? true : undefined),
+    }, items);
+  }
+  const seed = createPlaybackQueue('playlist', items, currentVideoId);
+  const active = activatePlaybackQueue(
+    seed && seed.currentIndex >= 0 ? seed : null, currentVideoId, currentItem,
+  );
+  const lastVideoId = seed?.currentIndex >= 0 ? seed.items.at(-1)?.videoId : '';
+  const playlistLoadedThrough = indexedPlaylistItems(items).find(item => item.videoId === lastVideoId)?.index;
+  return { ...active, source: 'playlist', playlistId, playlistLoadedThrough };
+}
+
+export type { PlaybackQueueState };
 export {
   MAX_PLAYBACK_QUEUE_ITEMS,
   VIDEO_ID_PATTERN,
   addPlaybackQueueItem,
+  activatePlaylistPlaybackQueue,
   activatePlaybackQueue,
   clearPlaybackQueue,
   createPlaybackQueue,
+  extendPlaylistPlaybackQueue,
   filterPlaybackQueueItems,
   normalizePlaybackQueue,
   removePlaybackQueueItem,

@@ -9,6 +9,13 @@
       var metadataChannelTitles = cardMetadata.channelTitles || {};
       var metadataChannelIds = cardMetadata.channelIds || {};
     %>
+    <nav class="category-nav" aria-label="Recommended topics">
+      <a class="category-chip<%= !selectedTopicKey && !selectedCategoryId ? ' active' : '' %>" href="/explore<%= sessionId ? '?sid=' + encodeURIComponent(sessionId) : '' %>">All</a>
+      <% for (const topic of personalizedTopics) { %>
+        <a class="category-chip<%= selectedTopicKey === topic.topicKey ? ' active' : '' %>" href="/explore?topic=<%= encodeURIComponent(topic.topicKey) %><%= sessionId ? '&sid=' + encodeURIComponent(sessionId) : '' %>"><%= topic.title %></a>
+      <% } %>
+      <% if (selectedCategoryId) { %><span class="category-chip active">Upload category: <%= selectedCategoryTitle || selectedCategoryId %></span><% } %>
+    </nav>
     <% if (typeof refreshing !== 'undefined' && refreshing) { %>
       <span data-page-refresh-events="/api/events/subscription-feed" hidden></span>
     <% } %>
@@ -36,15 +43,15 @@
       </div>
     </div>
     <% if (videos.length === 0) { %>
-      <p class="empty">Watch some videos first to get personalized recommendations.</p>
+      <p class="empty"><%= selectedTopicKey ? 'No recommendations for this topic are available in the current feed.' : selectedCategoryId ? 'No locally known ' + (selectedCategoryTitle || 'upload category') + ' videos are available yet.' : 'Watch some videos first to get personalized recommendations.' %></p>
     <% } else { %>
-      <div class="video-grid" data-session-id="<%= typeof sessionId !== 'undefined' ? sessionId : '' %>">
+      <div class="video-grid" data-session-id="<%= typeof sessionId !== 'undefined' ? sessionId : '' %>" data-recommendation-request-id="<%= typeof recommendationRequestId !== 'undefined' ? recommendationRequestId : '' %>" data-recommendation-surface="explore" data-recommendation-shelf="<%= selectedTopicKey ? 'topic' : selectedCategoryId ? 'upload-category' : 'main' %>" data-recommendation-topic="<%= selectedTopicKey || '' %>">
         <% for (let _ei = 0; _ei < videos.length; _ei++) { const v = videos[_ei]; %>
           <%
             var sourceTitle = v.title && v.title !== v.videoId && v.title !== 'Untitled video' ? v.title : '';
             var sourceChannel = v.channelTitle || '';
           %>
-          <a href="/watch?v=<%= v.videoId %>" class="video-card" data-channel-id="<%= v.channelId %>" data-explore-pos="<%= _ei %>">
+          <a href="/watch?v=<%= v.videoId %>&amp;exploreSession=<%= encodeURIComponent(sessionId) %>" class="video-card" data-video-id="<%= v.videoId %>" data-channel-id="<%= v.channelId %>" data-explore-pos="<%= _ei %>"<% if (cardMetadata.categoryIds[v.videoId]) { %> data-upload-category-id="<%= cardMetadata.categoryIds[v.videoId] %>" data-upload-category-title="<%= cardMetadata.categoryTitles[v.videoId] || '' %>"<% } %><% if (v.topicKeys && v.topicKeys.length) { %> data-topic-keys="<%= v.topicKeys.join(' ') %>"<% } %>>
             <div class="video-thumb-wrap">
               <img data-src="/api/stream/<%= v.videoId %>/thumb" alt="" class="video-thumb lazy-thumb" width="320" height="180">
               <% if (liveStatuses[v.videoId] === 'is_live') { %><span class="video-badge live" data-video-id="<%= v.videoId %>" data-live-status="is_live">LIVE</span><% } else if (liveStatuses[v.videoId] === 'is_upcoming') { %><span class="video-badge upcoming" data-video-id="<%= v.videoId %>" data-live-status="is_upcoming">UPCOMING</span><% } else { %><span class="video-duration" data-video-id="<%= v.videoId %>" data-live-status="<%= liveStatuses[v.videoId] || 'not_live' %>"<% if (durationSeconds[v.videoId]) { %> data-duration-seconds="<%= durationSeconds[v.videoId] %>"<% } %>><%= durations[v.videoId] || '' %></span><% } %>

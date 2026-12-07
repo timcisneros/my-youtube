@@ -37,6 +37,10 @@ interface PlaylistRequestOptions {
   priority?: 'interactive' | 'background';
 }
 
+interface PlaylistContextOptions extends PlaylistRequestOptions {
+  afterIndex?: number;
+}
+
 const inFlightPlaylists = new Map<string, Promise<PlaylistDetails>>();
 const playlistSingleFlight = { name: 'playlist', maxEntries: 300 } as const;
 const inFlightPlaylistContinuations = new Map<string, Promise<PlaylistDetails>>();
@@ -473,37 +477,42 @@ async function getPlaylistDetailsAtItem(
   rawPlaylistId: unknown,
   videoId: string,
   requestedIndex = 1,
-  options: PlaylistRequestOptions = {},
+  options: PlaylistContextOptions = {},
 ): Promise<PlaylistDetails> {
   const playlistId = extractPlaylistId(rawPlaylistId);
   if (!playlistId || !/^[A-Za-z0-9_-]{11}$/.test(videoId)) throw new Error('Invalid playlist item');
   const boundedIndex = Math.min(100_000, Math.max(1, Math.floor(Number(requestedIndex) || 1)));
   const base = await getPlaylistDetails(playlistId, options);
-  if (base.items.some(item => item.videoId === videoId)) return base;
+  const hasSuccessor = (items: PlaylistVideo[]) => {
+    const current = items.find(item => item.videoId === videoId);
+    return current && items.some(item => (
+      item.available && item.videoId && item.index > (options.afterIndex ?? current.index)
+    ));
+  };
+  if (hasSuccessor(base.items)) return base;
 
   // A watch response is position-addressed and normally returns a bounded
-  // playlist panel around the selected item, avoiding an O(index) walk for a
-  // deep link. Sequential continuations remain a fallback for response-shape
-  // changes and older playlists that omit the watch panel.
-  try {
-    const window = await getPlaylistWatchWindow(playlistId, videoId, boundedIndex, options);
-    return {
-      ...base,
-      items: window.items,
-      nextPageToken: window.nextPageToken,
-    };
-  } catch {
-    // Continue through the playlist's existing opaque cursor chain below.
+  // playlist panel. A reordered queue may need items past that panel, so in
+  // that case follow the browse continuation chain from the base playlist.
+  let window: PlaylistDetails | null = null;
+  if (!base.items.some(item => item.videoId === videoId)) {
+    window = await getPlaylistWatchWindow(playlistId, videoId, boundedIndex, options).catch(() => null);
+    if (window && (hasSuccessor(window.items) || !base.nextPageToken)) {
+      return { ...base, items: window.items, nextPageToken: window.nextPageToken };
+    }
   }
 
   const items = base.items.slice();
-  const seen = new Set(items.map(item => item.videoId).filter(Boolean));
+  const seenVideos = new Set(items.map(item => item.videoId).filter(Boolean));
+  const seenTokens = new Set<string>();
   let nextPageToken = base.nextPageToken;
   let nextStart = items.reduce((max, item) => Math.max(max, item.index), 0) + 1;
   const deadline = Date.now() + PLAYLIST_CONTEXT_EXPANSION_MS;
   for (let pageNumber = 0;
     nextPageToken && pageNumber < PLAYLIST_CONTEXT_MAX_CONTINUATIONS && Date.now() < deadline;
     pageNumber++) {
+    if (seenTokens.has(nextPageToken)) break;
+    seenTokens.add(nextPageToken);
     let page: PlaylistDetails;
     try {
       page = await getPlaylistContinuation(
@@ -513,16 +522,16 @@ async function getPlaylistDetailsAtItem(
       break;
     }
     for (const item of page.items) {
-      if (item.videoId && seen.has(item.videoId)) continue;
-      if (item.videoId) seen.add(item.videoId);
+      nextStart = Math.max(nextStart, item.index + 1);
+      if (item.videoId && seenVideos.has(item.videoId)) continue;
+      if (item.videoId) seenVideos.add(item.videoId);
       items.push(item);
     }
-    if (items.some(item => item.videoId === videoId)) {
-      return { ...base, items, nextPageToken: page.nextPageToken };
-    }
-    if (!page.items.length || page.nextPageToken === nextPageToken) break;
     nextPageToken = page.nextPageToken;
-    nextStart = items.reduce((max, item) => Math.max(max, item.index), 0) + 1;
+    if (hasSuccessor(items)) break;
+  }
+  if (window && !items.some(item => item.videoId === videoId)) {
+    return { ...base, items: window.items, nextPageToken: window.nextPageToken };
   }
   return { ...base, items, nextPageToken };
 }

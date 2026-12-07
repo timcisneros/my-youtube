@@ -1,21 +1,25 @@
-import type { DatabaseAPI } from '../types.js';
+import type { DatabaseAPI, ExploreWatchAttribution } from '../types.js';
+import type { PlayedRanges } from './watch-progress.js';
 
 type WatchTimeDatabase = Pick<DatabaseAPI, 'setWatchTime'>;
 
 const WATCH_TIME_REVISION_SCALE = 1024;
-let lastServerRevision = 0;
+const WATCH_TIME_CLOCK_TOLERANCE_MS = 1000;
+const LEGACY_CLOCK_WINDOW_MS = 60_000;
 
-/**
- * Browser revisions preserve event order across clustered workers. Older
- * clients receive a monotonic server revision at admission time; the database
- * remains the final compare-and-set authority in both cases.
- */
-function normalizeWatchTimeRevision(value: unknown) {
-  const supplied = Number(value);
-  if (Number.isSafeInteger(supplied) && supplied > 0) return supplied;
-  const candidate = Date.now() * WATCH_TIME_REVISION_SCALE;
-  lastServerRevision = Math.max(lastServerRevision + 1, candidate);
-  return lastServerRevision;
+function latestWatchTimeRevision(now = Date.now()) {
+  return (now + 1) * WATCH_TIME_REVISION_SCALE - 1;
+}
+
+function normalizeWatchTimeRevision(revision: unknown, serverClock: boolean) {
+  const now = Date.now();
+  const latest = latestWatchTimeRevision(now);
+  const oldest = serverClock ? 1 : (now - LEGACY_CLOCK_WINDOW_MS) * WATCH_TIME_REVISION_SCALE;
+  // Preserve delayed server-relative reports and recent legacy revisions.
+  // Out-of-range device timestamps use the time at the server instead.
+  return typeof revision === 'number' && Number.isSafeInteger(revision) && revision >= oldest && revision <= latest
+    ? revision
+    : latest;
 }
 
 async function persistWatchTime(
@@ -24,11 +28,20 @@ async function persistWatchTime(
   videoId: string,
   position: number,
   duration: number,
-  revision: unknown,
+  checkpoint: { revision: unknown; serverClock: boolean; playbackStartedAt?: unknown },
+  exploreAttribution?: ExploreWatchAttribution,
+  playedRanges?: PlayedRanges,
 ) {
-  const writeRevision = normalizeWatchTimeRevision(revision);
-  await db.setWatchTime(userId, videoId, position, duration, writeRevision);
-  return writeRevision;
+  const revision = normalizeWatchTimeRevision(checkpoint.revision, checkpoint.serverClock);
+  const startedAt = checkpoint.playbackStartedAt;
+  const historyRevision = checkpoint.serverClock && typeof startedAt === 'number'
+    && Number.isSafeInteger(startedAt) && startedAt > 0
+    ? Math.min(revision, startedAt * WATCH_TIME_REVISION_SCALE)
+    : revision;
+  const applied = await db.setWatchTime(
+    userId, videoId, position, duration, revision, exploreAttribution, playedRanges, historyRevision,
+  );
+  return { revision, applied };
 }
 
-export { normalizeWatchTimeRevision, persistWatchTime, WATCH_TIME_REVISION_SCALE };
+export { persistWatchTime, WATCH_TIME_CLOCK_TOLERANCE_MS, WATCH_TIME_REVISION_SCALE };

@@ -4,6 +4,7 @@ import { fetchVideoMeta } from '../yt-meta.js';
 import { acquireLock, renewLock, releaseLock, SharedLRUMap } from './cache.js';
 import { incrementMetric, setMetricGauge } from './performance-metrics.js';
 import { publishVideoStatus } from './video-status-topic.js';
+import type { VideoTopic } from './video-topics.js';
 
 interface VideoMetadata {
   id: string;
@@ -16,6 +17,9 @@ interface VideoMetadata {
   title: string;
   channelTitle: string;
   channelId: string;
+  categoryId: string;
+  categoryTitle: string;
+  topics: VideoTopic[];
 }
 
 interface ActiveMetadataRequest {
@@ -79,6 +83,9 @@ async function readStoredMetadata(videoId: string): Promise<VideoMetadata | null
     title: stored.titles[videoId] || '',
     channelTitle: stored.channelTitles[videoId] || '',
     channelId: stored.channelIds[videoId] || '',
+    categoryId: stored.categoryIds[videoId] || '',
+    categoryTitle: stored.categoryTitles[videoId] || '',
+    topics: (await db.getVideoTopics([videoId]))[videoId] || [],
   };
 }
 
@@ -150,8 +157,21 @@ async function resolveOwned(
         title: value.title,
         channelTitle: value.channelTitle,
         channelId: value.channelId,
+        categoryId: value.categoryId,
+        categoryTitle: value.categoryTitle,
       },
     );
+    const topicsBySource = new Map<string, VideoTopic[]>();
+    for (const topic of value.topics || []) {
+      const key = `${topic.source}\u0000${topic.modelVersion}`;
+      const group = topicsBySource.get(key) || [];
+      group.push(topic);
+      topicsBySource.set(key, group);
+    }
+    await Promise.all([...topicsBySource].map(([key, topics]) => {
+      const [source, modelVersion] = key.split('\u0000');
+      return db.setVideoTopics(videoId, topics, source, modelVersion);
+    }));
     await publishVideoStatus(value);
     return value;
   } finally {

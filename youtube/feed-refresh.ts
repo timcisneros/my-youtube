@@ -4,11 +4,12 @@ import { operationalEnvironment } from '../lib/runtime-config.js';
  */
 import { randomUUID } from 'node:crypto';
 import { feedDatabase as db } from '../lib/database-repositories.js';
-import { acquireLock, releaseLock, renewLock } from '../lib/cache.js';
+import { acquireLock, hasCacheRedis, releaseLock, renewLock } from '../lib/cache.js';
 import { enqueueRssRefreshBatch } from '../lib/rss-refresh-queue.js';
 import { publishTaskEvent } from '../lib/task-events.js';
 import type { RSSRefreshCandidate } from '../types.js';
 import { cache, LRUMap, RSS_TTL, TODAY_TTL } from './shared.js';
+import { invalidateExploreCache } from './explore-cache.js';
 import { fetchChannelRSS } from './rss.js';
 import { reconcileChannelSubscriptionActivity } from './channel-activity.js';
 
@@ -43,6 +44,8 @@ const ACTIVITY_RECONCILIATION_CHANNELS_PER_SWEEP = Math.min(100, Math.max(1,
 const ACTIVITY_RECONCILIATION_CONCURRENCY = Math.min(8, Math.max(1,
   Number(operationalEnvironment.ACTIVITY_RECONCILIATION_CONCURRENCY) || 2));
 
+type RefreshCandidateLoader = (limit: number) => Promise<RSSRefreshCandidate[]> | RSSRefreshCandidate[];
+
 type FeedRefreshStatus = 'idle' | 'pending' | 'refreshed';
 type FeedRefreshStart = {
   status: 'idle' | 'pending';
@@ -54,8 +57,12 @@ function subscriptionFeedRefreshTopic(userId: string) {
 }
 
 async function getSubscriptionFeedVersion(userId: string) {
-  const cached = await cache.feedVersions.getAsync(userId);
+  const cached = await cache.feedVersions.getAsync(userId, { skipLocal: hasCacheRedis() });
   return cached?.version || 'base';
+}
+
+function readFeedRefreshState(userId: string) {
+  return cache.feedRefreshState.getAsync(userId, { skipLocal: hasCacheRedis() });
 }
 
 async function bumpSubscriptionFeedVersion(userId: string) {
@@ -64,7 +71,7 @@ async function bumpSubscriptionFeedVersion(userId: string) {
       version: randomUUID(),
       expires: Date.now() + FEED_VERSION_TTL_MS,
     }),
-    cache.exploreVideos.deleteAsync(userId),
+    invalidateExploreCache(userId),
   ]);
 }
 
@@ -83,6 +90,31 @@ function fetchedAtMs(value: RSSRefreshCandidate['fetchedAt']) {
     : value;
   const ms = new Date(normalized).getTime();
   return Number.isFinite(ms) ? ms : 0;
+}
+
+/**
+ * Take a complete snapshot before starting upstream work. The repository API
+ * intentionally returns a bounded oldest-first prefix, so grow that prefix
+ * until it no longer fills the window. This keeps the configured sweep value
+ * useful as a database scan increment without silently treating it as a hard
+ * subscription limit.
+ */
+async function collectAllRefreshCandidates(
+  loadCandidates: RefreshCandidateLoader,
+  scanWindow: number,
+) {
+  const boundedWindow = Math.max(1, Math.floor(scanWindow));
+  const candidatesByChannel = new Map<string, RSSRefreshCandidate>();
+  let limit = boundedWindow;
+
+  while (true) {
+    const candidates = await loadCandidates(limit);
+    for (const candidate of candidates) {
+      candidatesByChannel.set(candidate.channelId, candidate);
+    }
+    if (candidates.length < limit) return [...candidatesByChannel.values()];
+    limit += boundedWindow;
+  }
 }
 
 async function refreshFeedLocally(refreshCandidates: RSSRefreshCandidate[]) {
@@ -168,9 +200,8 @@ async function refreshSubscriptionFeedInner(userId: string) {
   const staleBefore = new Date(Date.now() - RSS_TTL).toISOString();
   const activityStaleBefore = new Date(Date.now() - ACTIVITY_RECONCILIATION_TTL_MS).toISOString();
   const [refreshCandidates, activityCandidates] = await Promise.all([
-    db.getStaleRssRefreshCandidatesForUser(
-      userId,
-      staleBefore,
+    collectAllRefreshCandidates(
+      limit => db.getStaleRssRefreshCandidatesForUser(userId, staleBefore, limit),
       FEED_REFRESH_CHANNELS_PER_SWEEP,
     ),
     db.getStaleSubscriptionActivityCandidatesForUser(
@@ -227,7 +258,7 @@ async function refreshSubscriptionFeedInner(userId: string) {
 }
 
 async function startSubscriptionFeedRefreshIfDue(userId: string): Promise<FeedRefreshStart> {
-  const fresh = await cache.feedRefreshState.getAsync(userId);
+  const fresh = await readFeedRefreshState(userId);
   if (fresh) {
     const isRefreshing = fresh.refreshing === true;
     return {
@@ -248,7 +279,7 @@ async function startSubscriptionFeedRefreshIfDue(userId: string): Promise<FeedRe
 }
 
 async function getSubscriptionFeedRefreshStatus(userId: string): Promise<'idle' | 'pending'> {
-  const state = await cache.feedRefreshState.getAsync(userId);
+  const state = await readFeedRefreshState(userId);
   return state?.refreshing === true ? 'pending' : 'idle';
 }
 
@@ -259,6 +290,7 @@ async function resolveSubscriptionFeedRefreshCompletion(completion: Promise<unkn
 }
 
 export {
+  collectAllRefreshCandidates,
   getSubscriptionFeedRefreshStatus,
   getSubscriptionFeedVersion,
   invalidateSubscriptionFeed,

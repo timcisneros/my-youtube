@@ -18,8 +18,7 @@ import {
   isSystemPlaylistId,
   removeFromWatchLater,
 } from '../lib/system-playlists.js';
-import { cache } from '../youtube/shared.js';
-import { createPlaybackQueue, normalizePlaybackQueue } from '../lib/playback-queue.js';
+import { invalidateExploreCache } from '../youtube/explore-cache.js';
 
 const router = Router();
 const PLAYLIST_LIBRARY_PAGE_SIZE = 40;
@@ -38,21 +37,6 @@ router.get('/continuation', ensureAuth, async (req, res) => {
     const page = await getPlaylistContinuation(playlistId, pageToken, startIndex);
     const ids = page.items.map(item => item.videoId).filter(Boolean);
     const cardMetadata = await getThumbnailMetadata(ids);
-    const existingQueue = normalizePlaybackQueue(req.session.playbackQueue);
-    const surfacedItems = page.items
-      .filter(item => item.available && item.videoId)
-      .map(item => ({
-        videoId: item.videoId,
-        title: item.title || cardMetadata.titles?.[item.videoId] || '',
-        channelTitle: item.channelTitle || cardMetadata.channelTitles?.[item.videoId] || '',
-        channelId: item.channelId || cardMetadata.channelIds?.[item.videoId] || '',
-      }));
-    req.session.playbackQueue = createPlaybackQueue('playlist', [
-      ...(existingQueue?.source === 'playlist' && existingQueue.currentIndex < 0
-        ? existingQueue.items
-        : []),
-      ...surfacedItems,
-    ]) || undefined;
     res.set('Cache-Control', 'private, no-store');
     res.json({
       items: page.items,
@@ -183,14 +167,6 @@ router.get('/', ensureAuth, async (req, res) => {
       : await getPlaylistDetails(playlistId));
     const ids = playlist.items.map((item) => item.videoId).filter(Boolean);
     const cardMetadata = await getThumbnailMetadata(ids);
-    req.session.playbackQueue = createPlaybackQueue('playlist', playlist.items
-      .filter(item => item.available && item.videoId)
-      .map(item => ({
-        videoId: item.videoId,
-        title: item.title || cardMetadata.titles?.[item.videoId] || '',
-        channelTitle: item.channelTitle || cardMetadata.channelTitles?.[item.videoId] || '',
-        channelId: item.channelId || cardMetadata.channelIds?.[item.videoId] || '',
-      }))) || undefined;
     const saved = await Promise.resolve(db.isPlaylistSaved(req.session.userId, playlistId));
     await res.streamContent('playlist', {
       playlist,
@@ -265,7 +241,7 @@ router.post('/:playlistId/items', ensureAuth, async (req, res) => {
       channelTitle: String(req.body?.channelTitle || '').trim().slice(0, 120),
       channelId: String(req.body?.channelId || '').trim().slice(0, 80),
     });
-    await cache.exploreVideos.deleteAsync(req.session.userId);
+    await invalidateExploreCache(req.session.userId);
     return res.json({ ok: true });
   }
   if (isSystemPlaylistId(playlistId)) return res.status(409).json({ error: 'Imported playlist is read-only' });
@@ -290,7 +266,7 @@ router.delete('/:playlistId/items', ensureAuth, async (req, res) => {
   if (!isLocalPlaylistId(playlistId) || !videoId) return res.status(400).json({ error: 'Invalid playlist item' });
   if (playlistId === WATCH_LATER_PLAYLIST_ID) {
     await removeFromWatchLater(db, req.session.userId, videoId);
-    await cache.exploreVideos.deleteAsync(req.session.userId);
+    await invalidateExploreCache(req.session.userId);
     return res.json({ ok: true });
   }
   if (isSystemPlaylistId(playlistId)) return res.status(409).json({ error: 'Imported playlist is read-only' });

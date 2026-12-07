@@ -1,7 +1,7 @@
 import { Router } from 'express';
 import { ensureAuth } from '../auth.js';
 import { personalizationDatabase as db } from '../lib/database-repositories.js';
-import { cache } from '../youtube/shared.js';
+import { invalidateExploreCache } from '../youtube/explore-cache.js';
 
 const router = Router();
 
@@ -10,7 +10,7 @@ router.post('/', ensureAuth, async (req, res) => {
   if (!videoId) return res.status(400).json({ error: 'videoId required' });
   if (rating !== 1 && rating !== -1) return res.status(400).json({ error: 'rating must be 1 or -1' });
   await db.rateVideo(req.session.userId, videoId, rating);
-  cache.exploreVideos.delete(req.session.userId);
+  await invalidateExploreCache(req.session.userId);
   res.json({ ok: true });
 });
 
@@ -18,7 +18,7 @@ router.delete('/', ensureAuth, async (req, res) => {
   const { videoId } = req.body;
   if (!videoId) return res.status(400).json({ error: 'videoId required' });
   await db.unrateVideo(req.session.userId, videoId);
-  cache.exploreVideos.delete(req.session.userId);
+  await invalidateExploreCache(req.session.userId);
   res.json({ ok: true });
 });
 

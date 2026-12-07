@@ -1,21 +1,15 @@
 import { operationalEnvironment } from '../lib/runtime-config.js';
+import { setTimeout as delay } from 'node:timers/promises';
 import { getClientVersion } from '../extractors.js';
 import { fetchWithBodyTimeout, readJsonBounded, retryTransientUpstream } from '../lib/bounded-fetch.js';
 import { runBoundedSingleFlight } from '../lib/bounded-singleflight.js';
 import { acquireLock, hasCacheRedis, hasRedis, releaseLock, renewLock, type LockHandle } from '../lib/cache.js';
 import { incrementMetric, observeMetric } from '../lib/performance-metrics.js';
 import { channelHandleFromEndpoint, normalizeChannelHandle } from '../lib/channel-handle.js';
+import { decodeWatchNextRecommendations, type RelatedVideo } from '../lib/watch-next-recommendations.js';
 import { cache, withYtSlot } from './shared.js';
 
 type DescriptionLink = { text: string; channelId: string; channelHandle?: string };
-type RelatedVideo = {
-  videoId: string;
-  title: string;
-  channelTitle: string;
-  channelId: string;
-  publishedText: string;
-  liveStatus: 'not_live' | 'is_live' | 'is_upcoming';
-};
 
 interface WatchNextSnapshot {
   detailsFound: boolean;
@@ -35,6 +29,7 @@ interface WatchNextSnapshot {
   subscriberCount: string | null;
   subscriberCountResolved: boolean;
   relatedVideos: RelatedVideo[];
+  relatedVideosResolved?: boolean;
   commentContinuation: string | null;
   commentsState: 'available' | 'disabled' | 'unknown';
   liveChatContinuation: string | null;
@@ -105,24 +100,6 @@ function likeCountFromButton(button): string | null {
     }
   }
   return null;
-}
-
-function relatedVideoLiveStatus(renderer): RelatedVideo['liveStatus'] {
-  if (renderer?.upcomingEventData?.startTime) return 'is_upcoming';
-  const overlays = Array.isArray(renderer?.thumbnailOverlays) ? renderer.thumbnailOverlays : [];
-  const timeStatus = overlays
-    .map(overlay => overlay?.thumbnailOverlayTimeStatusRenderer)
-    .find(Boolean);
-  const style = String(timeStatus?.style || '').toUpperCase();
-  const labels = [
-    textFromRuns(timeStatus?.text),
-    ...(Array.isArray(renderer?.badges)
-      ? renderer.badges.map(badge => badge?.metadataBadgeRenderer?.label || badge?.metadataBadgeRenderer?.tooltip || '')
-      : []),
-  ].join(' ').toUpperCase();
-  if (style.includes('UPCOMING') || labels.includes('UPCOMING')) return 'is_upcoming';
-  if (style.includes('LIVE') || labels.includes('LIVE NOW')) return 'is_live';
-  return 'not_live';
 }
 
 function initialCommentContinuation(data): string | null {
@@ -322,22 +299,9 @@ function parseWatchNextSnapshot(data): WatchNextSnapshot {
     }
   }
 
-  const related = data?.contents?.twoColumnWatchNextResults?.secondaryResults?.secondaryResults?.results || [];
-  for (const item of related) {
-    const renderer = item.compactVideoRenderer;
-    if (!renderer?.videoId) continue;
-    const channelId = renderer.longBylineText?.runs?.[0]?.navigationEndpoint?.browseEndpoint?.browseId || '';
-    if (!channelId) continue;
-    snapshot.relatedVideos.push({
-      videoId: renderer.videoId,
-      title: textFromRuns(renderer.title),
-      channelTitle: textFromRuns(renderer.longBylineText),
-      channelId,
-      publishedText: renderer.publishedTimeText?.simpleText || '',
-      liveStatus: relatedVideoLiveStatus(renderer),
-    });
-    if (snapshot.relatedVideos.length >= 20) break;
-  }
+  const related = data?.contents?.twoColumnWatchNextResults?.secondaryResults?.secondaryResults?.results;
+  snapshot.relatedVideos = decodeWatchNextRecommendations(related).videos;
+  snapshot.relatedVideosResolved = Array.isArray(related) && (related.length === 0 || snapshot.relatedVideos.length > 0);
   return snapshot;
 }
 
@@ -377,7 +341,10 @@ function mergeWatchNextSnapshots(
       if (fresh.subscriberCount != null) merged.subscriberCount = fresh.subscriberCount;
     }
   }
-  if (fresh.relatedVideos.length > 0) merged.relatedVideos = fresh.relatedVideos.map(video => ({ ...video }));
+  if (fresh.relatedVideosResolved) {
+    merged.relatedVideosResolved = true;
+    merged.relatedVideos = fresh.relatedVideos.map(video => ({ ...video }));
+  }
   if (fresh.commentsState !== 'unknown') {
     merged.commentsState = fresh.commentsState;
     merged.commentContinuation = fresh.commentContinuation;
@@ -389,19 +356,22 @@ function mergeWatchNextSnapshots(
   return merged;
 }
 
-async function cachedWatchNextEntry(videoId: string) {
-  return await cache.watchNext.getAsync(videoId) as {
-    data: WatchNextSnapshot;
-    freshUntil?: number;
-    expires: number;
-  } | undefined;
+interface WatchNextCacheEntry {
+  data: WatchNextSnapshot;
+  freshUntil?: number;
+  expires: number;
 }
 
-function freshWatchNext(entry: Awaited<ReturnType<typeof cachedWatchNextEntry>>) {
-  if (!entry) return null;
+async function cachedWatchNextEntry(videoId: string, skipLocal = false) {
+  const shared = await cache.watchNext.getAsync(videoId, { skipLocal }) as WatchNextCacheEntry | undefined;
+  if (shared || !skipLocal) return shared;
+  const local = cache.watchNext.get(videoId) as WatchNextCacheEntry | undefined;
+  if (local && Date.now() < local.expires) return local;
+}
+
+function watchNextFreshUntil(entry: WatchNextCacheEntry | undefined) {
   // `expires` was the fresh deadline before stale-on-error caching was added.
-  const freshUntil = Number(entry.freshUntil ?? entry.expires);
-  return Date.now() < freshUntil ? entry.data : null;
+  return Number(entry?.freshUntil ?? entry?.expires ?? 0);
 }
 
 async function fetchWatchNextSnapshot(videoId: string) {
@@ -431,41 +401,51 @@ async function fetchWatchNextSnapshot(videoId: string) {
 
 async function getWatchNextSnapshot(videoId: string, options: WatchNextOptions = {}) {
   const initialEntry = await cachedWatchNextEntry(videoId);
-  const cached = options.forceRefresh ? null : freshWatchNext(initialEntry);
+  const refreshAfter = options.forceRefresh ? watchNextFreshUntil(initialEntry) : 0;
+  function freshForRequest(entry: WatchNextCacheEntry | undefined) {
+    const freshUntil = watchNextFreshUntil(entry);
+    return entry && freshUntil > Math.max(Date.now(), refreshAfter) ? entry.data : null;
+  }
+  const cached = freshForRequest(initialEntry);
   if (cached) return cached;
-  let staleSnapshot = initialEntry?.data || null;
-  return runBoundedSingleFlight(watchNextInflight, videoId, async () => {
-    const doubleCheckedEntry = await cachedWatchNextEntry(videoId);
-    const doubleChecked = options.forceRefresh ? null : freshWatchNext(doubleCheckedEntry);
+  const coordinated = hasRedis() && hasCacheRedis();
+  // Ordinary readers may immediately take a stale snapshot during contention.
+  // A forced refresh must keep waiting for the current producer in that case.
+  const flightKey = coordinated && options.forceRefresh ? `refresh:${videoId}` : videoId;
+  return runBoundedSingleFlight(watchNextInflight, flightKey, async () => {
+    const doubleCheckedEntry = await cachedWatchNextEntry(videoId, hasCacheRedis());
+    const doubleChecked = freshForRequest(doubleCheckedEntry);
     if (doubleChecked) return doubleChecked;
-    staleSnapshot = doubleCheckedEntry?.data || staleSnapshot;
+    let staleSnapshot = doubleCheckedEntry?.data || initialEntry?.data || null;
 
     const lockKey = `watch-next:${videoId}`;
     let lockToken: LockHandle | null = null;
     let renewTimer: NodeJS.Timeout | null = null;
-    if (hasRedis() && hasCacheRedis()) {
+    if (coordinated) {
       lockToken = await acquireLock(lockKey, WATCH_NEXT_LOCK_LEASE_MS, 'best-effort');
       if (!lockToken) {
         // Another worker is already refreshing this video. A complete stale
         // snapshot is preferable to making this request wait and poll Redis.
-        if (staleSnapshot) {
+        if (staleSnapshot && !options.forceRefresh) {
           incrementMetric('watch_next_stale_fallbacks_total', { reason: 'refresh_in_progress' });
           return staleSnapshot;
         }
         const waitStartedAt = Date.now();
         const deadline = waitStartedAt + WATCH_NEXT_LOCK_WAIT_MS;
-        while (Date.now() < deadline) {
-          await new Promise(resolve => setTimeout(resolve, 250 + Math.random() * 250));
-          const sharedEntry = await cachedWatchNextEntry(videoId);
-          const shared = freshWatchNext(sharedEntry);
+        while (!lockToken && Date.now() < deadline) {
+          await delay(Math.min(deadline - Date.now(), 250 + Math.random() * 250));
+          const sharedEntry = await cachedWatchNextEntry(videoId, true);
+          const shared = freshForRequest(sharedEntry);
           if (shared) {
             observeMetric('watch_next_lock_wait_seconds', (Date.now() - waitStartedAt) / 1000, { result: 'cache_hit' });
             return shared;
           }
           staleSnapshot = sharedEntry?.data || staleSnapshot;
+          lockToken = await acquireLock(lockKey, WATCH_NEXT_LOCK_LEASE_MS, 'best-effort');
         }
-        incrementMetric('watch_next_coordination_fallbacks_total', { reason: 'wait_timeout' });
-      } else if (lockToken.scope === 'distributed') {
+        if (!lockToken) incrementMetric('watch_next_coordination_fallbacks_total', { reason: 'wait_timeout' });
+      }
+      if (lockToken?.scope === 'distributed') {
         renewTimer = setInterval(() => {
           void renewLock(lockKey, lockToken!, WATCH_NEXT_LOCK_LEASE_MS);
         }, Math.floor(WATCH_NEXT_LOCK_LEASE_MS / 3));
@@ -475,8 +455,8 @@ async function getWatchNextSnapshot(videoId: string, options: WatchNextOptions =
 
     try {
       if (lockToken) {
-        const afterLockEntry = await cachedWatchNextEntry(videoId);
-        const afterLock = freshWatchNext(afterLockEntry);
+        const afterLockEntry = await cachedWatchNextEntry(videoId, true);
+        const afterLock = freshForRequest(afterLockEntry);
         if (afterLock) return afterLock;
         staleSnapshot = afterLockEntry?.data || staleSnapshot;
       }

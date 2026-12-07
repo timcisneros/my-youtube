@@ -7,8 +7,9 @@
     <% } %>
     <% if (!searchQuery) { %>
       <details class="import-section" <%= items.length === 0 ? 'open' : '' %>>
-        <summary class="import-toggle"><%= items.length === 0 ? 'Import your YouTube account' : 'Refresh imported account data' %></summary>
+        <summary class="import-toggle"><%= cookieOperator ? (items.length === 0 ? 'Import your YouTube account' : 'Refresh imported account data') : 'Import subscriptions' %></summary>
         <div class="import-body">
+          <% if (cookieOperator) { %>
           <p>Import subscriptions, playlists, Watch Later, and Liked videos from a browser on this server.</p>
           <div class="fetch-form" id="fetch-form">
             <button id="fetch-btn" class="import-btn">Fetch from browser</button>
@@ -19,10 +20,12 @@
             <button id="cookie-refresh-btn" class="import-btn">Refresh cookies</button>
             <span class="import-status" id="cookie-refresh-status"></span>
           </div>
+          <% } %>
           <details class="advanced-import">
             <summary>Other import methods</summary>
             <div class="advanced-import-body">
-              <p>For a remote or headless server, upload cookies exported from your browser. This saves them for playback and imports the full account.</p>
+              <% if (cookieOperator) { %>
+              <p>For a remote or headless server, upload cookies exported from your browser to import available subscriptions and playlists. The upload is saved for playback after import.</p>
               <div class="fetch-form">
                 <label class="import-btn import-btn-secondary">
                   Upload cookies.txt
@@ -35,6 +38,7 @@
                 <button id="cookies-export-btn" class="import-btn">Export cookies.txt</button>
                 <span class="import-status" id="cookies-export-status"></span>
               </div>
+              <% } %>
               <p class="import-divider">Subscriptions only: import a CSV or OPML export. Playlists, Watch Later, and Liked videos are not included.</p>
               <label class="import-btn import-btn-secondary">
                 Choose CSV/OPML...
@@ -85,7 +89,7 @@
             return list;
           });
         }
-        getServerBrowsers().catch(function() {});
+        if (fetchBtn) getServerBrowsers().catch(function() {});
 
         if (fetchBtn) {
           fetchBtn.addEventListener('click', function() {

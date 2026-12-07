@@ -164,6 +164,8 @@ export interface TodayVideoRow extends RSSVideoRow {
   duration: number | null;
   live_status: string | null;
   view_count: number | null;
+  category_id: string | null;
+  category_title: string | null;
 }
 
 export interface TodayPageCursor {
@@ -211,6 +213,7 @@ interface ExploreWatchTimeRow {
   video_id: string;
   last_position: number;
   duration: number;
+  completion: number;
   updated_at: string;
   channel_id: string | null;
   title: string | null;
@@ -223,6 +226,17 @@ export interface VideoMetadata {
   viewCounts: Record<string, number>;
   tags: Record<string, string[]>;
   descriptions: Record<string, string>;
+  categoryIds: Record<string, string>;
+  categoryTitles: Record<string, string>;
+  topics: Record<string, VideoTopic[]>;
+}
+
+export interface VideoTopic {
+  topicKey: string;
+  title: string;
+  confidence: number;
+  source: string;
+  modelVersion: string;
 }
 
 interface ThumbnailMetadata {
@@ -236,6 +250,9 @@ interface ThumbnailMetadata {
   channelTitles: Record<string, string>;
   channelIds: Record<string, string>;
   identityCheckedAt: Record<string, string>;
+  categoryIds: Record<string, string>;
+  categoryTitles: Record<string, string>;
+  categoryCheckedAt: Record<string, string>;
 }
 
 export interface VideoCardMetadata {
@@ -247,6 +264,8 @@ export interface VideoCardMetadata {
   titles: Record<string, string>;
   channelTitles: Record<string, string>;
   channelIds: Record<string, string>;
+  categoryIds: Record<string, string>;
+  categoryTitles: Record<string, string>;
 }
 
 export interface ExploreCandidateSignals {
@@ -296,8 +315,17 @@ export interface PlayerBootstrapData {
   tags: string[];
   rating: number;
   watchTime: { last_position: number; duration: number } | null;
+  watchHistoryResetRevision: number;
   liveStatus: string | null;
   publishedAt: string;
+  categoryId: string;
+  categoryTitle: string;
+}
+
+export interface ExploreWatchAttribution {
+  sessionId: string;
+  playedSeconds: number;
+  completion: number;
 }
 
 export interface DatabaseAPI {
@@ -360,7 +388,10 @@ export interface DatabaseAPI {
     cursor: TodayPageCursor | null,
     direction: CursorDirection,
   ): MaybePromise<CursorPageResult<TodayVideoRow>>;
-  getExploreRssSnapshotForUser(userId: string, perChannelLimit: number, candidateLimit: number, watchMaxAgeDays: number, deepCutBefore: string): MaybePromise<{
+  getExploreRssSnapshotForUser(
+    userId: string, perChannelLimit: number, candidateLimit: number, watchMaxAgeDays: number,
+    deepCutBefore: string, excludedWatchVideoIds?: readonly string[],
+  ): MaybePromise<{
     videos: RSSVideoRow[];
     channelStats: RSSChannelStatsRow[];
   }>;
@@ -396,7 +427,13 @@ export interface DatabaseAPI {
     liveStatus: string,
     viewCount: number | null,
     publishedAt?: string,
-    identity?: { title?: string; channelTitle?: string; channelId?: string },
+    identity?: {
+      title?: string;
+      channelTitle?: string;
+      channelId?: string;
+      categoryId?: string;
+      categoryTitle?: string;
+    },
   ): MaybePromise<void>;
   getDuration(videoId: string): MaybePromise<number | null>;
   getLiveStatus(videoId: string): MaybePromise<string | null>;
@@ -414,6 +451,13 @@ export interface DatabaseAPI {
   getVideoTags(videoIds: string[]): MaybePromise<Record<string, string[]>>;
   setVideoDescription(videoId: string, description: string): MaybePromise<void>;
   getVideoDescriptions(videoIds: string[]): MaybePromise<Record<string, string>>;
+  setVideoTopics(
+    videoId: string,
+    topics: Array<{ topicKey: string; title: string; confidence: number }>,
+    source: string,
+    modelVersion: string,
+  ): MaybePromise<void>;
+  getVideoTopics(videoIds: string[]): MaybePromise<Record<string, VideoTopic[]>>;
   getVideoMetadata(videoIds: string[]): MaybePromise<VideoMetadata>;
   getExploreCandidateSignals(
     metadataVideoIds: string[], richMetadataVideoIds: string[],
@@ -430,11 +474,20 @@ export interface DatabaseAPI {
     videoIds: string[], excludeUserId: string, limit: number,
     maxAgeDays?: number, maxUsers?: number,
   ): MaybePromise<Array<{ video_id: string; score: number }>>;
-  setWatchTime(userId: string, videoId: string, position: number, duration: number, writeRevision?: number): MaybePromise<void>;
+  setWatchTime(
+    userId: string, videoId: string, position: number, duration: number, writeRevision?: number,
+    exploreAttribution?: ExploreWatchAttribution,
+    playedRanges?: import('./lib/watch-progress.js').PlayedRanges,
+    historyRevision?: number,
+  ): MaybePromise<boolean>;
   getWatchTime(userId: string, videoId: string): MaybePromise<{ last_position: number; duration: number } | null>;
   getWatchTimes(userId: string, videoIds: string[]): MaybePromise<Record<string, { last_position: number; duration: number }>>;
-  getAllWatchTimesForUser(userId: string): MaybePromise<Array<{ video_id: string; last_position: number; duration: number; updated_at: string }>>;
-  getExploreWatchTimes(userId: string, maxAgeDays: number, limit: number): MaybePromise<ExploreWatchTimeRow[]>;
+  getAllWatchTimesForUser(userId: string): MaybePromise<Array<{
+    video_id: string; last_position: number; duration: number; completion: number; updated_at: string;
+  }>>;
+  getExploreWatchTimes(
+    userId: string, maxAgeDays: number, limit: number, excludedWatchVideoIds?: readonly string[],
+  ): MaybePromise<ExploreWatchTimeRow[]>;
   getAllTaggedVideoIds(userId: string): MaybePromise<string[]>;
   upsertRelatedVideos(sourceVideoId: string, videos: Array<{
     videoId: string; title: string; channelTitle: string;
@@ -479,14 +532,22 @@ export interface DatabaseAPI {
   setTopicFilter(userId: string, topic: string, filter: string): MaybePromise<void>;
   removeTopicFilter(userId: string, topic: string): MaybePromise<void>;
   getTopicFilters(userId: string): MaybePromise<Array<{ topic: string; filter: string }>>;
-  logExploreImpressions(userId: string, videos: Array<{ videoId: string; channelId: string; position: number }>): MaybePromise<void>;
-  logExploreClick(userId: string, videoId: string, channelId: string): MaybePromise<void>;
+  logExploreImpressions(userId: string, videos: Array<{
+    videoId: string;
+    channelId: string;
+    position: number;
+    requestId?: string;
+    sessionId?: string;
+    surface?: string;
+    shelf?: string;
+    topicKey?: string;
+    visibleMs?: number;
+  }>): MaybePromise<void>;
+  logExploreClick(userId: string, videoId: string, channelId: string, sessionId?: string): MaybePromise<void>;
   getExploreEventsForUser(userId: string, maxAgeDays?: number): MaybePromise<Array<{ video_id: string; channel_id: string; event_type: string; impression_count: number; position: number; created_at: string }>>;
   pruneExploreEvents(maxAgeDays: number, limit?: number): MaybePromise<number>;
   startExploreSession(userId: string, sessionId: string): MaybePromise<void>;
-  updateExploreSession(userId: string, sessionId: string, clicks: number, totalWatchSeconds: number, bestCompletion: number): MaybePromise<void>;
   getRecentExploreSessions(userId: string, limit: number): MaybePromise<Array<{ session_id: string; clicks: number; total_watch_seconds: number; best_completion: number; started_at: string }>>;
-  getExploreSessionsForBackfill(userId: string): MaybePromise<Array<{ session_id: string; clicks: number; total_watch_seconds: number; best_completion: number; observed_best_completion: number; started_at: string }>>;
   pruneExploreSessions(maxAgeDays: number, limit?: number): MaybePromise<number>;
   logExploreBounce(userId: string, videoId: string, channelId: string, bounceSeconds: number): MaybePromise<void>;
   getExploreBounces(userId: string, maxAgeDays?: number): MaybePromise<Array<{ video_id: string; channel_id: string; bounce_seconds: number }>>;

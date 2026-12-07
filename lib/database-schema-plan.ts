@@ -23,6 +23,13 @@ const databaseSchemaPlan: readonly SchemaVersion[] = Object.freeze([
   { order: 80, id: 'double-protocol-thumbnails-v1', dialects: ['postgres'], compatibility: 'baseline' },
   { order: 90, id: 'schema-generation-2026-08-28', dialects: ['sqlite', 'postgres'], compatibility: 'baseline' },
   { order: 100, id: 'watch-time-write-revision-v1', dialects: ['sqlite', 'postgres'], compatibility: 'expand' },
+  { order: 110, id: 'video-category-metadata-v1', dialects: ['sqlite', 'postgres'], compatibility: 'expand' },
+  { order: 120, id: 'video-topic-taxonomy-v1', dialects: ['sqlite', 'postgres'], compatibility: 'expand' },
+  { order: 130, id: 'recommendation-exposure-v1', dialects: ['sqlite', 'postgres'], compatibility: 'expand' },
+  { order: 140, id: 'explore-session-attribution-v1', dialects: ['sqlite', 'postgres'], compatibility: 'expand' },
+  { order: 150, id: 'explore-played-progress-v1', dialects: ['sqlite', 'postgres'], compatibility: 'expand' },
+  { order: 160, id: 'watch-played-coverage-v1', dialects: ['sqlite', 'postgres'], compatibility: 'expand' },
+  { order: 170, id: 'watch-history-reset-v1', dialects: ['sqlite', 'postgres'], compatibility: 'expand' },
 ]);
 
 const schemaMigrationIds = Object.freeze(Object.fromEntries(
@@ -33,6 +40,12 @@ const currentSchemaVersion = databaseSchemaPlan.at(-1)!.id;
 const currentServingSchemaVersion = [...databaseSchemaPlan]
   .reverse()
   .find(version => version.compatibility !== 'contract')!.id;
+
+function assertSchemaMigrationName(name: string) {
+  if (!/^[A-Za-z0-9_.:-]{1,160}$/.test(name)) {
+    throw new Error('Invalid schema migration name');
+  }
+}
 
 function schemaMigrationAllowed(
   id: string,
@@ -71,6 +84,7 @@ function validateDatabaseSchemaPlan(plan: readonly SchemaVersion[] = databaseSch
 validateDatabaseSchemaPlan();
 
 export {
+  assertSchemaMigrationName,
   currentSchemaVersion,
   currentServingSchemaVersion,
   databaseSchemaPlan,

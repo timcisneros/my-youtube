@@ -27,12 +27,15 @@ import { getSegment, putSegment } from '../lib/segment-cache.js';
 import { initQueue, enqueueExtraction, hasQueue } from '../lib/extraction-queue.js';
 import { isAvailable } from '../lib/ws-status.js';
 import { stopChild } from './helpers/child-process.mjs';
+import { once } from 'node:events';
+import { setTimeout as delay } from 'node:timers/promises';
 import {
   appendHlsReloadParams,
   rewriteHlsManifest,
   trimLiveHlsManifest,
 } from '../lib/hls-manifest.js';
 import {
+  deleteVideoDownloadFiles,
   downloadedFormatManifestPath,
   downloadedFormatPath,
   getDownloadedFormat,
@@ -58,6 +61,9 @@ import eventsRouter from '../routes/events.js';
 import { publishTaskEvent } from '../lib/task-events.js';
 import { publishVideoStatus } from '../lib/video-status-topic.js';
 import { mountBatchRoutes } from '../routes/stream/assets.js';
+import { cleanupVideoDownloads, getVideoDownloads, mountDownloadRoutes } from '../routes/stream/downloads.js';
+import { formatCache } from '../routes/stream/shared.js';
+import { renderPerformanceMetrics } from '../lib/performance-metrics.js';
 import {
   findEarliestAvailableSequence,
   generateSequenceLiveMPD,
@@ -116,6 +122,26 @@ describe('Playback queue', () => {
 
     assert.equal(active.currentIndex, 1);
     assert.deepEqual(withRecommendation.items.map(item => item.videoId), items.map(item => item.videoId));
+  });
+
+  it('replaces and withdraws automatic suggestions while preserving explicit entries', () => {
+    const current = items[0].videoId;
+    let queue = setRecommendedQueueNext(null, current, items[1]);
+    assert.equal(queue.items[1].automatic, true);
+    queue = addPlaybackQueueItem(queue, current, items[2]);
+    const replacement = { videoId: 'QUEUEITEM04', title: 'Replacement' };
+    queue = setRecommendedQueueNext(queue, current, replacement);
+    assert.deepEqual(queue.items.map(item => item.videoId), [current, replacement.videoId, items[2].videoId]);
+    assert.equal(queue.items[1].automatic, true);
+    queue = setRecommendedQueueNext(queue, current, undefined);
+    assert.equal(queue.items[1].videoId, replacement.videoId);
+    queue = setRecommendedQueueNext(queue, current, null);
+    assert.deepEqual(queue.items.map(item => item.videoId), [current, items[2].videoId]);
+
+    let promoted = setRecommendedQueueNext(null, current, items[1]);
+    promoted = addPlaybackQueueItem(promoted, current, items[1]);
+    assert.equal(promoted.items[1].automatic, undefined);
+    assert.deepEqual(setRecommendedQueueNext(promoted, current, null).items, promoted.items);
   });
 
   it('only removes future items and clears back to the current video', () => {
@@ -763,6 +789,77 @@ describe('Downloaded format manifests', () => {
       await fs.promises.unlink(manifestPath).catch(() => {});
     }
   });
+
+  it('deletes committed files that an interrupted download did not add to its manifest', async () => {
+    const videoId = 'DELFORMAT01';
+    const audioPath = downloadedFormatPath(videoId, '140');
+    const videoPath = downloadedFormatPath(videoId, '137');
+    const manifestPath = downloadedFormatManifestPath(videoId);
+    try {
+      await fs.promises.writeFile(audioPath, Buffer.alloc(32));
+      await recordDownloadedFormats(videoId, [{ formatId: '140', size: 32 }]);
+      await fs.promises.writeFile(videoPath, Buffer.alloc(64));
+      assert.deepStrictEqual((await listDownloadedFormats(videoId)).map(entry => entry.formatId), ['140']);
+      assert.strictEqual(await deleteVideoDownloadFiles(videoId), 96);
+      await assert.rejects(fs.promises.access(videoPath), { code: 'ENOENT' });
+      await assert.rejects(fs.promises.access(audioPath), { code: 'ENOENT' });
+      await assert.rejects(fs.promises.access(manifestPath), { code: 'ENOENT' });
+    } finally {
+      invalidateDownloadedVideo(videoId);
+      await Promise.all([audioPath, videoPath, manifestPath].map(file => fs.promises.rm(file, { force: true })));
+    }
+  });
+});
+
+describe('Local download cleanup', () => {
+  it('releases the reservation when audio fails after video finishes', { timeout: 8_000 }, async () => {
+    const videoId = 'DLFAILAUD01';
+    const releaseAudio = Promise.withResolvers();
+    const upstream = http.createServer((req, res) => {
+      if (req.url === '/audio') {
+        void releaseAudio.promise.then(() => res.writeHead(502).end());
+      } else {
+        res.writeHead(200, { 'Content-Length': 32 }).end(Buffer.alloc(32));
+      }
+    }).listen(0, '127.0.0.1');
+    const app = express();
+    const router = express.Router();
+    mountDownloadRoutes(router);
+    app.use(router);
+    const server = app.listen(0, '127.0.0.1');
+    const waitFor = async check => {
+      for (let attempt = 0; attempt < 120; attempt++) {
+        if (await check()) return;
+        await delay(25);
+      }
+      assert.fail('Download fixture did not reach its expected state');
+    };
+    try {
+      await Promise.all([once(upstream, 'listening'), once(server, 'listening')]);
+      const origin = `http://127.0.0.1:${upstream.address().port}`;
+      formatCache.set(videoId, { expires: Date.now() + 60_000, data: { formats: [
+        { format_id: '137', url: `${origin}/video`, vcodec: 'avc1', height: 720, filesize: 32 },
+        { format_id: '140', url: `${origin}/audio`, vcodec: 'none', acodec: 'mp4a', filesize: 64 },
+      ] } });
+      const response = await fetch(`http://127.0.0.1:${server.address().port}/${videoId}/cache`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}',
+      });
+      assert.strictEqual(response.status, 202);
+      await waitFor(() => getVideoDownloads(videoId).get('137')?.done);
+      assert.match(renderPerformanceMetrics(), /^download_storage_bytes\{[^}]*state="reserved"[^}]*\} 96$/m);
+
+      releaseAudio.resolve();
+      await waitFor(() => !getVideoDownloads(videoId).has('140') && db.getDownload(videoId)?.status === 'error');
+      await waitFor(() => /^download_storage_bytes\{[^}]*state="reserved"[^}]*\} 0$/m.test(renderPerformanceMetrics()));
+      assert.strictEqual(db.getDownload(videoId).status, 'error');
+    } finally {
+      releaseAudio.resolve();
+      await cleanupVideoDownloads(videoId);
+      await db.deleteDownload(videoId);
+      formatCache.deleteLocal(videoId);
+      await Promise.all([server, upstream].map(listener => new Promise(resolve => listener.close(resolve))));
+    }
+  });
 });
 
 describe('Subscription parsing worker', () => {
@@ -774,13 +871,13 @@ describe('Subscription parsing worker', () => {
         thumbnail: { thumbnails: [{ url: 'worker.jpg' }] },
       } }] })
       + ';</script>';
-    const subscriptions = await parseSubscriptionHtmlOffThread(html);
-    assert.deepStrictEqual(subscriptions, [{
+    const snapshot = await parseSubscriptionHtmlOffThread(html);
+    assert.deepStrictEqual(snapshot, { complete: true, subscriptions: [{
       channelId: 'UC1234567890123456789012',
       title: 'Worker Channel',
       thumbnail: 'worker.jpg',
       description: '',
-    }]);
+    }] });
   });
 });
 
@@ -992,12 +1089,17 @@ describe('Database layer (SQLite)', () => {
         title: 'Recovered card title',
         channelTitle: 'Recovered channel',
         channelId: 'UCrecoveredCardIdentity',
+        categoryId: '27',
+        categoryTitle: 'Education',
       });
       db.setVideoMetadata(videoId, 181, 'not_live', 43, '2026-08-03T10:00:00Z');
       const metadata = db.getThumbnailMetadata([videoId]);
       assert.strictEqual(metadata.titles[videoId], 'Recovered card title');
       assert.strictEqual(metadata.channelTitles[videoId], 'Recovered channel');
       assert.strictEqual(metadata.channelIds[videoId], 'UCrecoveredCardIdentity');
+      assert.strictEqual(metadata.categoryIds[videoId], '27');
+      assert.strictEqual(metadata.categoryTitles[videoId], 'Education');
+      assert.ok(Number.isFinite(Date.parse(metadata.categoryCheckedAt[videoId])));
       assert.ok(Number.isFinite(Date.parse(metadata.identityCheckedAt[videoId])));
     });
 
@@ -1111,11 +1213,11 @@ describe('Database layer (SQLite)', () => {
       }
     });
 
-    it('should include more than sixty videos in the default Today page', async () => {
+    it('should make every Today video reachable across cursor pages', async () => {
       const runSuffix = Date.now().toString(36).slice(-6);
       const todayUser = `${TEST_USER}-today-busy-${runSuffix}`;
       const channelIds = Array.from(
-        { length: 3 },
+        { length: 9 },
         (_value, index) => `UCtodayBusy${runSuffix}${index}`,
       );
       const midnight = new Date();
@@ -1143,12 +1245,35 @@ describe('Database layer (SQLite)', () => {
             }),
           });
         }
+        // A later full RSS window from one busy channel must retain and expose
+        // the earlier same-day window, including rows ranked beyond 30.
+        await db.setRssCache(channelIds[0], {
+          channelTitle: 'Busy channel 1',
+          items: Array.from({ length: 25 }, (_value, itemIndex) => {
+            const sequence = 225 + itemIndex;
+            return {
+              videoId: `td${String(sequence).padStart(9, '0')}`,
+              title: `Today's upload ${sequence + 1}`,
+              publishedAt: new Date(Date.now() - sequence * 1_000).toISOString(),
+              channelId: channelIds[0],
+            };
+          }),
+        });
 
         const page = await getTodayVideosPage(todayUser, null);
         assert.strictEqual(TODAY_PAGE_SIZE, 200);
-        assert.strictEqual(page.videos.length, 75);
-        assert.strictEqual(new Set(page.videos.map(video => video.videoId)).size, 75);
-        assert.strictEqual(page.nextCursor, null);
+        assert.strictEqual(page.videos.length, TODAY_PAGE_SIZE);
+        assert.ok(page.nextCursor);
+
+        const videos = [...page.videos];
+        let nextCursor = page.nextCursor;
+        while (nextCursor) {
+          const nextPage = await getTodayVideosPage(todayUser, nextCursor);
+          videos.push(...nextPage.videos);
+          nextCursor = nextPage.nextCursor;
+        }
+        assert.strictEqual(videos.length, 250);
+        assert.strictEqual(new Set(videos.map(video => video.videoId)).size, 250);
       } finally {
         await youtubeCache.todayVideos.deleteAsync(cacheKey);
         for (const channelId of channelIds) {
@@ -1628,11 +1753,23 @@ describe('Database layer (SQLite)', () => {
       const firstVideo = 'behavVid001';
       const secondVideo = 'behavVid002';
       try {
+        const requestId = `behavior-request-${Date.now()}`;
         db.logExploreImpressions(user, [
-          { videoId: firstVideo, channelId, position: 1 },
-          { videoId: secondVideo, channelId, position: 2 },
+          { videoId: firstVideo, channelId, position: 1, requestId, surface: 'explore', shelf: 'main' },
+          { videoId: secondVideo, channelId, position: 2, requestId, surface: 'explore', shelf: 'main' },
         ]);
-        db.logExploreImpressions(user, [{ videoId: firstVideo, channelId, position: 3 }]);
+        // A delivery retry for the same rendered exposure must not skew ranking feedback.
+        db.logExploreImpressions(user, [
+          { videoId: firstVideo, channelId, position: 1, requestId, surface: 'explore', shelf: 'main' },
+        ]);
+        db.logExploreImpressions(user, [{
+          videoId: firstVideo,
+          channelId,
+          position: 3,
+          requestId: `${requestId}-next`,
+          surface: 'explore',
+          shelf: 'main',
+        }]);
         db.logExploreClick(user, firstVideo, channelId);
         db.logExploreClick(user, firstVideo, channelId);
         db.logExploreBounce(user, firstVideo, channelId, 12);
@@ -2447,6 +2584,7 @@ describe('HTTP endpoint smoke tests', () => {
         PORT: String(TEST_PORT),
         SESSION_SECRET: 'test-secret-http',
         NODE_ENV: 'test',
+        TRUST_PROXY_HOPS: '1',
       },
       stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
     });
@@ -2748,32 +2886,160 @@ describe('HTTP endpoint smoke tests', () => {
     );
   });
 
-  it('removes an automatic recommendation while preserving manually queued videos', async () => {
+  it('persists and clears automatic suggestions without treating explicit queue entries as suggestions', async () => {
     const login = await httpRequest(TEST_PORT, 'POST', '/auth/free');
     const cookie = login.headers['set-cookie']?.map(value => value.split(';')[0]).join('; ');
     assert.ok(cookie);
     const headers = { Cookie: cookie };
     const currentVideoId = 'QUEUEITEM01';
-    async function updateQueue(action, data) {
-      const response = await httpRequest(TEST_PORT, 'POST', '/watch/queue', {
-        action, currentVideoId, ...data,
+    const send = (action, fields) => httpRequest(TEST_PORT, 'POST', '/watch/queue', { action, currentVideoId, ...fields }, headers);
+    const item = { videoId: 'QUEUEITEM02', title: 'Suggested video' };
+
+    const set = await send('set-next', { item });
+    assert.equal(set.status, 200);
+    assert.equal(JSON.parse(set.body).items[1].automatic, true);
+    const restored = await httpGet(TEST_PORT, `/watch/queue?v=${currentVideoId}`, headers);
+    assert.equal(JSON.parse(restored.body).items[1].automatic, true);
+    const withdrawn = await send('set-next', { item: null });
+    assert.equal(withdrawn.status, 200);
+    assert.deepEqual(JSON.parse(withdrawn.body).items.map(entry => entry.videoId), [currentVideoId]);
+
+    assert.equal((await send('replace', { source: 'today', items: [{ videoId: currentVideoId }, item] })).status, 200);
+    const explicit = await send('set-next', { item: null });
+    assert.deepEqual(JSON.parse(explicit.body).items.map(entry => entry.videoId), [currentVideoId, item.videoId]);
+  });
+
+  it('preserves the queue while browsing and carries playlist edits into the next video', async () => {
+    const client = { 'X-Forwarded-For': '192.0.2.10' };
+    const login = await httpRequest(TEST_PORT, 'POST', '/auth/free', undefined, client);
+    const cookie = login.headers['set-cookie']?.map(value => value.split(';')[0]).join('; ');
+    assert.ok(cookie);
+    const headers = { ...client, Cookie: cookie };
+    const userId = 'local';
+    const channelId = 'UCPlaybackQueueBrowseTest';
+    const playlistId = 'local_queue_browse_test';
+    const publishedAt = new Date().toISOString();
+    const feedIds = ['TODAYITEM01', 'TODAYITEM02', 'TODAYITEM03', 'TODAYITEM04'];
+    const selectedIds = feedIds.slice(1);
+    const cursor = Buffer.from(JSON.stringify({
+      publishedAt, videoId: feedIds[0], direction: 'older',
+    })).toString('base64url');
+    const manualIds = ['QUEUEITEM01', 'QUEUEITEM02'];
+    const getQueue = async currentVideoId => {
+      const response = await httpGet(TEST_PORT, `/watch/queue?v=${currentVideoId}`, headers);
+      assert.equal(response.status, 200);
+      return JSON.parse(response.body);
+    };
+    const assertQueue = async (source, ids) => {
+      const queue = await getQueue(ids[0]);
+      assert.equal(queue.source, source);
+      assert.deepEqual(queue.items.map(item => item.videoId), ids);
+    };
+
+    try {
+      await db.upsertSubscriptions(userId, [{ channelId, title: 'Queue browse test', thumbnail: '', description: '' }]);
+      await db.setRssCache(channelId, {
+        channelTitle: 'Queue browse test',
+        items: feedIds.map((videoId, i) => ({ videoId, channelId, title: `Feed item ${i + 1}`, publishedAt })),
+      });
+      await db.savePlaylist(userId, playlistId, 'Queue test playlist', '', '', '', '3 videos', 'local');
+      const playlistIds = selectedIds.slice().reverse();
+      await db.replaceLocalPlaylistItems(userId, playlistId,
+        playlistIds.map(videoId => ({ videoId, title: videoId, channelTitle: '', channelId })));
+      const seeded = await httpRequest(TEST_PORT, 'POST', '/watch/queue', {
+        action: 'replace',
+        currentVideoId: manualIds[0],
+        items: manualIds.map(videoId => ({ videoId })),
       }, headers);
-      assert.strictEqual(response.status, 200);
-      return JSON.parse(response.body).items;
+      assert.equal(seeded.status, 200);
+
+      const today = await httpGet(TEST_PORT, `/?cursor=${cursor}`, headers);
+      const playlist = await httpGet(TEST_PORT, `/playlist?list=${playlistId}`, headers);
+      assert.equal(today.status, 200);
+      assert.equal(playlist.status, 200);
+      await assertQueue('recommended', manualIds);
+
+      const todayHref = `/watch?v=${selectedIds[0]}&todayCursor=${cursor}`;
+      const playlistHref = `/watch?v=${playlistIds[0]}&list=${playlistId}&index=1`;
+      assert.ok(today.body.includes(todayHref.replaceAll('&', '&amp;')));
+      assert.ok(playlist.body.includes(playlistHref));
+      assert.equal((await httpGet(TEST_PORT, todayHref, headers)).status, 200);
+      await assertQueue('today', selectedIds);
+      assert.equal((await httpGet(TEST_PORT, playlistHref, headers)).status, 200);
+      await assertQueue('playlist', playlistIds);
+
+      const [current, next, removed] = playlistIds;
+      const removal = await httpRequest(TEST_PORT, 'POST', '/watch/queue', {
+        action: 'remove', currentVideoId: current, videoId: removed,
+      }, headers);
+      assert.equal(removal.status, 200);
+      const advanced = await httpGet(TEST_PORT, `/watch?v=${next}&list=${playlistId}&index=2`, headers);
+      assert.equal(advanced.status, 200);
+      const queue = await getQueue(next);
+      assert.deepEqual(queue.items.map(item => item.videoId), [current, next]);
+      assert.equal(queue.currentIndex, 1);
+      assert.equal(queue.playlistId, playlistId);
+      const deferred = await httpRequest(TEST_PORT, 'POST', '/watch/queue', {
+        action: 'replace', source: 'playlist', playlistId, currentVideoId: next,
+        items: playlistIds.map(videoId => ({ videoId })),
+      }, headers);
+      assert.equal(deferred.status, 200);
+      assert.deepEqual(JSON.parse(deferred.body).items.map(item => item.videoId), [current, next]);
+    } finally {
+      await db.deleteSubscription(userId, channelId);
+      await db.unsavePlaylist(userId, playlistId);
     }
+  });
 
-    const recommended = await updateQueue('set-next', { item: { videoId: 'QUEUEITEM02' } });
-    assert.strictEqual(recommended[1].automatic, true);
-    await updateQueue('add', { videoId: 'QUEUEITEM03' });
-    const restored = await httpGet(TEST_PORT, '/watch/queue?v=' + currentVideoId, headers);
-    assert.strictEqual(restored.status, 200);
-    assert.strictEqual(JSON.parse(restored.body).items[1].automatic, true);
+  it('rejects edits from old playback attempts and extends a long edited playlist', async () => {
+    const client = { 'X-Forwarded-For': '192.0.2.11' };
+    const login = await httpRequest(TEST_PORT, 'POST', '/auth/free', undefined, client);
+    const cookie = login.headers['set-cookie']?.map(value => value.split(';')[0]).join('; ');
+    assert.ok(cookie);
+    const headers = { ...client, Cookie: cookie };
+    const userId = 'local';
+    const playlistId = 'local_queue_page_test';
+    const items = Array.from({ length: 60 }, (_, index) => ({
+      videoId: `QUEUE${String(index + 1).padStart(6, '0')}`,
+      title: `Queue item ${index + 1}`, channelTitle: '', channelId: '',
+    }));
+    const watch = async index => {
+      const response = await httpGet(TEST_PORT,
+        `/watch?v=${items[index - 1].videoId}&list=${playlistId}&index=${index}`, headers);
+      assert.equal(response.status, 200);
+      const bootstrap = response.body.match(/<template id="player-bootstrap">([\s\S]*?)<\/template>/);
+      assert.ok(bootstrap);
+      return JSON.parse(bootstrap[1]);
+    };
+    const edit = (action, playback, fields = {}) => httpRequest(TEST_PORT, 'POST', '/watch/queue', {
+      action, currentVideoId: playback.videoId, playbackAttemptId: playback.playbackAttemptId, ...fields,
+    }, headers);
 
-    const remaining = await updateQueue('set-next', { item: null });
-    assert.deepStrictEqual(remaining.map(item => [item.videoId, item.automatic]), [
-      [currentVideoId, undefined],
-      ['QUEUEITEM03', undefined],
-    ]);
+    try {
+      await db.savePlaylist(userId, playlistId, 'Long playback queue', '', '', '', '60 videos', 'local');
+      await db.replaceLocalPlaylistItems(userId, playlistId, items);
+      const older = await watch(1);
+      const active = await watch(1);
+      assert.equal(active.playbackQueue.playlistLoadedThrough, 50);
+      assert.notEqual(older.playbackAttemptId, active.playbackAttemptId);
+      assert.equal((await edit('clear', older)).status, 409);
+
+      assert.equal((await edit('remove', active, { videoId: items[1].videoId })).status, 200);
+      const boundary = await watch(50);
+      assert.equal((await edit('clear', active)).status, 409);
+      const queue = boundary.playbackQueue;
+      assert.equal(queue.playlistLoadedThrough, 60);
+      assert.equal(queue.items.some(item => item.videoId === items[1].videoId), false);
+      assert.deepEqual(queue.items.slice(queue.currentIndex + 1).map(item => item.videoId),
+        items.slice(50).map(item => item.videoId));
+
+      assert.equal((await edit('clear', boundary)).status, 200);
+      const reopened = await watch(50);
+      assert.deepEqual(reopened.playbackQueue.items.map(item => item.videoId), [boundary.videoId]);
+      assert.equal(reopened.playbackQueue.playlistLoadedThrough, null);
+    } finally {
+      await db.unsavePlaylist(userId, playlistId);
+    }
   });
 
   it('pins Watch later in Playlists and keeps /queue as a compatibility redirect', async () => {
@@ -2916,6 +3182,7 @@ describe('HTTP endpoint smoke tests', () => {
     }, headers);
     assert.strictEqual(first.status, 200);
     assert.strictEqual(second.status, 200);
+    assert.strictEqual(JSON.parse(second.body).applied, true);
     const visible = await httpGet(TEST_PORT, `/api/watch-time/${TEST_VIDEO}`, headers);
     assert.deepStrictEqual(JSON.parse(visible.body), { position: 50, duration: 300 });
     const stale = await httpRequest(TEST_PORT, 'POST', `/api/watch-time/${TEST_VIDEO}`, {
@@ -2924,6 +3191,7 @@ describe('HTTP endpoint smoke tests', () => {
       revision: revision + 1,
     }, headers);
     assert.strictEqual(stale.status, 200);
+    assert.strictEqual(JSON.parse(stale.body).applied, false);
     const afterStale = await httpGet(TEST_PORT, `/api/watch-time/${TEST_VIDEO}`, headers);
     assert.deepStrictEqual(JSON.parse(afterStale.body), { position: 50, duration: 300 });
 
@@ -2935,6 +3203,121 @@ describe('HTTP endpoint smoke tests', () => {
     assert.strictEqual(completed.status, 200);
     const final = await httpGet(TEST_PORT, `/api/watch-time/${TEST_VIDEO}`, headers);
     assert.deepStrictEqual(JSON.parse(final.body), { position: 0, duration: 300 });
+  });
+
+  it('preserves short-video resume positions until at least 90 percent', async () => {
+    const login = await httpRequest(TEST_PORT, 'POST', '/auth/free');
+    const cookie = login.headers['set-cookie']?.map(value => value.split(';')[0]).join('; ');
+    assert.ok(cookie);
+    const headers = { Cookie: cookie };
+    const videoId = 'SHORTTEST01';
+    const url = `/api/watch-time/${videoId}`;
+    try {
+      assert.equal((await httpRequest(TEST_PORT, 'POST', url, { position: 0.2, duration: 12 }, headers)).status, 200);
+      assert.deepEqual(JSON.parse((await httpGet(TEST_PORT, url, headers)).body), { position: 0.2, duration: 12 });
+      assert.deepEqual(await db.getVideoPopularity([videoId]), {});
+      assert.equal((await httpRequest(TEST_PORT, 'POST', url, { position: 10.8, duration: 12 }, headers)).status, 200);
+      assert.deepEqual(JSON.parse((await httpGet(TEST_PORT, url, headers)).body), { position: 0, duration: 12 });
+      assert.deepEqual(await db.getVideoPopularity([videoId]), { [videoId]: 1 });
+    } finally {
+      await db.setWatchTime('local', videoId, 0, 0, Date.now() * 1024 + 1023);
+    }
+  });
+
+  it('accepts checkpoints after a skewed device and ignores an old server-relative report', async () => {
+    const login = await httpRequest(TEST_PORT, 'POST', '/auth/free');
+    const cookie = login.headers['set-cookie']?.map(value => value.split(';')[0]).join('; ');
+    assert.ok(cookie);
+    const headers = { Cookie: cookie };
+    const videoId = 'CLOCKTEST01';
+    const url = `/api/watch-time/${videoId}`;
+    try {
+      const fastClock = (Date.now() + 3_600_000) * 1024;
+      const fast = await httpRequest(TEST_PORT, 'POST', url, { position: 40, duration: 300, revision: fastClock }, headers);
+      assert.equal(fast.status, 200);
+      assert.equal(JSON.parse(fast.body).applied, true);
+      assert.ok(JSON.parse(fast.body).revision < fastClock);
+
+      const revision = Date.now() * 1024 + 1023;
+      const current = await httpRequest(TEST_PORT, 'POST', url, {
+        position: 90, duration: 300, revision, serverClock: true,
+      }, headers);
+      assert.equal(current.status, 200);
+      assert.equal(JSON.parse(current.body).applied, true);
+
+      const stale = await httpRequest(TEST_PORT, 'POST', url, {
+        position: 20, duration: 300, revision: revision - 120_000 * 1024, serverClock: true,
+      }, headers);
+      assert.equal(stale.status, 200);
+      assert.equal(JSON.parse(stale.body).applied, false);
+      assert.deepEqual(JSON.parse((await httpGet(TEST_PORT, url, headers)).body), { position: 90, duration: 300 });
+
+      const slow = await httpRequest(TEST_PORT, 'POST', url, {
+        position: 100, duration: 300, revision: revision - 3_600_000 * 1024,
+      }, headers);
+      assert.equal(slow.status, 200);
+      assert.equal(JSON.parse(slow.body).applied, true);
+      assert.deepEqual(JSON.parse((await httpGet(TEST_PORT, url, headers)).body), { position: 100, duration: 300 });
+    } finally {
+      await db.setWatchTime('local', videoId, 0, 0, Date.now() * 1024 + 1023);
+    }
+  });
+
+  it('passes the Explore session through the watch page and credits only measured playback', async () => {
+    const userId = 'local';
+    const videoId = 'EXSESSION01';
+    const channelId = 'UCExploreAttributionTest';
+    const title = 'Explore attribution fixture';
+    const sessionId = `${Date.now().toString(36)}-http-attribution`;
+    const publishedAt = new Date().toISOString();
+    const client = { 'X-Forwarded-For': '192.0.2.12' };
+    const login = await httpRequest(TEST_PORT, 'POST', '/auth/free', undefined, client);
+    const cookie = login.headers['set-cookie']?.map(value => value.split(';')[0]).join('; ');
+    assert.ok(cookie);
+    const headers = { ...client, Cookie: cookie };
+    try {
+      await db.upsertSubscriptions(userId, [{ channelId, title, thumbnail: '', description: '' }]);
+      await db.setRssCache(channelId, { channelTitle: title, items: [{ videoId, channelId, title, publishedAt }] });
+      await db.setVideoMetadata(videoId, 300, 'not_live', 0, publishedAt, { title, channelTitle: title, channelId });
+      const explore = await httpGet(TEST_PORT, `/explore?sid=${sessionId}`, headers);
+      assert.equal(explore.status, 200);
+      assert.ok(explore.body.includes(`/watch?v=${videoId}&amp;exploreSession=${sessionId}`));
+      const watch = await httpGet(TEST_PORT, `/watch?v=${videoId}&exploreSession=${sessionId}`, headers);
+      assert.equal(watch.status, 200);
+      const bootstrap = watch.body.match(/<template id="player-bootstrap">([\s\S]*?)<\/template>/)?.[1];
+      const payload = JSON.parse(bootstrap);
+      assert.equal(payload.exploreSessionId, sessionId);
+      assert.ok(Math.abs(Date.now() - payload.watchTimeServerMs) < 30_000);
+      assert.ok(Number.isSafeInteger(payload.watchHistoryResetRevision));
+
+      const click = await httpRequest(TEST_PORT, 'POST', '/api/explore-events', { videoId, channelId, sessionId }, headers);
+      assert.equal(click.status, 200);
+      const loadSessions = () => db.getRecentExploreSessions(userId, 10);
+      const oldClient = await httpRequest(TEST_PORT, 'POST', `/api/watch-time/${videoId}`, {
+        position: 285, duration: 300, exploreSessionId: sessionId,
+      }, headers);
+      assert.equal(oldClient.status, 200);
+      assert.equal((await loadSessions()).find(item => item.session_id === sessionId)?.best_completion, 0);
+
+      const progress = await httpRequest(TEST_PORT, 'POST', `/api/watch-time/${videoId}`, {
+        position: 285, duration: 300, exploreSessionId: sessionId, playedRanges: [[0, 15]],
+      }, headers);
+      assert.equal(progress.status, 200);
+      const tracked = (await loadSessions()).find(item => item.session_id === sessionId);
+      assert.equal(tracked?.clicks, 1);
+      assert.equal(tracked?.best_completion, 0.05);
+      assert.equal(tracked?.total_watch_seconds, 15);
+      assert.equal((await db.getWatchTime(userId, videoId)).last_position, 285);
+      assert.deepEqual(await db.getVideoPopularity([videoId]), {});
+      const malformed = await httpRequest(TEST_PORT, 'POST', `/api/watch-time/${videoId}`, {
+        position: 290, duration: 300, playedRanges: [[20, 15]],
+      }, headers);
+      assert.equal(malformed.status, 400);
+    } finally {
+      await db.deleteSubscription(userId, channelId);
+      await db.setRssCache(channelId, { channelTitle: title, items: [] });
+      await db.setWatchTime(userId, videoId, 0, 0);
+    }
   });
 
   it('POST /api/player-events should accept sanitized first-party telemetry without session', async () => {
@@ -2955,16 +3338,17 @@ describe('HTTP endpoint smoke tests', () => {
   });
 
   it('isolates bursty chat-image traffic from the watch control-plane rate limit', async () => {
+    const client = { 'X-Forwarded-For': '192.0.2.13' };
     const invalidImage = `/api/comments/avatar/${encodeURIComponent('https://example.com/not-youtube.png')}`;
-    const burst = await Promise.all(Array.from({ length: 70 }, () => httpGet(TEST_PORT, invalidImage)));
+    const burst = await Promise.all(Array.from({ length: 70 }, () => httpGet(TEST_PORT, invalidImage, client)));
     assert.ok(burst.every(response => response.status === 400));
 
-    const controlRequest = await httpGet(TEST_PORT, '/auth/login');
+    const controlRequest = await httpGet(TEST_PORT, '/auth/login', client);
     assert.notStrictEqual(controlRequest.status, 429);
   });
 
   it('should include security headers', async () => {
-    const res = await httpGet(TEST_PORT, '/auth/login');
+    const res = await httpGet(TEST_PORT, '/auth/login', { 'X-Forwarded-For': '192.0.2.14' });
     const csp = res.headers['content-security-policy'] || '';
     assert.match(csp, /script-src 'self' 'nonce-[^']+'/);
     assert.doesNotMatch(csp, /script-src[^;]*'unsafe-inline'/);

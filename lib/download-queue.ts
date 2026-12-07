@@ -2,6 +2,8 @@ import { Queue, QueueEvents } from 'bullmq';
 import { incrementMetric, setMetricGauge } from './performance-metrics.js';
 import { watchQueueMetricEvents } from './queue-metrics-events.js';
 import { runtimeConfig } from './runtime-config.js';
+import { queueProducerConnection, requireReadyQueueConnection } from './queue-redis.js';
+import { findVideoQueueJob, videoQueueJobId } from './queue-job-id.js';
 import {
   releaseQueueJob,
   reserveQueueJob,
@@ -51,23 +53,6 @@ function withDeadline<T>(promise: Promise<T>, timeoutMs: number, label: string):
       error => { clearTimeout(timer); reject(error); },
     );
   });
-}
-
-function queueConnection(urlString: string) {
-  const url = new URL(urlString);
-  return {
-    host: url.hostname,
-    port: parseInt(url.port, 10) || 6379,
-    password: url.password || undefined,
-    username: url.username || undefined,
-    db: url.pathname ? parseInt(url.pathname.slice(1), 10) || 0 : 0,
-    maxRetriesPerRequest: null,
-    enableOfflineQueue: false,
-    connectTimeout: runtimeConfig.redis.connectTimeoutMs,
-    retryStrategy(times: number) {
-      return times <= 2 ? Math.min(times * 200, 500) : null;
-    },
-  };
 }
 
 async function updateQueueMetrics() {
@@ -121,7 +106,7 @@ async function initDownloadQueue() {
   let candidate: Queue<DownloadJobData> | null = null;
   let candidateEvents: QueueEvents | null = null;
   try {
-    const connection = queueConnection(redisUrl);
+    const connection = queueProducerConnection(redisUrl);
     candidate = new Queue<DownloadJobData>('downloads', { connection });
     if (ownsQueueMetrics) candidateEvents = new QueueEvents('downloads', { connection });
     candidate.on('error', (error: Error) => {
@@ -133,16 +118,16 @@ async function initDownloadQueue() {
       console.warn('[download-queue] Metrics event stream error:', error.message);
     });
     await withDeadline(
-      candidate.waitUntilReady(),
+      candidate.waitUntilReady().then(requireReadyQueueConnection),
       runtimeConfig.redis.connectTimeoutMs,
       'Download queue connection',
     );
     if (candidateEvents) {
       const eventsReady = await withDeadline(
-        candidateEvents.waitUntilReady().then(() => true),
+        candidateEvents.waitUntilReady().then(requireReadyQueueConnection),
         runtimeConfig.redis.connectTimeoutMs,
         'Download queue metrics events',
-      ).catch(async error => {
+      ).then(() => true).catch(async error => {
         console.warn('[download-queue] Event-driven queue metrics unavailable:', (error as Error).message);
         await candidateEvents?.disconnect().catch(() => {});
         return false;
@@ -193,7 +178,7 @@ async function enqueueDownload(data: DownloadJobData) {
   if (!hasDownloadQueue() || !queue) return false;
   const coordination = await queue.client.catch(() => null);
   await coordination?.del(cancelKey(data.videoId)).catch(() => {});
-  const jobId = `download:${data.videoId}`;
+  const jobId = videoQueueJobId('download', data.videoId);
   try {
     if (!coordination) throw new Error('Download queue admission client unavailable');
     const client = coordination as unknown as QueueAdmissionClient;
@@ -206,7 +191,9 @@ async function enqueueDownload(data: DownloadJobData) {
       incrementMetric('download_queue_operations_total', { result: 'no_consumer' });
       return false;
     }
-    const existing = await withDeadline(queue.getJob(jobId), OPERATION_TIMEOUT_MS, 'Download queue lookup');
+    const existing = await withDeadline(
+      findVideoQueueJob(queue, 'download', data.videoId), OPERATION_TIMEOUT_MS, 'Download queue lookup',
+    );
     if (existing) {
       const state = await withDeadline(existing.getState(), OPERATION_TIMEOUT_MS, 'Download queue state');
       if (state === 'active' || state === 'waiting' || state === 'delayed' || state === 'prioritized') return true;
@@ -215,7 +202,7 @@ async function enqueueDownload(data: DownloadJobData) {
         await releaseQueueJob(
           coordination as unknown as QueueAdmissionClient,
           'downloads',
-          jobId,
+          existing.id || jobId,
           existing.data.ownerId,
         ).catch(() => {});
       }
@@ -290,7 +277,7 @@ async function cancelQueuedDownload(videoId: string) {
     );
   }
   if (!queue) return;
-  const job = await queue.getJob(`download:${videoId}`).catch(() => null);
+  const job = await findVideoQueueJob(queue, 'download', videoId).catch(() => null);
   if (!job) return;
   const state = await job.getState().catch(() => 'unknown');
   if (state !== 'active') {
@@ -299,7 +286,7 @@ async function cancelQueuedDownload(videoId: string) {
       await releaseQueueJob(
         coordination as unknown as QueueAdmissionClient,
         'downloads',
-        String(job.id || `download:${videoId}`),
+        job.id || videoQueueJobId('download', videoId),
         job.data.ownerId,
       ).catch(() => {});
     }

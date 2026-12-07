@@ -126,6 +126,8 @@ jobs:
       packages: write
       id-token: write
       attestations: write
+    outputs:
+      retained_assets: ${{ steps.runtime-assets.outputs.retained_assets }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -137,18 +139,21 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
       - name: Seed retained runtime assets from the healthy release
+        id: runtime-assets
         shell: bash
         env:
           STABLE_EDGE_IMAGE: ${{ needs.prepare.outputs.edge_image }}:stable
         run: |
-          mkdir -p public/assets
-          if docker pull "$STABLE_EDGE_IMAGE" >/dev/null 2>&1; then
-            prior_container=$(docker create "$STABLE_EDGE_IMAGE")
-            trap 'docker rm -f "$prior_container" >/dev/null 2>&1 || true' EXIT
-            docker cp "$prior_container:/srv/my-youtube/public/assets/." public/assets/
-            docker cp "$prior_container:/srv/my-youtube/public/assets-manifest.json" \
-              public/assets-manifest.json
+          retained_assets=''
+          if docker pull "$STABLE_EDGE_IMAGE" >"$RUNNER_TEMP/stable-edge-pull.log" 2>&1; then
+            retained_assets=$(node scripts/seed-runtime-assets.mjs "$STABLE_EDGE_IMAGE")
+          elif grep -Eqi 'manifest unknown|manifest.*not found|failed to resolve reference.*: not found' "$RUNNER_TEMP/stable-edge-pull.log"; then
+            printf '%s\n' 'No stable edge image exists for the first release.'
+          else
+            cat "$RUNNER_TEMP/stable-edge-pull.log" >&2
+            exit 1
           fi
+          printf 'retained_assets=%s\n' "$retained_assets" >> "$GITHUB_OUTPUT"
       - name: Refuse to overwrite an existing release
         env:
           APP_TAG: ${{ needs.prepare.outputs.app_image }}:${{ needs.prepare.outputs.release_sha }}
@@ -228,10 +233,14 @@ jobs:
           docker pull "${{ needs.prepare.outputs.app_image }}:${{ needs.prepare.outputs.release_sha }}"
           docker pull "${{ needs.prepare.outputs.edge_image }}:${{ needs.prepare.outputs.release_sha }}"
       - name: Verify requests through the production edge
-        run: >-
-          sh scripts/verify-edge-runtime.sh
-          "${{ needs.prepare.outputs.app_image }}:${{ needs.prepare.outputs.release_sha }}"
-          "${{ needs.prepare.outputs.edge_image }}:${{ needs.prepare.outputs.release_sha }}"
+        shell: bash
+        env:
+          APP_TAG: ${{ needs.prepare.outputs.app_image }}:${{ needs.prepare.outputs.release_sha }}
+          EDGE_TAG: ${{ needs.prepare.outputs.edge_image }}:${{ needs.prepare.outputs.release_sha }}
+          RETAINED_ASSETS: ${{ needs.publish.outputs.retained_assets }}
+        run: |
+          read -r -a retained_assets <<< "$RETAINED_ASSETS"
+          sh scripts/verify-edge-runtime.sh "$APP_TAG" "$EDGE_TAG" "${retained_assets[@]}"
 
   deploy:
     needs: [prepare, publish, edge-contract]

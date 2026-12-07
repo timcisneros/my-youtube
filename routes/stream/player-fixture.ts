@@ -18,6 +18,7 @@ const QUALITY_FIXTURE_DURATION = boundedEnvironmentInt(
 const QUALITY_FIXTURE_INITIAL_EDGE_SECONDS = 20;
 const QUALITY_FIXTURE_VIDEO_ID = 'quality-v1080';
 const QUALITY_FIXTURE_AUDIO_ID = 'quality-a128';
+const ADAPTIVE_FIXTURE_VIDEO_ID = 'quality-v360';
 const FIXTURE_VIDEO_REPS = [
   { formatId: 'v240', width: 426, height: 240, bandwidth: 350_000, bitrate: '350k' },
   { formatId: 'v360', width: 640, height: 360, bandwidth: 800_000, bitrate: '800k' },
@@ -39,6 +40,7 @@ const FIXTURE_HLS_KEYS = [
 ];
 let fixtureH264Encoder: string | null = null;
 let fixtureQualityFormatsCache: Record<string, FixtureFormat> | null = null;
+let fixtureAdaptiveVideoCache: FixtureFormat | null = null;
 let fixtureEnabledForTest: boolean | null = null;
 
 type BoxRange = { start: number; end: number };
@@ -367,23 +369,22 @@ function generateQualityFixtureAtomically(filePath: string, args: string[]) {
   }
 }
 
-function ensureQualityFixtureFiles() {
+function qualityFixtureVideo(formatId: string, width: number, height: number, bitrateKbps: number): FixtureFormat {
   fs.mkdirSync(FIXTURE_DIR, { recursive: true });
-  const suffix = `${QUALITY_FIXTURE_DURATION}s-v3`;
-  const videoPath = path.join(FIXTURE_DIR, `${QUALITY_FIXTURE_VIDEO_ID}-${suffix}.mp4`);
-  const audioPath = path.join(FIXTURE_DIR, `${QUALITY_FIXTURE_AUDIO_ID}-${suffix}.mp4`);
+  const videoPath = path.join(FIXTURE_DIR, `${formatId}-${QUALITY_FIXTURE_DURATION}s-v3.mp4`);
+  const bitrate = `${bitrateKbps}k`;
   if (!qualityFixtureFileIsComplete(videoPath)) {
     generateQualityFixtureAtomically(videoPath, [
       '-y',
       '-f', 'lavfi',
-      '-i', `testsrc2=size=1920x1080:rate=30:duration=${QUALITY_FIXTURE_DURATION}`,
+      '-i', `testsrc2=size=${width}x${height}:rate=30:duration=${QUALITY_FIXTURE_DURATION}`,
       '-an',
       ...h264FixtureEncoderArgs('baseline'),
       '-level:v', '4.0',
       '-pix_fmt', 'yuv420p',
-      '-b:v', '2500k',
-      '-maxrate', '2500k',
-      '-bufsize', '5000k',
+      '-b:v', bitrate,
+      '-maxrate', bitrate,
+      '-bufsize', `${bitrateKbps * 2}k`,
       '-g', '30',
       '-keyint_min', '30',
       '-sc_threshold', '0',
@@ -391,6 +392,22 @@ function ensureQualityFixtureFiles() {
       '-movflags', '+faststart+dash+frag_keyframe+global_sidx',
     ]);
   }
+  return {
+    formatId,
+    filePath: videoPath,
+    contentType: 'video/mp4',
+    ...rangesFor(videoPath),
+    bandwidth: bitrateKbps * 1000,
+    codecs: 'avc1.42c028',
+    width,
+    height,
+  };
+}
+
+function qualityFixtureFormats(): Record<string, FixtureFormat> {
+  if (fixtureQualityFormatsCache) return fixtureQualityFormatsCache;
+  const video = qualityFixtureVideo(QUALITY_FIXTURE_VIDEO_ID, 1920, 1080, 2500);
+  const audioPath = path.join(FIXTURE_DIR, `${QUALITY_FIXTURE_AUDIO_ID}-${QUALITY_FIXTURE_DURATION}s-v3.mp4`);
   if (!qualityFixtureFileIsComplete(audioPath)) {
     generateQualityFixtureAtomically(audioPath, [
       '-y',
@@ -403,23 +420,8 @@ function ensureQualityFixtureFiles() {
       '-movflags', '+faststart+dash+frag_keyframe+global_sidx',
     ]);
   }
-  return { videoPath, audioPath };
-}
-
-function qualityFixtureFormats(): Record<string, FixtureFormat> {
-  if (fixtureQualityFormatsCache) return fixtureQualityFormatsCache;
-  const { videoPath, audioPath } = ensureQualityFixtureFiles();
   fixtureQualityFormatsCache = {
-    [QUALITY_FIXTURE_VIDEO_ID]: {
-      formatId: QUALITY_FIXTURE_VIDEO_ID,
-      filePath: videoPath,
-      contentType: 'video/mp4',
-      ...rangesFor(videoPath),
-      bandwidth: 2_500_000,
-      codecs: 'avc1.42c028',
-      width: 1920,
-      height: 1080,
-    },
+    [QUALITY_FIXTURE_VIDEO_ID]: video,
     [QUALITY_FIXTURE_AUDIO_ID]: {
       formatId: QUALITY_FIXTURE_AUDIO_ID,
       filePath: audioPath,
@@ -433,7 +435,13 @@ function qualityFixtureFormats(): Record<string, FixtureFormat> {
   return fixtureQualityFormatsCache;
 }
 
+function adaptiveFixtureVideo() {
+  fixtureAdaptiveVideoCache ??= qualityFixtureVideo(ADAPTIVE_FIXTURE_VIDEO_ID, 640, 360, 650);
+  return fixtureAdaptiveVideoCache;
+}
+
 function fixtureFormat(formatId: string) {
+  if (formatId === ADAPTIVE_FIXTURE_VIDEO_ID) return adaptiveFixtureVideo();
   if (formatId === QUALITY_FIXTURE_VIDEO_ID || formatId === QUALITY_FIXTURE_AUDIO_ID) {
     return qualityFixtureFormats()[formatId];
   }
@@ -454,8 +462,9 @@ function fixtureLadderFor(formats: Record<string, FixtureFormat>, query: Record<
 }
 
 function buildFixtureMPD(videoId: string, query: Record<string, unknown> = {}) {
-  if (firstQueryValue(query.fixtureLive) === 'quality1080') {
-    return buildFixtureQualityLiveMPD(videoId, query);
+  const liveMode = firstQueryValue(query.fixtureLive);
+  if (liveMode === 'quality1080' || liveMode === 'quality-adaptive') {
+    return buildFixtureQualityLiveMPD(videoId, query, liveMode === 'quality-adaptive');
   }
   const formats = getFixtureFormats();
   const videos = fixtureLadderFor(formats, query);
@@ -464,7 +473,7 @@ function buildFixtureMPD(videoId: string, query: Record<string, unknown> = {}) {
   const templateMode = firstQueryValue(query.fixtureTemplate);
   const segmentListMode = firstQueryValue(query.fixtureSegmentList);
   if (firstQueryValue(query.fixturePeriodCodec)) return buildFixturePeriodCodecMPD(videoId, videos, audio);
-  if (firstQueryValue(query.fixtureLive)) return buildFixtureLiveMPD(videoId, videos, audio, query);
+  if (liveMode) return buildFixtureLiveMPD(videoId, videos, audio, query);
   if (templateMode) return buildFixtureTemplateMPD(videoId, videos, audio, templateMode);
   if (segmentListMode) return buildFixtureSegmentListMPD(videoId, videos, audio, segmentListMode);
   return `<?xml version="1.0" encoding="UTF-8"?>
@@ -486,9 +495,9 @@ ${videos.map(video => `<Representation id="${video.formatId}" bandwidth="${video
 </MPD>`;
 }
 
-function buildFixtureQualityLiveMPD(videoId: string, query: Record<string, unknown> = {}) {
+function buildFixtureQualityLiveMPD(videoId: string, query: Record<string, unknown>, adaptive: boolean) {
   const formats = qualityFixtureFormats();
-  const video = formats[QUALITY_FIXTURE_VIDEO_ID];
+  const videos = adaptive ? [adaptiveFixtureVideo(), formats[QUALITY_FIXTURE_VIDEO_ID]] : [formats[QUALITY_FIXTURE_VIDEO_ID]];
   const audio = formats[QUALITY_FIXTURE_AUDIO_ID];
   const key = `${videoId}:${firstQueryValue(query.fixtureLiveKey) || 'default'}`;
   const now = Date.now();
@@ -511,9 +520,9 @@ function buildFixtureQualityLiveMPD(videoId: string, query: Record<string, unkno
 <MPD xmlns="urn:mpeg:dash:schema:mpd:2011" profiles="urn:mpeg:dash:profile:isoff-live:2011" type="dynamic" availabilityStartTime="${availabilityStartTime}" publishTime="${publishTime}" minimumUpdatePeriod="PT1S" timeShiftBufferDepth="PT30S" suggestedPresentationDelay="PT6S" minBufferTime="PT2S">
 <Period id="quality-live" start="PT0S">
 <AdaptationSet mimeType="video/mp4" segmentAlignment="true" startWithSAP="1">
-<Representation id="${video.formatId}" bandwidth="${video.bandwidth}" width="${video.width}" height="${video.height}" frameRate="30" codecs="${video.codecs}">
+${videos.map(video => `<Representation id="${video.formatId}" bandwidth="${video.bandwidth}" width="${video.width}" height="${video.height}" frameRate="30" codecs="${video.codecs}">
 ${template(video)}
-</Representation>
+</Representation>`).join('\n')}
 </AdaptationSet>
 <AdaptationSet mimeType="audio/mp4" segmentAlignment="true" startWithSAP="1" lang="en" label="English">
 <Representation id="${audio.formatId}" bandwidth="${audio.bandwidth}" codecs="${audio.codecs}" audioSamplingRate="${audio.audioSamplingRate}">

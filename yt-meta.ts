@@ -18,6 +18,8 @@ import { withYtSlot } from './youtube/shared.js';
 import { withYtdlpSlot } from './routes/stream/shared.js';
 import { readBodyBounded, readJsonBounded } from './lib/bounded-fetch.js';
 import { parseEmbeddedJsonBuffer } from './lib/upstream-parser.js';
+import { normalizeYouTubeVideoCategory } from './lib/youtube-video-categories.js';
+import { deriveVideoTopics, extractUpstreamVideoTopics } from './lib/video-topics.js';
 
 const breakers = {
   api:    createCircuitBreaker('player-api'),
@@ -83,7 +85,7 @@ async function fetchViaYtdlp(videoId, timeoutMs, signal) {
   throwIfAborted(signal);
   const { stdout } = await withYtdlpSlot(() => execFileAsync(YTDLP_BIN, [
       ...ytdlpArgs(),
-      '--print', '%(duration)s\t%(live_status)s\t%(view_count)s\t%(concurrent_view_count)s\t%(release_timestamp)s\t%(timestamp)s\t%(upload_date)s\t%(title)j\t%(uploader)j\t%(channel_id)j',
+      '--print', '%(duration)s\t%(live_status)s\t%(view_count)s\t%(concurrent_view_count)s\t%(release_timestamp)s\t%(timestamp)s\t%(upload_date)s\t%(title)j\t%(uploader)j\t%(channel_id)j\t%(categories)j',
       '--', videoId,
     ], { timeout: timeoutMs, signal }), { priority: 'background', signal });
   const parts = stdout.trim().split('\t');
@@ -115,6 +117,14 @@ async function fetchViaYtdlp(videoId, timeoutMs, signal) {
       return '';
     }
   };
+  const jsonFirstString = (value: string | undefined) => {
+    try {
+      const parsed = JSON.parse(value || 'null');
+      return Array.isArray(parsed) && typeof parsed[0] === 'string' ? parsed[0] : '';
+    } catch {
+      return '';
+    }
+  };
   return {
     lengthSeconds: isNaN(duration) ? '0' : String(Math.floor(duration)),
     isLive: liveStatus === 'is_live' || undefined,
@@ -128,6 +138,7 @@ async function fetchViaYtdlp(videoId, timeoutMs, signal) {
     title: jsonString(parts[7]),
     author: jsonString(parts[8]),
     channelId: jsonString(parts[9]),
+    category: jsonFirstString(parts[10]),
   };
 }
 
@@ -179,11 +190,30 @@ function parseVideoMetadataResponse(videoId, response) {
   const channelId = typeof details.channelId === 'string'
     ? details.channelId
     : typeof microformat.externalChannelId === 'string' ? microformat.externalChannelId : '';
+  const category = normalizeYouTubeVideoCategory({
+    id: response.snippet?.categoryId || details.categoryId,
+    title: microformat.category
+      || details.category
+      || (Array.isArray(details.categories) ? details.categories[0] : '')
+      || response.snippet?.categoryTitle,
+  });
+  const upstreamTopics = extractUpstreamVideoTopics(
+    response.topicDetails || details.topicDetails || response.videoDetails?.topicDetails,
+  );
+  const derivedTopics = deriveVideoTopics({
+    title,
+    tags: details.keywords,
+    description: details.shortDescription,
+    uploadCategoryTitle: category.categoryTitle,
+  });
   return {
     id: videoId, duration, liveStatus, viewCount, publishedAt,
     viewCountKind: liveStatus === 'is_live' ? 'concurrent' as const : 'lifetime' as const,
     viewCountKnown: viewCount !== null,
     title, channelTitle, channelId,
+    categoryId: category.categoryId,
+    categoryTitle: category.categoryTitle,
+    topics: [...upstreamTopics, ...derivedTopics],
   };
 }
 

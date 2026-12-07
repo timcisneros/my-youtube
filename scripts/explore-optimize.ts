@@ -12,12 +12,9 @@
  * Usage: pnpm run optimize:explore [userId1] [userId2] ...
  */
 import db from '../lib/database-provider.js';
-import { getExploreVideos, DEFAULT_EXPLORE_CONFIG } from '../youtube/explore.js';
-import type { ExploreConfig } from '../youtube/explore.js';
-import { cache } from '../youtube/shared.js';
+import { DEFAULT_EXPLORE_CONFIG, type ExploreConfig } from '../youtube/explore/config.js';
+import { buildExploreHoldout, HOLDOUT_COUNT, loadExploreHoldout, MIN_WATCHES } from './explore-holdout.js';
 
-const HOLDOUT_COUNT = 10;
-const MIN_WATCHES = 15;
 const INITIAL_STEP_FRACTION = 0.20;
 const MIN_STEP_FRACTION = 0.01;
 const STEP_DECAY = 0.5;
@@ -58,11 +55,6 @@ const TUNABLE_KEYS: (keyof ExploreConfig)[] = [
   'cowatchWeight', 'momentumWeight',
 ];
 
-// Sentinel error used to force savepoint rollback without indicating a real failure
-class RollbackSentinel extends Error {
-  constructor() { super('__optimize_rollback__'); }
-}
-
 // Accept user IDs as CLI args, or try common patterns
 let userIds: string[] = [];
 const cliUsers = process.argv.slice(2);
@@ -85,32 +77,20 @@ if (userIds.length === 0) {
   process.exit(0);
 }
 
+type EvaluationUser = NonNullable<Awaited<ReturnType<typeof loadExploreHoldout>>>;
+
 /** Evaluate a config against holdout watches, returning a YouTube-aligned composite score. */
-async function evaluateConfig(config: ExploreConfig, evalUserIds: string[]): Promise<number> {
+async function evaluateConfig(config: ExploreConfig, users: EvaluationUser[]): Promise<number> {
   const userScores: number[] = [];
 
-  for (const userId of evalUserIds) {
-    const allWatches = (await db.getAllWatchTimesForUser(userId))
-      .filter(wt => wt.duration > 0 && (wt.last_position === 0 || wt.last_position / wt.duration > 0.3))
-      .sort((a, b) => new Date(b.updated_at).getTime() - new Date(a.updated_at).getTime());
-
-    if (allWatches.length < MIN_WATCHES) continue;
-
-    const holdout = allWatches.slice(0, HOLDOUT_COUNT);
+  for (const { userId, holdout } of users) {
     const holdoutIds = new Set(holdout.map(wt => wt.video_id));
-    const originalData = holdout.map(wt => ({
-      videoId: wt.video_id,
-      position: wt.last_position,
-      duration: wt.duration,
-    }));
 
-    // Pre-compute holdout completions and timestamps
+    // Pre-compute holdout completions.
     const holdoutCompletion = new Map<string, number>();
-    const holdoutTimestamp = new Map<string, number>();
     for (const wt of holdout) {
-      const completion = wt.last_position === 0 ? 1.0 : wt.last_position / wt.duration;
+      const completion = wt.completion;
       holdoutCompletion.set(wt.video_id, completion);
-      holdoutTimestamp.set(wt.video_id, new Date(wt.updated_at).getTime());
     }
 
     // Detect session pairs: consecutive holdout watches within 2h
@@ -132,91 +112,72 @@ async function evaluateConfig(config: ExploreConfig, evalUserIds: string[]): Pro
     let concordanceScore = 0;
 
     try {
-      await db.runInSavepoint(async () => {
-        for (const wt of holdout) {
-          await db.setWatchTime(userId, wt.video_id, 0, 0);
-        }
+      const result = await buildExploreHoldout(userId, holdoutIds, config);
+      const recommendedIds = result.videos.map(v => v.videoId);
 
-        cache.exploreVideos.delete(userId);
-
-        const result = await getExploreVideos(userId, undefined, config);
-        const recommendedIds = result.videos.map(v => v.videoId);
-
-        // Build rank map for holdout videos that appear in recommendations
-        const rankMap = new Map<string, number>();
-        for (const heldId of holdoutIds) {
-          const pos = recommendedIds.indexOf(heldId);
-          if (pos !== -1) rankMap.set(heldId, pos);
-        }
-
-        // Signal 1: Satisfaction-weighted hits
-        for (const [videoId, pos] of rankMap) {
-          const completion = holdoutCompletion.get(videoId)!;
-          if (pos < 10) satisfactionScore += completion * HIT_WEIGHTS.hit10;
-          if (pos < 30) satisfactionScore += completion * HIT_WEIGHTS.hit30;
-          if (pos < 60) satisfactionScore += completion * HIT_WEIGHTS.hit60;
-        }
-        satisfactionScore /= HOLDOUT_COUNT * MAX_HIT_WEIGHT_SUM;
-
-        // Signal 2: Quality CTR penalty — penalize abandoned clickbait
-        for (const [videoId, pos] of rankMap) {
-          const completion = holdoutCompletion.get(videoId)!;
-          const wt = holdout.find(w => w.video_id === videoId)!;
-          if (completion < 0.15 && wt.duration > 60 && pos < 60) {
-            qualityCtrPenalty += 1;
-          }
-        }
-        qualityCtrPenalty /= HOLDOUT_COUNT;
-
-        // Signal 3: Session contribution — sequential watches near each other in recs
-        let sessionHits = 0;
-        for (const [vidA, vidB] of sessionPairs) {
-          const rankA = rankMap.get(vidA);
-          const rankB = rankMap.get(vidB);
-          if (rankA !== undefined && rankB !== undefined
-              && Math.abs(rankA - rankB) <= SESSION_RANK_PROXIMITY) {
-            sessionHits++;
-          }
-        }
-        sessionScore = sessionPairs.length > 0 ? sessionHits / sessionPairs.length : 1.0;
-
-        // Signal 4: Completion prediction alignment (concordance)
-        const rankedHoldouts = [...rankMap.entries()];
-        let concordant = 0;
-        let discordant = 0;
-        for (let i = 0; i < rankedHoldouts.length; i++) {
-          for (let j = i + 1; j < rankedHoldouts.length; j++) {
-            const [vidA, rankA] = rankedHoldouts[i];
-            const [vidB, rankB] = rankedHoldouts[j];
-            const compA = holdoutCompletion.get(vidA)!;
-            const compB = holdoutCompletion.get(vidB)!;
-            if (compA === compB) continue;
-            // Higher completion should have lower (better) rank
-            if ((compA > compB && rankA < rankB) || (compB > compA && rankB < rankA)) {
-              concordant++;
-            } else {
-              discordant++;
-            }
-          }
-        }
-        const totalPairs = concordant + discordant;
-        concordanceScore = totalPairs > 0 ? (concordant - discordant + totalPairs) / (2 * totalPairs) : 0.5;
-
-        throw new RollbackSentinel();
-      });
-    } catch (e) {
-      if (e instanceof RollbackSentinel) {
-        // Expected — savepoint was rolled back, data restored
-      } else {
-        for (const orig of originalData) {
-          await db.setWatchTime(userId, orig.videoId, orig.position, orig.duration);
-        }
-        console.error(`Error evaluating user ${userId}:`, e);
-        continue;
+      // Build rank map for holdout videos that appear in recommendations
+      const rankMap = new Map<string, number>();
+      for (const heldId of holdoutIds) {
+        const pos = recommendedIds.indexOf(heldId);
+        if (pos !== -1) rankMap.set(heldId, pos);
       }
-    }
 
-    cache.exploreVideos.delete(userId);
+      // Signal 1: Satisfaction-weighted hits
+      for (const [videoId, pos] of rankMap) {
+        const completion = holdoutCompletion.get(videoId)!;
+        if (pos < 10) satisfactionScore += completion * HIT_WEIGHTS.hit10;
+        if (pos < 30) satisfactionScore += completion * HIT_WEIGHTS.hit30;
+        if (pos < 60) satisfactionScore += completion * HIT_WEIGHTS.hit60;
+      }
+      satisfactionScore /= HOLDOUT_COUNT * MAX_HIT_WEIGHT_SUM;
+
+      // Signal 2: Quality CTR penalty — penalize abandoned clickbait
+      for (const [videoId, pos] of rankMap) {
+        const completion = holdoutCompletion.get(videoId)!;
+        const wt = holdout.find(w => w.video_id === videoId)!;
+        if (completion < 0.15 && wt.duration > 60 && pos < 60) {
+          qualityCtrPenalty += 1;
+        }
+      }
+      qualityCtrPenalty /= HOLDOUT_COUNT;
+
+      // Signal 3: Session contribution — sequential watches near each other in recs
+      let sessionHits = 0;
+      for (const [vidA, vidB] of sessionPairs) {
+        const rankA = rankMap.get(vidA);
+        const rankB = rankMap.get(vidB);
+        if (rankA !== undefined && rankB !== undefined
+            && Math.abs(rankA - rankB) <= SESSION_RANK_PROXIMITY) {
+          sessionHits++;
+        }
+      }
+      sessionScore = sessionPairs.length > 0 ? sessionHits / sessionPairs.length : 1.0;
+
+      // Signal 4: Completion prediction alignment (concordance)
+      const rankedHoldouts = [...rankMap.entries()];
+      let concordant = 0;
+      let discordant = 0;
+      for (let i = 0; i < rankedHoldouts.length; i++) {
+        for (let j = i + 1; j < rankedHoldouts.length; j++) {
+          const [vidA, rankA] = rankedHoldouts[i];
+          const [vidB, rankB] = rankedHoldouts[j];
+          const compA = holdoutCompletion.get(vidA)!;
+          const compB = holdoutCompletion.get(vidB)!;
+          if (compA === compB) continue;
+          // Higher completion should have lower (better) rank
+          if ((compA > compB && rankA < rankB) || (compB > compA && rankB < rankA)) {
+            concordant++;
+          } else {
+            discordant++;
+          }
+        }
+      }
+      const totalPairs = concordant + discordant;
+      concordanceScore = totalPairs > 0 ? (concordant - discordant + totalPairs) / (2 * totalPairs) : 0.5;
+    } catch (e) {
+      console.error(`Error evaluating user ${userId}:`, e);
+      continue;
+    }
 
     const score =
       Math.max(SIGNAL_FLOOR, satisfactionScore)       ** OBJECTIVE_EXPONENTS.satisfaction
@@ -241,9 +202,14 @@ function clampWeight(key: keyof ExploreConfig, value: number): number {
   return Math.max(0, value);
 }
 
-// Initialize
+// Keep the held-out videos fixed across every trial configuration.
+const evaluationUsers: EvaluationUser[] = [];
+for (const userId of userIds) {
+  const input = await loadExploreHoldout(userId);
+  if (input) evaluationUsers.push(input);
+}
 const bestConfig = { ...DEFAULT_EXPLORE_CONFIG };
-let bestScore = await evaluateConfig(bestConfig, userIds);
+let bestScore = await evaluateConfig(bestConfig, evaluationUsers);
 
 console.log('Explore Weight Optimizer');
 console.log('=======================');
@@ -268,8 +234,8 @@ for (let pass = 1; pass <= MAX_PASSES; pass++) {
     const valuePlus = clampWeight(key, current + step);
     const valueMinus = clampWeight(key, current - step);
 
-    const scorePlus = valuePlus !== current ? await evaluateConfig(withWeight(bestConfig, key, valuePlus), userIds) : -1;
-    const scoreMinus = valueMinus !== current ? await evaluateConfig(withWeight(bestConfig, key, valueMinus), userIds) : -1;
+    const scorePlus = valuePlus !== current ? await evaluateConfig(withWeight(bestConfig, key, valuePlus), evaluationUsers) : -1;
+    const scoreMinus = valueMinus !== current ? await evaluateConfig(withWeight(bestConfig, key, valueMinus), evaluationUsers) : -1;
 
     if (scorePlus > bestScore && scorePlus >= scoreMinus) {
       bestConfig[key] = valuePlus;
@@ -304,7 +270,7 @@ for (let pass = 1; pass <= MAX_PASSES; pass++) {
 }
 
 // Output results
-const baselineScore = await evaluateConfig({ ...DEFAULT_EXPLORE_CONFIG }, userIds);
+const baselineScore = await evaluateConfig({ ...DEFAULT_EXPLORE_CONFIG }, evaluationUsers);
 const improvement = bestScore - baselineScore;
 
 console.log('');
@@ -328,3 +294,4 @@ for (let i = 0; i < configKeys.length; i++) {
 }
 
 console.log('};');
+await db.close?.();

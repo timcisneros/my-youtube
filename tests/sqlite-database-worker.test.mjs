@@ -31,4 +31,19 @@ describe('SQLite database worker boundary', () => {
     ]);
     assert.equal(await database.getDuration(videoId), 3);
   });
+
+  it('builds player bootstrap data from separate repositories through the worker', async () => {
+    const userId = `sqlite-bootstrap-${process.pid}`;
+    const videoId = 'SQLBOOTSTR1';
+    await database.setVideoMetadata(videoId, 90, 'not_live', null, '', { title: 'Worker video' });
+    await database.addTag(userId, videoId, 'sqlite');
+    await database.rateVideo(userId, videoId, 1);
+    await database.setWatchTime(userId, videoId, 15, 90);
+
+    const bootstrap = await database.getPlayerBootstrapData(userId, videoId, true);
+    assert.equal(bootstrap.display?.title, 'Worker video');
+    assert.deepEqual(bootstrap.tags, ['sqlite']);
+    assert.equal(bootstrap.rating, 1);
+    assert.deepEqual(bootstrap.watchTime, { last_position: 15, duration: 90 });
+  });
 });

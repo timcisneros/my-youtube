@@ -101,7 +101,9 @@ tests/                 → Test suites
 
 player/
   native-player-engine.js → Native engine entry point for watch and embed clients
-  native-engine/       → Player adapter, request handling, DASH/HLS/progressive providers, manifest parsers, MediaSource operations, and MPEG-TS transmuxing
+  native-network.js    → Player request and response handling
+  *-provider.js        → DASH, HLS, and progressive playback
+  mpeg-ts.js           → MPEG-TS demuxing and remuxing
   player-page.js       → Watch-page composition and lifecycle wiring
   watch-page/          → Watch-page feature modules
 

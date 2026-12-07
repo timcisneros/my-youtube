@@ -18,7 +18,8 @@ const cache = {
   todayVideos: new SharedLRUMap(500, 'today-pages-v2', { maxL1Bytes: 16 * 1024 * 1024 }),
   feedVersions: new SharedLRUMap(1000, 'subscription-feed-versions-v1', { maxL1Bytes: 2 * 1024 * 1024 }),
   feedRefreshState: new SharedLRUMap(1000, 'subscription-feed-refresh-state-v1', { maxL1Bytes: 2 * 1024 * 1024 }),
-  exploreVideos: new SharedLRUMap(100, 'explore-v2', { maxL1Bytes: 16 * 1024 * 1024 }), // userId -> { data, expires }
+  exploreVideos: new SharedLRUMap(100, 'explore-v3', { maxL1Bytes: 16 * 1024 * 1024 }),
+  exploreSessionVideos: new SharedLRUMap(100, 'explore-session-v1', { maxL1Bytes: 4 * 1024 * 1024 }),
   channelHandles: new SharedLRUMap(1000, 'chh-v1', { maxL1Bytes: 2 * 1024 * 1024 }),
   channelInfo: new SharedLRUMap(500, 'ch', { maxL1Bytes: 8 * 1024 * 1024 }),   // channelId -> { data, expires }
   channelTabs: new SharedLRUMap(1000, 'channel-tabs-v1', { maxL1Bytes: 2 * 1024 * 1024 }), // channelId -> advertised public tabs

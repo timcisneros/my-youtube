@@ -1,3 +1,4 @@
+import { watchCompletionSql } from './watch-progress.js';
 import type { ExploreCandidateSignals, VideoMetadata } from '../types.js';
 
 interface ExploreCandidateSignalArgs {
@@ -21,6 +22,8 @@ interface SignalRow {
   duration: number | null;
   live_status: string | null;
   view_count: number | null;
+  category_id: string | null;
+  category_title: string | null;
   tags: string | null;
   description: string | null;
   popularity: number | null;
@@ -41,7 +44,7 @@ const SQLITE_EXPLORE_CANDIDATE_SIGNALS_SQL = `
       SELECT candidate.video_id,
         MAX(0, COALESCE(rollup.engaged_users, 0) - CASE WHEN own.video_id IS NOT NULL
           AND own.duration > 0
-          AND (own.last_position = 0 OR CAST(own.last_position AS REAL) / own.duration > 0.3)
+          AND ${watchCompletionSql('own')} > 0.3
           THEN 1 ELSE 0 END) AS popularity
       FROM candidate_video_ids candidate
       LEFT JOIN explore_video_rollups rollup ON rollup.video_id = candidate.video_id
@@ -54,7 +57,7 @@ const SQLITE_EXPLORE_CANDIDATE_SIGNALS_SQL = `
       WHERE wt.user_id != ?
         AND wt.updated_at > datetime('now', '-' || ? || ' hours')
         AND wt.duration > 0
-        AND (wt.last_position = 0 OR CAST(wt.last_position AS REAL) / wt.duration > 0.3)
+        AND ${watchCompletionSql('wt')} > 0.3
       GROUP BY wt.video_id
     ),
     community_ratings AS (
@@ -80,6 +83,7 @@ const SQLITE_EXPLORE_CANDIDATE_SIGNALS_SQL = `
     )
   SELECT 'video' AS entity_type, metadata.video_id AS entity_id,
     details.duration, details.live_status, details.view_count,
+    details.category_id, details.category_title,
     CASE WHEN rich.video_id IS NOT NULL THEN details.tags ELSE NULL END AS tags,
     CASE WHEN rich.video_id IS NOT NULL THEN details.description ELSE NULL END AS description,
     popularity.popularity, recent.recent_popularity,
@@ -93,7 +97,7 @@ const SQLITE_EXPLORE_CANDIDATE_SIGNALS_SQL = `
   LEFT JOIN community_ratings ratings ON ratings.video_id = metadata.video_id
   UNION ALL
   SELECT 'channel' AS entity_type, candidate.channel_id AS entity_id,
-    NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL,
+    NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL,
     subscribers.subscriber_count, impressions.impression_count
   FROM candidate_channel_ids candidate
   LEFT JOIN subscriber_counts subscribers ON subscribers.channel_id = candidate.channel_id
@@ -102,7 +106,10 @@ const SQLITE_EXPLORE_CANDIDATE_SIGNALS_SQL = `
 
 function emptyExploreCandidateSignals(): ExploreCandidateSignals {
   return {
-    videoMetadata: { durations: {}, liveStatuses: {}, viewCounts: {}, tags: {}, descriptions: {} },
+    videoMetadata: {
+      durations: {}, liveStatuses: {}, viewCounts: {}, tags: {}, descriptions: {},
+      categoryIds: {}, categoryTitles: {}, topics: {},
+    },
     videoPopularity: {},
     recentVideoPopularity: {},
     communityRatings: {},
@@ -123,6 +130,8 @@ function mapExploreCandidateSignalRows(rows: SignalRow[]): ExploreCandidateSigna
     if (row.duration !== null) metadata.durations[row.entity_id] = Number(row.duration);
     if (row.live_status !== null) metadata.liveStatuses[row.entity_id] = row.live_status || 'not_live';
     if (row.view_count != null) metadata.viewCounts[row.entity_id] = Number(row.view_count);
+    if (row.category_id) metadata.categoryIds[row.entity_id] = row.category_id;
+    if (row.category_title) metadata.categoryTitles[row.entity_id] = row.category_title;
     if (row.tags) {
       try { metadata.tags[row.entity_id] = JSON.parse(row.tags); } catch { /* skip malformed metadata */ }
     }

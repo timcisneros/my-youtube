@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { acquireLock, getRedisClient, releaseLock, renewLock, type LockHandle } from './cache.js';
 import { incrementMetric, setMetricGauge } from './performance-metrics.js';
 import { getLatestTaskEvent, publishTaskEvent, subscribeTaskEvents } from './task-events.js';
-import { getLiveChatPage } from '../youtube/live-chat.js';
+import { getLiveChatPage, LiveChatContinuationRejectedError } from '../youtube/live-chat.js';
 import type { LiveChatPage } from '../youtube/live-chat.js';
 
 type SharedLiveChatPage = LiveChatPage & { sequence: number };
@@ -145,7 +145,8 @@ async function poll(entry: ProducerEntry) {
       return;
     }
     schedule(entry, Math.max(1_000, Math.min(10_000, Number(page.timeoutMs) || 2_000)));
-  } catch {
+  } catch (error) {
+    if (error instanceof LiveChatContinuationRejectedError) entry.continuation = '';
     entry.failures++;
     incrementMetric('live_chat_producer_polls_total', { result: 'error' });
     schedule(entry, Math.min(10_000, 1_000 * Math.pow(2, Math.min(3, entry.failures))));

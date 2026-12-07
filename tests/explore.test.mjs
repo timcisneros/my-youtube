@@ -2,6 +2,7 @@ import { describe, it, afterEach, before } from 'node:test';
 import assert from 'node:assert';
 import db from '../db.js';
 import { getExploreVideos, DEFAULT_EXPLORE_CONFIG } from '../youtube/explore.js';
+import { invalidateExploreCache } from '../youtube/explore-cache.js';
 import { cache } from '../youtube/shared.js';
 import { getWatchLaterVideoIds, removeFromWatchLater } from '../lib/system-playlists.js';
 
@@ -97,9 +98,58 @@ describe('Explore algorithm', () => {
     assert.deepStrictEqual(result.newVideoIds, []);
   });
 
+  it('applies measured duration to long-video ranking only in the elapsed session', async () => {
+    const now = Date.now();
+    const olderStart = now - 120_000;
+    const newerStart = olderStart + 60_000;
+    try {
+      for (const [channelId, videoId, duration, age] of [
+        ['EX_CH_A', 'EX_SESSION_LONG', 3600, 0],
+        ['EX_CH_B', 'EX_SESSION_SHORT', 480, 3_600_000],
+      ]) {
+        const title = `Video ${videoId}`;
+        const publishedAt = new Date(now - age).toISOString();
+        await db.upsertSubscriptions(TEST_USER, [{ channelId, title, thumbnail: '', description: '' }]);
+        await db.setRssCache(channelId, { channelTitle: title, items: [{ channelId, videoId, title, publishedAt }] });
+        await db.setVideoMetadata(videoId, duration, 'not_live', 0, publishedAt, { title, channelId });
+      }
+      for (const sessionId of ['prior-duration-one', 'prior-duration-two']) {
+        const videoId = `${sessionId}-video`;
+        await db.startExploreSession(TEST_USER, sessionId);
+        await db.logExploreClick(TEST_USER, videoId, '', sessionId);
+        await db.setWatchTime(TEST_USER, videoId, 100, 600, undefined, {
+          sessionId, playedSeconds: 100, completion: 1 / 6,
+        });
+      }
+      const regular = await getExploreVideos(TEST_USER, now);
+      const older = await getExploreVideos(TEST_USER, olderStart);
+      assert.equal(regular.videos[0]?.videoId, 'EX_SESSION_LONG');
+      assert.equal(older.videos[0]?.videoId, 'EX_SESSION_SHORT');
+      assert.strictEqual(await getExploreVideos(TEST_USER, olderStart), older);
+      assert.equal((await getExploreVideos(TEST_USER, newerStart)).videos[0]?.videoId, 'EX_SESSION_LONG');
+      assert.strictEqual(await getExploreVideos(TEST_USER, Date.now()), regular);
+
+      await invalidateExploreCache(TEST_USER);
+      assert.notStrictEqual(await getExploreVideos(TEST_USER, olderStart), older);
+      assert.notStrictEqual(await getExploreVideos(TEST_USER), regular);
+    } finally {
+      await db.resetRecommendations(TEST_USER);
+      await invalidateExploreCache(TEST_USER);
+    }
+  });
+
   it('2. Basic result structure — has expected shape and bounds', async () => {
     await setupBaseData();
-    await db.setVideoMetadata('EX_CH_A_v0', 321, 'not_live', 9876);
+    await db.setVideoMetadata('EX_CH_A_v0', 321, 'not_live', 9876, '', {
+      categoryId: '28',
+      categoryTitle: 'Science & Technology',
+    });
+    await db.setVideoTopics('EX_CH_A_v0', [
+      { topicKey: 'technology', title: 'Technology', confidence: 0.95 },
+    ], 'youtube', 'test-v1');
+    await db.setVideoTopics('EX_CH_B_v0', [
+      { topicKey: 'technology', title: 'Technology', confidence: 0.85 },
+    ], 'youtube', 'test-v1');
     const result = await getExploreVideos(TEST_USER);
     assert.ok(Array.isArray(result.videos));
     assert.ok(result.videos.length <= 60);
@@ -114,6 +164,10 @@ describe('Explore algorithm', () => {
     assert.strictEqual(result.durationSeconds.EX_CH_A_v0, 321);
     assert.strictEqual(result.liveStatuses.EX_CH_A_v0, 'not_live');
     assert.strictEqual(result.viewCounts.EX_CH_A_v0, 9876);
+    assert.strictEqual(result.categoryIds.EX_CH_A_v0, '28');
+    assert.strictEqual(result.categoryTitles.EX_CH_A_v0, 'Science & Technology');
+    assert.ok(result.videoTopics.EX_CH_A_v0.some(topic => topic.topicKey === 'technology'));
+    assert.ok(result.personalizedTopics.some(topic => topic.topicKey === 'technology'));
   });
 
   it('3. Watched channels rank higher than unwatched', async () => {

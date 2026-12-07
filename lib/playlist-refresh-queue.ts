@@ -3,6 +3,7 @@ import { Queue } from 'bullmq';
 import type { Redis } from 'ioredis';
 import { incrementMetric, setMetricGauge } from './performance-metrics.js';
 import { runtimeConfig } from './runtime-config.js';
+import { queueProducerConnection, requireReadyQueueConnection } from './queue-redis.js';
 import { observeWorkerAvailability, type HeartbeatRedis } from './worker-heartbeat.js';
 
 type PlaylistRefreshJobData = {
@@ -22,23 +23,6 @@ let queue: Queue<PlaylistRefreshJobData> | null = null;
 let queueReady = false;
 let queueCircuitUntil = 0;
 const TASK_TTL_SECONDS = 2 * 60 * 60;
-
-function queueConnection(urlValue: string) {
-  const url = new URL(urlValue);
-  return {
-    host: url.hostname,
-    port: parseInt(url.port, 10) || 6379,
-    password: url.password || undefined,
-    username: url.username || undefined,
-    db: url.pathname ? parseInt(url.pathname.slice(1), 10) || 0 : 0,
-    maxRetriesPerRequest: null,
-    enableOfflineQueue: false,
-    connectTimeout: runtimeConfig.redis.connectTimeoutMs,
-    retryStrategy(times: number) {
-      return times <= 2 ? Math.min(times * 200, 500) : null;
-    },
-  };
-}
 
 function taskStateKey(taskId: string) {
   return `playlist-refresh-task:${taskId}`;
@@ -71,14 +55,14 @@ async function initPlaylistRefreshQueue() {
   let candidate: Queue<PlaylistRefreshJobData> | null = null;
   try {
     candidate = new Queue<PlaylistRefreshJobData>('playlist-refresh', {
-      connection: queueConnection(redisUrl),
+      connection: queueProducerConnection(redisUrl),
     });
     candidate.on('error', error => {
       queueCircuitUntil = Date.now() + 5_000;
       setMetricGauge('playlist_refresh_queue_ready', 0);
       console.warn('[playlist-refresh-queue] Redis error:', error.message);
     });
-    await candidate.waitUntilReady();
+    requireReadyQueueConnection(await candidate.waitUntilReady());
     queue = candidate;
     queueReady = true;
     queueCircuitUntil = 0;

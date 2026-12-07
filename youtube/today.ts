@@ -21,6 +21,11 @@ const TODAY_INCREMENTAL_TTL_MS = Math.min(TODAY_TTL, Math.max(60_000, Number(ope
 // use that existing safety ceiling as the default as well. Deployments that
 // deliberately prefer smaller pages can still opt in with TODAY_PAGE_SIZE.
 const TODAY_PAGE_SIZE = Math.min(200, Math.max(20, Number(operationalEnvironment.TODAY_PAGE_SIZE) || 200));
+// Today is already bounded by local midnight and cursor pagination. Do not
+// apply Explore's per-channel shortlist to this chronological feed: successive
+// 15-entry RSS windows can legitimately accumulate more than 30 same-day
+// uploads for one channel.
+const TODAY_PER_CHANNEL_LIMIT = 2_147_483_647;
 const TODAY_AUTOPLAY_SCAN_PAGE_SIZE = 200;
 const TODAY_AUTOPLAY_MAX_SCAN = 2_000;
 
@@ -83,7 +88,7 @@ function todayPageCacheKey(userId: string, version: string, requestedCursor: unk
 
 // Read only the requested page and its render metadata. The former 5,000-row
 // snapshot made every cache refresh pay for pages the user never visited.
-async function _buildTodayPageFromDb(userId, requestedCursor) {
+async function readTodayVideosPage(userId: string, requestedCursor: unknown) {
   const today = new Date();
   today.setHours(0, 0, 0, 0);
   const todayISO = today.toISOString();
@@ -92,7 +97,7 @@ async function _buildTodayPageFromDb(userId, requestedCursor) {
   const page = await db.getRssVideosCursorPageForUser(
     userId,
     todayISO,
-    30,
+    TODAY_PER_CHANNEL_LIMIT,
     TODAY_PAGE_SIZE,
     token ? { publishedAt: token.publishedAt, videoId: token.videoId } : null,
     direction,
@@ -105,6 +110,8 @@ async function _buildTodayPageFromDb(userId, requestedCursor) {
   const titles: Record<string, string> = {};
   const channelTitles: Record<string, string> = {};
   const channelIds: Record<string, string> = {};
+  const categoryIds: Record<string, string> = {};
+  const categoryTitles: Record<string, string> = {};
   const videos = page.items.map(row => {
     const duration = Number(row.duration) || 0;
     if (duration > 0) {
@@ -117,6 +124,8 @@ async function _buildTodayPageFromDb(userId, requestedCursor) {
     if (row.title) titles[row.video_id] = row.title;
     if (row.sub_title) channelTitles[row.video_id] = row.sub_title;
     if (row.channel_id) channelIds[row.video_id] = row.channel_id;
+    if (row.category_id) categoryIds[row.video_id] = row.category_id;
+    if (row.category_title) categoryTitles[row.video_id] = row.category_title;
     return {
       videoId: row.video_id,
       title: row.title,
@@ -139,6 +148,7 @@ async function _buildTodayPageFromDb(userId, requestedCursor) {
     cardMetadata: {
       durationSeconds, durations, liveStatuses, viewCounts, publishedAt,
       titles, channelTitles, channelIds,
+      categoryIds, categoryTitles,
     },
     pageSize: TODAY_PAGE_SIZE,
     prevCursor,
@@ -147,7 +157,7 @@ async function _buildTodayPageFromDb(userId, requestedCursor) {
 }
 
 async function publishTodayPage(userId, requestedCursor) {
-  const page = await _buildTodayPageFromDb(userId, requestedCursor);
+  const page = await readTodayVideosPage(userId, requestedCursor);
   const version = await getTodayCacheVersion(userId);
   await cache.todayVideos.setAsync(todayPageCacheKey(userId, version, requestedCursor), {
     data: page,
@@ -185,7 +195,7 @@ async function getTodayVideosPage(userId, requestedCursor) {
       : cached.data;
   }
 
-  const fromDb = await _buildTodayPageFromDb(userId, requestedCursor);
+  const fromDb = await readTodayVideosPage(userId, requestedCursor);
   if (fromDb.videos.length > 0) {
     await cache.todayVideos.setAsync(cacheKey, {
       data: fromDb,
@@ -257,7 +267,7 @@ async function getTodayAutoplayNextVideo(
     const page = await db.getRssVideosCursorPageForUser(
       userId,
       midnight.toISOString(),
-      30,
+      TODAY_PER_CHANNEL_LIMIT,
       Math.min(TODAY_AUTOPLAY_SCAN_PAGE_SIZE, TODAY_AUTOPLAY_MAX_SCAN - scanned),
       cursor,
       'older',
@@ -308,5 +318,6 @@ export {
   getTodayVideos,
   getTodayVideosPage,
   paginateTodayVideos,
+  readTodayVideosPage,
   TODAY_PAGE_SIZE,
 };

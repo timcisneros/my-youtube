@@ -355,8 +355,14 @@ async function listDownloadedFormats(videoId: string): Promise<DownloadedFormat[
 async function deleteVideoDownloadFiles(videoId: string) {
   if (!validPart(videoId)) return 0;
   invalidateDownloadedVideo(videoId);
-  const entries = await listDownloadedFormats(videoId);
-  const deletedSizes = await Promise.all(entries.map(entry => fs.promises.unlink(entry.filePath)
+  const indexed = await listDownloadedFormats(videoId);
+  const entries = new Map(indexed.map(entry => [entry.formatId, entry]));
+  // A process can exit after committing a media file and before indexing it.
+  // Canonical video IDs are fixed width, so their file prefixes are unambiguous.
+  if (videoId.length === 11) {
+    for (const entry of await discoverDownloadedFormats(videoId)) entries.set(entry.formatId, entry);
+  }
+  const deletedSizes = await Promise.all([...entries.values()].map(entry => fs.promises.unlink(entry.filePath)
     .then(() => entry.size, () => 0)));
   await fs.promises.unlink(downloadedFormatManifestPath(videoId)).catch(() => {});
   invalidateDownloadedVideo(videoId);

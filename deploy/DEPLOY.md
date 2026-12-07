@@ -92,6 +92,13 @@ and then performs the health-gated blue/green handoff. **Production release** ca
 still be run manually to redeploy another ref; that path runs the full release
 test suite itself because it is not inheriting a completed `CI` run.
 
+The workflow seeds the asset directory from the last healthy edge image before
+building both images. This lets a watch page from the previous release still
+fetch its matching player bundle after the handoff. For a release built outside
+the workflow, run `node scripts/seed-runtime-assets.mjs <prior-edge-image>` in
+the build checkout. Pass the paths printed by the script after the app and edge
+image arguments to `sh scripts/verify-edge-runtime.sh` before deploying.
+
 For an operator-initiated rollback on the host:
 
 ```bash

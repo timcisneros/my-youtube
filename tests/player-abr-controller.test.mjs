@@ -20,6 +20,16 @@ describe('shared adaptive bitrate controller', () => {
     assert.equal(controller.recordBandwidthSample(state, 0, 1_000), false);
   });
 
+  it('uses the supplied bandwidth settings before the first sample', () => {
+    const controller = loadController(8);
+    const state = { bandwidthSamples: 0 };
+    assert.equal(controller.effectiveBandwidthEstimate(state), 8_000_000);
+    assert.equal(controller.effectiveBandwidthEstimate(state, {
+      useNetworkInformation: false,
+      defaultBandwidthEstimate: 600_000,
+    }), 600_000);
+  });
+
   it('blocks terminal VOD switches and unsafe live upgrades', () => {
     const controller = loadController();
     const terminalVod = {

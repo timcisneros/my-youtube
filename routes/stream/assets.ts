@@ -467,12 +467,17 @@ function mountBatchRoutes(router) {
     const dbChannelTitles = stored.channelTitles;
     const dbChannelIds = stored.channelIds;
     const identityCheckedAt = stored.identityCheckedAt;
+    const dbCategoryIds = stored.categoryIds;
+    const dbCategoryTitles = stored.categoryTitles;
+    const categoryCheckedAt = stored.categoryCheckedAt;
     const viewCountMaxAgeMs = Math.max(60_000,
       Number(operationalEnvironment.THUMBNAIL_VIEW_COUNT_TTL_MS) || 6 * 60 * 60_000);
     const publicationRetryMs = Math.max(60 * 60_000,
       Number(operationalEnvironment.THUMBNAIL_PUBLICATION_RETRY_MS) || 24 * 60 * 60_000);
     const identityRetryMs = Math.max(60 * 60_000,
       Number(operationalEnvironment.THUMBNAIL_IDENTITY_RETRY_MS) || 24 * 60 * 60_000);
+    const categoryRetryMs = Math.max(60 * 60_000,
+      Number(operationalEnvironment.THUMBNAIL_CATEGORY_RETRY_MS) || 7 * 24 * 60 * 60_000);
     const refreshIds = ids.filter(id => {
       if (dbDurations[id] === undefined) return true;
       const viewUpdatedAt = Date.parse(viewCountUpdatedAt[id] || '');
@@ -487,6 +492,10 @@ function mountBatchRoutes(router) {
       if (identityIds.has(id) && (!dbTitles[id] || !dbChannelTitles[id])) {
         const checkedAt = Date.parse(identityCheckedAt[id] || '');
         if (!Number.isFinite(checkedAt) || Date.now() - checkedAt >= identityRetryMs) return true;
+      }
+      if (!dbCategoryIds[id]) {
+        const checkedAt = Date.parse(categoryCheckedAt[id] || '');
+        if (!Number.isFinite(checkedAt) || Date.now() - checkedAt >= categoryRetryMs) return true;
       }
       return false;
     });
@@ -537,6 +546,7 @@ function mountBatchRoutes(router) {
           id: string; duration: number; live_status?: string; view_count?: number;
           view_count_known?: boolean; published_at?: string; title?: string;
           channel_title?: string; channel_id?: string;
+          category_id?: string; category_title?: string;
         } = {
           id,
           duration: dbDurations[id] || 0,
@@ -548,6 +558,8 @@ function mountBatchRoutes(router) {
         if (dbTitles[id]) msg.title = dbTitles[id];
         if (dbChannelTitles[id]) msg.channel_title = dbChannelTitles[id];
         if (dbChannelIds[id]) msg.channel_id = dbChannelIds[id];
+        if (dbCategoryIds[id]) msg.category_id = dbCategoryIds[id];
+        if (dbCategoryTitles[id]) msg.category_title = dbCategoryTitles[id];
         if (!writeEvent(`data: ${JSON.stringify(msg)}\n\n`)) return;
       }
     }
@@ -585,6 +597,7 @@ function mountBatchRoutes(router) {
               id: string; duration: number; live_status?: string; view_count?: number;
               view_count_known: boolean; published_at?: string; title?: string;
               channel_title?: string; channel_id?: string;
+              category_id?: string; category_title?: string;
             } = {
               id,
               duration: meta.duration,
@@ -596,6 +609,8 @@ function mountBatchRoutes(router) {
             if (meta.title) msg.title = meta.title;
             if (meta.channelTitle) msg.channel_title = meta.channelTitle;
             if (meta.channelId) msg.channel_id = meta.channelId;
+            if (meta.categoryId) msg.category_id = meta.categoryId;
+            if (meta.categoryTitle) msg.category_title = meta.categoryTitle;
             if (!writeEvent(`data: ${JSON.stringify(msg)}\n\n`)) return;
           }
         }
