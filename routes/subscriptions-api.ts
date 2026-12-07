@@ -6,6 +6,7 @@ import { Router } from 'express';
 import express from 'express';
 import { spawn, execFile } from 'child_process';
 import { randomUUID } from 'node:crypto';
+import { once } from 'node:events';
 import { promises as fs } from 'fs';
 import path from 'path';
 import { subscriptionDatabase as db } from '../lib/database-repositories.js';
@@ -25,46 +26,48 @@ const dataDir = projectPath('data');
 const browserFetchInflight = new Set<string>();
 
 // Export browser cookies to a temp file via yt-dlp, return path
-async function exportCookies(browser: string): Promise<string> {
+async function exportCookies(browser: string, timeoutMs = 15_000): Promise<string> {
   const cookiePath = path.join(dataDir, `cookies-${randomUUID()}.txt`);
   await fs.writeFile(cookiePath, '# Netscape HTTP Cookie File\n', { mode: 0o600, flag: 'wx' });
-  return new Promise((resolve, reject) => {
+  try {
+    const useProcessGroup = process.platform !== 'win32';
     const child = spawn(resolveYtdlpBin(), [
       ...ytdlpBaseArgs(),
       '--cookies-from-browser', browser,
       '--cookies', cookiePath,
       '--skip-download', 'https://www.youtube.com/watch?v=dQw4w9WgXcQ'
-    ], { stdio: ['ignore', 'ignore', 'ignore'] });
-    let done = false;
+    ], { stdio: 'ignore', detached: useProcessGroup });
+    let timedOut = false;
     const timer = setTimeout(() => {
-      if (done) return;
-      done = true;
-      child.kill('SIGKILL');
-      void fs.rm(cookiePath, { force: true }).catch(() => {});
-      reject(new Error('Cookie export timed out. Browser keyring may be inaccessible.'));
-    }, 15000);
-    child.on('error', (err) => {
-      if (done) return;
-      done = true;
+      timedOut = true;
+      // Bare yt-dlp shares this process group. The packaged Tini launcher
+      // forwards SIGTERM to its own child group before exiting.
+      if (useProcessGroup && child.pid) {
+        try {
+          process.kill(-child.pid, 'SIGTERM');
+          return;
+        } catch {
+          // The child may already have exited.
+        }
+      }
+      child.kill('SIGTERM');
+    }, timeoutMs);
+    try {
+      await once(child, 'close');
+    } catch (error) {
+      throw new Error('Failed to run yt-dlp: ' + (error as Error).message, { cause: error });
+    } finally {
       clearTimeout(timer);
-      void fs.rm(cookiePath, { force: true }).catch(() => {});
-      reject(new Error('Failed to run yt-dlp: ' + err.message));
-    });
-    child.on('close', (_code) => {
-      if (done) return;
-      done = true;
-      clearTimeout(timer);
-      void fs.readFile(cookiePath, 'utf8').then(async text => {
-        const cookies = youtubeCookieFile(text);
-        if (!cookies) throw new Error('Browser export contained no YouTube cookies');
-        await fs.writeFile(cookiePath, cookies, { mode: 0o600 });
-        resolve(cookiePath);
-      }).catch(async error => {
-        await fs.rm(cookiePath, { force: true }).catch(() => {});
-        reject(error);
-      });
-    });
-  });
+    }
+    if (timedOut) throw new Error('Cookie export timed out. Browser keyring may be inaccessible.');
+    const cookies = youtubeCookieFile(await fs.readFile(cookiePath, 'utf8'));
+    if (!cookies) throw new Error('Browser export contained no YouTube cookies');
+    await fs.writeFile(cookiePath, cookies, { mode: 0o600 });
+    return cookiePath;
+  } catch (error) {
+    await fs.rm(cookiePath, { force: true }).catch(() => {});
+    throw error;
+  }
 }
 
 // Fetch youtube.com/feed/channels via curl with cookie jar, parse channels from ytInitialData

@@ -79,7 +79,7 @@ const extraction = spawn('yt-dlp', [
   '--ignore-config', '--enable-file-urls', '--force-generic-extractor',
   '--exec', "before_dl:sh -c 'echo $$ > child.pid; exec sleep 60'",
   '--output', 'output.mp4', pathToFileURL(fixture).href,
-], { cwd: directory, stdio: 'ignore' });
+], { cwd: directory, stdio: 'ignore', detached: true });
 const exit = once(extraction, 'exit');
 void exit.catch(() => {});
 let childPid;
@@ -100,7 +100,7 @@ try {
   assert.ok(started, 'yt-dlp did not start the fixture child');
   const childStatus = `/proc/${childPid}/status`;
   assert.ok(existsSync(childStatus), 'the fixture child should be running');
-  assert.ok(extraction.kill('SIGTERM'));
+  process.kill(-extraction.pid, 'SIGTERM');
   await exit;
   for (let attempt = 0; existsSync(childStatus) && attempt < 40; attempt++) await delay(50);
   assert.ok(!existsSync(childStatus), 'the child outlived the terminated extraction');

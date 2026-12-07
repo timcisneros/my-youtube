@@ -1,6 +1,9 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { parseSubscriptionList, rankBrowserSpecsForRequest } from '../routes/subscriptions-api.ts';
 import { importedLocalPlaylistId, parseFlatPlaylist, parsePlaylistLibrary, shouldRefreshImportedPlaylist } from '../lib/youtube-account-import.ts';
 import { resolveYtdlpBin } from '../ytdlp.ts';
@@ -96,6 +99,59 @@ describe('subscription page parsing', () => {
 });
 
 describe('cookie-backed playlist import parsing', () => {
+  it('terminates the cookie exporter and its child before removing temporary credentials', {
+    skip: process.platform !== 'linux',
+  }, () => {
+    const directory = mkdtempSync(join(tmpdir(), 'my-youtube-cookie-timeout-'));
+    try {
+      const binary = join(directory, 'yt-dlp');
+      const pidFile = join(directory, 'child.pid');
+      mkdirSync(join(directory, 'data'));
+      writeFileSync(binary, `#!/bin/sh
+if [ "$1" = --version ]; then echo 2026.12.06; exit 0; fi
+sleep 60 &
+printf '%s\\n' "$!" > "$EXPORT_PID_FILE"
+wait
+`, { mode: 0o700 });
+      const scenario = join(directory, 'check-export.mjs');
+      writeFileSync(scenario, `
+        import assert from 'node:assert/strict';
+        import { readFileSync, readdirSync } from 'node:fs';
+        import { join } from 'node:path';
+        import { setTimeout as delay } from 'node:timers/promises';
+        const { exportCookies } = await import(process.env.EXPORT_ROUTE_URL);
+        await assert.rejects(exportCookies('chromium', 1000), /Cookie export timed out/);
+        const pid = Number(readFileSync(process.env.EXPORT_PID_FILE, 'utf8'));
+        assert.ok(pid > 1);
+        function running() {
+          try {
+            return !/^State:\\s+Z/m.test(readFileSync('/proc/' + pid + '/status', 'utf8'));
+          } catch (error) {
+            if (error.code === 'ENOENT') return false;
+            throw error;
+          }
+        }
+        try {
+          for (let attempt = 0; running() && attempt < 40; attempt++) await delay(50);
+          assert.equal(running(), false, 'cookie exporter left a running subprocess');
+          assert.ok(readdirSync(join(process.env.APP_ROOT, 'data')).every(name => !name.startsWith('cookies-')));
+        } finally {
+          if (running()) process.kill(pid, 'SIGKILL');
+        }
+      `);
+      const result = spawnSync(process.execPath, ['--import', 'tsx', scenario], {
+        cwd: new URL('..', import.meta.url),
+        env: { ...process.env, APP_ROOT: directory, YTDLP_BIN: binary, EXPORT_PID_FILE: pidFile,
+          EXPORT_ROUTE_URL: new URL('../routes/subscriptions-api.ts', import.meta.url).href,
+          DATABASE_URL: '', REDIS_URL: '', CACHE_REDIS_URL: '' },
+        encoding: 'utf8', timeout: 12_000,
+      });
+      assert.equal(result.status, 0, result.stderr || result.error?.message);
+    } finally {
+      rmSync(directory, { recursive: true, force: true });
+    }
+  });
+
   it('resolves an installed packaged yt-dlp binary', () => {
     assert.match(resolveYtdlpBin(), /(?:^|\/)yt-dlp$/);
   });
