@@ -11,6 +11,7 @@ import { stopChild } from './helpers/child-process.mjs';
 const TEST_VIDEO_ID = 'PLAYERTEST1';
 const TEST_PORT = 13590;
 const GUEST_COOKIE_PORT = 13593;
+const OFFLINE_BOOTSTRAP_PORT = 13594;
 
 // ---------------------------------------------------------------------------
 // HTTP helper with cookie jar
@@ -92,6 +93,28 @@ function startServer(port, playerFixtures, overrides = {}) {
   });
   return { serverProcess, ready };
 }
+
+it('serves the service-worker bootstrap while control requests are rate limited', async () => {
+  const directory = await mkdtemp(path.join(tmpdir(), 'my-youtube-offline-bootstrap-'));
+  const { serverProcess, ready } = startServer(OFFLINE_BOOTSTRAP_PORT, true, {
+    APP_ROOT: directory, CONTROL_RATE_BURST: '1', CONTROL_RATE_PER_SECOND: '0.1',
+  });
+  try {
+    await ready;
+    const request = url => httpReq(OFFLINE_BOOTSTRAP_PORT, 'GET', url);
+    assert.strictEqual((await request('/auth/login')).status, 200);
+    assert.strictEqual((await request('/auth/login')).status, 429);
+    const paths = ['/offline', '/sw.js', '/sw-register.js', '/manifest.json', '/favicon.svg',
+      '/fonts/roboto.css', '/fonts/roboto-latin.woff2'];
+    for (const asset of paths) {
+      assert.strictEqual((await request(asset)).status, 200, asset);
+    }
+    assert.strictEqual((await request('/auth/login')).status, 429);
+  } finally {
+    await stopChild(serverProcess);
+    await rm(directory, { recursive: true, force: true });
+  }
+});
 
 // ---------------------------------------------------------------------------
 // End-to-end playback path tests

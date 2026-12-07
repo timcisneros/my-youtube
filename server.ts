@@ -95,12 +95,25 @@ function specializedRatePolicy(requestPath: string) {
   return null;
 }
 
+const serviceWorkerBootstrapPaths = new Set([
+  '/sw.js',
+  '/sw-register.js',
+  '/offline',
+  '/fonts/roboto.css',
+  '/fonts/roboto-latin.woff2',
+  '/manifest.json',
+  '/favicon.svg',
+]);
+
 app.use(async (req, res, next) => {
   // Skip static assets and high-volume media bodies. Stream control-plane
   // requests continue through the ordinary bounded token bucket.
   if (req.path.startsWith('/public/') || req.path.startsWith('/vendor/') || req.path.startsWith('/assets/')) return next();
   if (isStreamDataPlanePath(req.path)) return next();
   if (req.path === '/health' || req.path.startsWith('/health/')) return next();
+  // Worker installation must be able to load its public shell and precache
+  // files even when watch and API requests exhaust the control bucket.
+  if ((req.method === 'GET' || req.method === 'HEAD') && serviceWorkerBootstrapPaths.has(req.path)) return next();
   if (fixtureMode && (
     req.path.startsWith('/__player-benchmark')
     || req.path === '/player-abr-controller.js'
