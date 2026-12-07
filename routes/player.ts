@@ -2,6 +2,7 @@ import { operationalEnvironment } from '../lib/runtime-config.js';
 import { Router, Request, Response } from 'express';
 import { randomBytes } from 'node:crypto';
 import { ensureAuth, createStreamToken } from '../auth.js';
+import { canManageYouTubeCookies } from '../lib/cookie-operator.js';
 import {
   enrichFromNext,
   getPlaylistDetailsAtItem,
@@ -400,6 +401,7 @@ router.get('/', ensureAuth, async (req, res) => {
       startTime,
       streamToken,
       playbackAttemptId,
+      cookieOperator: canManageYouTubeCookies(req),
       currentRating: safeBootstrap.rating,
       savedPosition,
       inlineMPD,
@@ -577,7 +579,7 @@ router.get('/details', ensureAuth, async (req, res) => {
     // Recommendation and details share the same bounded Watch Next snapshot.
     // Start them together so autoplay-next adds no serial upstream wait.
     const autoplayNextP = resolveRecommendedNextVideo(req.session.userId, videoId)
-      .catch(() => null);
+      .catch(() => undefined);
     const video = await getVideoDetails(videoId);
 
     // Enrich with Innertube next data (description, channel, likes, @handles)

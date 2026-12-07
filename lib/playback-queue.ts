@@ -12,6 +12,7 @@ type PlaybackQueueItem = {
   channelId: string;
   liveStatus?: string;
   publishedAt?: string;
+  automatic?: true;
 };
 
 type PlaybackQueueState = {
@@ -52,6 +53,7 @@ function normalizePlaybackQueueItem(value: unknown): PlaybackQueueItem | null {
   const publishedAt = boundedText(item.publishedAt, 80);
   if (liveStatus) normalized.liveStatus = liveStatus;
   if (publishedAt) normalized.publishedAt = publishedAt;
+  if (item.automatic === true) normalized.automatic = true;
   return normalized;
 }
 
@@ -151,11 +153,14 @@ function activatePlaybackQueue(
 function setRecommendedQueueNext(value: unknown, currentVideoId: string, candidate: unknown) {
   const state = activatePlaybackQueue(value, currentVideoId);
   const item = normalizePlaybackQueueItem(candidate);
-  if (!item || item.videoId === currentVideoId) return state;
-  // An explicit Today/playlist sequence wins over a supplemental recommendation.
-  if (state.currentIndex >= 0 && state.currentIndex < state.items.length - 1) return state;
-  state.items = state.items.slice(0, state.currentIndex + 1);
-  state.items.push(item);
+  if (candidate !== null && (!item || item.videoId === currentVideoId)) return state;
+  const upcoming = state.items.slice(state.currentIndex + 1);
+  const automaticIndex = upcoming.findIndex(entry => entry.automatic);
+  const explicit = upcoming.filter(entry => !entry.automatic);
+  if (item && (automaticIndex >= 0 || explicit.length === 0) && !explicit.some(entry => entry.videoId === item.videoId)) {
+    explicit.splice(Math.max(0, automaticIndex), 0, { ...item, automatic: true });
+  }
+  state.items = state.items.slice(0, state.currentIndex + 1).concat(explicit);
   state.updatedAt = Date.now();
   return state;
 }
@@ -173,9 +178,15 @@ function addPlaybackQueueItem(value: unknown, currentVideoId: string, candidate:
   const state = activatePlaybackQueue(value, currentVideoId);
   const item = normalizePlaybackQueueItem(candidate);
   if (!item || item.videoId === currentVideoId) return state;
+  delete item.automatic;
   const existingIndex = state.items.findIndex(entry => entry.videoId === item.videoId);
   if (existingIndex >= 0) {
-    if (existingIndex > state.currentIndex) state.items[existingIndex] = { ...state.items[existingIndex], ...item };
+    if (existingIndex > state.currentIndex) {
+      const explicit = { ...state.items[existingIndex], ...item };
+      delete explicit.automatic;
+      state.items[existingIndex] = explicit;
+      state.updatedAt = Date.now();
+    }
     return state;
   }
   if (state.items.length < MAX_PLAYBACK_QUEUE_ITEMS) state.items.push(item);

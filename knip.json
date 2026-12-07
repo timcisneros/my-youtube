@@ -1,6 +1,7 @@
 {
   "$schema": "https://unpkg.com/knip@6/schema.json",
   "entry": [
+    "player/player-page.js",
     "public/sw-register.js",
     "public/playback-session.js",
     "public/player-runtime.js",
@@ -10,6 +11,7 @@
   "ignore": [
     "tests/fixtures/*.mjs",
     "public/live-chat-worker.js",
+    "public/player-page.js",
     "public/native-player-engine.min.js",
     "public/player-telemetry.js",
     "public/player-telemetry.min.js"

@@ -1,4 +1,6 @@
+import { buildSync } from 'esbuild';
 import { test, expect } from '@playwright/test';
+import { readWatchPageSource } from '../helpers/watch-page-source.mjs';
 import { readFileSync } from 'node:fs';
 
 async function setPlayerContent(page, html) {
@@ -1488,7 +1490,7 @@ test('recovery tickets expose typed source retry policy instead of page error pa
     expiredUrl: 'refresh-current',
     exhaustedAppend: 'avoid-current',
   });
-  const player = readFileSync('public/player-page.js', 'utf8');
+  const player = readWatchPageSource();
   expect(player).toContain("recoveryTicket.sourceRetryPolicy === 'refresh-current'");
   expect(player).not.toContain('freshnessFailure');
 });
@@ -4197,7 +4199,7 @@ test('watch seek bar uses player seek lifecycle without hard-coded buffer restor
   expect(html).toContain('player.beginSeek');
   expect(html).toContain('player.commitSeek');
   expect(html).toContain('player.endSeek');
-  const seekBar = readFileSync('public/player-page.js', 'utf8');
+  const seekBar = readWatchPageSource();
   const controls = seekBar;
   expect(seekBar).toContain("document.removeEventListener('mousemove', onPlayerSeekMouseMove)");
   expect(seekBar).toContain("document.removeEventListener('mouseup', onPlayerSeekMouseUp)");
@@ -4208,7 +4210,7 @@ test('watch seek bar uses player seek lifecycle without hard-coded buffer restor
   expect(seekBar).toContain("newHovered.el.classList.add('seek-segment-hover')");
   expect(seekBar).toContain("hoveredSegment.el.classList.remove('seek-segment-hover')");
   expect(seekBar).toContain('function renderSeekState()');
-  expect(seekBar).toContain("video.addEventListener('progress', renderSeekState)");
+  expect(seekBar).toContain("listen(video, 'progress', renderSeekState)");
   expect(seekBar).toContain('segmentFill(positionTime, segment.start, segment.end)');
   expect(seekBar).toContain('return s.end;');
   expect(seekBar).toContain('new ResizeObserver(_invalidateSeekRects)');
@@ -4230,7 +4232,7 @@ test('watch live badge uses player live-edge API and stats', async ({ request })
   expect(html).toContain('player.getStats ? player.getStats() : null');
   expect(html).toContain("typeof stats.atLiveEdge === 'boolean'");
   expect(html).toContain('stats.liveLatency');
-  const seekBar = readFileSync('public/player-page.js', 'utf8');
+  const seekBar = readWatchPageSource();
   expect(seekBar).not.toContain('video.playbackRate > 1.01');
   expect(seekBar).not.toContain('player.setPlaybackRate(1)');
   expect(html).not.toContain('video.currentTime = range.end');
@@ -4303,6 +4305,17 @@ test('watch timeline uses rounded YouTube geometry through its hover transition'
 });
 
 test('watch timeline keeps the played edge centered under the thumb across chapter and auxiliary updates', async ({ page }) => {
+  let chapters = [
+    { title: 'One', start_time: 0 },
+    { title: 'Two', start_time: 40 },
+    { title: 'Three', start_time: 70 },
+  ];
+  let releaseChapters;
+  const chapterResponse = new Promise(resolve => { releaseChapters = resolve; });
+  await page.route('**/api/stream/PLAYERTEST1/chapters*', async route => {
+    await chapterResponse;
+    await route.fulfill({ json: chapters });
+  });
   await page.goto('/auth/login');
   await page.setContent([
     '<nav><span id="stream-via"></span><span id="load-timer"></span></nav>',
@@ -4336,14 +4349,13 @@ test('watch timeline keeps the played edge centered under the thumb across chapt
   ` });
   await loadWatchPlayerRuntime(page);
   await expect(page.locator('.seek-segment')).toHaveCount(1);
+  await page.waitForFunction(() => typeof window._loadChapters === 'function');
+  releaseChapters();
+  await page.evaluate(() => window._loadChapters());
+  await expect(page.locator('.seek-segment')).toHaveCount(3);
 
   const alignment = await page.evaluate(() => {
     const video = document.getElementById('player');
-    window._chapterList = [
-      { title: 'One', start_time: 0 },
-      { title: 'Two', start_time: 40 },
-      { title: 'Three', start_time: 70 },
-    ];
     video.dispatchEvent(new Event('durationchange'));
 
     function edgeDelta() {
@@ -4379,6 +4391,16 @@ test('watch timeline keeps the played edge centered under the thumb across chapt
   expect(alignment.timeupdate).toBeLessThan(0.1);
   expect(alignment.progress).toBeLessThan(0.1);
   expect(alignment.hover).toBeLessThan(0.1);
+
+  const chapterLabel = page.locator('.current-chapter-text');
+  await expect(chapterLabel).toHaveText('Two');
+  chapters = chapters.slice(1);
+  await page.evaluate(async () => {
+    window.__timelineTime = 10;
+    await window._loadChapters();
+  });
+  await expect(chapterLabel).toHaveCount(1);
+  await expect(chapterLabel).toHaveText('');
 });
 
 test('watch user seek surfaces route through shared player seek lifecycle helper', async ({ request }) => {
@@ -4645,12 +4667,23 @@ test('thumbnail preview uses native I-frame metadata after storyboard failure', 
     route.abort();
   });
 
-  const playerRuntime = readFileSync('public/player-page.js', 'utf8');
-  const previewStart = playerRuntime.indexOf('// --- Thumbnail preview on seek bar hover ---');
-  const previewEnd = playerRuntime.indexOf('// --- Quality menu ---', previewStart);
-  expect(previewStart).toBeGreaterThanOrEqual(0);
-  expect(previewEnd).toBeGreaterThan(previewStart);
-  const source = playerRuntime.slice(previewStart, previewEnd);
+  const { text: source } = buildSync({
+    stdin: {
+      contents: `
+        import { createWatchLifecycle } from './player/watch-page/lifecycle.js';
+        import { installWatchPreviews } from './player/watch-page/previews.js';
+        installWatchPreviews({
+          ...createWatchLifecycle(), player, container, video, videoId, setPlayerGlobal,
+          timeline: { seekBarContainer, isLive: () => false, getChapters: () => null, getLiveRange, seekTimeFromMouse },
+          getStreamToken: () => 'test-token',
+        });
+      `,
+      resolveDir: process.cwd(),
+    },
+    bundle: true,
+    format: 'iife',
+    write: false,
+  }).outputFiles[0];
 
   await page.setContent(`<div id="player-container" style="width:400px;height:240px"><div id="seek" style="width:400px;height:20px"></div><video id="player"></video></div>`);
   await page.addScriptTag({ content: `
@@ -4658,16 +4691,10 @@ test('thumbnail preview uses native I-frame metadata after storyboard failure', 
     var video = document.getElementById('player');
     var seekBarContainer = document.getElementById('seek');
     var videoId = 'PLAYERTEST1';
-    var streamToken = 'test-token';
-    var isLive = false;
     var iframeCalls = [];
     function setPlayerGlobal(name, value) { window[name] = value; return value; }
-    function setPlayerTimeout(callback, delay) { return setTimeout(callback, delay); }
-    function clearPlayerTimeout(timer) { clearTimeout(timer); }
     Object.defineProperty(video, 'duration', { configurable: true, get: function () { return 100; } });
-    function safePlayerCall(fn) { try { return fn(); } catch (e) { return null; } }
     function getLiveRange() { return { start: 0, end: 100 }; }
-    function formatTime(value) { return String(value); }
     function seekTimeFromMouse(e) {
       var rect = seekBarContainer.getBoundingClientRect();
       return ((e.clientX - rect.left) / rect.width) * video.duration;
@@ -4728,7 +4755,7 @@ test('watch page renders centralized player cleanup hooks', async ({ request }) 
 
 test('watch page renders centralized non-blocking metadata and playlist startup', () => {
   const route = readFileSync('routes/player.ts', 'utf8');
-  const player = readFileSync('public/player-page.js', 'utf8');
+  const player = readWatchPageSource();
 
   expect(route).toContain('const [initialVideo, fetchedPlaylist, bootstrap, downloadedFormats] = await Promise.all([');
   expect(route).toContain('resolveWithin(videoP, INITIAL_PLAYER_DETAILS_WAIT_MS),');
@@ -4746,10 +4773,10 @@ test('watch page renders centralized non-blocking metadata and playlist startup'
   expect(player).toContain("var playlistContext = document.getElementById('player-queue-context');");
   expect(player).not.toContain("['feed', 'feedSession', 'feedStart', 'list', 'index']");
   expect(player).toMatch(
-    /video\.addEventListener\('playing', function \(\) \{[\s\S]{0,300}startSupplementalPlayerData\(\)/
+    /listen\(video, 'playing', function \(\) \{[\s\S]{0,300}startSupplementalPlayerData\(\)/
   );
   expect(player).toContain('scheduleSupplementalPlayerDataFallback();');
-  expect(player).toContain('if (window._loadDetails) window._loadDetails();');
+  expect(player).toContain('loadDetails: details.loadDetails');
   expect(player).not.toContain('// Load details immediately');
 });
 
@@ -8175,10 +8202,10 @@ test('native DASH and HLS finalize delayed VOD queues and replay after trimmed E
 });
 
 test('watch page renders centralized startup playback and event-driven autoplay-next', () => {
-  const player = readFileSync('public/player-page.js', 'utf8');
+  const player = readWatchPageSource();
   const controls = player;
   const captions = player;
-  const runtime = readFileSync('public/player-page.js', 'utf8');
+  const runtime = readWatchPageSource();
   const runtimeOwner = readFileSync('public/player-runtime.js', 'utf8');
   const appRuntime = readFileSync('public/app.js', 'utf8');
   const dashRoutes = readFileSync('routes/stream/dash-routes.ts', 'utf8');
@@ -8205,9 +8232,10 @@ test('watch page renders centralized startup playback and event-driven autoplay-
   expect(player).not.toContain('video.autoplay = true;');
   expect(player.indexOf("container.classList.add('player-ready');"))
     .toBeLessThan(player.indexOf("requestStartupPlayback('reveal');"));
-  const startupPlaybackSource = player.slice(
-    player.indexOf('function requestStartupPlayback(reason)'),
-    player.indexOf('\n      function ', player.indexOf('function requestStartupPlayback(reason)') + 1),
+  const playback = readFileSync('player/watch-page/playback.js', 'utf8');
+  const startupPlaybackSource = playback.slice(
+    playback.indexOf('function requestStartupPlayback(reason)'),
+    playback.indexOf('function loadVideo(retries, transaction)'),
   );
   expect(startupPlaybackSource).not.toContain('video.muted = true;');
   expect(player).toContain("var stored = localStorage.getItem('autoplay-next');");
@@ -8223,9 +8251,9 @@ test('watch page renders centralized startup playback and event-driven autoplay-
   expect(runtime).not.toContain("audioOnly: 'M12 3v10.55");
   expect(controls).toContain('Promise.resolve(player.setAudioOnly(audioOnlyEnabled))');
   expect(controls).toContain("container.classList.toggle('player-audio-only', !!state.active)");
-  expect(player).toContain('return queueNextUrl || playlistNextUrl || (hasTodayFeedContext ? todayNextUrl : recommendedNextUrl);');
+  expect(player).toContain("return queueNextUrl || playlistFallback || (hasTodayFeedContext ? todayNextUrl : '');");
   expect(player).toContain("fetch('/watch/queue'");
-  expect(player).toContain("syncPlaybackQueue('set-next', { item: candidate })");
+  expect(player).toContain("syncPlaybackQueue('set-next', { item: next })");
   expect(player).toContain("'/prefetch'");
   expect(player).toContain('if (currentPlaybackStarted && !isLivePlayback()) prefetchPlaybackVideo(items[0]);');
   expect(player).toContain('function preparePlaybackHandoff(item, targetUrl)');
@@ -8235,7 +8263,7 @@ test('watch page renders centralized startup playback and event-driven autoplay-
   expect(player).toContain('initialBandwidthSampleCount: qualityHint.bandwidthSamples');
   expect(player).toContain('startupTargetHeight: qualityHint.targetHeight');
   expect(player).toContain('return adoptedPlaybackHandoff ? undefined : loadVideo();');
-  expect(player).toContain('if (adoptedPlaybackHandoff.isLive) {');
+  expect(player).toContain('if (adoptedPlaybackHandoff?.isLive) {');
   expect(player).toContain("adoptedChat.dataset.mode = 'live';");
   expect(appRuntime).toContain('window._navigatePreparedWatch = async function (href, playbackHandoff)');
   expect(appRuntime).toContain('placeholderVideo.replaceWith(playbackHandoff.video);');
@@ -8252,8 +8280,8 @@ test('watch page renders centralized startup playback and event-driven autoplay-
   expect(playerRoutes).toContain("router.post('/queue', ensureAuth");
   expect(playerRoutes).toContain("router.get('/queue', ensureAuth");
   expect(styles).toMatch(/\.player-queue\s*\{[\s\S]*?position:\s*fixed;[\s\S]*?right:\s*18px;[\s\S]*?bottom:\s*18px;/);
-  expect(player).toContain("var candidateVideoId = candidate && String(candidate.videoId || '');");
-  expect(runtime).toContain("candidateVideoId !== '' + videoId + ''");
+  expect(player).toContain('var next = cleanQueueItem(candidate);');
+  expect(runtime).toContain('next.videoId === videoId');
   expect(player).toContain('function requestAutoplayAdvance()');
   expect(player).toContain("fetch('/watch/today-next'");
   expect(player).toContain('if (hasTodayFeedContext && !requestedPlaylistId)');
@@ -8261,21 +8289,21 @@ test('watch page renders centralized startup playback and event-driven autoplay-
   expect(player).toContain("'today-autoplay:' + todayFeedSession");
   expect(player).toContain('Promise.race([Promise.all(pending), deadline])');
   expect(player).not.toContain('wantsAutoplay');
-  expect(player).toContain("video.addEventListener('ended', function () {");
+  expect(player).toContain("listen(video, 'ended', function () {");
   expect(controls).toContain('if (video.loop && player.prepareLoopPlayback) player.prepareLoopPlayback();');
   expect(player).toContain("container.classList.remove('player-buffering');");
-  expect(player).toContain("video.addEventListener('pause', function () { clearBufferingIndicator(true); });");
+  expect(player).toContain("listen(video, 'pause', function () { clearBufferingIndicator(true); });");
   expect(player).toContain('var providerFinalDuration = Number(stats.vodFinalDuration) || 0;');
   expect(player).toContain('var playerLoadStartTime = startupResumeTime > 0 ? startupResumeTime : undefined;');
   expect(player).not.toContain('var playerLoadStartTime = isServerLive ? undefined : startupResumeTime;');
   expect(player).toContain('function playbackSourceFromResponse(data)');
   expect(player).toContain('if (player.loadSource) return player.loadSource(source, startTime);');
-  expect(player).toContain('return loadPlaybackSource(source, playerLoadStartTime)');
+  expect(player).toContain('return loadPlaybackSource(player, source, playerLoadStartTime)');
   expect(player).not.toContain('setProgressiveVariants');
   expect(player).toContain('var loadPromise = player.load(loadUrl, playerLoadStartTime)');
   expect(player).not.toContain('video.currentTime = resumeTime;');
   expect(player).not.toContain('video.src = data.progressive');
-  expect(player).toContain("player.addEventListener('error', onPlayerTerminalError)");
+  expect(player).toContain("listen(player, 'error', onPlayerTerminalError)");
   expect(player).toContain("if (detail.phase === 'load') return;");
   expect(player).toContain('function executeSourceRecovery(detail, terminalError)');
   expect(player).toContain("executeSourceRecovery(sourceRecoveryDetail(error, 'load'), error)");
@@ -8297,7 +8325,7 @@ test('watch page renders centralized startup playback and event-driven autoplay-
   expect(player).toContain('function beginPlayerLoadTransaction()');
   expect(player).toContain('function boundPlayerLoadTransaction(promise, transaction)');
   expect(player).toContain('Number(window.__playerLoadTransactionTimeoutMs) || 75000');
-  expect(player).toContain('return recoverStartupSource(error);');
+  expect(player).toContain('return recovery.recoverStartupSource(error);');
   expect(player).toContain('fetchWithPlayerTimeout(manifestBaseUrl, 15000, transaction.signal)');
   expect(player).toContain('waitForExtractionCompletion(transaction)');
   expect(player).toContain('function setMediaSessionAction(action, handler)');
@@ -8316,6 +8344,58 @@ test('watch page renders centralized startup playback and event-driven autoplay-
   expect(controls).toContain("localStorage.setItem('player-muted-v2', video.muted ? '1' : '0')");
   expect(controls).toContain('autoplayNextEnabled = !autoplayNextEnabled;');
   expect(controls).not.toContain("localStorage.setItem('autoplay',");
+});
+
+test('Up next prefetch waits for VOD playback and stays idle during a livestream', async ({ page }) => {
+  const bundle = buildSync({
+    entryPoints: ['player/watch-page/queue.js'], bundle: true, format: 'iife',
+    globalName: 'WatchQueueTest', write: false,
+  }).outputFiles[0].text;
+  await page.addScriptTag({ content: bundle });
+
+  const result = await page.evaluate(() => {
+    const requests = [];
+    const originalFetch = window.fetch;
+    window.fetch = url => {
+      requests.push(url);
+      return Promise.resolve(new Response(null, { status: 204 }));
+    };
+    function startQueue(live) {
+      document.body.innerHTML = `
+        <video></video><aside id="player-queue">
+          <button id="player-queue-collapse"></button><button id="player-queue-clear"></button>
+          <form id="player-queue-add"><input id="player-queue-input"></form>
+          <span id="player-queue-count"></span><div id="player-queue-list"></div>
+        </aside>`;
+      const cleanup = [];
+      const queue = window.WatchQueueTest.createWatchQueue({
+        bootstrap: { playbackQueue: { currentIndex: 0, items: [
+          { videoId: 'PLAYERTEST1' }, { videoId: 'QUEUEITEM02' },
+        ] } },
+        videoId: 'PLAYERTEST1', video: document.querySelector('video'),
+        container: document.body, nextBtn: document.createElement('button'),
+        preferences: { seamlessPlaybackHandoffAllowed: () => false }, isLivePlayback: () => live,
+        setMediaSessionAction: () => {}, setPlayerGlobal: () => {},
+        addPlayerCleanup: task => cleanup.push(task),
+      });
+      const beforePlayback = requests.splice(0);
+      queue.onPlaybackStarted();
+      queue.onPlaybackStarted();
+      const duringPlayback = requests.splice(0);
+      cleanup.forEach(task => task());
+      return { beforePlayback, duringPlayback };
+    }
+    try {
+      return { vod: startQueue(false), live: startQueue(true) };
+    } finally {
+      window.fetch = originalFetch;
+    }
+  });
+
+  expect(result).toEqual({
+    vod: { beforePlayback: [], duringPlayback: ['/api/stream/QUEUEITEM02/prefetch'] },
+    live: { beforePlayback: [], duringPlayback: [] },
+  });
 });
 
 test('Up next starts collapsed, resets after navigation, and supports adding and reordering released videos', async ({ page }) => {
@@ -9980,7 +10060,7 @@ test('offline download catalog pages prepared records and scopes visible-card lo
 });
 
 test('server download completion no longer starts an automatic browser copy', () => {
-  const player = readFileSync('public/player-page.js', 'utf8');
+  const player = readWatchPageSource();
   const app = readFileSync('public/app.js', 'utf8');
   expect(player).not.toContain('prepareForOffline(dlVideoId)');
   expect(app).not.toContain("localStorage.setItem('offline_");
@@ -9988,13 +10068,13 @@ test('server download completion no longer starts an automatic browser copy', ()
 });
 
 test('watch seek preview defers storyboard work until user interaction', () => {
-  const player = readFileSync('public/player-page.js', 'utf8');
+  const player = readWatchPageSource();
   const preview = player;
 
   expect(player).not.toContain("idleCb(function () { if (window._loadStoryboard) window._loadStoryboard(); });");
   expect(preview).toContain('var storyboardLoadPromise = null;');
-  expect(preview).toContain("seekBarContainer.addEventListener('pointerenter', requestStoryboardOnInteraction");
-  expect(preview).toContain("seekBarContainer.addEventListener('focusin', requestStoryboardOnInteraction");
+  expect(preview).toContain("listen(seekBarContainer, 'pointerenter', requestStoryboardOnInteraction");
+  expect(preview).toContain("listen(seekBarContainer, 'focusin', requestStoryboardOnInteraction");
 });
 
 test('duration batches keep concurrent SSE streams', async ({ page }) => {

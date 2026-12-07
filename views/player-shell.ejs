@@ -3,6 +3,7 @@
 <template id="player-bootstrap"><%- JSON.stringify({
   videoId: video.videoId,
   streamToken,
+  cookieOperator: typeof cookieOperator !== 'undefined' && cookieOperator,
   playbackAttemptId: typeof playbackAttemptId !== 'undefined' ? playbackAttemptId : '',
   inlineMPD: typeof inlineMPD !== 'undefined' ? inlineMPD : '',
   playerDrmServers: typeof playerDrmServers !== 'undefined' ? playerDrmServers : {},

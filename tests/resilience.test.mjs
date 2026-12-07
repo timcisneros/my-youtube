@@ -1,4 +1,5 @@
 import { describe, it, before, after } from 'node:test';
+import { readWatchPageSource } from './helpers/watch-page-source.mjs';
 import assert from 'node:assert';
 import http from 'node:http';
 import { EventEmitter } from 'node:events';
@@ -1263,7 +1264,7 @@ describe('Video detail enrichment retry policy', () => {
   it('uses root handle routes while retaining channel IDs only as the fallback path', () => {
     const serverSource = readFileSync(new URL('../server.ts', import.meta.url), 'utf8');
     const routeSource = readFileSync(new URL('../routes/channel.ts', import.meta.url), 'utf8');
-    const playerSource = readFileSync(new URL('../public/player-page.js', import.meta.url), 'utf8');
+    const playerSource = readWatchPageSource();
     const subscriptionSource = readFileSync(new URL('../views/subscriptions.ejs', import.meta.url), 'utf8');
     const playlistSource = readFileSync(new URL('../views/playlist.ejs', import.meta.url), 'utf8');
     const linkifySource = playerSource;
@@ -2136,7 +2137,7 @@ describe('Extraction performance coordination', () => {
     const hlsSource = readFileSync(new URL('../routes/stream/hls.ts', import.meta.url), 'utf8');
     const proxySource = readFileSync(new URL('../routes/stream/proxy.ts', import.meta.url), 'utf8');
     const appSource = readFileSync(new URL('../public/app.js', import.meta.url), 'utf8');
-    const playerSource = readFileSync(new URL('../public/player-page.js', import.meta.url), 'utf8');
+    const playerSource = readWatchPageSource();
     const pnpmWorkspace = readFileSync(new URL('../pnpm-workspace.yaml', import.meta.url), 'utf8');
 
     assert.match(cacheSource, /randomUUID\(\)/);
@@ -2408,7 +2409,7 @@ describe('Remaining performance coordination', () => {
     const idbSource = readFileSync(new URL('../public/idb-helpers.js', import.meta.url), 'utf8');
     const playerRouteSource = readFileSync(new URL('../routes/player.ts', import.meta.url), 'utf8');
     const playerShellSource = readFileSync(new URL('../views/player-shell.ejs', import.meta.url), 'utf8');
-    const playerRuntimeSource = readFileSync(new URL('../public/player-page.js', import.meta.url), 'utf8');
+    const playerRuntimeSource = readWatchPageSource();
     const watchTimeServiceSource = readFileSync(new URL('../lib/watch-time-service.ts', import.meta.url), 'utf8');
     const playerVideoContainerSource = readFileSync(new URL('../views/player/video-container.ejs', import.meta.url), 'utf8');
     const styleSource = readFileSync(new URL('../public/style.css', import.meta.url), 'utf8');
@@ -2440,7 +2441,7 @@ describe('Remaining performance coordination', () => {
     const cookieRouteSource = readFileSync(new URL('../routes/cookies.ts', import.meta.url), 'utf8');
     const ytdlpSource = readFileSync(new URL('../ytdlp.ts', import.meta.url), 'utf8');
     const thumbnailPreviewSource = playerRuntimeSource;
-    const playerTemplateSource = readFileSync(new URL('../public/player-page.js', import.meta.url), 'utf8');
+    const playerTemplateSource = readWatchPageSource();
     const loggerSource = readFileSync(new URL('../lib/logger.ts', import.meta.url), 'utf8');
     const todayRouteSource = readFileSync(new URL('../routes/today.ts', import.meta.url), 'utf8');
     const eventsRouteSource = readFileSync(new URL('../routes/events.ts', import.meta.url), 'utf8');
@@ -3157,7 +3158,7 @@ describe('User-visible loading deadlines', () => {
   });
 
   it('bounds player bundles, media startup, captions, downloads, and embeds', () => {
-    const player = readFileSync(new URL('../public/player-page.js', import.meta.url), 'utf8');
+    const player = readWatchPageSource();
     const captions = player;
     const embed = readFileSync(new URL('../public/embed-player.js', import.meta.url), 'utf8');
     const embedView = readFileSync(new URL('../views/embed-player.ejs', import.meta.url), 'utf8');
@@ -3181,7 +3182,7 @@ describe('User-visible loading deadlines', () => {
     assert.doesNotMatch(embedView, /setTimeout\(/);
     assert.match(runtime, /new Session\(/);
     assert.match(embed, /window\.PlayerRuntime\.create\(/);
-    assert.match(player, /window\.PlayerRuntime\.create\(/);
+    assert.match(player, /window\.PlayerRuntime\?\.create\(/);
     assert.doesNotMatch(embed, /new window\.PlaybackSession\(/);
     assert.doesNotMatch(player, /new window\.PlaybackSession\(/);
     assert.match(player, /playbackSession\.bound\([^,]+, 'source-load'\)/);
@@ -3248,17 +3249,14 @@ describe('SponsorBlock player integration', () => {
   });
 
   it('embeds the dedicated player control and SponsorBlock-compatible category behavior', () => {
-    const source = readFileSync(new URL('../public/player-page.js', import.meta.url), 'utf8');
-    const sponsorStart = source.indexOf('// --- SponsorBlock ---');
-    const sponsorEnd = source.indexOf('// --- Thumbnail preview on seek bar hover ---', sponsorStart);
-    assert.ok(sponsorStart >= 0 && sponsorEnd > sponsorStart);
-    const sponsorSource = source.slice(sponsorStart, sponsorEnd);
-    assert.match(source, /sponsorMarkers\.className = 'sponsorblock-markers'/);
+    const sponsorSource = readFileSync(new URL('../player/watch-page/sponsorblock.js', import.meta.url), 'utf8');
+    const timelineSource = readFileSync(new URL('../player/watch-page/timeline.js', import.meta.url), 'utf8');
+    assert.match(timelineSource, /sponsorMarkers\.className = 'sponsorblock-markers'/);
     assert.match(sponsorSource, /timelineSegment\.sponsorMarkers\.replaceChildren\(\)/);
     assert.match(sponsorSource, /pieceStart = Math\.max\(start, timelineSegment\.start\)/);
-    assert.match(sponsorSource, /renderTimelineOverlays = renderMarkers/);
+    assert.match(sponsorSource, /timeline\.setOverlayRenderer\(renderMarkers\)/);
     assert.match(sponsorSource, /sponsorblock-control/);
-    assert.match(sponsorSource, /rightPill\.insertBefore\(control, ccBtn\)/);
+    assert.match(sponsorSource, /controls\.addBeforeCaptions\(control\)/);
     assert.match(sponsorSource, /sponsorblock-manual-skip/);
     assert.match(sponsorSource, /\['disabled', 'show', 'manual', 'auto'\]/);
     assert.match(sponsorSource, /poi_highlight: 'manual'/);

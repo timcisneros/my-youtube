@@ -2748,6 +2748,34 @@ describe('HTTP endpoint smoke tests', () => {
     );
   });
 
+  it('removes an automatic recommendation while preserving manually queued videos', async () => {
+    const login = await httpRequest(TEST_PORT, 'POST', '/auth/free');
+    const cookie = login.headers['set-cookie']?.map(value => value.split(';')[0]).join('; ');
+    assert.ok(cookie);
+    const headers = { Cookie: cookie };
+    const currentVideoId = 'QUEUEITEM01';
+    async function updateQueue(action, data) {
+      const response = await httpRequest(TEST_PORT, 'POST', '/watch/queue', {
+        action, currentVideoId, ...data,
+      }, headers);
+      assert.strictEqual(response.status, 200);
+      return JSON.parse(response.body).items;
+    }
+
+    const recommended = await updateQueue('set-next', { item: { videoId: 'QUEUEITEM02' } });
+    assert.strictEqual(recommended[1].automatic, true);
+    await updateQueue('add', { videoId: 'QUEUEITEM03' });
+    const restored = await httpGet(TEST_PORT, '/watch/queue?v=' + currentVideoId, headers);
+    assert.strictEqual(restored.status, 200);
+    assert.strictEqual(JSON.parse(restored.body).items[1].automatic, true);
+
+    const remaining = await updateQueue('set-next', { item: null });
+    assert.deepStrictEqual(remaining.map(item => [item.videoId, item.automatic]), [
+      [currentVideoId, undefined],
+      ['QUEUEITEM03', undefined],
+    ]);
+  });
+
   it('pins Watch later in Playlists and keeps /queue as a compatibility redirect', async () => {
     const login = await httpRequest(TEST_PORT, 'POST', '/auth/free');
     const cookie = Array.isArray(login.headers['set-cookie'])

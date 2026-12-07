@@ -359,7 +359,8 @@ const hlsManifest = readText('lib/hls-manifest.ts');
   ['function appendHlsReloadParams', 'HLS reload directive handling must remain centralized and allowlisted'],
 ].forEach(([needle, message]) => assertIncludes('lib/hls-manifest.ts', hlsManifest, needle, message));
 
-const qualityMenu = readText('public/player-page.js');
+const qualityMenuSource = 'player/watch-page/settings.js';
+const qualityMenu = readText(qualityMenuSource);
 [
   ['qualityRow.button.addEventListener(\'click\', function ()', 'quality menu must rebuild from current variant tracks when opened'],
   ['rebuildQualityMenu();', 'quality menu open path must rebuild visible quality options'],
@@ -369,7 +370,7 @@ const qualityMenu = readText('public/player-page.js');
   ['return !(player.isLive && player.isLive());', 'manual quality changes must replace stale VOD bytes while preserving the live window'],
   ['player.selectVariantTrack(track, clearBufferForManualQualitySwitch());', 'manual quality changes must apply the VOD/live buffer policy'],
   ['player.selectVariantTrack(match, clearBufferForManualQualitySwitch());', 'saved quality restoration must apply the VOD/live buffer policy'],
-].forEach(([needle, message]) => assertIncludes('public/player-page.js', qualityMenu, needle, message));
+].forEach(([needle, message]) => assertIncludes(qualityMenuSource, qualityMenu, needle, message));
 
 const tsAdapterStart = nativeEngine.indexOf('function createTsTransmuxerAdapter');
 const tsAdapterEnd = tsAdapterStart === -1 ? -1 : nativeEngine.indexOf('function FirstPartyTsTransmuxer', tsAdapterStart);
@@ -407,20 +408,26 @@ const appJs = readText('public/app.js');
   ["document.getElementById('stream-via')", 'non-watch navigation must clear the stream notification badge'],
 ].forEach(([needle, message]) => assertIncludes('public/app.js', appJs, needle, message));
 
-const playerView = readText('public/player-page.js');
+const statusSource = 'player/watch-page/extraction-status.js';
+const status = readText(statusSource);
 [
   ['var statusSource = null;', 'player must track SSE status source'],
   ['var statusWs = null;', 'player must track WebSocket status source'],
   ['var statusStopped = true;', 'player must distinguish intentional status shutdown from transport failure'],
   ['var statusTimeout = 0;', 'player must track status inactivity timeout'],
   ['function armStatusTimeout()', 'player status events must have an inactivity timeout'],
-  ['statusWs.onerror = function ()', 'player must fall back when WebSocket errors'],
-  ['statusWs.onclose = function ()', 'player must handle early WebSocket close'],
+  ['socket.onerror = function ()', 'player must fall back when WebSocket errors'],
+  ['socket.onclose = function ()', 'player must handle early WebSocket close'],
   ['if (!statusStopped && !_extractionDone && !statusSource && !statusFallbackStarted)', 'intentional WebSocket close must not restart the SSE event stream'],
-  ["statusSource.addEventListener('error', function () {\n          stopStatusEvents();\n          _fireExtractionDone();", 'SSE transport failure must unblock load retry listeners'],
+  ["source.addEventListener('error', function () {\n      if (statusSource !== source) return;\n      stopStatusEvents();\n      _fireExtractionDone();", 'SSE transport failure must unblock load retry listeners'],
   ['startStatusSSE();', 'player must retain an SSE status fallback'],
   ['_fireExtractionDone();', 'status completion must unblock load retries'],
   ["stepLabels[d.step] || d.step", 'stream notification badge must render extraction status text'],
+].forEach(([needle, message]) => assertIncludes(statusSource, status, needle, message));
+
+const watchPlaybackSource = 'player/watch-page/playback.js';
+const playerView = readText(watchPlaybackSource);
+[
   ['if (finalVia) setStreamVia(finalVia);', 'stream notification badge must show final stream source on readiness'],
   ['if (window._stopLoadTimer) window._stopLoadTimer();', 'player readiness/error must stop the load timer'],
   ['if (window._finishLoadingBar) window._finishLoadingBar();', 'player readiness/error must finish the loading bar'],
@@ -432,18 +439,26 @@ const playerView = readText('public/player-page.js');
   ['if (!video.paused) startupPlaybackSettled = true;', 'startup playback must not settle until playback actually starts'],
   ['if (!isLivePlayback()) {', 'player reveal must use the live helper instead of an undefined isLive flag'],
   ["requestStartupPlayback('reveal');", 'player readiness must request startup playback independently of autoplay-next'],
+  ['queue.requestAutoplayAdvance();', 'autoplay-next must advance only after a validated end'],
+].forEach(([needle, message]) => assertIncludes(watchPlaybackSource, playerView, needle, message));
+const queueSource = 'player/watch-page/queue.js';
+const queue = readText(queueSource);
+[
   ["var stored = localStorage.getItem('autoplay-next');", 'autoplay-next must use its own persisted preference'],
-  ['return queueNextUrl || playlistNextUrl || (hasTodayFeedContext ? todayNextUrl : recommendedNextUrl);', 'autoplay-next must prefer queue and playlist order before standalone recommendations'],
+  ["return queueNextUrl || playlistFallback || (hasTodayFeedContext ? todayNextUrl : '');", 'autoplay-next must respect the edited queue and the playlist or Today fallback'],
   ['Promise.race([Promise.all(pending), deadline])', 'autoplay-next must coordinate one-shot data promises without polling'],
-  ['if (engine._internalStallWatch) return;', 'watch page must not duplicate the native engine startup stall watchdog'],
+].forEach(([needle, message]) => assertIncludes(queueSource, queue, needle, message));
+const recoverySource = 'player/watch-page/recovery.js';
+const recovery = readText(recoverySource);
+[
+  ['if (!engine._internalStallWatch && !stallTimer) stallTimer = setInterval(checkStall, 3000);', 'watch page must not duplicate the native engine startup stall watchdog'],
   ['var providerFinalDuration = Number(stats.vodFinalDuration) || 0;', 'player ended handling must honor the native provider terminal contract'],
-  ['if (video.currentTime < realDur - 5) {\n          if (!engine.isRecovering()) engine.reportStall();\n          return;', 'player ended handling must treat unverified premature ended as a stall before playlist advance'],
-  ['requestAutoplayAdvance();', 'autoplay-next must advance only after a validated end'],
-].forEach(([needle, message]) => assertIncludes('public/player-page.js', playerView, needle, message));
+  ['if (video.currentTime < realDur - 5) {\n      if (!engine.isRecovering()) engine.reportStall();\n      return;', 'player ended handling must treat unverified premature ended as a stall before playlist advance'],
+].forEach(([needle, message]) => assertIncludes(recoverySource, recovery, needle, message));
 const startupPlaybackStart = playerView.indexOf('function requestStartupPlayback(reason)');
-const startupPlaybackEnd = playerView.indexOf('\n      function ', startupPlaybackStart + 1);
+const startupPlaybackEnd = playerView.indexOf('\n    function ', startupPlaybackStart + 1);
 const startupPlaybackSource = playerView.slice(startupPlaybackStart, startupPlaybackEnd);
-assertNoAssetReference('public/player-page.js', startupPlaybackSource, 'video.muted = true;',
+assertNoAssetReference(watchPlaybackSource, startupPlaybackSource, 'video.muted = true;',
   'startup playback must not force a muted browser-policy fallback');
 
 const wsStatus = readText('lib/ws-status.ts');

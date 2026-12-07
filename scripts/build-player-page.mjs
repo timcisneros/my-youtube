@@ -8,9 +8,10 @@ import {
   gunzipSync,
   gzipSync,
 } from 'node:zlib';
-import { transformSync } from 'esbuild';
+import { buildSync, transformSync } from 'esbuild';
 
 const root = path.resolve(import.meta.dirname, '..');
+const playerPageEntry = 'player/player-page.js';
 const outputPath = path.join(root, 'public', 'player-page.js');
 const minOutputPath = path.join(root, 'public', 'player-page.min.js');
 const nativeSourcePath = path.join(root, 'public', 'native-player-engine.js');
@@ -45,10 +46,18 @@ function minify(source, sourcefile) {
   }).code;
 }
 
-// Browser behavior is authored directly in this external runtime. EJS owns
-// markup plus one serialized bootstrap envelope only; the build must never
-// derive executable source by slicing templates or rewriting template text.
-const output = fs.readFileSync(outputPath, 'utf8');
+// Keep one classic-script download for streamed watch documents and offline caches.
+const output = buildSync({
+  absWorkingDir: root,
+  entryPoints: [playerPageEntry],
+  bundle: true,
+  format: 'iife',
+  platform: 'browser',
+  target: 'es2020',
+  legalComments: 'none',
+  write: false,
+  banner: { js: `/* Generated from ${playerPageEntry} by pnpm run build:player-page. */` },
+}).outputFiles[0].text;
 const minOutput = minify(output, 'player-page.js');
 const nativeSource = fs.readFileSync(nativeSourcePath, 'utf8');
 const telemetryOutput = fs.readFileSync(telemetryOutputPath, 'utf8');
@@ -175,6 +184,7 @@ function pruneUnretainedAddressedAssets(directory) {
 }
 
 if (process.argv.includes('--check')) {
+  const currentOutput = fs.existsSync(outputPath) ? fs.readFileSync(outputPath, 'utf8') : '';
   const currentMin = fs.existsSync(minOutputPath) ? fs.readFileSync(minOutputPath, 'utf8') : '';
   const currentNativeMin = fs.existsSync(nativeMinOutputPath) ? fs.readFileSync(nativeMinOutputPath, 'utf8') : '';
   const currentTelemetry = fs.existsSync(telemetryOutputPath) ? fs.readFileSync(telemetryOutputPath, 'utf8') : '';
@@ -220,7 +230,7 @@ if (process.argv.includes('--check')) {
       && !!currentRevision
       && JSON.stringify(currentRevision.files) === JSON.stringify(currentAddressedFiles);
   } catch {}
-  if (currentMin !== minOutput || currentNativeMin !== nativeMinOutput
+  if (currentOutput !== output || currentMin !== minOutput || currentNativeMin !== nativeMinOutput
     || currentTelemetry !== telemetryOutput || currentTelemetryMin !== telemetryMinOutput
     || currentServiceWorker !== serviceWorkerOutput || !compressedAssetsCurrent
     || !addressedAssetsCurrent || !addressedAssetsManifestCurrent) {
@@ -228,6 +238,7 @@ if (process.argv.includes('--check')) {
     process.exitCode = 1;
   }
 } else {
+  fs.writeFileSync(outputPath, output);
   fs.writeFileSync(minOutputPath, minOutput);
   fs.writeFileSync(nativeMinOutputPath, nativeMinOutput);
   fs.writeFileSync(telemetryOutputPath, telemetryOutput);

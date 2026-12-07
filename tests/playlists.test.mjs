@@ -1,4 +1,5 @@
 import { describe, it } from 'node:test';
+import { readWatchPageSource } from './helpers/watch-page-source.mjs';
 import assert from 'node:assert';
 import { readFileSync } from 'node:fs';
 import { parseChannelBrowseMetadata } from '../youtube/channel-metadata.js';
@@ -16,7 +17,7 @@ const playlistLibraryViewSource = readFileSync(new URL('../views/playlists.ejs',
 const channelViewSource = readFileSync(new URL('../views/channel.ejs', import.meta.url), 'utf8');
 const channelRouteSource = readFileSync(new URL('../routes/channel.ts', import.meta.url), 'utf8');
 const playerRouteSource = readFileSync(new URL('../routes/player.ts', import.meta.url), 'utf8');
-const playerViewSource = readFileSync(new URL('../public/player-page.js', import.meta.url), 'utf8');
+const playerViewSource = readWatchPageSource();
 const playerVideoContainerSource = readFileSync(new URL('../views/player/video-container.ejs', import.meta.url), 'utf8');
 const playerLinkifySource = playerViewSource;
 const appSource = readFileSync(new URL('../public/app.js', import.meta.url), 'utf8');
@@ -294,7 +295,7 @@ describe('playlist parsing', () => {
     assert.match(playerViewSource, /playlistQueueContext = \{/);
     assert.match(playerViewSource, /playlistWatchUrls\[item\.videoId\] = item\.watchUrl/);
     assert.match(playerViewSource, /playbackQueueItemUrl\(items\[0\]\)/);
-    assert.match(playerViewSource, /queueItems = queueItems\.slice\(queueStart, queueStart \+ 100\)/);
+    assert.match(playerViewSource, /playableItems\.slice\(start, start \+ 100\)/);
     assert.match(playerVideoContainerSource, /id="player-queue-context"/);
     assert.match(playerVideoContainerSource, /id="player-queue-source"/);
     assert.doesNotMatch(playerVideoContainerSource, /player-playlist-panel/);
