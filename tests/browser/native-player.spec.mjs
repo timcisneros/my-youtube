@@ -1,4 +1,4 @@
-import { test, expect } from '@playwright/test';
+import { test, expect } from './fixtures.mjs';
 import { execFileSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { buildSync } from 'esbuild';
@@ -24557,8 +24557,11 @@ test('native HLS MPEG-TS muxed audio/video plays without Shaka fallback', async 
     video.muted = true;
     video.canPlayType = () => '';
     window.__postStartWaitingCount = 0;
+    // A startup seek can set a nonzero media time before playback begins.
+    let playbackStarted = false;
+    video.addEventListener('playing', () => { playbackStarted = true; }, { once: true });
     video.addEventListener('waiting', () => {
-      if (video.currentTime > 0) window.__postStartWaitingCount++;
+      if (playbackStarted) window.__postStartWaitingCount++;
     });
     const engine = new window.PlayerEngine(video, { videoId: 'PLAYERTEST1', streamToken: '' });
     window.__engine = engine;

@@ -1,4 +1,4 @@
-import { test, expect } from '@playwright/test';
+import { test, expect } from './fixtures.mjs';
 
 test('one playback deadline spans source fallback instead of restarting', async ({ page }) => {
   await page.goto('/auth/login');
