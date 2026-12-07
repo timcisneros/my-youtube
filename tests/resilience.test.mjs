@@ -610,7 +610,7 @@ describe('Deployment asset caching', () => {
     assert.match(dockerignore, /^tmp$/m);
     assert.match(compose, /edge:[\s\S]*target: edge/);
     assert.match(composeNginx, /include \/etc\/nginx\/runtime\/active-upstream\.conf/);
-    assert.match(composeNginx, /location ~ \^\/\(\?:assets\/[\s\S]*?proxy_pass http:\/\/app_web/);
+    assert.match(composeNginx, /location ~ "\^\/\(\?:assets\/[\s\S]*?proxy_pass http:\/\/app_web/);
     assert.doesNotMatch(composeNginx, /root \/srv\/my-youtube\/public;/);
   });
 });
