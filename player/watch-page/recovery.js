@@ -26,7 +26,7 @@ function clearWatchStallTimer() {
 }
 
 export function createWatchRecovery({
-  video, container, engine, player, playbackSession, manifestBaseUrl, expectedDuration,
+  video, container, engine, player, playbackSession, manifestBaseUrl, manifestRequestTimeoutMs = 0, expectedDuration,
   isLivePlayback, safePlayerCall, listen, setPlayerGlobal,
   startStatusEvents, setStreamVia, fetchWithPlayerTimeout,
   beginPlayerLoadTransaction, requireCurrentPlayerLoadTransaction, boundPlayerLoadTransaction,
@@ -85,7 +85,7 @@ export function createWatchRecovery({
     setStreamVia('switching stream...');
     startStatusEvents();
 
-    var recovery = fetchWithPlayerTimeout(fallbackUrl, 30000, transaction.signal).then(function (result) {
+    var recovery = fetchWithPlayerTimeout(fallbackUrl, Math.max(30000, manifestRequestTimeoutMs), transaction.signal).then(function (result) {
       requireCurrentPlayerLoadTransaction(transaction);
       var response = result.response;
       if ((response.headers.get('content-type') || '').includes('json')) {

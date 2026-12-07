@@ -16,6 +16,7 @@ import {
   subscriptionFeedRefreshTopic,
 } from '../youtube/index.js';
 import { buildMPD } from './stream/index.js';
+import { EXTRACTION_WAIT_MS } from './stream/extraction.js';
 import { mpdCache } from './stream/shared.js';
 import { playbackDatabase as db } from '../lib/database-repositories.js';
 import { normalizeExploreSessionId } from '../lib/explore-session.js';
@@ -47,6 +48,8 @@ const INITIAL_PLAYER_DETAILS_WAIT_MS = Math.max(250,
   Number(operationalEnvironment.INITIAL_PLAYER_DETAILS_WAIT_MS) || 750);
 const PLAYER_OPTIONAL_DATA_WAIT_MS = Math.max(250,
   Number(operationalEnvironment.PLAYER_OPTIONAL_DATA_WAIT_MS) || 1_000);
+// Keep time for manifest construction after the bounded extraction wait.
+const PLAYER_MANIFEST_REQUEST_TIMEOUT_MS = EXTRACTION_WAIT_MS + 15_000;
 
 type AutoplayNextCandidate = {
   videoId: string;
@@ -428,6 +431,7 @@ router.get('/', ensureAuth, async (req, res) => {
       streamToken,
       cookieOperator: canManageYouTubeCookies(req),
       playbackAttemptId,
+      manifestRequestTimeoutMs: PLAYER_MANIFEST_REQUEST_TIMEOUT_MS,
       exploreSessionId: normalizeExploreSessionId(req.query.exploreSession),
       currentRating: safeBootstrap.rating,
       savedPosition,

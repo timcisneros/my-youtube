@@ -1371,6 +1371,52 @@ test('adaptive providers requeue failed media after server recovery', async ({ p
   });
 });
 
+test('watch startup waits for the configured extraction budget before buffering', async ({ page }) => {
+  const manifestRequested = Promise.withResolvers();
+  const releaseManifest = Promise.withResolvers();
+  await page.route('**/api/stream/PLAYERTEST1/dash.mpd**', async route => {
+    manifestRequested.resolve();
+    await releaseManifest.promise;
+    await route.fulfill({
+      json: {
+        source: {
+          type: 'progressive',
+          url: '/api/stream/PLAYERTEST1/progressive.mp4',
+          mimeType: 'video/mp4',
+        },
+      },
+    });
+  });
+  await page.route('**/watch/details?v=PLAYERTEST1', route => route.fulfill({ json: {} }));
+  await page.goto('/auth/login');
+  await page.clock.install();
+  await page.setContent([
+    '<nav><span id="stream-via"></span><span id="load-timer"></span></nav>',
+    '<main><div class="player-embed" id="player-container">',
+    '<div class="player-loading"><div class="player-spinner"></div></div>',
+    '<video id="player" class="player-video" muted playsinline></video></div></main>',
+    '<template id="player-bootstrap">', JSON.stringify({
+      videoId: 'PLAYERTEST1', title: 'Slow extraction fixture',
+      manifestRequestTimeoutMs: 145_000, duration: 6,
+    }), '</template>',
+  ].join(''));
+
+  try {
+    await loadWatchPlayerRuntime(page);
+    await manifestRequested.promise;
+    // Exercise the watch transaction, session, and native fetch deadlines
+    // without waiting two minutes of wall time for a fixture manifest.
+    await page.clock.fastForward(125_000);
+    expect(await page.evaluate(() => window._playbackSession.terminal)).toBe(false);
+  } finally {
+    releaseManifest.resolve();
+  }
+
+  await expect(page.locator('#player-container')).toHaveClass(/player-ready/);
+  await page.waitForFunction(() => document.getElementById('player').currentTime > 0);
+  await expectNativePlayback(page, { provider: 'native-url' });
+});
+
 test('watch recovery advances again when the first alternate source also fails', async ({ page }) => {
   const avoided = [];
   await page.route('**/api/stream/PLAYERTEST1/dash.mpd**', route => {

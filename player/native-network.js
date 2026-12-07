@@ -103,7 +103,7 @@ NativeNetworkingEngine.prototype._attemptRequest = function (type, request, opts
     else opts.signal.addEventListener('abort', abortFromCaller, { once: true });
   }
   this._activeRequestControllers.push(requestController);
-  var timedSignal = createTimedRequestSignal(requestController.signal, networkTimeoutFor(type, opts));
+  var timedSignal = createTimedRequestSignal(requestController.signal, networkTimeoutFor(type, opts, this.engine, uri));
   function cleanupRequest() {
     timedSignal.cleanup();
     removeItem(self._activeRequestControllers, requestController);
@@ -396,7 +396,7 @@ function nativeNetworkRequest(engine, type, request, opts) {
     headers: request.headers || {}
   };
   opts = opts || {};
-  var timedSignal = createTimedRequestSignal(opts.signal, networkTimeoutFor(type, opts));
+  var timedSignal = createTimedRequestSignal(opts.signal, networkTimeoutFor(type, opts, engine, uri));
   init.signal = timedSignal.signal;
   if (request.body != null) init.body = request.body;
   var fetchUri = engine ? stampUri(engine, uri) : uri;
@@ -424,10 +424,15 @@ function nativeNetworkRequest(engine, type, request, opts) {
   });
 }
 
-function networkTimeoutFor(type, opts) {
+function networkTimeoutFor(type, opts, engine, uri) {
   var configured = Number(opts && opts.timeoutMs);
   if (isFinite(configured) && configured > 0) return configured;
-  if (type === NativeNetworkingEngine.RequestType.MANIFEST) return MANIFEST_REQUEST_TIMEOUT_MS;
+  if (type === NativeNetworkingEngine.RequestType.MANIFEST) {
+    var applicationTimeout = Number(engine?._player?.config?.manifest?.requestTimeoutMs);
+    if (Number.isFinite(applicationTimeout) && applicationTimeout > MANIFEST_REQUEST_TIMEOUT_MS
+      && isApplicationStreamRequest(uri)) return applicationTimeout;
+    return MANIFEST_REQUEST_TIMEOUT_MS;
+  }
   if (type === NativeNetworkingEngine.RequestType.SEGMENT) return SEGMENT_REQUEST_TIMEOUT_MS;
   if (type === NativeNetworkingEngine.RequestType.KEY || type === NativeNetworkingEngine.RequestType.LICENSE) return AUX_REQUEST_TIMEOUT_MS;
   return 30000;

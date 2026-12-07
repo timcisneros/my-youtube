@@ -2,13 +2,11 @@ import { safePlayerCall } from './lifecycle.js';
 import { activePlaybackSourceType } from './recovery.js';
 
 export function createWatchLoadTransactions({
-  engine, player, video, container, playbackSession, onExtractionDone,
+  engine, player, video, container, playbackSession, onExtractionDone, sourceLoadTimeoutMs = 75_000,
   addPlayerCleanup, setPlayerTimeout, clearPlayerTimeout
 }) {
   var playerLoadTransactionGeneration = 0;
   var activePlayerLoadTransaction = null;
-  var playerLoadTransactionTimeoutMs = Math.max(1000,
-    Number(window.__playerLoadTransactionTimeoutMs) || 75000);
   var sessionSignal = playbackSession?.controller?.signal;
 
   function playerLoadAbortError() {
@@ -64,7 +62,7 @@ export function createWatchLoadTransactions({
         // terminal error with that generation so the UI accepts it while
         // stale work from the cancelled attempts is ignored.
         err.loadGeneration = engine._loadGeneration;
-      }, playerLoadTransactionTimeoutMs);
+      }, sourceLoadTimeoutMs);
     });
     var transactionPromise = Promise.race([promise, deadline]).finally(function () {
       if (timer) clearPlayerTimeout(timer);

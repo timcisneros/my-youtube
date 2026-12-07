@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { chmodSync, copyFileSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -262,8 +262,94 @@ test('production workflow deploys only successful master pushes from CI', () => 
   assert.equal(releaseJobCondition(workflow, 'publish'), [
     '!cancelled()',
     "needs.prepare.result == 'success'",
+    "needs.prepare.outputs.eligible == 'true'",
     "(github.event_name == 'workflow_run' || needs.verify.result == 'success')",
   ].join(' && '));
+});
+
+test('automatic releases skip stale master commits and manual releases can select a ref', t => {
+  const root = mkdtempSync(join(tmpdir(), 'my-youtube-release-head-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const current = 'a'.repeat(40);
+  const previous = 'b'.repeat(40);
+  writeFileSync(join(root, 'git'), [
+    '#!/bin/sh',
+    'test "$*" = "ls-remote --exit-code origin refs/heads/master" || exit 1',
+    'test "$FAIL_REMOTE" != 1 || exit 1',
+    'printf "%s\\trefs/heads/master\\n" "$REMOTE_SHA"',
+    '',
+  ].join('\n'), { mode: 0o755 });
+  function check(sha, event, extra = {}) {
+    return spawnSync('sh', [join(repositoryRoot, 'scripts/check-production-release-head.sh'), sha, event], {
+      encoding: 'utf8',
+      env: { ...process.env, PATH: root + ':' + process.env.PATH, REMOTE_SHA: current, ...extra },
+    });
+  }
+  assert.equal(check(current, 'workflow_run').stdout.trim(), 'true');
+  assert.equal(check(previous, 'workflow_run').stdout.trim(), 'false');
+  assert.equal(check(previous, 'workflow_dispatch', { FAIL_REMOTE: '1' }).stdout.trim(), 'true');
+  assert.equal(check(current, 'workflow_run', { FAIL_REMOTE: '1' }).status, 1);
+
+  const workflow = readFileSync(join(repositoryRoot, '.github/workflows/production-release.yml'), 'utf8');
+  assert.match(workflow, /concurrency:\s*\n\s+group: production-release\s*\n\s+queue: max/);
+  assert.equal(workflow.match(/sh scripts\/check-production-release-head\.sh/g)?.length, 2);
+  assert.match(workflow, /name: Upload release controller\n\s+if: steps\.head\.outputs\.eligible == 'true'/);
+  assert.match(workflow, /name: Deploy and verify\n\s+if: steps\.head\.outputs\.eligible == 'true'/);
+  assert.match(workflow, /name: Retain this healthy edge generation[^\n]*\n\s+if: steps\.head\.outputs\.eligible == 'true'/);
+});
+
+test('release publication reuses a matching immutable digest and fails closed on registry errors', t => {
+  const root = mkdtempSync(join(tmpdir(), 'my-youtube-release-images-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const revision = 'a'.repeat(40);
+  const digest = 'sha256:' + 'c'.repeat(64);
+  const source = 'https://github.com/example/my-youtube';
+  const image = 'ghcr.io/example/my-youtube-app:' + revision;
+  writeFileSync(join(root, 'docker'), [
+    '#!/bin/sh',
+    'case "$1 $2 $3" in',
+    '  "buildx imagetools inspect")',
+    '    case "$REGISTRY_RESULT" in',
+    '      missing) echo "manifest unknown" >&2; exit 1 ;;',
+    '      denied) echo "unauthorized: token expired" >&2; exit 1 ;;',
+    '      context) echo "ERROR: docker context: not found" >&2; exit 1 ;;',
+    '    esac',
+    '    printf \'{"digest":"%s"}\\n\' "$IMAGE_DIGEST" ;;',
+    '  "image inspect "*) printf \'%s\\n\' "$IMAGE_LABELS" ;;',
+    '  "pull "*) test "$2" = "ghcr.io/example/my-youtube-app@$IMAGE_DIGEST" ;;',
+    '  *) exit 2 ;;',
+    'esac',
+    '',
+  ].join('\n'), { mode: 0o755 });
+  function inspect(extra = {}) {
+    return spawnSync('sh', [join(repositoryRoot, 'scripts/published-release-digest.sh'), image, revision, source], {
+      encoding: 'utf8',
+      env: {
+        ...process.env, PATH: root + ':' + process.env.PATH, IMAGE_DIGEST: digest,
+        IMAGE_LABELS: JSON.stringify({
+          'org.opencontainers.image.revision': revision,
+          'org.opencontainers.image.source': source,
+        }),
+        ...extra,
+      },
+    });
+  }
+  const existing = inspect();
+  assert.equal(existing.status, 0, existing.stderr);
+  assert.equal(existing.stdout.trim(), digest);
+  const missing = inspect({ REGISTRY_RESULT: 'missing' });
+  assert.equal(missing.status, 0, missing.stderr);
+  assert.equal(missing.stdout, '');
+  assert.equal(inspect({ REGISTRY_RESULT: 'denied' }).status, 1);
+  assert.equal(inspect({ REGISTRY_RESULT: 'context' }).status, 1);
+  assert.equal(inspect({ IMAGE_LABELS: '{}' }).status, 1);
+  assert.notEqual(inspect({ IMAGE_DIGEST: 'not-a-digest' }).status, 0);
+
+  const workflow = readFileSync(join(repositoryRoot, '.github/workflows/production-release.yml'), 'utf8');
+  for (const component of ['app', 'edge']) {
+    assert.match(workflow, new RegExp("id: " + component + "\\n\\s+if: steps\\.published\\.outputs\\." + component + "_digest == ''"));
+    assert.match(workflow, new RegExp("subject-digest: .*steps\\." + component + "\\.outputs\\.digest \\|\\| steps\\.published\\.outputs\\." + component + "_digest"));
+  }
 });
 
 test('live quality certification uses the version-pinned Playwright browser by default', () => {

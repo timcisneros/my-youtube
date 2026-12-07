@@ -5,7 +5,7 @@ import { loadPlaybackSource, playbackSourceFromResponse, playbackSourceVia } fro
 
 export function createWatchPlayback({
   bootstrap, videoId, video, container, engine, player, playbackSession, adoptedPlaybackHandoff,
-  audioOnlyEnabled, status, signal, listen, setPlayerGlobal,
+  audioOnlyEnabled, startupTimeouts, status, signal, listen, setPlayerGlobal,
   addPlayerCleanup, setPlayerTimeout, clearPlayerTimeout, withPlayerRequestDeadline
 }) {
   var finalVia = adoptedPlaybackHandoff && engine.getVia ? engine.getVia() : '';
@@ -26,6 +26,7 @@ export function createWatchPlayback({
     fetchWithPlayerTimeout, waitForExtractionCompletion
   } = createWatchLoadTransactions({
     engine, player, video, container, playbackSession, onExtractionDone: status.onExtractionDone,
+    sourceLoadTimeoutMs: startupTimeouts.sourceLoadMs,
     addPlayerCleanup, setPlayerTimeout, clearPlayerTimeout
   });
 
@@ -98,6 +99,7 @@ export function createWatchPlayback({
   });
 
   if (adoptedPlaybackHandoff) player.configure('streaming.bufferingGoal', 30);
+  if (startupTimeouts.manifestMs) player.configure('manifest.requestTimeoutMs', startupTimeouts.manifestMs);
   player.configure('streaming.audioOnly', audioOnlyEnabled);
   var playerDrmServers = bootstrap.playerDrmServers || {};
   if (playerDrmServers && Object.keys(playerDrmServers).length) {
@@ -302,7 +304,7 @@ export function createWatchPlayback({
         if (isStartupTimeoutError(dashErr)) throw dashErr;
         // Check if server returned HLS/progressive JSON (don't use ?refresh=1 here --
         // caches were just populated by the player.load above)
-        return fetchWithPlayerTimeout(manifestBaseUrl, 15000, transaction.signal).then(function (result) {
+        return fetchWithPlayerTimeout(manifestBaseUrl, startupTimeouts.manifestMs || 15000, transaction.signal).then(function (result) {
           requireCurrentPlayerLoadTransaction(transaction);
           var resp = result.response;
           var ct = resp.headers.get('content-type') || '';
@@ -352,6 +354,7 @@ export function createWatchPlayback({
     progress.bindExitCheckpoint();
     var recovery = createWatchRecovery({
       video, container, engine, player, playbackSession, manifestBaseUrl,
+      manifestRequestTimeoutMs: startupTimeouts.manifestMs,
       expectedDuration: Number(bootstrap.duration) || 0,
       isLivePlayback, safePlayerCall, listen, setPlayerGlobal,
       startStatusEvents, setStreamVia, fetchWithPlayerTimeout,
@@ -540,7 +543,7 @@ export function createWatchPlayback({
           if (!scheduledConnectSessionStarted && playbackSession && playbackSession.resumeDeadline) {
             scheduledConnectSessionStarted = true;
             playbackSession.resumeDeadline(
-              Math.max(1000, Number(window.__visiblePlayerTimeoutMs) || 95000),
+              startupTimeouts.sessionMs,
               'scheduled-connect',
               { scheduledStart: err.scheduledStart }
             );
@@ -556,7 +559,7 @@ export function createWatchPlayback({
           withPlayerRequestDeadline(function (signal) {
             signal.addEventListener('abort', abortCurrentLoad, { once: true });
             return loadVideo();
-          }, 45000, 'Stream connection timed out').then(function () {
+          }, startupTimeouts.manifestMs ? startupTimeouts.sourceLoadMs : 45000, 'Stream connection timed out').then(function () {
             activateSuccessfulLoad({
               reconnect: true,
               onReveal: function () {

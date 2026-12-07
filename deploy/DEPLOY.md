@@ -25,10 +25,11 @@ reaching your users.
 ## Production Releases
 
 Use `.github/workflows/production-release.yml` for releases to the small-host
-production profile. Every successful `CI` run caused by a push to `master`
-automatically releases that exact tested commit. Pull requests and failed or
-cancelled CI runs never deploy. The workflow can also be started manually for a
-specific commit, tag, or branch; manual releases repeat the complete verification
+production profile. A successful `CI` run caused by a push to `master`
+automatically releases that exact tested commit if it is still the branch tip.
+The workflow checks the branch again before deployment and skips superseded runs.
+Pull requests and failed or cancelled CI runs never deploy. The workflow can also
+be started manually for a specific commit, tag, or branch; manual releases repeat the complete verification
 gate before publishing. A release is built once and published as separate
 application and edge images. The production host never runs `git pull`,
 `pnpm install`, or `docker compose build`.
@@ -88,7 +89,9 @@ on the `production` environment. Add a required reviewer if you prefer CI-approv
 releases to pause for a human deployment approval. In either mode, GitHub resolves
 the release to a full commit SHA, publishes non-overwritable SHA tags with
 provenance attestations, verifies the application through the production edge,
-and then performs the health-gated blue/green handoff. **Production release** can
+and then performs the health-gated blue/green handoff. A rerun reuses any
+published image whose revision and source labels match, then verifies the
+resulting pair through the edge contract. **Production release** can
 still be run manually to redeploy another ref; that path runs the full release
 test suite itself because it is not inheriting a completed `CI` run.
 

@@ -13,6 +13,7 @@ import { createWatchProgress } from './watch-page/progress.js';
 import { createWatchQueue, createWatchQueuePreferences } from './watch-page/queue.js';
 import { startWatchRuntime } from './watch-page/runtime-startup.js';
 import { installWatchSponsorBlock } from './watch-page/sponsorblock.js';
+import { resolveWatchStartupTimeouts } from './watch-page/startup-timeouts.js';
 import { createWatchSeek, installWatchTimeline } from './watch-page/timeline.js';
 
 function readPlayerBootstrap() {
@@ -34,6 +35,7 @@ function nextTask() {
 
 function mountWatchPage() {
   const bootstrap = readPlayerBootstrap();
+  const startupTimeouts = resolveWatchStartupTimeouts(bootstrap);
   const videoId = String(bootstrap.videoId || '');
   const initialVideo = document.getElementById('player');
   const adoptedPlaybackHandoff = adoptPlaybackHandoff(bootstrap, videoId, initialVideo);
@@ -46,7 +48,7 @@ function mountWatchPage() {
       videoId,
       streamToken: String(bootstrap.streamToken || ''),
       attemptId: bootstrap.playbackAttemptId,
-      deadlineMs: Math.max(1000, Number(window.__visiblePlayerTimeoutMs) || 95000),
+      deadlineMs: startupTimeouts.sessionMs,
       engine: adoptedPlaybackHandoff?.engine
     });
   }
@@ -100,7 +102,7 @@ function mountWatchPage() {
       const queuePreferences = createWatchQueuePreferences();
       const status = createWatchExtractionStatus(feature);
       const playback = createWatchPlayback({
-        ...feature, playbackSession, status, adoptedPlaybackHandoff, audioOnlyEnabled
+        ...feature, playbackSession, status, adoptedPlaybackHandoff, audioOnlyEnabled, startupTimeouts
       });
       const { isServerLive, isLivePlayback, getStreamToken } = playback;
       const playerSeekTo = createWatchSeek({ video, engine, player });

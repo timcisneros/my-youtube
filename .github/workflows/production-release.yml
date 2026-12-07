@@ -18,7 +18,7 @@ permissions:
 
 concurrency:
   group: production-release
-  cancel-in-progress: false
+  queue: max
 
 jobs:
   prepare:
@@ -32,10 +32,15 @@ jobs:
       release_sha: ${{ steps.release.outputs.sha }}
       app_image: ${{ steps.release.outputs.app_image }}
       edge_image: ${{ steps.release.outputs.edge_image }}
+      eligible: ${{ steps.release.outputs.eligible }}
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: ${{ github.workflow_sha }}
+      - uses: actions/checkout@v4
+        with:
           ref: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.head_sha || inputs.ref }}
+          path: candidate
       - id: release
         name: Resolve immutable release identifiers
         shell: bash
@@ -43,7 +48,10 @@ jobs:
           owner="${GITHUB_REPOSITORY_OWNER,,}"
           image_name="${GITHUB_REPOSITORY#*/}"
           image_name="${image_name,,}"
-          printf 'sha=%s\n' "$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          release_sha=$(git -C candidate rev-parse HEAD)
+          eligible=$(sh scripts/check-production-release-head.sh "$release_sha" "$GITHUB_EVENT_NAME")
+          printf 'sha=%s\n' "$release_sha" >> "$GITHUB_OUTPUT"
+          printf 'eligible=%s\n' "$eligible" >> "$GITHUB_OUTPUT"
           printf 'app_image=ghcr.io/%s/%s-app\n' "$owner" "$image_name" >> "$GITHUB_OUTPUT"
           printf 'edge_image=ghcr.io/%s/%s-edge\n' "$owner" "$image_name" >> "$GITHUB_OUTPUT"
 
@@ -119,6 +127,7 @@ jobs:
     if: >-
       !cancelled() &&
       needs.prepare.result == 'success' &&
+      needs.prepare.outputs.eligible == 'true' &&
       (github.event_name == 'workflow_run' || needs.verify.result == 'success')
     runs-on: ubuntu-latest
     permissions:
@@ -129,6 +138,11 @@ jobs:
     outputs:
       retained_assets: ${{ steps.runtime-assets.outputs.retained_assets }}
     steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.workflow_sha }}
+      - name: Save the publishing helper from the release workflow revision
+        run: cp scripts/published-release-digest.sh "$RUNNER_TEMP/"
       - uses: actions/checkout@v4
         with:
           ref: ${{ needs.prepare.outputs.release_sha }}
@@ -154,20 +168,20 @@ jobs:
             exit 1
           fi
           printf 'retained_assets=%s\n' "$retained_assets" >> "$GITHUB_OUTPUT"
-      - name: Refuse to overwrite an existing release
+      - id: published
+        name: Resolve already published release images
+        shell: bash
         env:
           APP_TAG: ${{ needs.prepare.outputs.app_image }}:${{ needs.prepare.outputs.release_sha }}
           EDGE_TAG: ${{ needs.prepare.outputs.edge_image }}:${{ needs.prepare.outputs.release_sha }}
+          RELEASE_SHA: ${{ needs.prepare.outputs.release_sha }}
         run: |
-          if docker buildx imagetools inspect "$APP_TAG" >/dev/null 2>&1; then
-            echo "Release image already exists: $APP_TAG" >&2
-            exit 1
-          fi
-          if docker buildx imagetools inspect "$EDGE_TAG" >/dev/null 2>&1; then
-            echo "Release image already exists: $EDGE_TAG" >&2
-            exit 1
-          fi
+          source_repo="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY"
+          app_digest=$(sh "$RUNNER_TEMP/published-release-digest.sh" "$APP_TAG" "$RELEASE_SHA" "$source_repo")
+          edge_digest=$(sh "$RUNNER_TEMP/published-release-digest.sh" "$EDGE_TAG" "$RELEASE_SHA" "$source_repo")
+          printf 'app_digest=%s\nedge_digest=%s\n' "$app_digest" "$edge_digest" >> "$GITHUB_OUTPUT"
       - id: app
+        if: steps.published.outputs.app_digest == ''
         name: Build and publish application image
         uses: docker/build-push-action@v6
         with:
@@ -181,6 +195,7 @@ jobs:
           cache-from: type=gha,scope=production-images
           cache-to: type=gha,mode=max,scope=production-images
       - id: edge
+        if: steps.published.outputs.edge_digest == ''
         name: Build and publish edge image
         uses: docker/build-push-action@v6
         with:
@@ -197,13 +212,13 @@ jobs:
         uses: actions/attest-build-provenance@v2
         with:
           subject-name: ${{ needs.prepare.outputs.app_image }}
-          subject-digest: ${{ steps.app.outputs.digest }}
+          subject-digest: ${{ steps.app.outputs.digest || steps.published.outputs.app_digest }}
           push-to-registry: true
       - name: Attest edge image
         uses: actions/attest-build-provenance@v2
         with:
           subject-name: ${{ needs.prepare.outputs.edge_image }}
-          subject-digest: ${{ steps.edge.outputs.digest }}
+          subject-digest: ${{ steps.edge.outputs.digest || steps.published.outputs.edge_digest }}
           push-to-registry: true
 
   edge-contract:
@@ -268,13 +283,25 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: ${{ github.workflow_sha }}
+      - id: head
+        name: Recheck master before production deployment
+        shell: bash
+        run: |
+          eligible=$(sh scripts/check-production-release-head.sh "$RELEASE_SHA" "$GITHUB_EVENT_NAME")
+          printf 'eligible=%s\n' "$eligible" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@v4
+        if: steps.head.outputs.eligible == 'true'
+        with:
           ref: ${{ needs.prepare.outputs.release_sha }}
       - uses: docker/login-action@v3
+        if: steps.head.outputs.eligible == 'true'
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
       - name: Validate deployment configuration
+        if: steps.head.outputs.eligible == 'true'
         shell: bash
         run: |
           : "${PROD_HOST:?Set the production environment variable PRODUCTION_HOST}"
@@ -285,6 +312,7 @@ jobs:
           [[ "$PROD_USER" =~ ^[a-z_][a-z0-9_-]*$ ]]
           [[ "$PROD_PATH" =~ ^/[a-zA-Z0-9._/-]+$ ]]
       - name: Configure SSH
+        if: steps.head.outputs.eligible == 'true'
         shell: bash
         run: |
           install -d -m 700 "$HOME/.ssh"
@@ -292,6 +320,7 @@ jobs:
           printf '%s\n' "$PROD_KNOWN_HOSTS" > "$HOME/.ssh/known_hosts"
           chmod 600 "$HOME/.ssh/production" "$HOME/.ssh/known_hosts"
       - name: Upload release controller
+        if: steps.head.outputs.eligible == 'true'
         shell: bash
         run: |
           ssh -i "$HOME/.ssh/production" "$PROD_USER@$PROD_HOST" \
@@ -303,6 +332,7 @@ jobs:
           scp -i "$HOME/.ssh/production" deploy/nginx-compose.conf \
             "$PROD_USER@$PROD_HOST:$PROD_PATH/deploy/nginx-compose.conf"
       - name: Deploy and verify
+        if: steps.head.outputs.eligible == 'true'
         shell: bash
         run: |
           printf -v remote_command \
@@ -310,6 +340,7 @@ jobs:
             "$PROD_PATH" "$APP_IMAGE" "$EDGE_IMAGE" "$RELEASE_SHA" "$PUBLIC_HEALTH_URL"
           ssh -i "$HOME/.ssh/production" "$PROD_USER@$PROD_HOST" "$remote_command"
       - name: Retain this healthy edge generation for the next release
+        if: steps.head.outputs.eligible == 'true'
         shell: bash
         run: >-
           docker buildx imagetools create

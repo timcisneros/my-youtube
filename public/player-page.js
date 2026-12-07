@@ -4107,6 +4107,7 @@
     player,
     playbackSession,
     manifestBaseUrl,
+    manifestRequestTimeoutMs = 0,
     expectedDuration,
     isLivePlayback,
     safePlayerCall: safePlayerCall2,
@@ -4170,7 +4171,7 @@
       container.classList.add("player-buffering");
       setStreamVia("switching stream...");
       startStatusEvents();
-      var recovery = fetchWithPlayerTimeout(fallbackUrl, 3e4, transaction.signal).then(function(result) {
+      var recovery = fetchWithPlayerTimeout(fallbackUrl, Math.max(3e4, manifestRequestTimeoutMs), transaction.signal).then(function(result) {
         requireCurrentPlayerLoadTransaction(transaction);
         var response = result.response;
         if ((response.headers.get("content-type") || "").includes("json")) {
@@ -4313,16 +4314,13 @@
     container,
     playbackSession,
     onExtractionDone,
+    sourceLoadTimeoutMs = 75e3,
     addPlayerCleanup,
     setPlayerTimeout,
     clearPlayerTimeout
   }) {
     var playerLoadTransactionGeneration = 0;
     var activePlayerLoadTransaction = null;
-    var playerLoadTransactionTimeoutMs = Math.max(
-      1e3,
-      Number(window.__playerLoadTransactionTimeoutMs) || 75e3
-    );
     var sessionSignal = playbackSession?.controller?.signal;
     function playerLoadAbortError() {
       var err = new Error("player-load-aborted");
@@ -4363,7 +4361,7 @@
             if (player.unload) player.unload();
           });
           err.loadGeneration = engine._loadGeneration;
-        }, playerLoadTransactionTimeoutMs);
+        }, sourceLoadTimeoutMs);
       });
       var transactionPromise = Promise.race([promise, deadline]).finally(function() {
         if (timer) clearPlayerTimeout(timer);
@@ -4532,6 +4530,7 @@
     playbackSession,
     adoptedPlaybackHandoff,
     audioOnlyEnabled,
+    startupTimeouts,
     status,
     signal,
     listen,
@@ -4566,6 +4565,7 @@
       container,
       playbackSession,
       onExtractionDone: status.onExtractionDone,
+      sourceLoadTimeoutMs: startupTimeouts.sourceLoadMs,
       addPlayerCleanup,
       setPlayerTimeout,
       clearPlayerTimeout
@@ -4620,6 +4620,7 @@
       window.location.href = url.toString();
     });
     if (adoptedPlaybackHandoff) player.configure("streaming.bufferingGoal", 30);
+    if (startupTimeouts.manifestMs) player.configure("manifest.requestTimeoutMs", startupTimeouts.manifestMs);
     player.configure("streaming.audioOnly", audioOnlyEnabled);
     var playerDrmServers = bootstrap.playerDrmServers || {};
     if (playerDrmServers && Object.keys(playerDrmServers).length) {
@@ -4814,7 +4815,7 @@
         }).catch(function(dashErr) {
           if (isPlayerLoadAbort(dashErr, transaction)) throw playerLoadAbortError();
           if (isStartupTimeoutError(dashErr)) throw dashErr;
-          return fetchWithPlayerTimeout(manifestBaseUrl, 15e3, transaction.signal).then(function(result) {
+          return fetchWithPlayerTimeout(manifestBaseUrl, startupTimeouts.manifestMs || 15e3, transaction.signal).then(function(result) {
             requireCurrentPlayerLoadTransaction(transaction);
             var resp = result.response;
             var ct = resp.headers.get("content-type") || "";
@@ -4867,6 +4868,7 @@
         player,
         playbackSession,
         manifestBaseUrl,
+        manifestRequestTimeoutMs: startupTimeouts.manifestMs,
         expectedDuration: Number(bootstrap.duration) || 0,
         isLivePlayback,
         safePlayerCall,
@@ -5028,7 +5030,7 @@
             if (!scheduledConnectSessionStarted && playbackSession && playbackSession.resumeDeadline) {
               scheduledConnectSessionStarted = true;
               playbackSession.resumeDeadline(
-                Math.max(1e3, Number(window.__visiblePlayerTimeoutMs) || 95e3),
+                startupTimeouts.sessionMs,
                 "scheduled-connect",
                 { scheduledStart: err.scheduledStart }
               );
@@ -5043,7 +5045,7 @@
             withPlayerRequestDeadline(function(signal2) {
               signal2.addEventListener("abort", abortCurrentLoad, { once: true });
               return loadVideo();
-            }, 45e3, "Stream connection timed out").then(function() {
+            }, startupTimeouts.manifestMs ? startupTimeouts.sourceLoadMs : 45e3, "Stream connection timed out").then(function() {
               activateSuccessfulLoad({
                 reconnect: true,
                 onReveal: function() {
@@ -6994,6 +6996,15 @@
     });
   }
 
+  // player/watch-page/startup-timeouts.js
+  function resolveWatchStartupTimeouts(bootstrap) {
+    const manifestTimeout = Number(bootstrap.manifestRequestTimeoutMs);
+    const manifestMs = Number.isFinite(manifestTimeout) && manifestTimeout > 0 ? manifestTimeout : 0;
+    const sourceLoadMs = Math.max(1e3, Number(window.__playerLoadTransactionTimeoutMs) || Math.max(75e3, manifestMs + 3e4));
+    const sessionMs = Math.max(1e3, Number(window.__visiblePlayerTimeoutMs) || Math.max(95e3, sourceLoadMs + 15e3));
+    return { manifestMs, sourceLoadMs, sessionMs };
+  }
+
   // player/player-page.js
   function readPlayerBootstrap() {
     if (window.__playerBootstrap) return window.__playerBootstrap;
@@ -7012,6 +7023,7 @@
   }
   function mountWatchPage() {
     const bootstrap = readPlayerBootstrap();
+    const startupTimeouts = resolveWatchStartupTimeouts(bootstrap);
     const videoId = String(bootstrap.videoId || "");
     const initialVideo = document.getElementById("player");
     const adoptedPlaybackHandoff = adoptPlaybackHandoff(bootstrap, videoId, initialVideo);
@@ -7023,7 +7035,7 @@
         videoId,
         streamToken: String(bootstrap.streamToken || ""),
         attemptId: bootstrap.playbackAttemptId,
-        deadlineMs: Math.max(1e3, Number(window.__visiblePlayerTimeoutMs) || 95e3),
+        deadlineMs: startupTimeouts.sessionMs,
         engine: adoptedPlaybackHandoff?.engine
       });
     }
@@ -7078,7 +7090,8 @@
           playbackSession,
           status,
           adoptedPlaybackHandoff,
-          audioOnlyEnabled
+          audioOnlyEnabled,
+          startupTimeouts
         });
         const { isServerLive, isLivePlayback, getStreamToken } = playback;
         const playerSeekTo = createWatchSeek({ video, engine, player });

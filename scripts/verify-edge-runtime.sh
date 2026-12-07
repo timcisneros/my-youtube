@@ -129,6 +129,16 @@ for route in /api/cookies/export /api/subscriptions/fetch-cookies; do
   [ "$status" = 403 ]
 done
 
+docker exec "$edge_container" cat /srv/my-youtube/public/assets-manifest.json |
+  docker exec -i "$app_container" node --input-type=module -e '
+    import assert from "node:assert/strict";
+    import { readFileSync } from "node:fs";
+    const app = JSON.parse(readFileSync("/app/public/assets-manifest.json", "utf8"));
+    const edge = JSON.parse(readFileSync(0, "utf8"));
+    assert.ok(app.current);
+    assert.equal(app.current, edge.current, "Application and edge must package the same runtime revision");
+  '
+
 asset_version=$(docker run --rm --entrypoint sh "$edge_image" -c \
   'sha256sum /srv/my-youtube/public/app.js' | cut -c 1-16)
 [ "${#asset_version}" -eq 16 ]

@@ -2585,6 +2585,7 @@ describe('HTTP endpoint smoke tests', () => {
         SESSION_SECRET: 'test-secret-http',
         NODE_ENV: 'test',
         TRUST_PROXY_HOPS: '1',
+        EXTRACTION_DEADLINE_MS: '90000',
       },
       stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
     });
@@ -3292,6 +3293,7 @@ describe('HTTP endpoint smoke tests', () => {
       const bootstrap = watch.body.match(/<template id="player-bootstrap">([\s\S]*?)<\/template>/)?.[1];
       const payload = JSON.parse(bootstrap);
       assert.equal(payload.exploreSessionId, sessionId);
+      assert.equal(payload.manifestRequestTimeoutMs, 115_000);
       assert.ok(Math.abs(Date.now() - payload.watchTimeServerMs) < 30_000);
       assert.ok(Number.isSafeInteger(payload.watchHistoryResetRevision));
 

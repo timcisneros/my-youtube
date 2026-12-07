@@ -393,4 +393,5 @@ export {
   getCachedCaptions,
   extractFormats,
   BASIC_EXTRACTION_TTL_MS,
+  EXTRACTION_WAIT_MS,
 };
