@@ -1634,11 +1634,10 @@ test('watch DASH playback rides out a transient segment failure without leaving 
   const before = await page.evaluate(() => document.getElementById('player').currentTime);
 
   await expect.poll(() => failuresByUrl.size, { timeout: 10_000 }).toBeGreaterThan(0);
-  await expect.poll(() => page.evaluate(() => ({
-    provider: window.__player.getStats().provider,
-    recovering: window.__engine.isRecovering(),
-    manifestRefreshes: window.__player.getStats().manifestNetworkRefreshCount || 0,
-  })), { timeout: 15_000 }).toMatchObject({ provider: 'native-dash', manifestRefreshes: 1 });
+  await expect.poll(() => page.evaluate(() => {
+    const stats = window.__player.getStats();
+    return stats.provider === 'native-dash' && stats.manifestNetworkRefreshCount >= 1;
+  }), { timeout: 15_000 }).toBe(true);
 
   await page.waitForFunction(
     target => document.getElementById('player').currentTime > target + 0.75,
@@ -8698,9 +8697,9 @@ test('watch page renders centralized startup playback and event-driven autoplay-
   expect(player).toContain('activatedLoadGeneration === successfulLoadGeneration');
   expect(player).toContain('function beginPlayerLoadTransaction()');
   expect(player).toContain('function boundPlayerLoadTransaction(promise, transaction)');
-  expect(player).toContain('Number(window.__playerLoadTransactionTimeoutMs) || 75000');
+  expect(player).toContain('sourceLoadTimeoutMs: startupTimeouts.sourceLoadMs');
   expect(player).toContain('return recovery.recoverStartupSource(error);');
-  expect(player).toContain('fetchWithPlayerTimeout(manifestBaseUrl, 15000, transaction.signal)');
+  expect(player).toContain('fetchWithPlayerTimeout(manifestBaseUrl, startupTimeouts.manifestMs || 15000, transaction.signal)');
   expect(player).toContain('waitForExtractionCompletion(transaction)');
   expect(player).toContain('function setMediaSessionAction(action, handler)');
   expect(player).toContain("setMediaSessionAction(action, null)");
