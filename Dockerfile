@@ -22,7 +22,11 @@ RUN apk add --no-cache python3 ffmpeg curl && \
     python3 -m zipfile -e /tmp/yt-dlp /opt/yt-dlp && \
     python3 -m compileall -q /opt/yt-dlp && \
     rm /tmp/yt-dlp && \
-    printf '#!/bin/sh\nexec tini -s -g -- python3 /opt/yt-dlp "$@"\n' > /usr/local/bin/yt-dlp && \
+    printf '%s\n' '#!/bin/sh' \
+      'if [ "${MY_YOUTUBE_YTDLP_MANAGED_PGROUP:-}" = 1 ]; then' \
+      '  exec python3 /opt/yt-dlp "$@"' \
+      'fi' \
+      'exec tini -s -g -- python3 /opt/yt-dlp "$@"' > /usr/local/bin/yt-dlp && \
     chmod +x /usr/local/bin/yt-dlp
 RUN pnpm prune --prod
 

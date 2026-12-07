@@ -69,46 +69,58 @@ import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { pathToFileURL } from 'node:url';
 
-const directory = mkdtempSync(join(tmpdir(), 'ytdlp-process-tree-'));
-const fixture = join(directory, 'fixture.mp4');
-const childPidFile = join(directory, 'child.pid');
-writeFileSync(fixture, 'fixture');
 // A local file exercises the packaged launcher and an actual child process
 // without relying on YouTube or a signed-in session.
-const extraction = spawn('yt-dlp', [
-  '--ignore-config', '--enable-file-urls', '--force-generic-extractor',
-  '--exec', "before_dl:sh -c 'echo $$ > child.pid; exec sleep 60'",
-  '--output', 'output.mp4', pathToFileURL(fixture).href,
-], { cwd: directory, stdio: 'ignore', detached: true });
-const exit = once(extraction, 'exit');
-void exit.catch(() => {});
-let childPid;
-try {
-  const started = await Promise.race([
-    (async () => {
-      for (let attempt = 0; attempt < 100; attempt++) {
-        if (existsSync(childPidFile)) {
-          childPid = Number(readFileSync(childPidFile, 'utf8'));
-          if (childPid > 1) return true;
+async function verifyExtractionCancellation(useManagedGroup) {
+  const directory = mkdtempSync(join(tmpdir(), 'ytdlp-process-tree-'));
+  const fixture = join(directory, 'fixture.mp4');
+  const childPidFile = join(directory, 'child.pid');
+  writeFileSync(fixture, 'fixture');
+  const childCommand = (useManagedGroup ? 'trap "" TERM; ' : '') + 'echo $$ > child.pid; exec sleep 60';
+  const extraction = spawn('yt-dlp', [
+    '--ignore-config', '--enable-file-urls', '--force-generic-extractor',
+    '--exec', "before_dl:sh -c '" + childCommand + "'",
+    '--output', 'output.mp4', pathToFileURL(fixture).href,
+  ], {
+    cwd: directory,
+    stdio: 'ignore',
+    detached: useManagedGroup,
+    env: useManagedGroup ? { ...process.env, MY_YOUTUBE_YTDLP_MANAGED_PGROUP: '1' } : process.env,
+  });
+  const exit = once(extraction, 'exit');
+  void exit.catch(() => {});
+  let childPid;
+  try {
+    const started = await Promise.race([
+      (async () => {
+        for (let attempt = 0; attempt < 100; attempt++) {
+          if (existsSync(childPidFile)) {
+            childPid = Number(readFileSync(childPidFile, 'utf8'));
+            if (childPid > 1) return true;
+          }
+          await delay(50);
         }
-        await delay(50);
-      }
-      return false;
-    })(),
-    exit.then(() => false),
-  ]);
-  assert.ok(started, 'yt-dlp did not start the fixture child');
-  const childStatus = `/proc/${childPid}/status`;
-  assert.ok(existsSync(childStatus), 'the fixture child should be running');
-  process.kill(-extraction.pid, 'SIGTERM');
-  await exit;
-  for (let attempt = 0; existsSync(childStatus) && attempt < 40; attempt++) await delay(50);
-  assert.ok(!existsSync(childStatus), 'the child outlived the terminated extraction');
-} finally {
-  extraction.kill('SIGKILL');
-  if (childPid > 1 && existsSync(`/proc/${childPid}/status`)) process.kill(childPid, 'SIGKILL');
-  rmSync(directory, { force: true, recursive: true });
+        return false;
+      })(),
+      exit.then(() => false),
+    ]);
+    assert.ok(started, 'yt-dlp did not start the fixture child');
+    const childStatus = `/proc/${childPid}/status`;
+    assert.ok(existsSync(childStatus), 'the fixture child should be running');
+    if (useManagedGroup) process.kill(-extraction.pid, 'SIGKILL');
+    else assert.ok(extraction.kill('SIGTERM'));
+    await exit;
+    for (let attempt = 0; existsSync(childStatus) && attempt < 40; attempt++) await delay(50);
+    assert.ok(!existsSync(childStatus), 'the child outlived the terminated extraction');
+  } finally {
+    extraction.kill('SIGKILL');
+    if (childPid > 1 && existsSync(`/proc/${childPid}/status`)) process.kill(childPid, 'SIGKILL');
+    rmSync(directory, { force: true, recursive: true });
+  }
 }
+
+await verifyExtractionCancellation(false);
+await verifyExtractionCancellation(true);
 NODE
 
 for route in /api/cookies/export /api/subscriptions/fetch-cookies; do

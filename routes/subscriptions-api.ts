@@ -36,21 +36,25 @@ async function exportCookies(browser: string, timeoutMs = 15_000): Promise<strin
       '--cookies-from-browser', browser,
       '--cookies', cookiePath,
       '--skip-download', 'https://www.youtube.com/watch?v=dQw4w9WgXcQ'
-    ], { stdio: 'ignore', detached: useProcessGroup });
+    ], {
+      stdio: 'ignore',
+      detached: useProcessGroup,
+      env: useProcessGroup ? { ...process.env, MY_YOUTUBE_YTDLP_MANAGED_PGROUP: '1' } : process.env
+    });
     let timedOut = false;
     const timer = setTimeout(() => {
       timedOut = true;
-      // Bare yt-dlp shares this process group. The packaged Tini launcher
-      // forwards SIGTERM to its own child group before exiting.
+      // The packaged launcher leaves yt-dlp in this process group when the
+      // caller manages cancellation.
       if (useProcessGroup && child.pid) {
         try {
-          process.kill(-child.pid, 'SIGTERM');
+          process.kill(-child.pid, 'SIGKILL');
           return;
         } catch {
           // The child may already have exited.
         }
       }
-      child.kill('SIGTERM');
+      child.kill('SIGKILL');
     }, timeoutMs);
     try {
       await once(child, 'close');

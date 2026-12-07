@@ -109,6 +109,7 @@ describe('cookie-backed playlist import parsing', () => {
       mkdirSync(join(directory, 'data'));
       writeFileSync(binary, `#!/bin/sh
 if [ "$1" = --version ]; then echo 2026.12.06; exit 0; fi
+trap '' TERM
 sleep 60 &
 printf '%s\\n' "$!" > "$EXPORT_PID_FILE"
 wait
