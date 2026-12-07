@@ -117,7 +117,7 @@ jobs:
   publish:
     needs: [prepare, verify]
     if: >-
-      always() &&
+      !cancelled() &&
       needs.prepare.result == 'success' &&
       (github.event_name == 'workflow_run' || needs.verify.result == 'success')
     runs-on: ubuntu-latest
@@ -203,6 +203,12 @@ jobs:
 
   edge-contract:
     needs: [prepare, publish]
+    # Automatic runs skip manual verification. Require the direct jobs instead
+    # of inheriting the skipped job through GitHub's default success condition.
+    if: >-
+      !cancelled() &&
+      needs.prepare.result == 'success' &&
+      needs.publish.result == 'success'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -229,6 +235,11 @@ jobs:
 
   deploy:
     needs: [prepare, publish, edge-contract]
+    if: >-
+      !cancelled() &&
+      needs.prepare.result == 'success' &&
+      needs.publish.result == 'success' &&
+      needs.edge-contract.result == 'success'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     environment: production

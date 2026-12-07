@@ -153,6 +153,28 @@ test('production workflow gates deployment on a real edge-to-app contract', () =
   assert.match(verifier, /Range: bytes=0-1023/);
 });
 
+function releaseJobCondition(workflow, job) {
+  const header = workflow.split(`\n  ${job}:\n`)[1]?.split('\n    runs-on:')[0] ?? '';
+  const condition = header.match(/\n    if: >-\n((?:      [^\n]+\n?)+)/)?.[1];
+  assert.ok(condition, `${job} must explicitly evaluate its required jobs`);
+  return condition.trim().replace(/\s+/g, ' ');
+}
+
+test('release checks continue after the manual-only job is skipped and require every direct dependency to pass', () => {
+  const workflow = readFileSync(join(repositoryRoot, '.github', 'workflows', 'production-release.yml'), 'utf8');
+  assert.equal(releaseJobCondition(workflow, 'edge-contract'), [
+    '!cancelled()',
+    "needs.prepare.result == 'success'",
+    "needs.publish.result == 'success'",
+  ].join(' && '));
+  assert.equal(releaseJobCondition(workflow, 'deploy'), [
+    '!cancelled()',
+    "needs.prepare.result == 'success'",
+    "needs.publish.result == 'success'",
+    "needs.edge-contract.result == 'success'",
+  ].join(' && '));
+});
+
 test('production workflow deploys only successful master pushes from CI', () => {
   const workflow = readFileSync(join(repositoryRoot, '.github', 'workflows', 'production-release.yml'), 'utf8');
   assert.match(workflow, /workflow_run:\s*\n\s+workflows: \[CI\]\s*\n\s+types: \[completed\]\s*\n\s+branches: \[master\]/);
@@ -161,7 +183,11 @@ test('production workflow deploys only successful master pushes from CI', () => 
   assert.match(workflow, /github\.event\.workflow_run\.head_repository\.full_name == github\.repository/);
   assert.match(workflow, /github\.event\.workflow_run\.head_sha \|\| inputs\.ref/);
   assert.match(workflow, /verify:[\s\S]*if: github\.event_name == 'workflow_dispatch'/);
-  assert.match(workflow, /publish:[\s\S]*always\(\)[\s\S]*needs\.verify\.result == 'success'/);
+  assert.equal(releaseJobCondition(workflow, 'publish'), [
+    '!cancelled()',
+    "needs.prepare.result == 'success'",
+    "(github.event_name == 'workflow_run' || needs.verify.result == 'success')",
+  ].join(' && '));
 });
 
 test('live quality certification uses the version-pinned Playwright browser by default', () => {
