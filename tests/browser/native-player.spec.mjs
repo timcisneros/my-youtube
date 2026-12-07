@@ -9731,7 +9731,9 @@ test('watch captions restore their enabled language after a page refresh', async
         nativePlayerUrl: '/native-player-engine.js'
       };
     ` });
-  await loadWatchPlayerRuntime(page);
+    await loadWatchPlayerRuntime(page);
+    // The watch page mounts captions in a later task than the player engine.
+    await page.waitForFunction(() => typeof window._loadSubtitles === 'function');
   }
 
   await mountPlayer();
