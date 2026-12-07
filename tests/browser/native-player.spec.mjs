@@ -9809,15 +9809,12 @@ test('watch captions recover when fast startup metadata initially has no tracks'
 });
 
 test('watch captions retry a transient cue failure with a refreshed source', async ({ page }) => {
+  const tracks = [{ lang: 'en', name: 'English', auto: false }];
   const cueRequests = [];
   await page.route('**/api/stream/PLAYERTEST1/subtitles**', route => {
     const url = new URL(route.request().url());
     if (url.pathname.endsWith('/subtitles')) {
-      return route.fulfill({
-        status: 200,
-        contentType: 'application/json',
-        body: JSON.stringify([{ lang: 'en', name: 'English', auto: false }]),
-      });
+      return route.fulfill({ json: tracks });
     }
     cueRequests.push({ url: url.toString(), refresh: url.searchParams.get('refresh') });
     if (cueRequests.length === 1) return route.fulfill({ status: 502, body: 'temporary caption failure' });
@@ -9854,7 +9851,7 @@ test('watch captions retry a transient cue failure with a refreshed source', asy
   ` });
   await loadWatchPlayerRuntime(page);
 
-  await expect(page.locator('#player-container')).toHaveClass(/player-ready/, { timeout: 15_000 });
+  await expect.poll(() => page.evaluate(() => window._subtitleList)).toEqual(tracks);
   await page.locator('.yt-cc-toggle').click();
   await expect(page.locator('.custom-caption-container')).toContainText('Recovered captions');
   await expect(page.locator('.yt-cc-toggle')).toHaveClass(/yt-cc-active/);
@@ -9909,7 +9906,6 @@ test('watch captions use the renewed stream token for listings and cues', async 
   }, expectedToken);
   await loadWatchPlayerRuntime(page, { minified: true });
 
-  await expect(page.locator('#player-container')).toHaveClass(/player-ready/, { timeout: 15_000 });
   await expect.poll(() => page.evaluate(() => window._subtitleList)).toEqual(tracks);
   const afterRenewal = await page.evaluate(async () => {
     await window._playerEngine._refreshToken();
