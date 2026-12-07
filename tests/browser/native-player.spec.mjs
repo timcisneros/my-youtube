@@ -20911,6 +20911,13 @@ test('a full refresh preserves the playhead until recommendations are reset', as
   let resetRevision = 0;
   const playerStartedAt = Date.now() - 10_000;
   const refreshPosition = 2.375;
+  const manifest = JSON.parse(readFileSync('public/assets-manifest.json', 'utf8'));
+  const runtimeFiles = manifest.revisions.find(entry => entry.revision === manifest.current).files;
+  function runtimeUrl(name) {
+    const asset = runtimeFiles.find(file => file.endsWith('/' + name));
+    expect(asset, `${name} must be in the current build`).toBeTruthy();
+    return '/' + asset;
+  }
   const fixtureHtml = () => `<!doctype html>
     <html><body>
       <nav><span id="stream-via"></span><span id="load-timer"></span></nav>
@@ -20928,14 +20935,14 @@ test('a full refresh preserves the playhead until recommendations are reset', as
           liveStatus: '', title: 'Refresh resume fixture', channelTitle: 'Fixture channel',
           duration: 6, startTime: 0, savedPosition: ${serverPosition},
           watchTimeServerMs: ${playerStartedAt}, watchHistoryResetRevision: ${resetRevision},
-          nativePlayerUrl: '/native-player-engine.js'
+          nativePlayerUrl: '${runtimeUrl('native-player-engine.min.js')}'
         };
       </script>
-      <script src="/player-runtime-registry.js"></script>
-      <script src="/playback-session.js"></script>
-      <script src="/player-recovery-coordinator.js"></script>
-      <script src="/player-abr-controller.js"></script>
-      <script src="/native-player-engine.js"></script>
+      <script src="${runtimeUrl('player-runtime-registry.js')}"></script>
+      <script src="${runtimeUrl('playback-session.js')}"></script>
+      <script src="${runtimeUrl('player-recovery-coordinator.js')}"></script>
+      <script src="${runtimeUrl('player-abr-controller.js')}"></script>
+      <script src="${runtimeUrl('native-player-engine.min.js')}"></script>
       <script>
         window.__refreshLoadStartTimes = [];
         const originalLoad = PlayerEngine.prototype.load;
@@ -20944,8 +20951,8 @@ test('a full refresh preserves the playhead until recommendations are reset', as
           return originalLoad.call(this, url, startTime, mimeType);
         };
       </script>
-      <script src="/player-runtime.js"></script>
-      <script src="/player-page.js"></script>
+      <script src="${runtimeUrl('player-runtime.js')}"></script>
+      <script src="${runtimeUrl('player-page.min.js')}"></script>
     </body></html>`;
 
   await page.route('**/watch-refresh-fixture', route => route.fulfill({
