@@ -21656,14 +21656,19 @@ test('native HLS fixture plays through MSE without Shaka fallback', async ({ pag
   await page.evaluate(() => document.getElementById('player').play());
   await page.waitForFunction(() => document.getElementById('player').currentTime > 0, null, { timeout: 10_000 });
 
-  const stats = await page.evaluate(() => window.__player.getStats());
+  // The fetch counter advances before its asynchronous SourceBuffer append.
+  const settled = await page.waitForFunction(() => {
+    const stats = window.__player.getStats();
+    return stats.mediaFetchCompletedCount > 0 && stats.schedulerDrainCount === stats.mediaFetchCompletedCount
+      ? stats : null;
+  }, null, { timeout: 10_000 });
+  const stats = await settled.jsonValue();
+  await settled.dispose();
   expect(stats.provider).toBe('native-hls');
   expect(stats.mode).toBe('hls');
   expect(stats.activeVariant.height).toBeGreaterThanOrEqual(360);
   expect(stats.playlistRefreshCount).toBeGreaterThan(0);
-  expect(stats.mediaFetchCompletedCount).toBeGreaterThan(0);
   expect(stats.mediaFetchCompletedCount).toBeLessThanOrEqual(2);
-  expect(stats.schedulerDrainCount).toBe(stats.mediaFetchCompletedCount);
   await expectFirstPartyNativePlayback(page, { provider: 'native-hls', mode: 'hls' });
   expect(shakaRequests).toHaveLength(0);
 });
