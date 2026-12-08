@@ -15690,8 +15690,9 @@
       var self = this;
       var intervalMs = this._stallRecoveryDelayMs ? Math.max(50, Math.min(1e3, this._stallRecoveryDelayMs / 2)) : 1e3;
       this._stallWatchTimer = setInterval(function() {
-        if (self.destroyed || self._state === "error" || self.video.ended || self.video.seeking || self.isRecovering() || self.video.paused && !self._stallWatchWaiting) {
-          if (!self._stallWatchWaiting) self._resetInternalStallWatch();
+        var provider = self._provider;
+        if (self.destroyed || !provider || self._state === "error" || self.video.ended || self.video.seeking || self.isRecovering() || self.video.paused && !self._stallWatchWaiting) {
+          if (!provider || !self._stallWatchWaiting) self._resetInternalStallWatch();
           return;
         }
         var now = Date.now();
@@ -15701,8 +15702,8 @@
           self._stallWatchLastProgressAt = now;
           return;
         }
-        var providerStarted = !!(self._provider && self._provider.startupBufferComplete);
-        var liveProvider = !!(self._provider && self._provider.live);
+        var providerStarted = !!provider.startupBufferComplete;
+        var liveProvider = !!provider.live;
         var threshold = self._stallRecoveryDelayMs || (providerStarted ? liveProvider ? LIVE_PLAYBACK_STALL_RECOVERY_MS : PLAYBACK_STALL_RECOVERY_MS : STARTUP_STALL_RECOVERY_MS);
         if (!self._stallWatchLastProgressAt) self._stallWatchLastProgressAt = now;
         if (now - self._stallWatchLastProgressAt < threshold) return;

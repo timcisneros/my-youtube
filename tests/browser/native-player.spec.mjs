@@ -15162,6 +15162,56 @@ test('watchdog-confirmed adaptive stalls recover despite a nominal buffered rang
   expect(shakaRequests).toHaveLength(0);
 });
 
+test('native stall recovery waits for a provider while the manifest is being loaded', async ({ page }) => {
+  const manifestRequested = Promise.withResolvers();
+  const releaseManifest = Promise.withResolvers();
+  const probes = [];
+  await page.route('**/api/stream/PLAYERTEST1/dash.mpd**', async route => {
+    if (route.request().method() === 'HEAD') {
+      probes.push(route.request().method());
+      await route.fulfill({ status: 503 });
+      return;
+    }
+    manifestRequested.resolve();
+    await releaseManifest.promise;
+    await route.fulfill({
+      json: { source: { type: 'progressive', url: '/api/stream/PLAYERTEST1/progressive.mp4' } },
+    });
+  });
+  await page.goto('/auth/login');
+  await setPlayerContent(page, '<video id="player" muted playsinline></video>');
+  await page.evaluate(async () => {
+    const video = document.getElementById('player');
+    const engine = new window.PlayerEngine(video, { videoId: 'PLAYERTEST1', stallRecoveryDelayMs: 100 });
+    window.__engine = engine;
+    await engine.init();
+    window.__startupLoad = engine.load();
+    void window.__startupLoad.catch(() => {});
+  });
+  try {
+    await manifestRequested.promise;
+    await page.evaluate(() => {
+      const video = document.getElementById('player');
+      void video.play().catch(() => {});
+      video.dispatchEvent(new Event('waiting'));
+    });
+    await page.waitForTimeout(300);
+    const state = await page.evaluate(() => ({
+      watchdogReports: window.__engine._stallWatchReportCount,
+      serverDown: window.__engine._serverDown,
+    }));
+    expect(state).toEqual({ watchdogReports: 0, serverDown: false });
+    expect(probes).toHaveLength(0);
+  } finally {
+    releaseManifest.resolve();
+  }
+  await page.evaluate(async () => {
+    await window.__startupLoad;
+    await document.getElementById('player').play();
+  });
+  await page.waitForFunction(() => document.getElementById('player').currentTime > 0);
+});
+
 test('native HLS stall recovery starts before the first playing event', async ({ page }) => {
   const shakaRequests = await blockShakaScript(page);
   await page.goto('/auth/login');

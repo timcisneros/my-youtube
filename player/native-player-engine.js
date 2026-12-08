@@ -312,15 +312,18 @@ import { merge } from './runtime-utils.js';
       ? Math.max(50, Math.min(1000, this._stallRecoveryDelayMs / 2))
       : 1000;
     this._stallWatchTimer = setInterval(function () {
+      var provider = self._provider;
       if (
         self.destroyed
+        || !provider
         || self._state === 'error'
         || self.video.ended
         || self.video.seeking
         || self.isRecovering()
         || (self.video.paused && !self._stallWatchWaiting)
       ) {
-        if (!self._stallWatchWaiting) self._resetInternalStallWatch();
+        // Play can emit waiting while the manifest is still selecting a provider.
+        if (!provider || !self._stallWatchWaiting) self._resetInternalStallWatch();
         return;
       }
       var now = Date.now();
@@ -330,8 +333,8 @@ import { merge } from './runtime-utils.js';
         self._stallWatchLastProgressAt = now;
         return;
       }
-      var providerStarted = !!(self._provider && self._provider.startupBufferComplete);
-      var liveProvider = !!(self._provider && self._provider.live);
+      var providerStarted = !!provider.startupBufferComplete;
+      var liveProvider = !!provider.live;
       var threshold = self._stallRecoveryDelayMs
         || (providerStarted
           ? (liveProvider ? LIVE_PLAYBACK_STALL_RECOVERY_MS : PLAYBACK_STALL_RECOVERY_MS)
