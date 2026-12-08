@@ -9407,6 +9407,7 @@ test('Up next promotes an already-buffered livestream with its live player intac
     '<h1 class="player-title">Queue handoff fixture</h1><span class="player-channel">Fixture channel</span>',
     '<div id="player-stats"></div><pre id="player-desc-text"></pre></main>',
   ].join(''));
+  await page.addStyleTag({ path: 'public/style.css' });
   await page.addScriptTag({ content: `
     localStorage.setItem('autoplay-next', '1');
     localStorage.setItem('player-quality', '720');
@@ -9444,6 +9445,7 @@ test('Up next promotes an already-buffered livestream with its live player intac
         width: handoff.video.getBoundingClientRect().width,
         height: handoff.video.getBoundingClientRect().height,
       },
+      preloadOpacity: getComputedStyle(handoff.video).opacity,
       visiblePlayerRect: (() => {
         const rect = document.getElementById('player').getBoundingClientRect();
         return { width: rect.width, height: rect.height };
@@ -9465,6 +9467,9 @@ test('Up next promotes an already-buffered livestream with its live player intac
     expect(preparedState.abrConfig.initialBandwidthSampleCount).toBe(preparedState.qualityHint.bandwidthSamples);
   }
   expect(preparedState.qualityReady).toBe(true);
+  expect(preparedState.preloadOpacity).toBe('0');
+  expect(preparedState.visiblePlayerRect.width).toBeGreaterThan(0);
+  expect(preparedState.visiblePlayerRect.height).toBeGreaterThan(0);
   expect(preparedState.preloadRect.width).toBeCloseTo(preparedState.visiblePlayerRect.width, 0);
   expect(preparedState.preloadRect.height).toBeCloseTo(preparedState.visiblePlayerRect.height, 0);
 
