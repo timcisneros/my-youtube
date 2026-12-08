@@ -114,22 +114,42 @@ inactive_slot() {
   [ "$active_slot" = blue ] && printf '%s\n' green || printf '%s\n' blue
 }
 
-write_active_upstream() {
+write_active_upstream() (
   slot=$1
+  revision=$2
   case "$slot" in blue|green) ;; *) fail "invalid upstream slot: $slot" ;; esac
+  validate_release "$revision"
+  container=$(compose ps --quiet "web_$slot") || return 1
+  [ -n "$container" ] || return 1
+  image_and_peers=$(docker inspect --type container --format \
+    '{{println .Config.Image}}{{range .NetworkSettings.Networks}}{{if .IPAddress}}{{printf "%s:3000\n" .IPAddress}}{{end}}{{if .GlobalIPv6Address}}{{printf "[%s]:3000\n" .GlobalIPv6Address}}{{end}}{{end}}' \
+    "$container") || return 1
+
+  # Nginx labels the peer that answered readiness. This also identifies
+  # rollback images that predate the release header.
+  readiness_tmp=$nginx_state_dir/readiness-release.conf.tmp
+  if ! printf '%s\n' "$image_and_peers" | awk -v revision="$revision" '
+    NR == 1 { if ($0 !~ (":" revision "$")) exit 1; next }
+    NF == 1 { printf "\"/health/ready|%s\" %s;\n", $1, revision; peers++ }
+    END { if (!peers) exit 1 }
+  ' >"$readiness_tmp"; then
+    printf 'could not identify a gateway peer for slot %s at release %s\n' "$slot" "$revision" >&2
+    return 1
+  fi
+
   upstream_tmp=$nginx_state_dir/active-upstream.conf.tmp
   {
     printf '%s\n' 'upstream app_web {'
     printf '    server web_%s:3000;\n' "$slot"
     printf '%s\n' '    keepalive 64;' '}'
   } >"$upstream_tmp" || return
-  chmod 0644 "$upstream_tmp" || return
+  chmod 0644 "$upstream_tmp" "$readiness_tmp" || return
+  mv "$readiness_tmp" "$nginx_state_dir/readiness-release.conf" || return
   mv "$upstream_tmp" "$nginx_state_dir/active-upstream.conf"
-}
+)
 
 ensure_gateway() {
-  slot=$1
-  write_active_upstream "$slot"
+  write_active_upstream "$1" "$2" || return
   compose up -d --no-deps edge
   wait_for_edge
 }
@@ -141,16 +161,41 @@ reload_gateway() {
 
 switch_gateway() {
   gateway_switch_attempted=1
-  write_active_upstream "$1" && reload_gateway
+  write_active_upstream "$1" "$2" && reload_gateway
 }
 
-verify_public_health() {
+readiness_headers() {
   if [ -n "${PUBLIC_HEALTH_URL:-}" ]; then
-    require_command curl
-    curl --fail --silent --show-error --max-time 15 \
-      "${PUBLIC_HEALTH_URL%/}/health/ready" >/dev/null
+    curl --fail --silent --max-time 5 --dump-header - --output /dev/null \
+      --header 'Cache-Control: no-cache' "${PUBLIC_HEALTH_URL%/}/health/ready"
+  else
+    compose exec -T edge wget -S -T 5 -O /dev/null http://127.0.0.1/health/ready 2>&1
   fi
 }
+
+wait_for_served_release() (
+  expected=$1
+  if [ -n "${PUBLIC_HEALTH_URL:-}" ]; then require_command curl; fi
+  attempts=10
+  while [ "$attempts" -gt 0 ]; do
+    if headers=$(readiness_headers) && printf '%s\n' "$headers" | awk -v expected="$expected" '
+      /^[[:space:]]*HTTP\/[0-9.]+[[:space:]]/ { status=$2; revision=""; seen=0 }
+      tolower($0) ~ /^[[:space:]]*x-my-youtube-release:/ {
+        revision=$0
+        sub(/^[^:]*:[[:space:]]*/, "", revision)
+        sub(/[[:space:]]+$/, "", revision)
+        seen++
+      }
+      END { exit !(status == 200 && seen == 1 && revision == expected) }
+    '; then
+      return 0
+    fi
+    attempts=$((attempts - 1))
+    [ "$attempts" -eq 0 ] || sleep 2
+  done
+  printf 'gateway readiness did not confirm release %s\n' "$expected" >&2
+  return 1
+)
 
 start_slot() {
   slot=$1
@@ -168,8 +213,8 @@ rollback_after_failure() {
   fi
   if [ "$gateway_switch_attempted" -eq 1 ]; then
     printf '%s\n' "release failed during gateway handoff; restoring slot $active_slot ($current_release)" >&2
-    if write_active_upstream "$active_slot" && wait_for_service "web_$active_slot" \
-      && reload_gateway && verify_public_health; then
+    if write_active_upstream "$active_slot" "$current_release" && wait_for_service "web_$active_slot" \
+      && reload_gateway && wait_for_served_release "$current_release"; then
       printf '%s\n' "rollback completed" >&2
     else
       printf '%s\n' "automatic gateway rollback failed; inspect Compose logs" >&2
@@ -210,15 +255,15 @@ deploy_release() {
   start_slot "$target_slot"
 
   if [ -z "$active_slot" ]; then
-    ensure_gateway "$target_slot"
+    ensure_gateway "$target_slot" "$RELEASE_SHA"
   else
     # Both application generations are healthy at this point. Nginx reloads
     # atomically: existing workers drain connections to the prior slot while
     # new connections use the candidate slot.
-    ensure_gateway "$active_slot"
-    switch_gateway "$target_slot"
+    ensure_gateway "$active_slot" "$current_release"
+    switch_gateway "$target_slot" "$RELEASE_SHA"
   fi
-  verify_public_health
+  wait_for_served_release "$RELEASE_SHA"
 
   if [ -n "$current_release" ]; then
     printf '%s\n' "$current_release" >"$previous_file"
@@ -250,8 +295,8 @@ manual_rollback() {
   trap rollback_after_failure EXIT INT TERM
   # A failed deploy may have replaced this container without updating slot state.
   start_slot "$rollback_slot"
-  switch_gateway "$rollback_slot"
-  verify_public_health
+  switch_gateway "$rollback_slot" "$previous_release"
+  wait_for_served_release "$previous_release"
   [ -z "$current_release" ] || printf '%s\n' "$current_release" >"$previous_file"
   printf '%s\n' "$previous_release" >"$current_file"
   printf '%s\n' "$rollback_slot" >"$active_slot_file"

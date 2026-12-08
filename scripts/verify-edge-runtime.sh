@@ -27,6 +27,11 @@ docker run -d --name "$app_container" --network "$network_name" --network-alias 
 mkdir "$temp_dir/runtime"
 printf '%s\n' 'upstream app_web { server web:3000; keepalive 64; }' \
   >"$temp_dir/runtime/active-upstream.conf"
+fixture_revision=0123456789abcdef0123456789abcdef01234567
+app_peer=$(docker inspect --format '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$app_container")
+[ -n "$app_peer" ]
+printf '"/health/ready|%s:3000" %s;\n' "$app_peer" "$fixture_revision" \
+  >"$temp_dir/runtime/readiness-release.conf"
 cat >"$temp_dir/runtime/operator-cookie-boundary.conf" <<'NGINX'
 location ~* "^/(api/cookies(/|$)|api/subscriptions/(fetch|fetch-cookies)(/|$))" {
     return 403;
@@ -56,6 +61,10 @@ done
   docker logs "$edge_container"
   exit 1
 }
+curl --fail --silent --show-error --dump-header "$temp_dir/readiness.headers" \
+  --output /dev/null "$origin/health/ready"
+tr -d '\r' < "$temp_dir/readiness.headers" | grep -Fixq "X-My-YouTube-Release: $fixture_revision"
+tr -d '\r' < "$temp_dir/readiness.headers" | grep -Fixq 'Cache-Control: no-store'
 
 docker exec "$app_container" yt-dlp --ignore-config --version |
   grep -Eq '^[[:digit:]]{4}\.[[:digit:]]{2}\.[[:digit:]]{2}'

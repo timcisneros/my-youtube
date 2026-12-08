@@ -30,7 +30,16 @@ printf '%s|%s|%s\\n' "\${RELEASE_SHA:-unset}" "\${DATABASE_MIGRATION_PHASE:-unse
 case " $* " in
   *" up -d --no-deps web_blue "*) printf '%s\\n' "$WEB_BLUE_RELEASE" > "$RELEASE_TEST_LOG.web_blue" ;;
   *" up -d --no-deps web_green "*) printf '%s\\n' "$WEB_GREEN_RELEASE" > "$RELEASE_TEST_LOG.web_green" ;;
+  *" ps --quiet web_blue "*) printf '%s\\n' web_blue ;;
+  *" ps --quiet web_green "*) printf '%s\\n' web_green ;;
+  *" exec -T edge wget -S "*) exec curl ;;
 esac
+if [ "$1" = inspect ]; then
+  for container do :; done
+  revision=$(cat "$RELEASE_TEST_LOG.$container")
+  case "$container" in web_blue) peer=172.21.0.2 ;; web_green) peer=172.21.0.3 ;; *) exit 1 ;; esac
+  printf 'registry.example/my-youtube/app:%s\\n%s:3000\\n' "$revision" "$peer"
+fi
 case " $* " in
   *" exec -T edge nginx -s reload "*)
     if [ "\${FAIL_GATEWAY_RELOAD:-}" = 1 ]; then exit 1; fi
@@ -49,10 +58,21 @@ exit 0
   writeFileSync(join(binaryDirectory, 'flock'), '#!/bin/sh\nexit 0\n');
   writeFileSync(join(binaryDirectory, 'sleep'), '#!/bin/sh\nexit 0\n');
   writeFileSync(join(binaryDirectory, 'curl'), `#!/bin/sh
-if [ "\${FAIL_PUBLIC_HEALTH_ONCE:-}" = 1 ] && [ ! -e "$RELEASE_TEST_LOG.health-failed" ]; then
-  : > "$RELEASE_TEST_LOG.health-failed"
+upstream="$(dirname "$RELEASE_TEST_LOG")/.release-state/nginx/active-upstream.conf"
+service=$(sed -n 's/^ *server \\(web_[a-z]*\\):3000;.*/\\1/p' "$upstream")
+candidate=$(cat "$RELEASE_TEST_LOG.$service")
+if [ "$candidate" = "$FAIL_PUBLIC_RELEASE" ]; then
   exit 22
 fi
+revision=$candidate
+if [ "$candidate" = "$STALE_PUBLIC_RELEASE" ]; then
+  revision=$STALE_PUBLIC_RESPONSE
+elif [ "$candidate" = "$STALE_PUBLIC_ONCE" ] && [ ! -e "$RELEASE_TEST_LOG.stale-once" ]; then
+  : > "$RELEASE_TEST_LOG.stale-once"
+  revision=$STALE_PUBLIC_RESPONSE
+fi
+printf 'health|%s|%s\\n' "$candidate" "$revision" >> "$RELEASE_TEST_LOG"
+printf 'HTTP/1.1 200 OK\\r\\nX-My-YouTube-Release: %s\\r\\n\\r\\n' "$revision"
 exit 0
 `, { mode: 0o755 });
   chmodSync(join(binaryDirectory, 'docker'), 0o755);
@@ -129,6 +149,54 @@ test('production release keeps the healthy app serving while validating the inac
   assert.doesNotMatch(log, /stop edge web_(?:blue|green)/);
 });
 
+test('production release rejects a healthy response from the previous slot', t => {
+  const harness = createHarness();
+  t.after(() => rmSync(harness.root, { recursive: true, force: true }));
+  const previous = 'a'.repeat(40);
+  const candidate = 'b'.repeat(40);
+  harness.run('deploy', previous);
+
+  assert.throws(() => harness.run('deploy', candidate, {
+    STALE_PUBLIC_RELEASE: candidate,
+    STALE_PUBLIC_RESPONSE: previous,
+  }), error => {
+    assert.match(error.stderr, /readiness did not confirm release/);
+    assert.match(error.stderr, /rollback completed/);
+    return true;
+  });
+  assert.equal(harness.state('current'), previous);
+  assert.equal(harness.state('active-slot'), 'blue');
+  assert.match(harness.state('nginx/active-upstream.conf'), /server web_blue:3000/);
+  assert.equal(harness.state('nginx/readiness-release.conf'), '"/health/ready|172.21.0.2:3000" ' + previous + ';');
+});
+
+test('production release retries readiness until the candidate serves the response', t => {
+  const harness = createHarness();
+  t.after(() => rmSync(harness.root, { recursive: true, force: true }));
+  const previous = 'a'.repeat(40);
+  const candidate = 'b'.repeat(40);
+  harness.run('deploy', previous);
+
+  harness.run('deploy', candidate, { STALE_PUBLIC_ONCE: candidate, STALE_PUBLIC_RESPONSE: previous });
+  assert.deepEqual(harness.log().split('\n').filter(line => line.startsWith('health|' + candidate)), [
+    'health|' + candidate + '|' + previous,
+    'health|' + candidate + '|' + candidate,
+  ]);
+  assert.equal(harness.state('current'), candidate);
+  assert.equal(harness.state('active-slot'), 'green');
+  assert.equal(harness.state('nginx/readiness-release.conf'), '"/health/ready|172.21.0.3:3000" ' + candidate + ';');
+});
+
+test('production release verifies the gateway directly when no public URL is configured', t => {
+  const harness = createHarness();
+  t.after(() => rmSync(harness.root, { recursive: true, force: true }));
+  const candidate = 'b'.repeat(40);
+  harness.run('deploy', candidate, { PUBLIC_HEALTH_URL: '' });
+  assert.match(harness.log(), /exec -T edge wget -S .*http:\/\/127\.0\.0\.1\/health\/ready/);
+  assert.match(harness.log(), new RegExp('health\\|' + candidate + '\\|' + candidate));
+  assert.equal(harness.state('current'), candidate);
+});
+
 test('production release leaves the active slot untouched after candidate readiness failure', () => {
   const harness = createHarness();
   const healthy = 'a'.repeat(40);
@@ -185,7 +253,7 @@ test('manual rollback starts the recorded image after a failed deploy replaced i
   harness.run('deploy', previous);
   harness.run('deploy', current);
 
-  assert.throws(() => harness.run('deploy', candidate, { FAIL_PUBLIC_HEALTH_ONCE: '1' }));
+  assert.throws(() => harness.run('deploy', candidate, { FAIL_PUBLIC_RELEASE: candidate }));
   assert.equal(harness.runningRevision('blue'), candidate);
   assert.equal(harness.state('blue-release'), previous);
   assert.equal(harness.state('active-slot'), 'green');

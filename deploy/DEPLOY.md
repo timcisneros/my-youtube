@@ -40,7 +40,8 @@ The release controller performs these steps under an exclusive host lock:
 2. Make a timestamped online data-volume backup while the healthy slot continues serving.
 3. Run backward-compatible expand migrations as a one-shot container.
 4. Start the inactive application slot and require `/health/ready` before handoff.
-5. Atomically reload Nginx toward the candidate and verify the public readiness URL.
+5. Reload Nginx and wait for `/health/ready` to identify the candidate release
+   through the configured public URL or directly through the gateway.
 6. Record the release while retaining the previous healthy slot for immediate rollback.
 
 Database migrations must remain backward-compatible with the immediately previous
