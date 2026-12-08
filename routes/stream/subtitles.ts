@@ -4,7 +4,7 @@ import os from 'os';
 import { promisify } from 'util';
 import { execFile } from 'child_process';
 import { randomUUID } from 'node:crypto';
-import { YTDLP_BIN, ytdlpArgs } from '../../ytdlp.js';
+import { YTDLP_BIN, withYtdlpCookieSnapshot, ytdlpArgs } from '../../ytdlp.js';
 import { isYouTubeCdnUrl } from '../../extractors.js';
 import { incrementMetric } from '../../lib/performance-metrics.js';
 import {
@@ -75,9 +75,7 @@ async function fetchVttDirect(info, lang, isAuto) {
 // yt-dlp fallback for unavailable or expired direct caption URLs.
 async function fetchVttViaDlp(videoId, lang, isAuto) {
   const tmpBase = path.join(os.tmpdir(), `sub-${videoId}-${lang}-${randomUUID()}`);
-  const subArgs = [
-    ...ytdlpArgs(), '--skip-download', '--sub-format', 'vtt', '-o', tmpBase,
-  ];
+  const subArgs = ['--skip-download', '--sub-format', 'vtt', '-o', tmpBase];
   if (isAuto) {
     subArgs.push('--write-auto-subs', '--sub-langs', lang);
   } else {
@@ -87,7 +85,9 @@ async function fetchVttViaDlp(videoId, lang, isAuto) {
 
   try {
     return await withYtdlpSlot(async () => {
-      await execFileAsync(YTDLP_BIN, subArgs, { timeout: 30000, maxBuffer: 10 * 1024 * 1024 });
+      await withYtdlpCookieSnapshot(ytdlpArgs(), args => execFileAsync(
+        YTDLP_BIN, [...args, ...subArgs], { timeout: 30000, maxBuffer: 10 * 1024 * 1024 },
+      ));
       const vttPath = `${tmpBase}.${lang}.vtt`;
       try {
         const stat = await fs.stat(vttPath);

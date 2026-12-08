@@ -12,7 +12,7 @@
 import { execFile } from 'child_process';
 import { promisify } from 'util';
 const execFileAsync = promisify(execFile);
-import { YTDLP_BIN, ytdlpArgs } from './ytdlp.js';
+import { YTDLP_BIN, withYtdlpCookieSnapshot, ytdlpArgs } from './ytdlp.js';
 import { createCircuitBreaker, getClientVersion, USER_AGENT } from './extractors.js';
 import { withYtSlot } from './youtube/shared.js';
 import { withYtdlpSlot } from './routes/stream/shared.js';
@@ -83,11 +83,12 @@ async function fetchViaScrape(videoId, timeoutMs, signal) {
 // ---------------------------------------------------------------------------
 async function fetchViaYtdlp(videoId, timeoutMs, signal) {
   throwIfAborted(signal);
-  const { stdout } = await withYtdlpSlot(() => execFileAsync(YTDLP_BIN, [
-      ...ytdlpArgs(),
+  const { stdout } = await withYtdlpSlot(() => withYtdlpCookieSnapshot(ytdlpArgs(), args =>
+    execFileAsync(YTDLP_BIN, [
+      ...args,
       '--print', '%(duration)s\t%(live_status)s\t%(view_count)s\t%(concurrent_view_count)s\t%(release_timestamp)s\t%(timestamp)s\t%(upload_date)s\t%(title)j\t%(uploader)j\t%(channel_id)j\t%(categories)j',
       '--', videoId,
-    ], { timeout: timeoutMs, signal }), { priority: 'background', signal });
+    ], { timeout: timeoutMs, signal })), { priority: 'background', signal });
   const parts = stdout.trim().split('\t');
   const duration = parseFloat(parts[0]);
   const liveStatus = parts[1] || 'not_live';

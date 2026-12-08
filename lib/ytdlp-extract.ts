@@ -12,6 +12,7 @@ import {
   YTDLP_BIN,
   ytdlpBaseArgs,
   ytdlpArgs,
+  withYtdlpCookieSnapshot,
   ytdlpBrowserArgs,
   refreshCookiesFile,
 } from '../ytdlp.js';
@@ -110,9 +111,9 @@ async function extractViaYtdlp(
     const deferAutomaticCaptions = initialUsedCookieFile && options.priority === 'playback' && !options.preferCaptions;
     const captionArgs = deferAutomaticCaptions ? [] : ['--write-auto-subs'];
     try {
-      const result = await execFileAsync(YTDLP_BIN, [
-        ...initialArgs, ...requestArgs, ...YOUTUBE_INCOMPLETE_LIVE_FORMAT_ARGS, ...captionArgs, '-j', '--', videoId
-      ], { timeout: initialTimeout, signal: options.signal, maxBuffer: 50 * 1024 * 1024, encoding: 'buffer' });
+      const result = await withYtdlpCookieSnapshot(initialArgs, args => execFileAsync(YTDLP_BIN, [
+        ...args, ...requestArgs, ...YOUTUBE_INCOMPLETE_LIVE_FORMAT_ARGS, ...captionArgs, '-j', '--', videoId
+      ], { timeout: initialTimeout, signal: options.signal, maxBuffer: 50 * 1024 * 1024, encoding: 'buffer' }));
       if (result.stderr.length) console.warn(`[${logTag} ${videoId}]`, result.stderr.toString().trim());
       stdout = result.stdout;
       usedBrowserCookies = initialUsedBrowserCookies;
@@ -140,6 +141,9 @@ async function extractViaYtdlp(
       }
       // Bot detection -> try fresh browser cookies (Level 2)
       if (isYtdlpAuthenticationChallenge(msg)) {
+        if (initialUsedCookieFile) {
+          console.warn('[%s %s] YouTube rejected the configured cookie session', logTag, videoId);
+        }
         if (initialUsedBrowserCookies) {
           browserAuthPreferredUntil = 0;
           console.warn(`[${logTag} ${videoId}] browser authentication was rejected`);

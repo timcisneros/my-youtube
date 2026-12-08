@@ -43,21 +43,6 @@ const CHROMIUM_ROOTS = [
 
 const FIREFOX_ROOT = path.join(home, '.mozilla/firefox');
 
-// Sanitize existing cookies.txt on startup
-if (fs.existsSync(COOKIES_FILE)) {
-  try {
-    const raw = fs.readFileSync(COOKIES_FILE, 'utf8');
-    const clean = raw.split('\n').filter(line => {
-      if (!line || line.startsWith('#') || line.startsWith('//')) return true;
-      return line.split('\t').length === 7;
-    }).join('\n');
-    if (clean !== raw) {
-      fs.writeFileSync(COOKIES_FILE, clean);
-      console.log('[ytdlp] sanitized cookies.txt (removed malformed entries)');
-    }
-  } catch {}
-}
-
 function ytdlpBaseArgs() {
   return ['--no-warnings', '--js-runtimes', JS_RUNTIME, '--user-agent', 'Mozilla/5.0'];
 }
@@ -70,6 +55,29 @@ function ytdlpArgs() {
     args.push('--cookies-from-browser', BROWSER);
   }
   return args;
+}
+
+async function withYtdlpCookieSnapshot<T>(args: string[], run: (args: string[]) => Promise<T>): Promise<T> {
+  const cookieOption = args.indexOf('--cookies');
+  if (cookieOption === -1) return run(args);
+
+  // yt-dlp writes its resulting cookie jar back to this path. Each invocation
+  // gets a private file so a request cannot overwrite the operator's session.
+  const directory = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'my-youtube-yt-dlp-'));
+  try {
+    const raw = await fs.promises.readFile(args[cookieOption + 1], 'utf8');
+    const clean = raw.split('\n').filter(line => {
+      if (!line || line.startsWith('#') || line.startsWith('//')) return true;
+      return line.split('\t').length === 7;
+    }).join('\n');
+    const cookieSnapshot = path.join(directory, 'cookies.txt');
+    await fs.promises.writeFile(cookieSnapshot, clean, { mode: 0o600, flag: 'wx' });
+    const requestArgs = [...args];
+    requestArgs[cookieOption + 1] = cookieSnapshot;
+    return await run(requestArgs);
+  } finally {
+    await fs.promises.rm(directory, { recursive: true, force: true });
+  }
 }
 
 const BROWSER_DISCOVERY_TTL_MS = Math.max(5_000,
@@ -211,6 +219,7 @@ export {
   resolveYtdlpBin,
   ytdlpBaseArgs,
   ytdlpArgs,
+  withYtdlpCookieSnapshot,
   ytdlpBrowserArgs,
   availableBrowsers,
   refreshCookiesFile,

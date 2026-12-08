@@ -427,23 +427,38 @@ describe('Innertube scheduled playback state', () => {
 });
 
 describe('yt-dlp YouTube challenge support', () => {
-  it('starts signed-in playback before the fallback and defers passive caption extraction', () => {
+  it('starts signed-in playback before the fallback and protects the configured cookie file', () => {
     const directory = mkdtempSync(path.join(os.tmpdir(), 'configured-extractor-'));
     try {
       const binary = path.join(directory, 'yt-dlp');
       const cookiePath = path.join(directory, 'cookies.txt');
       const calls = path.join(directory, 'calls.jsonl');
-      writeFileSync(cookiePath, '# Netscape HTTP Cookie File\n');
+      const cookies = '# Netscape HTTP Cookie File\n.youtube.com\tTRUE\t/\tTRUE\t0\tSID\tfixture\n';
+      writeFileSync(cookiePath, cookies, { mode: 0o600 });
       writeFileSync(binary, `#!/usr/bin/env node
 const fs = require('node:fs');
 const args = process.argv.slice(2);
 if (args.includes('--version')) process.exit(0);
+const cookieOption = args.indexOf('--cookies');
+if (cookieOption < 0) process.exit(1);
+const workingCookiePath = args[cookieOption + 1];
+const hasSession = fs.readFileSync(workingCookiePath, 'utf8').includes('SID\\tfixture');
+fs.writeFileSync(workingCookiePath, '# Netscape HTTP Cookie File\\n');
 fs.appendFileSync(process.env.EXTRACTOR_TEST_CALLS, JSON.stringify({
   videoId: args.at(-1),
   authenticated: args.includes('--cookies'),
   captions: args.includes('--write-auto-subs'),
+  workingCookiePath,
+  hasSession,
 }) + '\\n');
-if (!args.includes('--cookies')) process.exit(1);
+if (args.includes('--print')) {
+  console.log(['12', 'not_live', '5', '0', 'NA', 'NA', 'NA', JSON.stringify('Fixture metadata')].join('\\t'));
+  process.exit(0);
+}
+if (args.includes('--sub-format')) {
+  fs.writeFileSync(args[args.indexOf('-o') + 1] + '.en.vtt', 'WEBVTT\\n\\n');
+  process.exit(0);
+}
 console.log(JSON.stringify({
   live_status: 'is_live',
   formats: [
@@ -458,10 +473,11 @@ console.log(JSON.stringify({
       const scenario = spawnSync(process.execPath, [
         '--import', 'tsx', '--input-type=module', '--eval', `
           import assert from 'node:assert/strict';
-          import { readFileSync } from 'node:fs';
+          import { existsSync, readFileSync } from 'node:fs';
           globalThis.fetch = () => { throw new Error('Network disabled in extraction test'); };
           const { extractWithStrategy } = await import('./lib/extraction-strategy.ts');
           const { mountSubtitleRoutes } = await import('./routes/stream/subtitles.ts');
+          const { fetchVideoMeta } = await import('./yt-meta.ts');
           const videoId = 'LOFIPROBE01';
           const route = new Map();
           mountSubtitleRoutes({ get: (pathname, handler) => route.set(pathname, handler) });
@@ -481,12 +497,27 @@ console.log(JSON.stringify({
             priority: 'playback', preferCaptions: true, deadlineMs: 4000,
           });
           assert.equal(requested.automatic_captions.en[0].ext, 'vtt');
+
+          const metadata = await fetchVideoMeta('METAPROBE01');
+          assert.equal(metadata?.title, 'Fixture metadata');
+          let vtt;
+          await route.get('/:videoId/subtitles/:lang.vtt')({ params: { videoId: 'VTTTEST0001', lang: 'en' } }, {
+            set() {},
+            send: value => { vtt = value; },
+            status: status => assert.fail('Caption fallback returned HTTP ' + status),
+          });
+          assert.ok(vtt?.startsWith('WEBVTT'));
+
           const calls = readFileSync(process.env.EXTRACTOR_TEST_CALLS, 'utf8')
             .trim().split('\\n').map(line => JSON.parse(line));
-          assert.deepEqual(calls.filter(call => call.videoId === videoId), [
+          assert.deepEqual(calls.filter(call => call.videoId === videoId)
+            .map(({ workingCookiePath, hasSession, ...call }) => call), [
             { videoId, authenticated: true, captions: false },
           ]);
           assert.ok(calls.some(call => call.videoId === 'CAPPROBE001' && call.authenticated && call.captions));
+          assert.ok(calls.every(call => call.hasSession));
+          assert.ok(calls.every(call => call.workingCookiePath !== process.env.COOKIES_FILE_PATH));
+          assert.ok(calls.every(call => !existsSync(call.workingCookiePath)));
         `,
       ], {
         cwd: new URL('..', import.meta.url),
@@ -496,6 +527,7 @@ console.log(JSON.stringify({
         timeout: 15000,
       });
       assert.strictEqual(scenario.status, 0, scenario.stderr || scenario.error?.message);
+      assert.strictEqual(readFileSync(cookiePath, 'utf8'), cookies);
     } finally {
       rmSync(directory, { recursive: true, force: true });
     }
