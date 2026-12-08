@@ -28,11 +28,15 @@ function createCircuitBreaker(name, { threshold = 8, cooldownMs = 2 * 60 * 1000 
   let cooldownMultiplier = 1;
   return {
     get isOpen() {
-      if (Date.now() > openUntil) { failures = 0; openUntil = 0; }
-      return failures >= threshold;
+      if (openUntil && Date.now() >= openUntil) {
+        failures = 0;
+        openUntil = 0;
+      }
+      return openUntil !== 0;
     },
     recordSuccess() { failures = 0; openUntil = 0; cooldownMultiplier = 1; },
     recordFailure() {
+      if (this.isOpen) return;
       failures++;
       if (failures >= threshold) {
         const cooldown = cooldownMs * cooldownMultiplier;

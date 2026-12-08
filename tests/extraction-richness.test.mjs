@@ -111,6 +111,20 @@ describe('extraction richness tiers', () => {
 });
 
 describe('interactive extraction quality grace', () => {
+  test('uses a playable result from the preferred attempt without starting delayed backends', async () => {
+    const basic = { formats: [format({ vcodec: 'avc1.4d401e', acodec: 'mp4a.40.2' })] };
+    let fallbackStarted = false;
+    const result = await firstUsable([
+      { delayMs: 0, preferUsableResult: true, run: async () => basic },
+      { delayMs: 100, run: async () => {
+        fallbackStarted = true;
+        return null;
+      } },
+    ], new AbortController().signal);
+    assert.strictEqual(result, basic);
+    assert.equal(fallbackStarted, false);
+  });
+
   test('allows a prompt rich result to replace an earlier basic result', async () => {
     const basic = { formats: [format({ vcodec: 'avc1.4d401e', acodec: 'mp4a.40.2' })] };
     const rich = {

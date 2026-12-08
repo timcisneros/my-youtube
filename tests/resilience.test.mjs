@@ -48,7 +48,7 @@ import {
   retryTransientUpstream,
   upstreamHostLabel,
 } from '../lib/bounded-fetch.js';
-import { parseInnertubeUnavailable } from '../extractors.js';
+import { createCircuitBreaker, parseInnertubeUnavailable } from '../extractors.js';
 import { isYtdlpAuthenticationChallenge } from '../lib/ytdlp-extract.js';
 import { classifyPermanentYouTubeUnavailable } from '../lib/extraction-errors.js';
 import {
@@ -426,6 +426,102 @@ describe('Innertube scheduled playback state', () => {
   });
 });
 
+describe('YouTube extraction reliability', () => {
+  it('opens the circuit after consecutive failures and keeps a stable cooldown', ({ mock }) => {
+    mock.timers.enable({ apis: ['Date'], now: 1000 });
+    const circuit = createCircuitBreaker('test-extractor', { threshold: 3, cooldownMs: 1000 });
+    for (let attempt = 0; attempt < 3; attempt++) {
+      assert.equal(circuit.isOpen, false);
+      circuit.recordFailure();
+    }
+    assert.equal(circuit.isOpen, true);
+    mock.timers.tick(999);
+    circuit.recordFailure();
+    assert.equal(circuit.isOpen, true);
+    mock.timers.tick(1);
+    assert.equal(circuit.isOpen, false);
+
+    circuit.recordFailure();
+    circuit.recordSuccess();
+    circuit.recordFailure();
+    circuit.recordFailure();
+    assert.equal(circuit.isOpen, false);
+  });
+
+  for (const { name, signedInStalls } of [
+    { name: 'uses a viable fallback when signed-in extraction stalls', signedInStalls: true },
+    { name: 'tries each extraction backend only once after a sign-in challenge', signedInStalls: false },
+  ]) {
+    it(name, () => {
+      const directory = mkdtempSync(path.join(os.tmpdir(), 'extraction-fallback-'));
+      try {
+        const binary = path.join(directory, 'yt-dlp');
+        const cookiePath = path.join(directory, 'cookies.txt');
+        const calls = path.join(directory, 'calls');
+        writeFileSync(cookiePath, '# Netscape HTTP Cookie File\n.youtube.com\tTRUE\t/\tTRUE\t0\tSID\tfixture\n', { mode: 0o600 });
+        writeFileSync(binary, `#!/usr/bin/env node
+const fs = require('node:fs');
+const args = process.argv.slice(2);
+if (args.includes('--version')) process.exit(0);
+const signedIn = args.includes('--cookies');
+const source = signedIn ? 'signed-in' : args.includes('--cookies-from-browser') ? 'browser' : 'guest';
+const signedInStalls = process.env.FIXTURE_SIGNED_IN_STALLS === '1';
+fs.appendFileSync(process.env.FIXTURE_EXTRACTION_CALLS, source + '\\n');
+if (!signedInStalls) {
+  console.error('Sign in to confirm you are not a bot.');
+  process.exit(1);
+}
+if (signedIn) {
+  setInterval(() => {}, 1000);
+} else {
+  console.log(JSON.stringify({ formats: [
+    { url: 'https://example.test/audio', acodec: 'mp4a', vcodec: 'none' },
+    { url: 'https://example.test/video', acodec: 'none', vcodec: 'avc1' },
+  ] }));
+}
+`, { mode: 0o700 });
+
+        const scenario = spawnSync(process.execPath, [
+          '--import', 'tsx', '--eval', `
+            import assert from 'node:assert/strict';
+            import { readFileSync } from 'node:fs';
+            globalThis.fetch = () => { throw new Error('Network disabled in extraction test'); };
+            const { extractWithStrategy } = await import('./lib/extraction-strategy.ts');
+            const steps = [];
+            const result = await extractWithStrategy('LOFIPROBE01', work => work(), {
+              priority: 'playback',
+              deadlineMs: 3500,
+              onStep: step => steps.push(step),
+            });
+            const signedInStalls = process.env.FIXTURE_SIGNED_IN_STALLS === '1';
+            if (signedInStalls) {
+              assert.equal(result?._extractedVia, 'yt-dlp-alt:guest');
+              assert.equal(result.formats.length, 2);
+            } else {
+              assert.equal(result, null);
+            }
+            const calls = readFileSync(process.env.FIXTURE_EXTRACTION_CALLS, 'utf8').trim().split('\\n');
+            assert.deepEqual(calls, signedInStalls ? ['signed-in', 'guest'] : ['signed-in', 'browser', 'guest']);
+            assert.equal(steps[0], 'yt-dlp');
+            assert.equal(steps.filter(step => step === 'yt-dlp-alt').length, 1);
+            assert.equal(steps.filter(step => step === 'innertube').length, 1);
+          `,
+        ], {
+          cwd: new URL('..', import.meta.url),
+          env: { ...process.env, APP_ROOT: directory, REDIS_URL: '', QUEUE_REDIS_URL: '',
+            YTDLP_BIN: binary, COOKIES_FILE_PATH: cookiePath, YT_COOKIES_FROM_BROWSER: 'firefox:unused-fixture-profile',
+            FIXTURE_EXTRACTION_CALLS: calls, FIXTURE_SIGNED_IN_STALLS: signedInStalls ? '1' : '0' },
+          encoding: 'utf8',
+          timeout: 12000,
+        });
+        assert.equal(scenario.status, 0, scenario.stderr || scenario.error?.message);
+      } finally {
+        rmSync(directory, { recursive: true, force: true });
+      }
+    });
+  }
+});
+
 describe('yt-dlp YouTube challenge support', () => {
   it('starts signed-in playback before the fallback and protects the configured cookie file', () => {
     const directory = mkdtempSync(path.join(os.tmpdir(), 'configured-extractor-'));
@@ -471,7 +567,7 @@ console.log(JSON.stringify({
 `, { mode: 0o700 });
 
       const scenario = spawnSync(process.execPath, [
-        '--import', 'tsx', '--input-type=module', '--eval', `
+        '--import', 'tsx', '--eval', `
           import assert from 'node:assert/strict';
           import { existsSync, readFileSync } from 'node:fs';
           globalThis.fetch = () => { throw new Error('Network disabled in extraction test'); };

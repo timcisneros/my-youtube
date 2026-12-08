@@ -33,6 +33,7 @@ const configuredYtdlpPlaybackHedgeDelay = parseInt(operationalEnvironment.YTDLP_
 const YTDLP_PLAYBACK_HEDGE_DELAY_MS = Number.isFinite(configuredYtdlpPlaybackHedgeDelay)
   ? Math.max(0, Math.min(5_000, configuredYtdlpPlaybackHedgeDelay))
   : 250;
+const CONFIGURED_SESSION_HEAD_START_MS = 5_000;
 // Interactive playback may briefly wait for a full adaptive ladder, but a
 // usable progressive/HLS answer must not sit behind a hung rich extractor for
 // the entire backend deadline. Background extraction still waits for the best
@@ -121,18 +122,23 @@ function learnedHedgeDelay(preferred: ExtractionSource | null, source: Extractio
   return Math.max(defaultDelay, SOURCE_PREFERENCE_HEDGE_DELAY_MS);
 }
 
-function abortableDelay(ms: number, signal: AbortSignal) {
+function abortableDelay(ms: number, signal: AbortSignal, startEarly?: Promise<void>) {
   if (ms <= 0 || signal.aborted) return Promise.resolve(!signal.aborted);
   return new Promise<boolean>((resolve) => {
-    const timer = setTimeout(() => {
-      signal.removeEventListener('abort', onAbort);
-      resolve(true);
-    }, ms);
-    function onAbort() {
+    const timer = setTimeout(onReady, ms);
+    function finish(ready: boolean) {
       clearTimeout(timer);
-      resolve(false);
+      signal.removeEventListener('abort', onAbort);
+      resolve(ready);
+    }
+    function onReady() {
+      finish(true);
+    }
+    function onAbort() {
+      finish(false);
     }
     signal.addEventListener('abort', onAbort, { once: true });
+    void startEarly?.then(onReady);
   });
 }
 
@@ -148,7 +154,11 @@ function makeChildController(parent: AbortSignal) {
 }
 
 async function firstUsable(
-  strategies: Array<{ delayMs: number; run: (signal: AbortSignal) => Promise<ExtractionInfo | null> }>,
+  strategies: Array<{
+    delayMs: number;
+    preferUsableResult?: boolean;
+    run: (signal: AbortSignal) => Promise<ExtractionInfo | null>;
+  }>,
   signal: AbortSignal,
   basicGraceMs?: number,
   resultTier: (info: ExtractionInfo | null) => number = extraction => mediaExtractionRichness(extraction),
@@ -161,12 +171,15 @@ async function firstUsable(
     let bestTier = 0;
     let bestValue: ExtractionInfo | null = null;
     let basicGraceTimer: ReturnType<typeof setTimeout> | null = null;
+    let startHedges: (() => void) | undefined;
+    const startHedgesEarly = strategies[0].preferUsableResult
+      ? new Promise<void>(resolve => { startHedges = resolve; })
+      : undefined;
     const children = strategies.map(() => makeChildController(signal));
     const onParentAbort = () => finish();
 
-    // A basic result does not end the race by itself: another strategy may
-    // still deliver the rich shape the viewer actually wants. Only a rich
-    // answer (or exhaustion of every strategy) settles the contest.
+    // Wait for a richer result unless the preferred attempt succeeded or all
+    // other attempts have finished, exhausted their grace period, or timed out.
     function finish() {
       if (settled) return;
       settled = true;
@@ -182,11 +195,13 @@ async function firstUsable(
     strategies.forEach((strategy, index) => {
       const child = children[index];
       void (async () => {
-        const ready = await abortableDelay(strategy.delayMs, child.controller.signal);
+        const ready = await abortableDelay(
+          strategy.delayMs, child.controller.signal, index === 0 ? undefined : startHedgesEarly,
+        );
         if (!ready) return null;
         return strategy.run(child.controller.signal);
       })().then((result) => {
-        const tier = resultTier(result);
+        const tier = strategy.preferUsableResult && usable(result) ? RICH_EXTRACTION : resultTier(result);
         if (tier > 0 && (tier > bestTier || bestIndex === -1)) {
           bestTier = tier;
           bestIndex = index;
@@ -201,6 +216,7 @@ async function firstUsable(
           basicGraceTimer = setTimeout(finish, Math.max(0, Number(basicGraceMs) || 0));
         }
       }).catch(() => null).finally(() => {
+        if (index === 0) startHedges?.();
         remaining--;
         if (remaining === 0) finish();
       });
@@ -270,23 +286,13 @@ async function extractWithStrategy(
     const interactivePlayback = (options.priority || 'playback') === 'playback';
     const configuredSessionFirst = interactivePlayback && !options.forceRefresh
       && !options.preferRich && !options.preferCaptions && ytdlpArgs().includes('--cookies');
-    if (configuredSessionFirst) {
-      options.onStep?.('yt-dlp');
-      const signedIn = await extractViaYtdlp(videoId, withSlot, logTag, attemptOptions);
-      if (usable(signedIn)) {
-        signedIn._extractionTimings = {
-          totalMs: Date.now() - startedAt,
-          primaryMs: Date.now() - primaryStartedAt,
-          fallbackMs: 0,
-          deadlineMs,
-        };
-        return rememberExtractionSource(videoId, options, signedIn);
-      }
-      if (controller.signal.aborted) return null;
-    }
+    // Give the configured session a head start while reserving time for
+    // other backends, even when the signed-in subprocess stalls.
+    const configuredFallbackDelayMs = Math.min(CONFIGURED_SESSION_HEAD_START_MS, Math.floor(deadlineMs / 2));
     const primaryStrategies = [
       {
-        delayMs: learnedHedgeDelay(
+        preferUsableResult: configuredSessionFirst,
+        delayMs: configuredSessionFirst ? 0 : learnedHedgeDelay(
           preferredSource,
           'yt-dlp',
           interactivePlayback ? YTDLP_PLAYBACK_HEDGE_DELAY_MS : 0,
@@ -303,7 +309,7 @@ async function extractWithStrategy(
         // DVR and the adaptive ladder do not arrive as a late cache upgrade.
         // The guest extractor returns immediately when no auth source exists,
         // avoiding a duplicate of an already-guest primary request.
-        delayMs: learnedHedgeDelay(
+        delayMs: configuredSessionFirst ? configuredFallbackDelayMs : learnedHedgeDelay(
           preferredSource,
           'yt-dlp-alt',
           interactivePlayback ? 0 : INNERTUBE_HEDGE_DELAY_MS,
@@ -314,12 +320,11 @@ async function extractWithStrategy(
         },
       },
     ];
-    if (configuredSessionFirst) primaryStrategies.shift();
     // An unlearned force refresh already gave Innertube an exclusive attempt.
     // A learned yt-dlp source skips that redundant path for this generation.
     if (!options.forceRefresh) {
       primaryStrategies.push({
-        delayMs: learnedHedgeDelay(
+        delayMs: configuredSessionFirst ? configuredFallbackDelayMs : learnedHedgeDelay(
           preferredSource,
           'innertube',
           interactivePlayback ? 0 : INNERTUBE_HEDGE_DELAY_MS,
@@ -330,69 +335,28 @@ async function extractWithStrategy(
         },
       });
     }
-    const primary = await firstUsable(
+    // An ordinary play request can start from a basic rendition while richer
+    // work is handled separately. Explicit quality and caption requests give
+    // the existing attempts their full shared deadline.
+    const basicGraceMs = interactivePlayback && !options.preferRich && !options.preferCaptions
+      ? PLAYBACK_RICH_EXTRACTION_GRACE_MS
+      : undefined;
+    const result = await firstUsable(
       primaryStrategies,
       controller.signal,
-      interactivePlayback ? PLAYBACK_RICH_EXTRACTION_GRACE_MS : undefined,
+      basicGraceMs,
       info => requestedExtractionRichness(info, options),
     );
-    const primaryMs = Date.now() - primaryStartedAt;
-    // A usable-but-basic answer (single progressive rendition, no captions) is
-    // what restricted sessions receive. When cookies are configured, the
-    // independent guest attempt below can still return the full ladder, so a
-    // basic primary must not end the chain — unless the deadline already did.
-    if (usable(primary) && (
-      (options.preferCaptions === true && hasCaptionTracks(primary))
-      || (options.preferCaptions !== true && mediaExtractionRichness(primary) >= RICH_EXTRACTION)
-      || controller.signal.aborted
-      || (interactivePlayback && options.preferRich !== true && options.preferCaptions !== true)
-    )) {
-      primary._extractionTimings = { totalMs: Date.now() - startedAt, primaryMs, fallbackMs: 0, deadlineMs };
-      return rememberExtractionSource(videoId, options, primary);
-    }
-    if (controller.signal.aborted) {
-      if (usable(primary)) {
-        primary._extractionTimings = { totalMs: Date.now() - startedAt, primaryMs, fallbackMs: 0, deadlineMs };
-        return rememberExtractionSource(videoId, options, primary);
-      }
-      return null;
-    }
-
-    const fallbackStartedAt = Date.now();
-    const fallback = await firstUsable([{
-      delayMs: 0,
-      run: (signal) => {
-        options.onStep?.('yt-dlp-alt');
-        return extractViaYtdlpAlt(videoId, withSlot, `${logTag}-alt`, { ...attemptOptions, signal });
-      },
-    }], controller.signal, undefined, info => requestedExtractionRichness(info, options));
-    const fallbackMs = Date.now() - fallbackStartedAt;
-    if (fallback && (
-      !usable(primary)
-      || (options.preferCaptions === true && hasCaptionTracks(fallback) && !hasCaptionTracks(primary))
-      || requestedExtractionRichness(fallback, options) >= requestedExtractionRichness(primary, options)
-    )) {
-      fallback._extractionTimings = {
-        totalMs: Date.now() - startedAt,
-        primaryMs,
-        fallbackMs,
-        deadlineMs,
-      };
-      return rememberExtractionSource(videoId, options, fallback);
-    }
-    if (usable(primary)) {
-      primary._extractionTimings = { totalMs: Date.now() - startedAt, primaryMs, fallbackMs, deadlineMs };
-      return rememberExtractionSource(videoId, options, primary);
-    }
-    if (fallback) {
-      fallback._extractionTimings = {
-        totalMs: Date.now() - startedAt,
-        primaryMs,
-        fallbackMs,
+    if (result) {
+      const finishedAt = Date.now();
+      result._extractionTimings = {
+        totalMs: finishedAt - startedAt,
+        primaryMs: finishedAt - primaryStartedAt,
+        fallbackMs: 0,
         deadlineMs,
       };
     }
-    return rememberExtractionSource(videoId, options, fallback);
+    return rememberExtractionSource(videoId, options, result);
   } finally {
     clearTimeout(deadlineTimer);
     if (options.signal) options.signal.removeEventListener('abort', abortFromParent);
