@@ -78,10 +78,11 @@ function mountDashRoutes(router) {
       });
       if (!result) return res.status(404).json({ error: 'No suitable formats found' });
 
-      // Unavailable video (upcoming livestream, premiere, etc.)
       if (typeof result === 'object' && result.unavailable) {
-        if (result.overloaded) {
-          res.set('Retry-After', '2');
+        if (result.retryAfterSeconds) {
+          res.set('Retry-After', String(result.retryAfterSeconds));
+          res.set('X-Stream-Extraction-Retry', '1');
+          res.set('Cache-Control', 'no-store');
           return res.status(503).json({ error: result.unavailable });
         }
         return res.status(404).json({ error: result.unavailable, scheduledStart: result.scheduledStart });

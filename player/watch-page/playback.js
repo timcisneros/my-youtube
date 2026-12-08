@@ -1,4 +1,5 @@
 import { safePlayerCall } from './lifecycle.js';
+import { manifestExtractionRetryMs } from '../manifest-retry.js';
 import { createWatchLoadTransactions } from './load-transactions.js';
 import { activePlaybackSourceType, createWatchRecovery, isStartupTimeoutError } from './recovery.js';
 import { loadPlaybackSource, playbackSourceFromResponse, playbackSourceVia } from './playback-source.js';
@@ -302,6 +303,7 @@ export function createWatchPlayback({
       }).catch(function (dashErr) {
         if (isPlayerLoadAbort(dashErr, transaction)) throw playerLoadAbortError();
         if (isStartupTimeoutError(dashErr)) throw dashErr;
+        if (dashErr.serverError) throw dashErr;
         // Check if server returned HLS/progressive JSON (don't use ?refresh=1 here --
         // caches were just populated by the player.load above)
         return fetchWithPlayerTimeout(manifestBaseUrl, startupTimeouts.manifestMs || 15000, transaction.signal).then(function (result) {
@@ -324,6 +326,7 @@ export function createWatchPlayback({
               stopStatusEvents();
               var err = new Error(data.error || 'No suitable formats found');
               err.serverError = true;
+              err.extractionRetryMs = manifestExtractionRetryMs(resp);
               // Only mark as permanent for truly unavailable content (premieres, etc.)
               err.permanent = /live event|Premieres in|not currently live/i.test(data.error);
               if (data.scheduledStart) err.scheduledStart = data.scheduledStart;
@@ -336,6 +339,12 @@ export function createWatchPlayback({
         if (isPlayerLoadAbort(err, transaction)) throw playerLoadAbortError();
         if (err.permanent) throw err;
         if (isStartupTimeoutError(err)) throw err;
+        if (retries < 2 && err.extractionRetryMs > 0) {
+          stopStatusEvents();
+          setStreamVia('retrying extraction...');
+          return waitForPlayerLoadDelay(err.extractionRetryMs, transaction)
+            .then(function () { return loadVideo(retries + 1, transaction); });
+        }
         // Only retry player load failures (not server extraction errors)
         if (retries < 2 && !err.serverError) {
           // If extraction is still in progress, wait for it to finish before retrying

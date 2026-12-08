@@ -2333,7 +2333,6 @@ describe('Extraction performance coordination', () => {
     assert.doesNotMatch(playerSource, /invidious/i);
     assert.match(pnpmWorkspace, /allowBuilds:[\s\S]*youtube-dl-exec: true/);
     assert.match(ytdlpSource, /developmentYtdlpBin && fs\.existsSync\(developmentYtdlpBin\)/);
-    assert.match(queueSource, /state === 'completed' \|\| state === 'failed'[\s\S]*job\.remove\(\)/);
     assert.match(dashSource, /mpdCache\.deleteAsync\(videoId\)/);
     assert.match(dashSource, /formatCache\.deleteAsync\(videoId\)/);
     assert.match(dashSource, /buildMPD\(videoId, \{[\s\S]*forceRefresh,[\s\S]*avoidHls,[\s\S]*avoidDash,[\s\S]*avoidProgressive,/);

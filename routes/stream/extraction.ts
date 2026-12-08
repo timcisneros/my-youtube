@@ -15,7 +15,7 @@ import {
 } from './shared.js';
 import { notifyExtractionStep } from './status.js';
 import { hasQueue as hasExtractionQueue, enqueueExtraction } from '../../lib/extraction-queue.js';
-import { compactExtractionResult, mergeCaptionMetadata } from '../../lib/extraction-result.js';
+import { compactExtractionResult, EXTRACTION_RETRY_DELAY_MS, mergeCaptionMetadata } from '../../lib/extraction-result.js';
 import { incrementMetric, observeMetric } from '../../lib/performance-metrics.js';
 import { SingleFlightCapacityError } from '../../lib/bounded-singleflight.js';
 import type { ExtractionInfo } from '../../lib/ytdlp-extract.js';
@@ -70,7 +70,9 @@ async function setCache(videoId, data, options: { captionOnly?: boolean; ttlMs?:
   }
   const ttlMs = options.ttlMs
     ?? (mediaExtractionRichness(data) >= RICH_EXTRACTION ? CACHE_TTL : BASIC_EXTRACTION_TTL_MS);
-  await formatCache.setAsync(videoId, { data, expires: Date.now() + ttlMs });
+  const expires = typeof data._retryAt === 'number' ? data._retryAt : Date.now() + ttlMs;
+  if (expires <= Date.now()) return;
+  await formatCache.setAsync(videoId, { data, expires });
   if (hasCaptionTracks(data)) {
     await captionInfoCache.setAsync(videoId, { data, expires: Date.now() + CACHE_TTL });
   }
@@ -263,7 +265,7 @@ async function extractFormats(videoId, options: {
           } else {
             await setCache(videoId, result, {
               captionOnly: options.preferCaptions === true,
-              ttlMs: 15_000,
+              ttlMs: EXTRACTION_RETRY_DELAY_MS,
             });
             if (!options.preferCaptions && result.live_status && result.live_status !== 'not_live') {
               await cacheVideoDetailsFromInfo(videoId, result);
@@ -304,7 +306,12 @@ async function extractFormats(videoId, options: {
           };
         }
         metricResult = 'unavailable';
-        return { formats: [], duration: 0, _unavailable: 'The extraction worker could not complete this video. Try again shortly.' };
+        return {
+          formats: [],
+          duration: 0,
+          _unavailable: 'The extraction worker could not complete this video. Try again shortly.',
+          _retryAt: queued?.retryAt || Date.now() + EXTRACTION_RETRY_DELAY_MS,
+        };
       }
 
       const extractedInfo = await extractWithStrategy(videoId, withYtdlpSlot, {
@@ -321,11 +328,13 @@ async function extractFormats(videoId, options: {
         metricResult = 'unavailable';
         const msg = 'Extraction failed within the bounded backend deadline. YouTube may be rate-limiting or requiring fresh cookies.';
         console.error(`[stream ${videoId}] ${msg}`);
-        const empty = { formats: [], duration: 0, _unavailable: msg };
-        await setCache(videoId, empty, {
-          captionOnly: options.preferCaptions === true,
-          ttlMs: 15_000,
-        });
+        const empty = {
+          formats: [],
+          duration: 0,
+          _unavailable: msg,
+          _retryAt: Date.now() + EXTRACTION_RETRY_DELAY_MS,
+        };
+        await setCache(videoId, empty, { captionOnly: options.preferCaptions === true });
         return empty;
       }
 

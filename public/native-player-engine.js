@@ -1223,6 +1223,15 @@
     return String.fromCharCode(dv.getUint8(pos), dv.getUint8(pos + 1), dv.getUint8(pos + 2), dv.getUint8(pos + 3));
   }
 
+  // player/manifest-retry.js
+  function manifestExtractionRetryMs(response) {
+    if (response.status !== 503) return null;
+    const header = (name) => response.headers.get ? response.headers.get(name) : response.headers[name];
+    if (header("x-stream-extraction-retry") !== "1") return null;
+    const seconds = Number(header("retry-after"));
+    return Number.isSafeInteger(seconds) && seconds >= 1 && seconds <= 30 ? seconds * 1e3 : 0;
+  }
+
   // player/playback-config.js
   var AbrController = window.PlayerAbrController;
   if (!AbrController) throw new Error("player-abr-controller-missing");
@@ -1490,7 +1499,8 @@
       method: "GET",
       headers: {}
     }).then(function(networkResp) {
-      if (networkResp.status === 401 || networkResp.status === 403 || networkResp.status >= 500) {
+      var extractionRetryMs = isApplicationStreamRequest(url) ? manifestExtractionRetryMs(networkResp) : null;
+      if (networkResp.status === 401 || networkResp.status === 403 || networkResp.status >= 500 && extractionRetryMs === null) {
         throw new Error("manifest-http-" + networkResp.status);
       }
       var ct = headerValue(networkResp.headers, "content-type") || "";
@@ -1511,7 +1521,13 @@
           }
           throw parseError;
         }
-        return merge({ url: networkResp.uri || url, json, via, downloadedHeight }, swInfo);
+        return merge({
+          url: networkResp.uri || url,
+          json,
+          via,
+          downloadedHeight,
+          extractionRetryMs
+        }, swInfo);
       }
       return merge({ url: networkResp.uri || url, text: arrayBufferToString(networkResp.data), via, downloadedHeight }, swInfo);
     });
@@ -1576,12 +1592,14 @@
   function shouldHoldNetworkResponse(engine, type, response, opts) {
     if (!response || opts && opts.disableNetworkHold) return false;
     if (!(response.status === 401 || response.status === 403 || response.status >= 500)) return false;
+    var uri = response.originalUri || response.uri;
+    if (type === NativeNetworkingEngine.RequestType.MANIFEST && isApplicationStreamRequest(uri) && manifestExtractionRetryMs(response) !== null) return false;
     if (type === NativeNetworkingEngine.RequestType.SEGMENT && (response.status === 403 || response.status === 404 || response.status === 410 || response.status === 416)) {
       return false;
     }
     var swInfo = readServiceWorkerSource(response);
     if (swInfo && swInfo.offline && (engine && engine._offlinePlayback || !isOnline())) return false;
-    return shouldHoldNetworkRequest(engine, type, opts, response.originalUri || response.uri);
+    return shouldHoldNetworkRequest(engine, type, opts, uri);
   }
   function shouldHoldNetworkError(engine, type, err, opts, uri) {
     if (opts && opts.disableNetworkHold) return false;
@@ -16104,6 +16122,7 @@
           if (resolvedSource) return self._loadResolvedSource(resolvedSource);
           var jsonErr = new Error(manifest.json.error || "No suitable formats found");
           jsonErr.serverError = true;
+          jsonErr.extractionRetryMs = manifest.extractionRetryMs;
           jsonErr.permanent = /live event|Premieres in|not currently live/i.test(jsonErr.message);
           if (manifest.json.scheduledStart) jsonErr.scheduledStart = manifest.json.scheduledStart;
           throw jsonErr;

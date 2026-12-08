@@ -140,6 +140,53 @@ it('queues an extraction job through the application producer', async () => {
   }
 });
 
+it('replaces a retained temporary extraction failure after its retry time', async () => {
+  const connection = { url: process.env.QUEUE_REDIS_URL, maxRetriesPerRequest: null };
+  const extraction = new Queue('extraction', { connection });
+  let attempts = 0;
+  const worker = new Worker('extraction', job => {
+    attempts++;
+    return attempts === 1
+      ? { formats: [], _unavailable: 'Temporary extraction failure', _retryAt: Date.now() + 1000 }
+      : { videoId: job.data.videoId, attempt: attempts };
+  }, { connection });
+  worker.on('error', () => {});
+  const stopHeartbeat = startWorkerHeartbeat(getRedisClient(), 'extraction');
+  const videoId = 'ER' + Date.now().toString(36).padStart(9, '0');
+  try {
+    await worker.waitUntilReady();
+    assert.strictEqual(await initQueue(), true);
+    const first = await enqueueExtraction(videoId, { timeoutMs: 5000 });
+    assert.strictEqual(first.status, 'completed');
+    assert.strictEqual(first.result._unavailable, 'Temporary extraction failure');
+    const cached = await enqueueExtraction(videoId, { timeoutMs: 5000 });
+    assert.deepStrictEqual(cached.result, first.result);
+    assert.strictEqual(attempts, 1);
+
+    await delay(Math.max(0, first.result._retryAt - Date.now()) + 10);
+    const retries = await Promise.all([
+      enqueueExtraction(videoId, { timeoutMs: 5000 }),
+      enqueueExtraction(videoId, { timeoutMs: 5000 }),
+    ]);
+    for (const initial of retries) {
+      const retry = initial?.status === 'pending'
+        ? await enqueueExtraction(videoId, { timeoutMs: 5000 })
+        : initial;
+      assert.strictEqual(retry?.status, 'completed');
+      assert.deepStrictEqual(retry.result, { videoId, attempt: 2 });
+    }
+    assert.strictEqual(attempts, 2);
+    const refresh = await enqueueExtraction(videoId, { timeoutMs: 5000, forceRefresh: true });
+    assert.strictEqual(refresh?.status, 'completed');
+    assert.deepStrictEqual(refresh.result, { videoId, attempt: 3 });
+  } finally {
+    await worker.close();
+    const job = await extraction.getJob('extract-' + videoId).catch(() => undefined);
+    await job?.remove().catch(() => {});
+    await Promise.allSettled([stopHeartbeat(), closeQueue(), extraction.close()]);
+  }
+});
+
 describe('SharedLRUMap with Redis', () => {
   it('publishes entries to cold workers before setAsync resolves', async () => {
     const writer = new SharedLRUMap(10, namespace);

@@ -10,6 +10,8 @@ import { queueProducerConnection, requireReadyQueueConnection } from './queue-re
 import { findVideoQueueJob, videoQueueJobId } from './queue-job-id.js';
 import logger from './logger.js';
 import { sanitizePlaybackAttemptId } from './playback-trace.js';
+import { acquireLock, releaseLock } from './cache.js';
+import { EXTRACTION_RETRY_DELAY_MS } from './extraction-result.js';
 import {
   queueAdmissionKeys,
   releaseQueueJob,
@@ -201,11 +203,27 @@ async function enqueueExtraction(videoId, timeoutMs) {
       return null;
     }
     job = await withDeadline(findVideoQueueJob(queue, 'extract', videoId), QUEUE_OPERATION_TIMEOUT_MS, 'BullMQ getJob');
-    if (job && options.forceRefresh) {
-      const state = await withDeadline(job.getState(), QUEUE_OPERATION_TIMEOUT_MS, 'BullMQ refresh state');
-      if (state === 'completed' || state === 'failed') {
-        await withDeadline(job.remove(), QUEUE_OPERATION_TIMEOUT_MS, 'BullMQ remove retained result');
-        job = undefined;
+    const retryAt = job?.failedReason && job.finishedOn
+      ? job.finishedOn + EXTRACTION_RETRY_DELAY_MS
+      : job?.returnvalue?._retryAt;
+    if (job?.finishedOn && (options.forceRefresh || (typeof retryAt === 'number' && retryAt <= Date.now()))) {
+      // Keep completed results for waiters, but replace an expired temporary
+      // failure even if BullMQ has yet to prune its retained job.
+      const lockKey = 'extraction-result-refresh:' + job.id;
+      const lock = await acquireLock(lockKey, QUEUE_OPERATION_TIMEOUT_MS * 3);
+      if (!lock) return { status: 'pending', waitMs: 0 };
+      try {
+        const current = await withDeadline<Job | undefined>(
+          queue.getJob(job.id), QUEUE_OPERATION_TIMEOUT_MS, 'BullMQ refresh lookup',
+        );
+        if (current?.finishedOn === job.finishedOn && current.timestamp === job.timestamp) {
+          await withDeadline(current.remove(), QUEUE_OPERATION_TIMEOUT_MS, 'BullMQ remove retained result');
+          job = undefined;
+        } else {
+          job = current;
+        }
+      } finally {
+        await releaseLock(lockKey, lock);
       }
     }
     jobId = job?.id || jobId;
@@ -374,7 +392,12 @@ async function enqueueExtraction(videoId, timeoutMs) {
     if (state === 'failed') {
       await releaseAdmission(jobId).catch(() => {});
       console.warn(`[extraction-queue] Job ${videoId} failed:`, err.message);
-      return { status: 'failed', error: err.message, waitMs: Date.now() - startedAt };
+      return {
+        status: 'failed',
+        error: err.message,
+        retryAt: (job.finishedOn || Date.now()) + EXTRACTION_RETRY_DELAY_MS,
+        waitMs: Date.now() - startedAt,
+      };
     }
     console.warn(`[extraction-queue] Job ${videoId} still ${state} after wait deadline`);
     return { status: 'pending', waitMs: Date.now() - startedAt };

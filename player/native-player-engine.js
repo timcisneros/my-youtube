@@ -811,6 +811,7 @@ import { merge } from './runtime-utils.js';
         if (resolvedSource) return self._loadResolvedSource(resolvedSource);
         var jsonErr = new Error(manifest.json.error || 'No suitable formats found');
         jsonErr.serverError = true;
+        jsonErr.extractionRetryMs = manifest.extractionRetryMs;
         jsonErr.permanent = /live event|Premieres in|not currently live/i.test(jsonErr.message);
         if (manifest.json.scheduledStart) jsonErr.scheduledStart = manifest.json.scheduledStart;
         throw jsonErr;

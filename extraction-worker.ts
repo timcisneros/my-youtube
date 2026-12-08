@@ -10,6 +10,7 @@ import 'dotenv/config';
 import { Worker } from 'bullmq';
 import { Redis } from 'ioredis';
 import { extractVideo } from './lib/extract.js';
+import { EXTRACTION_RETRY_DELAY_MS } from './lib/extraction-result.js';
 import logger from './lib/logger.js';
 import { releaseQueueJob } from './lib/queue-admission.js';
 import { videoQueueJobId } from './lib/queue-job-id.js';
@@ -58,6 +59,7 @@ const worker = new Worker('extraction', async (job) => {
         formats: [],
         duration: 0,
         _unavailable: 'The extraction request expired in the queue. Try again.',
+        _retryAt: Date.now() + EXTRACTION_RETRY_DELAY_MS,
       };
     }
     logger.debug('extraction worker started', {
@@ -70,7 +72,12 @@ const worker = new Worker('extraction', async (job) => {
 
     if (!info) {
       logger.warn('extraction worker backends failed', { videoId, priority });
-      return { formats: [], duration: 0, _unavailable: 'All extraction backends failed. Try again in a few minutes.' };
+      return {
+        formats: [],
+        duration: 0,
+        _unavailable: 'All extraction backends failed. Try again shortly.',
+        _retryAt: Date.now() + EXTRACTION_RETRY_DELAY_MS,
+      };
     }
 
     const fmts = info.formats || [];

@@ -61,6 +61,7 @@ import eventsRouter from '../routes/events.js';
 import { publishTaskEvent } from '../lib/task-events.js';
 import { publishVideoStatus } from '../lib/video-status-topic.js';
 import { mountBatchRoutes } from '../routes/stream/assets.js';
+import { mountDashRoutes } from '../routes/stream/dash-routes.js';
 import { cleanupVideoDownloads, getVideoDownloads, mountDownloadRoutes } from '../routes/stream/downloads.js';
 import { formatCache } from '../routes/stream/shared.js';
 import { renderPerformanceMetrics } from '../lib/performance-metrics.js';
@@ -422,6 +423,48 @@ function httpRequest(port, method, urlPath, body, headers = {}) {
     req.end();
   });
 }
+
+describe('Manifest extraction responses', () => {
+  it('uses Retry-After for temporary outcomes and keeps unavailable videos as 404', async () => {
+    const app = express();
+    const router = express.Router();
+    mountDashRoutes(router);
+    app.use(router);
+    const server = app.listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    const scheduledStart = new Date(Date.now() + 60_000).toISOString();
+    const fixtures = [
+      ['RETRYTEST01', { _unavailable: 'Extraction timed out', _retryAt: Date.now() + 7000 }, 503],
+      ['RETRYTEST02', { _unavailable: 'Extraction is queued', _pending: true }, 503],
+      ['RETRYTEST03', { _unavailable: 'Extraction capacity is full', _overloaded: true }, 503],
+      ['RETRYTEST04', { _unavailable: 'This video is unavailable' }, 404],
+      ['RETRYTEST05', { _unavailable: 'Premieres in a moment', _scheduledStart: scheduledStart }, 404],
+    ];
+
+    try {
+      for (const [videoId, info, expectedStatus] of fixtures) {
+        formatCache.set(videoId, { expires: Date.now() + 15_000, data: { formats: [], ...info } });
+        const response = await httpGet(server.address().port, '/' + videoId + '/dash.mpd');
+        assert.strictEqual(response.status, expectedStatus, videoId);
+        assert.strictEqual(JSON.parse(response.body).error, info._unavailable);
+        assert.strictEqual(JSON.parse(response.body).scheduledStart, info._scheduledStart);
+        if (expectedStatus === 503) {
+          assert.strictEqual(response.headers['x-stream-extraction-retry'], '1');
+          assert.strictEqual(response.headers['cache-control'], 'no-store');
+          const retryAfter = Number(response.headers['retry-after']);
+          if (info._retryAt) assert.ok(retryAfter >= 5 && retryAfter <= 7);
+          else assert.strictEqual(retryAfter, 2);
+        } else {
+          assert.strictEqual(response.headers['retry-after'], undefined);
+          assert.strictEqual(response.headers['x-stream-extraction-retry'], undefined);
+        }
+      }
+    } finally {
+      for (const [videoId] of fixtures) formatCache.deleteLocal(videoId);
+      await new Promise(resolve => server.close(resolve));
+    }
+  });
+});
 
 describe('Streaming HTML completion deadline', () => {
   let server;

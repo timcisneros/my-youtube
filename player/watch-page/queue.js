@@ -680,10 +680,10 @@ export function createWatchQueue({
     if (!requestedPlaylistId) return Promise.resolve(null);
     var through = playbackQueueState && playbackQueueState.playlistLoadedThrough;
     var extending = continueQueue === true && !automaticQueueCleared && typeof through === 'number';
-    if (extending && playlistContinuation && playlistContinuation.through === through) {
+    if (!extending && playlistContextPromise) return playlistContextPromise;
+    if (playlistContinuation && playlistContinuation.through === through) {
       return playlistContinuation.promise;
     }
-    if (!extending && playlistContextPromise) return playlistContextPromise;
     var params = new URLSearchParams({
       v: '' + videoId + '',
       list: requestedPlaylistId,

@@ -4,6 +4,7 @@ const MAX_STORYBOARD_FRAGMENTS = Math.max(100, Number(operationalEnvironment.EXT
 const MAX_MANUAL_SUBTITLE_LANGUAGES = Math.max(10, Number(operationalEnvironment.EXTRACTION_MAX_SUBTITLE_LANGUAGES) || 100);
 const MAX_SUBTITLE_VARIANTS = 8;
 const MAX_CHAPTERS = 500;
+const EXTRACTION_RETRY_DELAY_MS = 15_000;
 
 const FORMAT_FIELDS = [
   'format_id', 'itag', 'url', 'manifest_url', 'protocol', 'ext', 'container',
@@ -21,7 +22,7 @@ const TOP_LEVEL_FIELDS = [
   'view_count', 'concurrent_view_count', 'like_count', 'channel_follower_count',
   'category_id', 'category',
   'topic_categories', 'topic_ids',
-  '_unavailable', '_pending', '_overloaded', '_permanent', '_scheduledStart', '_extractedVia', '_extractionTimings',
+  '_unavailable', '_pending', '_overloaded', '_permanent', '_scheduledStart', '_retryAt', '_extractedVia', '_extractionTimings',
 ] as const;
 
 function copyDefined(source, keys: readonly string[]) {
@@ -135,4 +136,4 @@ function mergeCaptionMetadata(playbackInfo, captionInfo) {
   };
 }
 
-export { compactExtractionResult, mergeCaptionMetadata };
+export { compactExtractionResult, EXTRACTION_RETRY_DELAY_MS, mergeCaptionMetadata };

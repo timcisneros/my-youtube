@@ -4076,6 +4076,15 @@
     });
   }
 
+  // player/manifest-retry.js
+  function manifestExtractionRetryMs(response) {
+    if (response.status !== 503) return null;
+    const header = (name) => response.headers.get ? response.headers.get(name) : response.headers[name];
+    if (header("x-stream-extraction-retry") !== "1") return null;
+    const seconds = Number(header("retry-after"));
+    return Number.isSafeInteger(seconds) && seconds >= 1 && seconds <= 30 ? seconds * 1e3 : 0;
+  }
+
   // player/watch-page/recovery.js
   function isStartupTimeoutError(error) {
     return !!(error && /^startup-(?:load|buffer)-timeout$/.test(String(error.code || error.message || "")));
@@ -4815,6 +4824,7 @@
         }).catch(function(dashErr) {
           if (isPlayerLoadAbort(dashErr, transaction)) throw playerLoadAbortError();
           if (isStartupTimeoutError(dashErr)) throw dashErr;
+          if (dashErr.serverError) throw dashErr;
           return fetchWithPlayerTimeout(manifestBaseUrl, startupTimeouts.manifestMs || 15e3, transaction.signal).then(function(result) {
             requireCurrentPlayerLoadTransaction(transaction);
             var resp = result.response;
@@ -4835,6 +4845,7 @@
                 stopStatusEvents();
                 var err = new Error(data.error || "No suitable formats found");
                 err.serverError = true;
+                err.extractionRetryMs = manifestExtractionRetryMs(resp);
                 err.permanent = /live event|Premieres in|not currently live/i.test(data.error);
                 if (data.scheduledStart) err.scheduledStart = data.scheduledStart;
                 throw err;
@@ -4846,6 +4857,13 @@
           if (isPlayerLoadAbort(err, transaction)) throw playerLoadAbortError();
           if (err.permanent) throw err;
           if (isStartupTimeoutError(err)) throw err;
+          if (retries < 2 && err.extractionRetryMs > 0) {
+            stopStatusEvents();
+            setStreamVia("retrying extraction...");
+            return waitForPlayerLoadDelay(err.extractionRetryMs, transaction).then(function() {
+              return loadVideo(retries + 1, transaction);
+            });
+          }
           if (retries < 2 && !err.serverError) {
             if (!status.extractionDone()) {
               return waitForExtractionCompletion(transaction).then(function() {
@@ -6214,10 +6232,10 @@
       if (!requestedPlaylistId) return Promise.resolve(null);
       var through = playbackQueueState && playbackQueueState.playlistLoadedThrough;
       var extending = continueQueue === true && !automaticQueueCleared && typeof through === "number";
-      if (extending && playlistContinuation && playlistContinuation.through === through) {
+      if (!extending && playlistContextPromise) return playlistContextPromise;
+      if (playlistContinuation && playlistContinuation.through === through) {
         return playlistContinuation.promise;
       }
-      if (!extending && playlistContextPromise) return playlistContextPromise;
       var params = new URLSearchParams({
         v: "" + videoId,
         list: requestedPlaylistId,

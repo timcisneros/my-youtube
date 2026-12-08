@@ -639,7 +639,7 @@ async function buildMPD(videoId, options: {
         incrementMetric('manifest_requests_total', { result: 'lock_wait_timeout' });
         return {
           unavailable: 'The stream manifest is still being prepared. Try again in a moment.',
-          overloaded: true,
+          retryAfterSeconds: 2,
         };
       }
 
@@ -774,7 +774,9 @@ async function buildMPD(videoId, options: {
       });
       return {
         unavailable: info._unavailable,
-        overloaded: info._overloaded === true,
+        retryAfterSeconds: typeof info._retryAt === 'number'
+          ? Math.max(1, Math.ceil((info._retryAt - Date.now()) / 1000))
+          : info._overloaded || info._pending ? 2 : undefined,
         scheduledStart: info._scheduledStart,
       };
     }

@@ -1417,6 +1417,70 @@ test('watch startup waits for the configured extraction budget before buffering'
   await expectNativePlayback(page, { provider: 'native-url' });
 });
 
+for (const { name, status, timeoutMs } of [
+  { name: 'retries temporary live extraction after Retry-After', status: 503 },
+  { name: 'keeps temporary extraction retries within the startup deadline', status: 503, timeoutMs: 1000 },
+  { name: 'does not retry an unavailable video', status: 404 },
+]) {
+  test('watch startup ' + name, async ({ page }) => {
+    const requests = [];
+    const error = status === 503 ? 'Extraction temporarily failed' : 'This video is unavailable';
+    await page.route('**/api/stream/PLAYERTEST1/dash.mpd**', route => {
+      requests.push({
+        at: performance.now(),
+        refresh: new URL(route.request().url()).searchParams.has('refresh'),
+      });
+      if (requests.length === 1 || status === 404) {
+        return route.fulfill({
+          status,
+          headers: status === 503 ? { 'Retry-After': '2', 'X-Stream-Extraction-Retry': '1' } : {},
+          json: { error },
+        });
+      }
+      return route.fulfill({
+        json: {
+          source: {
+            type: 'hls',
+            url: '/api/stream/PLAYERTEST1/hls.m3u8?fixtureHls=live',
+          },
+        },
+      });
+    });
+    await page.route('**/watch/details?v=PLAYERTEST1', route => route.fulfill({ json: { detailsComplete: true } }));
+    await page.route('**/api/events/video-details/PLAYERTEST1', route => route.fulfill({ status: 204 }));
+    await page.routeWebSocket('**/ws/status?*', () => {});
+    await page.goto(timeoutMs || status === 404 ? '/auth/login' : '/auth/login?retry=1');
+    await page.setContent([
+      '<nav><span id="stream-via"></span><span id="load-timer"></span></nav>',
+      '<main><div class="player-embed" id="player-container">',
+      '<div class="player-loading"><div class="player-spinner"></div></div>',
+      '<video id="player" class="player-video" muted playsinline></video></div></main>',
+      '<template id="player-bootstrap">', JSON.stringify({
+        videoId: 'PLAYERTEST1', title: 'Extraction retry fixture', liveStatus: 'is_live',
+      }), '</template>',
+    ].join(''));
+    if (timeoutMs) {
+      await page.addScriptTag({ content: 'window.__visiblePlayerTimeoutMs = ' + timeoutMs });
+    }
+    await loadWatchPlayerRuntime(page);
+
+    if (timeoutMs || status === 404) {
+      await expect(page.locator('#player-container')).toHaveClass(/player-fallback/);
+      if (timeoutMs) await page.waitForTimeout(2100);
+      expect(requests).toHaveLength(1);
+      return;
+    }
+
+    await expect(page.locator('#player-container')).toHaveClass(/player-ready/, { timeout: 15_000 });
+    await page.waitForFunction(() => document.getElementById('player').getVideoPlaybackQuality().totalVideoFrames > 0);
+    await expectNativePlayback(page, { provider: 'native-hls' });
+    expect(requests).toHaveLength(2);
+    expect(requests.map(request => request.refresh)).toEqual([true, false]);
+    expect(requests[1].at - requests[0].at).toBeGreaterThanOrEqual(1900);
+    expect(await page.evaluate(() => window._playerEngine.getPlayer().getNetworkingEngine().stats.networkHoldCount)).toBe(0);
+  });
+}
+
 test('watch recovery advances again when the first alternate source also fails', async ({ page }) => {
   const avoided = [];
   await page.route('**/api/stream/PLAYERTEST1/dash.mpd**', route => {
@@ -9027,15 +9091,16 @@ test('playlist context retries a failed background continuation when autoplay ne
   const next = { videoId: 'QUEUEITEM07', title: 'Next item', available: true, index: 7,
     watchUrl: `/watch?v=QUEUEITEM07&list=${playlistId}&index=7` };
   const attempts = [];
-  let releaseFailure;
-  const failureGate = new Promise(resolve => { releaseFailure = resolve; });
+  const failureGate = Promise.withResolvers();
+  const continuationGate = Promise.withResolvers();
   await page.route('**/watch/playlist-context?*', async route => {
     attempts.push(new URL(route.request().url()).searchParams.get('after'));
     if (attempts.length === 1) {
-      await failureGate;
+      await failureGate.promise;
       await route.abort();
       return;
     }
+    await continuationGate.promise;
     await route.fulfill({ json: { playlistId, items: [current, next], currentIndex: 6, nextPageToken: null } });
   });
   await page.route('**/watch/queue', route => route.fulfill({ json: {
@@ -9048,7 +9113,12 @@ test('playlist context retries a failed background continuation when autoplay ne
     status: 200, contentType: 'text/html', body: '<title>Next item</title>',
   }));
   await page.goto('/auth/login');
-  await page.evaluate(() => localStorage.setItem('autoplay-next', '1'));
+  await page.evaluate(() => {
+    localStorage.setItem('autoplay-next', '1');
+    window.__playlistIdleCallbacks = [];
+    window.requestIdleCallback = callback => window.__playlistIdleCallbacks.push(callback);
+    window.cancelIdleCallback = () => {};
+  });
   await page.setContent(`<main>
     <div id="player-container" class="player-embed"><video id="player" muted playsinline></video></div>
     <h1 class="player-title">Current item</h1>
@@ -9063,6 +9133,7 @@ test('playlist context retries a failed background continuation when autoplay ne
     await loadWatchPlayerRuntime(page);
     await expect(page.locator('#player-container')).toHaveClass(/player-ready/, { timeout: 15_000 });
     await expect.poll(() => attempts).toEqual(['6']);
+    await expect.poll(() => page.evaluate(() => window.__playlistIdleCallbacks.length)).toBeGreaterThanOrEqual(2);
     await page.evaluate(() => {
       const video = document.getElementById('player');
       video.pause();
@@ -9072,8 +9143,28 @@ test('playlist context retries a failed background continuation when autoplay ne
       });
       video.dispatchEvent(new Event('ended'));
     });
+    failureGate.resolve();
+    await expect.poll(() => attempts).toEqual(['6', '6']);
+    const duplicateRequests = await page.evaluate(() => {
+      const fetch = window.fetch;
+      let requests = 0;
+      window.fetch = (url, init) => {
+        if (String(url).startsWith('/watch/playlist-context?')) requests++;
+        return fetch(url, init);
+      };
+      try {
+        for (const callback of window.__playlistIdleCallbacks.splice(0)) {
+          callback({ didTimeout: false, timeRemaining: () => 20 });
+        }
+      } finally {
+        window.fetch = fetch;
+      }
+      return requests;
+    });
+    expect(duplicateRequests).toBe(0);
   } finally {
-    releaseFailure();
+    failureGate.resolve();
+    continuationGate.resolve();
   }
   await page.waitForURL('**/watch?v=QUEUEITEM07*');
   expect(attempts).toEqual(['6', '6']);
@@ -22266,6 +22357,9 @@ test('native HLS fixture plays through MSE without Shaka fallback', async ({ pag
   });
 
   await expect.poll(() => page.evaluate(() => window._playerProvider)).toBe('native-hls');
+  const startupFetches = await page.evaluate(() => window.__player.getStats().mediaFetchCompletedCount);
+  expect(startupFetches).toBeGreaterThan(0);
+  expect(startupFetches).toBeLessThanOrEqual(2);
   await page.evaluate(() => document.getElementById('player').play());
   await page.waitForFunction(() => document.getElementById('player').currentTime > 0, null, { timeout: 10_000 });
 
@@ -22274,8 +22368,6 @@ test('native HLS fixture plays through MSE without Shaka fallback', async ({ pag
   expect(stats.mode).toBe('hls');
   expect(stats.activeVariant.height).toBeGreaterThanOrEqual(360);
   expect(stats.playlistRefreshCount).toBeGreaterThan(0);
-  expect(stats.mediaFetchCompletedCount).toBeGreaterThan(0);
-  expect(stats.mediaFetchCompletedCount).toBeLessThanOrEqual(2);
   await expect.poll(() => page.evaluate(() => {
     const current = window.__player.getStats();
     return current.schedulerDrainCount > 0 && current.schedulerDrainCount === current.mediaFetchCompletedCount;
