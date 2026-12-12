@@ -5,10 +5,11 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { stopChild } from '../helpers/child-process.mjs';
 
-test('a cold publisher watch page plays across a live update without YouTube', async ({ browser }) => {
+test('a cold publisher watch page plays across a live update with epoch-based segment numbers', async ({ browser }) => {
   test.setTimeout(45_000);
   const root = await mkdtemp(path.join(tmpdir(), 'publisher-live-'));
   const videoId = 'LocalLive01';
+  const firstSequence = 1_797_105_279;
   const feeds = path.join(root, 'data/publisher-live');
   const media = path.join(feeds, videoId);
   const origin = 'http://127.0.0.1:13596';
@@ -33,7 +34,7 @@ test('a cold publisher watch page plays across a live update without YouTube', a
     async function publish(offset) {
       const temporary = path.join(media, 'live.tmp');
       await writeFile(temporary, [
-        '#EXTM3U', '#EXT-X-VERSION:3', '#EXT-X-TARGETDURATION:2', '#EXT-X-MEDIA-SEQUENCE:' + offset,
+        '#EXTM3U', '#EXT-X-VERSION:3', '#EXT-X-TARGETDURATION:8', '#EXT-X-MEDIA-SEQUENCE:' + (firstSequence + offset),
         ...Array.from({ length: 12 }, (_, i) => '#EXTINF:2,\nsource' + (i + offset) + '.ts'), '',
       ].join('\n'));
       await rename(temporary, path.join(media, 'live.m3u8'));
@@ -79,17 +80,21 @@ test('a cold publisher watch page plays across a live update without YouTube', a
       const player = window._playerEngine?.getPlayer();
       return {
         live: player?.isLive(), end: player?.getStats().liveWindowEnd || 0,
+        sequence: player?.getStats().playlistMediaSequence || 0,
         time: v.currentTime, playing: !v.paused && !v.muted && v.volume > 0,
         frames: frames.totalVideoFrames - frames.droppedVideoFrames,
         audio: v.webkitAudioDecodedByteCount,
       };
     });
+    await expect.poll(async () => (await sample()).sequence).toBe(firstSequence);
+    expect((await sample()).end).toBeLessThan(60);
     await expect.poll(sample, { timeout: 12_000 }).toMatchObject({ live: true, playing: true });
     const start = await sample();
     expect(start.end).toBeGreaterThan(0);
     await publish(3);
-    await expect.poll(async () => (await sample()).end).toBeGreaterThan(start.end);
+    await expect.poll(async () => (await sample()).end, { timeout: 12_000 }).toBeGreaterThan(start.end);
     const advance = await sample();
+    expect(advance.sequence).toBe(firstSequence + 3);
     await expect.poll(async () => (await sample()).time).toBeGreaterThan(advance.time + 2);
     const end = await sample();
     expect(end.playing).toBe(true);

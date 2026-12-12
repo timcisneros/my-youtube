@@ -2,6 +2,14 @@
 
 import { clonePlain, mergeUnique, resolveUrl } from './media-utils.js';
 
+function hlsInitialTime(mediaSequence, skippedSegments, targetDuration) {
+  var time = (mediaSequence + skippedSegments) * targetDuration;
+  // Sequence numbers identify media and can be based on Unix time. Keep MSE
+  // timestamps within exact microsecond precision and let playlist overlap
+  // align subsequent windows on the same presentation timeline.
+  return Number.isSafeInteger(Math.round(time * 1000000)) ? time : 0;
+}
+
 function parseHlsPlaylist(text, playlistUrl) {
   var lines = String(text || '').replace(/\r\n/g, '\n').split('\n');
   var variants = [];
@@ -55,7 +63,7 @@ function parseHlsPlaylist(text, playlistUrl) {
     if (!line) continue;
     if (line.indexOf('#EXT-X-MEDIA-SEQUENCE') === 0) {
       mediaSequence = parseInt(line.split(':')[1] || '0', 10) || 0;
-      if (!segments.length && targetDuration > 0) timeline = (mediaSequence + skippedSegmentCount) * targetDuration;
+      if (!segments.length && targetDuration > 0) timeline = hlsInitialTime(mediaSequence, skippedSegmentCount, targetDuration);
     } else if (line.indexOf('#EXT-X-STREAM-INF') === 0) {
       var attrs = hlsAttrs(line);
       var uri = nextHlsUri(lines, i + 1);
@@ -293,10 +301,7 @@ function parseHlsPlaylist(text, playlistUrl) {
       pendingGap = true;
     } else if (line.indexOf('#EXT-X-TARGETDURATION') === 0) {
       targetDuration = parseFloat(line.split(':')[1] || '0') || 0;
-      if (!segments.length && targetDuration > 0) timeline = (mediaSequence + skippedSegmentCount) * targetDuration;
-    } else if (line.indexOf('#EXT-X-MEDIA-SEQUENCE') === 0) {
-      mediaSequence = parseInt(line.split(':')[1] || '0', 10) || 0;
-      if (!segments.length && targetDuration > 0) timeline = (mediaSequence + skippedSegmentCount) * targetDuration;
+      if (!segments.length && targetDuration > 0) timeline = hlsInitialTime(mediaSequence, skippedSegmentCount, targetDuration);
     } else if (line.indexOf('#EXT-X-ENDLIST') === 0) {
       endList = true;
     } else if (line.indexOf('#EXTINF') === 0) {
