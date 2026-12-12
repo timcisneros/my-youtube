@@ -4,7 +4,7 @@ import {
   prepareSegmentsForRefill,
   prepareVodStreamRefill,
 } from './provider-buffering.js';
-import { getBufferAhead, scheduleStallRecoveryVerification } from './provider-timeline.js';
+import { getBufferAhead, resetProviderStallRecovery, scheduleStallRecoveryVerification } from './provider-timeline.js';
 
 export function resumeDashAfterServerRecovery() {
   if (this.destroyed || !this.host || this.host.destroyed) return false;
@@ -89,8 +89,7 @@ export function resumeHlsAfterServerRecovery() {
   );
   this.recoveryCount++;
   this.lastError = 'server-recovery';
-  this.nativeRecoveryReasons = this.nativeRecoveryReasons || {};
-  delete this.nativeRecoveryReasons['hls-stall'];
+  resetProviderStallRecovery(this, 'hls-stall');
   prepareVodStreamRefill(this);
   markSegmentsForTime(this, currentTime, Math.max(2, this._bufferAheadGoal()));
   if (this.activeAudio) {
@@ -104,6 +103,9 @@ export function resumeHlsAfterServerRecovery() {
 }
 
 export function reportHlsStall(options) {
+  // A waiting event or a pending verification timer can bypass the engine's
+  // network hold. Leave buffered media intact until the provider can refill.
+  if (this.host?.serverDown) return;
   var confirmedNoProgress = !!(options && options.confirmedNoProgress);
   if (
     this.stallRecoveryStage > 0

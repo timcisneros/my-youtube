@@ -2227,8 +2227,13 @@ NativeHlsProvider.prototype._tryNativeRecovery = function (reason) {
   var currentTime = this.video.currentTime || 0;
   var preserveLiveEdge = this.live && this.followLiveEdge !== false && this.liveWindow;
   if (preserveLiveEdge) {
-    currentTime = Math.max(this.liveWindow.start, this.liveWindow.end - this._targetLiveLatency());
-    assignInternalMediaTime(this, currentTime);
+    // During an outage the last playlist can stop moving while buffered
+    // playback continues. Rejoining its old live edge would replay media.
+    var liveTarget = Math.max(this.liveWindow.start, this.liveWindow.end - this._targetLiveLatency());
+    if (liveTarget > currentTime) {
+      currentTime = liveTarget;
+      assignInternalMediaTime(this, currentTime);
+    }
   }
   try { this._abortRequests(); } catch (e) {}
   guard();
@@ -3010,6 +3015,9 @@ NativeHlsProvider.prototype._flushPendingVariantSwitch = function () {
 };
 
 NativeHlsProvider.prototype._maybeSwitchAuto = function () {
+  // A switch invalidates the append transaction. Let it record the quality
+  // of the newly buffered range first. Its completion schedules another tick.
+  if (this._videoTrack?._appendOwner) return;
   if (this.audioOnly || this.suppressedVideoGapTrack || this.qualityReplacementInFlight || !this.host.abrConfig.enabled || this.variantSwitchInFlight || this.trackTransitionInFlight || this.variants.length < 2 || !this.activeVariant) return;
   if (!automaticAbrSwitchHasRunway(this)) return;
   var now = performance.now();

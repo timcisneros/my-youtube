@@ -15001,6 +15001,73 @@ test('native HLS MPEG-TS muxed append watchdog and VOD end state require audio a
   });
 });
 
+test('native HLS leaves a stalled live buffer intact until the network returns', async ({ page }) => {
+  await page.goto('/auth/login');
+  await page.addScriptTag({ path: 'public/player-abr-controller.js' });
+  await page.addScriptTag({ path: 'public/native-player-engine.js' });
+  const result = await page.evaluate(() => {
+    const hls = window.NativeHlsProviderForTest;
+    const events = [];
+    const provider = {
+      host: { serverDown: true, recordTelemetry() {} },
+      video: { currentTime: 100, buffered: { length: 0 } },
+      live: true, stallRecoveryStage: 1, stallReports: 1, recoveryCount: 0,
+      activeVariant: {}, segments: [], activeAudio: null,
+      _tick() { events.push('tick'); },
+      _jumpSmallGap() { return false; },
+      _tryNativeRecovery() { events.push('rebuild'); return Promise.resolve(true); },
+      _refreshMediaPlaylist() { events.push('refresh'); return Promise.resolve(); },
+      _bufferAheadGoal() { return 12; },
+    };
+    // A verification timer from before the outage can fire while requests are held.
+    hls.reportStall.call(provider, { confirmedNoProgress: true });
+    const offline = { events: events.slice(), stage: provider.stallRecoveryStage };
+    provider.host.serverDown = false;
+    hls.resumeAfterServerRecovery.call(provider);
+    return { offline, events, stage: provider.stallRecoveryStage };
+  });
+  expect(result.offline).toEqual({ events: [], stage: 1 });
+  expect(result.events).toEqual(['tick', 'refresh']);
+  expect(result.stage).toBe(0);
+});
+
+test('native HLS recovery never replays the end of a stale live playlist', async ({ page }) => {
+  await page.goto('/auth/login');
+  await page.addScriptTag({ path: 'public/player-abr-controller.js' });
+  await page.addScriptTag({ path: 'public/native-player-engine.js' });
+
+  const results = await page.evaluate(async () => {
+    async function recover(position, followLiveEdge) {
+      const seeks = [];
+      const video = {
+        get currentTime() { return position; },
+        set currentTime(value) { seeks.push(value); position = value; },
+      };
+      const provider = {
+        video, live: true, followLiveEdge, liveWindow: { start: 72, end: 100 },
+        sb: null, audioSb: null, initSegment: null, audioInitSegment: null, activeAudio: null,
+        segments: [], nativeRecoveryAttemptCount: 0, nativeRecoverySuccessCount: 0, recoveryCount: 0,
+        _targetLiveLatency() { return 6; },
+        _bufferAheadGoal() { return 30; },
+        _abortRequests() {},
+        _tick() {},
+      };
+      const recovered = await window.NativeHlsProviderForTest._tryNativeRecovery.call(provider, 'hls-stall');
+      clearTimeout(provider.stallRecoveryVerificationTimer);
+      return { recovered, position, seeks };
+    }
+    return {
+      drained: await recover(100, true),
+      behind: await recover(84, true),
+      timeshifted: await recover(84, false),
+    };
+  });
+
+  expect(results.drained).toEqual({ recovered: true, position: 100, seeks: [] });
+  expect(results.behind).toEqual({ recovered: true, position: 94, seeks: [94] });
+  expect(results.timeshifted).toEqual({ recovered: true, position: 84, seeks: [] });
+});
+
 test('native HLS stall recovery repairs buffers without changing quality', async ({ page }) => {
   const shakaRequests = [];
   await page.route('**/vendor/shaka/shaka-player.compiled.js', route => {
@@ -16473,6 +16540,33 @@ test('native ABR upgrades DASH and serializes the switch before scheduling new m
   expect(state.stats.lastSwitchReason).toBe('bandwidth');
   expect(state.stats.fatalError).toBe('');
   expect(pageErrors).toEqual([]);
+});
+
+test('native HLS waits for a video append to commit before switching quality automatically', async ({ page }) => {
+  await page.goto('/auth/login');
+  await setPlayerContent(page, '<video id="player"></video>');
+  const result = await page.evaluate(() => {
+    const low = { id: 'low', height: 240, bandwidth: 250000 };
+    const high = { id: 'high', height: 720, bandwidth: 1000000 };
+    const switches = [];
+    // The browser can expose the first buffered second before updateend
+    // lets the append transaction record the quality of that range.
+    const provider = {
+      host: { abrConfig: { enabled: true } },
+      video: { currentTime: 0, buffered: { length: 1, start: () => 0, end: () => 1 } },
+      activeVariant: low, variants: [low, high], bandwidth: 10000000, bandwidthSamples: 1,
+      _videoTrack: { _appendOwner: { kind: 'video' } },
+      _candidateVariants() { return this.variants; },
+      _chooseForBudget() { return high; },
+      _switchVariant(variant) { switches.push(variant.id); },
+    };
+    window.NativeHlsProviderForTest._maybeSwitchAuto.call(provider);
+    const duringAppend = switches.slice();
+    provider._videoTrack._appendOwner = null;
+    window.NativeHlsProviderForTest._maybeSwitchAuto.call(provider);
+    return { duringAppend, switches };
+  });
+  expect(result).toEqual({ duringAppend: [], switches: ['high'] });
 });
 
 test('native DASH and HLS replace preserved startup quality when playback revisits it', async ({ page }) => {

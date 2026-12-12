@@ -5530,8 +5530,7 @@
     );
     this.recoveryCount++;
     this.lastError = "server-recovery";
-    this.nativeRecoveryReasons = this.nativeRecoveryReasons || {};
-    delete this.nativeRecoveryReasons["hls-stall"];
+    resetProviderStallRecovery(this, "hls-stall");
     prepareVodStreamRefill(this);
     markSegmentsForTime(this, currentTime, Math.max(2, this._bufferAheadGoal()));
     if (this.activeAudio) {
@@ -5546,6 +5545,7 @@
     return true;
   }
   function reportHlsStall(options) {
+    if (this.host?.serverDown) return;
     var confirmedNoProgress = !!(options && options.confirmedNoProgress);
     if (this.stallRecoveryStage > 0 && this.stallRecoveryVerificationAt && performance.now() < this.stallRecoveryVerificationAt) return;
     if (this._jumpManifestGap && this._jumpManifestGap()) return;
@@ -12843,8 +12843,11 @@
     var currentTime = this.video.currentTime || 0;
     var preserveLiveEdge = this.live && this.followLiveEdge !== false && this.liveWindow;
     if (preserveLiveEdge) {
-      currentTime = Math.max(this.liveWindow.start, this.liveWindow.end - this._targetLiveLatency());
-      assignInternalMediaTime(this, currentTime);
+      var liveTarget = Math.max(this.liveWindow.start, this.liveWindow.end - this._targetLiveLatency());
+      if (liveTarget > currentTime) {
+        currentTime = liveTarget;
+        assignInternalMediaTime(this, currentTime);
+      }
     }
     try {
       this._abortRequests();
@@ -13558,6 +13561,7 @@
     return this.variantSwitchInFlight;
   };
   NativeHlsProvider.prototype._maybeSwitchAuto = function() {
+    if (this._videoTrack?._appendOwner) return;
     if (this.audioOnly || this.suppressedVideoGapTrack || this.qualityReplacementInFlight || !this.host.abrConfig.enabled || this.variantSwitchInFlight || this.trackTransitionInFlight || this.variants.length < 2 || !this.activeVariant) return;
     if (!automaticAbrSwitchHasRunway(this)) return;
     var now = performance.now();
