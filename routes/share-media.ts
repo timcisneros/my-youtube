@@ -1,5 +1,6 @@
 import { Router } from 'express';
 import { validateShareVideoToken } from '../auth.js';
+import { publisherBroadcast } from '../lib/publisher-live.js';
 import { VIDEO_ID_RE } from '../lib/video-sharing.js';
 import { isPlayerFixtureVideo, serveFixtureProgressive } from './stream/player-fixture.js';
 import { serveProgressiveVideo } from './stream/proxy.js';
@@ -17,6 +18,10 @@ function authorizedShareRequest(req, res) {
   const token = typeof req.query.token === 'string' ? req.query.token : '';
   if (!validateShareVideoToken(videoId, token)) {
     res.status(401).end();
+    return false;
+  }
+  if (publisherBroadcast(videoId)) {
+    res.status(404).end();
     return false;
   }
   return true;

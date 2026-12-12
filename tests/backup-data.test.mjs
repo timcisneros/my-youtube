@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
@@ -16,6 +16,12 @@ test('online data backup snapshots SQLite separately from ordinary files', async
   mkdirSync(restored);
   writeFileSync(path.join(source, 'cookies.txt'), 'ordinary-data');
 
+  const feed = path.join('publisher-live', 'LocalLive01');
+  mkdirSync(path.join(source, feed), { recursive: true });
+  writeFileSync(path.join(source, 'publisher-live', 'feeds.json'), '{}');
+  writeFileSync(path.join(source, feed, 'index.m3u8'), '#EXTM3U');
+  writeFileSync(path.join(source, feed, 'segment.ts'), 'ephemeral media');
+
   const database = new Database(path.join(source, 'tags.db'));
   try {
     database.pragma('journal_mode = WAL');
@@ -29,6 +35,8 @@ test('online data backup snapshots SQLite separately from ordinary files', async
   try {
     execFileSync('tar', ['-xzf', archive, '-C', restored]);
     assert.equal(readFileSync(path.join(restored, 'cookies.txt'), 'utf8'), 'ordinary-data');
+    assert.equal(readFileSync(path.join(restored, 'publisher-live', 'feeds.json'), 'utf8'), '{}');
+    assert.equal(existsSync(path.join(restored, feed)), false);
     const snapshot = new Database(path.join(restored, 'tags.db'), { readonly: true });
     try {
       assert.deepEqual(

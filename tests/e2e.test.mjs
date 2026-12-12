@@ -3,7 +3,7 @@ import assert from 'node:assert';
 import http from 'node:http';
 import { execFileSync, spawn } from 'node:child_process';
 import { exportJWK, generateKeyPair, SignJWT } from 'jose';
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, symlink, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { stopChild } from './helpers/child-process.mjs';
@@ -15,6 +15,7 @@ const RESET_PORT = 13591;
 const IMPORT_PORT = 13592;
 const GUEST_COOKIE_PORT = 13593;
 const OFFLINE_BOOTSTRAP_PORT = 13594;
+const PUBLISHER_PORT = 13595;
 
 // ---------------------------------------------------------------------------
 // HTTP helper with cookie jar
@@ -276,6 +277,76 @@ describe('End-to-end playback path', { timeout: 120000 }, () => {
       `Expected video/audio content-type, got ${ct}`
     );
   });
+});
+
+it('keeps publisher manifests and segments local and scoped to their broadcast', async t => {
+  const appRoot = await mkdtemp(path.join(tmpdir(), 'my-youtube-publisher-'));
+  const root = path.join(appRoot, 'data/publisher-live');
+  const videoId = 'LocalLive01';
+  const directory = path.join(root, videoId);
+  const index = path.join(directory, 'index.m3u8');
+  const title = 'Local broadcast';
+  await mkdir(directory, { recursive: true });
+  await writeFile(path.join(root, 'feeds.json'), JSON.stringify({
+    [videoId]: { title, channelTitle: 'Publisher' },
+    LocalLive02: { title: 'Another broadcast', channelTitle: 'Publisher' },
+  }));
+  const { serverProcess, ready } = startServer(PUBLISHER_PORT, appRoot, false);
+  t.after(async () => {
+    await stopChild(serverProcess);
+    await rm(appRoot, { recursive: true, force: true });
+  });
+  await ready;
+  const get = url => httpReq(PUBLISHER_PORT, 'GET', url);
+  await httpReq(PUBLISHER_PORT, 'POST', '/auth/free');
+  const watch = await get('/watch?v=' + videoId);
+  assert.strictEqual(watch.status, 200);
+  assert.doesNotMatch(watch.body, /id="player-live-chat"|LocalLive01\/poster/);
+  const token = streamTokenFromWatch(watch.body);
+  assert.ok(token);
+  const base = '/api/stream/' + videoId;
+  const resource = name => get(base + '/publisher/' + name + '?token=' + token);
+  assert.strictEqual((await get(base + '/prefetch')).status, 204);
+  assert.strictEqual((await get(base + '/dash.mpd')).status, 401);
+  assert.strictEqual((await get(base + '/publisher/index.m3u8')).status, 401);
+  assert.strictEqual((await get('/api/stream/LocalLive02/publisher/index.m3u8?token=' + token)).status, 401);
+  assert.strictEqual((await get(base + '/subtitles?token=' + token)).status, 404);
+  assert.strictEqual(JSON.parse((await get('/watch/details?v=' + videoId)).body).title, title);
+  const source = JSON.parse((await get(base + '/dash.mpd?refresh=1&token=' + token)).body).source;
+  assert.strictEqual(source.via, 'publisher');
+  assert.strictEqual(source.url, base + '/publisher/index.m3u8');
+  assert.strictEqual((await resource('index.m3u8')).status, 503);
+  const header = '#EXTM3U\n#EXT-X-TARGETDURATION:4\n';
+  const valid = header + '#EXT-X-MAP:URI="init.mp4"\n#EXTINF:4,\nchunk.m4s\n';
+  for (const invalid of [
+    valid + '#EXT-X-ENDLIST\n',
+    header + '#EXTINF:4,\nhttps://external.invalid/segment.ts\n',
+    header + '#EXTINF:4,\n../private.ts\n',
+    header + '#EXT-X-MAP:URI="https://external.invalid/a.mp4"\nchunk.m4s\n',
+    header + '#EXT-X-MAP:URI="init.mp4",BYTERANGE="32@0"\nchunk.m4s\n',
+    header + '#EXT-X-KEY:METHOD=AES-128,URI="secret.key"\nchunk.m4s\n',
+  ]) {
+    await writeFile(index, invalid);
+    const rejected = await resource('index.m3u8');
+    assert.strictEqual(rejected.status, 503);
+    assert.doesNotMatch(rejected.body, /external|private|secret/);
+  }
+  await writeFile(index, valid);
+  await utimes(index, 1, 1);
+  assert.strictEqual((await resource('index.m3u8')).status, 503);
+  await writeFile(index, valid);
+  await writeFile(path.join(directory, 'chunk.m4s'), 'test media');
+  await symlink(path.join(root, 'feeds.json'), path.join(directory, 'linked.ts'));
+  assert.strictEqual((await resource('linked.ts')).status, 404);
+  assert.strictEqual((await resource('feeds.json')).status, 404);
+  const manifest = await resource('index.m3u8');
+  assert.strictEqual(manifest.status, 200);
+  assert.match(manifest.headers['cache-control'], /no-store/);
+  assert.ok(manifest.body.includes(`URI="${base}/publisher/init.mp4?token=${token}"`));
+  const segment = manifest.body.trim().split('\n').at(-1);
+  assert.strictEqual(segment, base + '/publisher/chunk.m4s?token=' + token);
+  assert.strictEqual((await get(segment)).body, 'test media');
+  assert.strictEqual((await get(segment.split('?')[0])).status, 401);
 });
 
 it('keeps watch history cleared when an older player reports after a recommendation reset', async () => {

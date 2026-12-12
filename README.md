@@ -62,6 +62,13 @@ migration gates, candidate readiness checks, and atomic gateway rollback. Runtim
 assets come from the active application slot, so a document cannot receive a
 different player generation from the edge.
 
+### Publisher live feeds
+
+For a broadcast supplied independently by its publisher, operators can serve a
+[local HLS feed](docs/publisher-live.md) on its usual watch page. The mapping is
+optional and requires an ongoing source of the exact program. Viewers stay on
+the app's origin even when YouTube extraction is unavailable.
+
 ### Public link previews
 
 Discord cannot crawl `localhost` or private-network addresses. Put the app

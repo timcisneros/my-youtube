@@ -10,6 +10,7 @@ import { withYtSlot } from './youtube/shared.js';
 import { readJsonBounded, readTextBounded } from './lib/bounded-fetch.js';
 import { parseEmbeddedJsonBuffer } from './lib/upstream-parser.js';
 import { normalizeInnertubePlayerResponse } from './lib/innertube-player.js';
+import { hasPublisherFeeds } from './lib/publisher-live.js';
 import { classifyPermanentYouTubeUnavailable } from './lib/extraction-errors.js';
 
 const execFileAsync = promisify(execFile);
@@ -165,6 +166,7 @@ function refreshClientVersion(parentSignal?: AbortSignal) {
 }
 
 function getClientVersion() {
+  if (hasPublisherFeeds) void refreshClientVersion();
   return clientVersion;
 }
 
@@ -177,8 +179,9 @@ async function getInnertubeWebConfig() {
   };
 }
 
-// Fire-and-forget on startup
-void refreshClientVersion();
+// A publisher-only session can run entirely offline. The YouTube backends
+// already refresh on first use, so defer their warmup on mixed deployments.
+if (!hasPublisherFeeds) void refreshClientVersion();
 
 // ---------------------------------------------------------------------------
 // YouTube CDN domain validator (SSRF protection)

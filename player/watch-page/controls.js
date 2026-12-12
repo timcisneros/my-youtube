@@ -11,7 +11,7 @@ function persistAudioOnlyPreference(enabled) {
 }
 
 export function createWatchControls({
-  video, player, engine, container, getQueue, queuePreferences, initialAudioOnlyEnabled, playerSeekTo,
+  bootstrap, video, player, engine, container, getQueue, queuePreferences, initialAudioOnlyEnabled, playerSeekTo,
   listen, setPlayerGlobal, addPlayerCleanup, setPlayerTimeout, clearPlayerTimeout
 }) {
   var audioOnlyEnabled = initialAudioOnlyEnabled;
@@ -152,6 +152,7 @@ export function createWatchControls({
     player, makeSvg, ytIcons, replaceSvgContent: _replaceSvgContent, setPlayerGlobal
   });
   var ccBtn = captionButton.button;
+  if (bootstrap.publisherLive) ccBtn.style.display = 'none';
   rightPill.appendChild(ccBtn);
   // Settings button
   var settingsBtn = document.createElement('button');
@@ -232,7 +233,7 @@ export function createWatchControls({
   // Subtitles/CC row
   var captionRow = makeOverflowRow(menuIconPaths.captions, 'Subtitles/CC', 'Off', true);
   var _captionOverflowStateSpan = captionRow.stateSpan;
-  overflowMenu.appendChild(captionRow.button);
+  if (!bootstrap.publisherLive) overflowMenu.appendChild(captionRow.button);
 
   // Picture-in-Picture uses the standard API where available and retains
   // WebKit's presentation-mode API as a fallback for older Safari builds.
@@ -399,7 +400,7 @@ export function createWatchControls({
   // Download row
   var downloadRow = makeOverflowRow(menuIconPaths.download, 'Download', '', false);
   downloadRow.button.id = 'download-btn';
-  overflowMenu.appendChild(downloadRow.button);
+  if (!bootstrap.publisherLive) overflowMenu.appendChild(downloadRow.button);
 
   container.appendChild(overflowMenu);
 

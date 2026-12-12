@@ -348,6 +348,7 @@ export function createWatchDetails({
       });
   }
   function loadDetails() {
+    if (bootstrap.publisherLive) return Promise.resolve();
     if (signal.aborted) return Promise.resolve(null);
     if (detailsLoadPromise) return detailsLoadPromise;
     // Subscribe before the request so extraction or enrichment completing
@@ -411,6 +412,7 @@ export function createWatchDetails({
   }
 
   function scheduleDetails() {
+    if (bootstrap.publisherLive) return;
     // An idle request with a bounded fallback keeps metadata independent of
     // manifest startup and allows the player to yield on low-end devices.
     setPageTimeout(function () {
@@ -438,7 +440,7 @@ export function createWatchDetails({
   }
 
   function onPlaybackReady() {
-    if (isStreamLive()) applyDetails({ liveStatus: 'is_live' });
+    if (!bootstrap.publisherLive && isStreamLive()) applyDetails({ liveStatus: 'is_live' });
   }
 
   addPlayerCleanup(stopDetailsRefresh);

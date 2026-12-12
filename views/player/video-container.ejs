@@ -1,12 +1,13 @@
     <% const renderedChatMode = video.liveStatus === 'is_live' ? 'live' : 'replay'; %>
-    <% const renderedChatVisible = video.liveStatus === 'is_live' || video.liveStatus === 'was_live' || video.liveStatus === 'post_live'; %>
+    <% const renderedChatVisible = !video.publisherLive && ['is_live', 'was_live', 'post_live'].includes(video.liveStatus); %>
     <div class="player-media-row<%= renderedChatVisible ? ' chat-visible' : '' %>" id="player-media-row">
       <div class="player-embed" id="player-container">
         <div class="player-loading"><div class="player-spinner"></div></div>
         <video id="player" class="player-video" preload="auto" controlslist="nodownload"
-          poster="/api/stream/<%= video.videoId %>/poster" fetchpriority="high"
+          <% if (!video.publisherLive) { %>poster="/api/stream/<%= video.videoId %>/poster" fetchpriority="high"<% } %>
         ></video>
       </div>
+      <% if (!video.publisherLive) { %>
       <section class="player-live-chat" id="player-live-chat" data-video-id="<%= video.videoId %>" data-mode="<%= renderedChatMode %>" data-transport="stream"<%= renderedChatVisible ? '' : ' hidden' %>>
         <div class="player-live-chat-header">
           <h2><%= renderedChatMode === 'live' ? 'Live chat' : 'Live chat replay' %></h2>
@@ -14,6 +15,7 @@
         </div>
         <div class="player-live-chat-list" role="log" aria-label="<%= renderedChatMode === 'live' ? 'Live chat messages' : 'Live chat replay messages' %>"></div>
       </section>
+      <% } %>
     </div>
     <aside class="player-queue is-collapsed" id="player-queue" aria-label="Playback queue">
       <div class="player-queue-header">

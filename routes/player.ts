@@ -39,6 +39,7 @@ import {
   type PlaybackQueueState,
 } from '../lib/playback-queue.js';
 import { claimWatchPlayback, updatePlaybackQueueSession } from '../lib/playback-queue-session.js';
+import { publisherBroadcast } from '../lib/publisher-live.js';
 import { buildPlaylistContext } from '../lib/playlist-context.js';
 
 const router = Router();
@@ -243,7 +244,7 @@ async function getInitialPlayerDetails(videoId: string) {
   // Watch Next is supplemental and already starts after playback. Starting it
   // here competes with extraction for the same upstream budget and can hold an
   // otherwise ready player document open.
-  return getVideoDetails(videoId);
+  return publisherBroadcast(videoId) ?? getVideoDetails(videoId);
 }
 
 router.get('/', ensureAuth, async (req, res) => {
@@ -266,7 +267,8 @@ router.get('/', ensureAuth, async (req, res) => {
   // Check L1 cache for a valid DASH MPD to inline into the HTML (skip manifest fetch).
   // BaseURL paths stay fully qualified so native and fallback parsers resolve
   // them consistently when the manifest is passed as inline data.
-  const cachedMpd = mpdCache.get(videoId);
+  const broadcast = publisherBroadcast(videoId);
+  const cachedMpd = broadcast ? null : mpdCache.get(videoId);
   const origin = req.protocol + '://' + req.get('host');
   const inlineMPD = (cachedMpd && typeof cachedMpd.data === 'string' && Date.now() < cachedMpd.expires)
     ? cachedMpd.data.replace(/<BaseURL>\//g, `<BaseURL>${origin}/`) : '';
@@ -274,7 +276,7 @@ router.get('/', ensureAuth, async (req, res) => {
 
   // Kick off MPD build immediately — yt-dlp starts now instead of waiting
   // for the browser to receive HTML and fire a prefetch request
-  runWithPlaybackTrace(playbackAttemptId, () => buildMPD(videoId)).catch(() => {});
+  if (!broadcast) runWithPlaybackTrace(playbackAttemptId, () => buildMPD(videoId)).catch(() => {});
 
   const videoP = getInitialPlayerDetails(videoId).catch(() => null);
 
@@ -286,7 +288,7 @@ router.get('/', ensureAuth, async (req, res) => {
   await res.flushShell({
     activeTab: null,
     mainClass: 'player-page',
-    extraHead: `<link rel="preload" href="/api/stream/${videoId}/poster" as="image" fetchpriority="high">\n` +
+    extraHead: (broadcast ? '' : `<link rel="preload" href="/api/stream/${videoId}/poster" as="image" fetchpriority="high">\n`) +
       (inlineMPD ? '' : `  <link rel="preload" href="/api/stream/${videoId}/dash.mpd?token=${streamToken}&attempt=${playbackAttemptId}" as="fetch" crossorigin fetchpriority="high">\n`) +
       `  <script src="${runtimeAssetUrl('player-telemetry.min.js')}" defer fetchpriority="low"><\/script>\n` +
       `  <script src="${runtimeAssetUrl('playback-session.js')}" defer fetchpriority="high"><\/script>\n` +
@@ -304,7 +306,7 @@ router.get('/', ensureAuth, async (req, res) => {
   const bootstrapP = Promise.resolve(
     db.getPlayerBootstrapData(req.session.userId, videoId, startTime === 0),
   );
-  const downloadedFormatsP = listDownloadedFormats(videoId);
+  const downloadedFormatsP = broadcast ? Promise.resolve([]) : listDownloadedFormats(videoId);
   // Remote YouTube playlist context starts in the browser only after the
   // playback provider is ready, so it cannot consume an extraction slot or
   // bandwidth during startup.
@@ -429,7 +431,7 @@ router.get('/', ensureAuth, async (req, res) => {
       tags: safeBootstrap.tags,
       startTime,
       streamToken,
-      cookieOperator: canManageYouTubeCookies(req),
+      cookieOperator: !broadcast && canManageYouTubeCookies(req),
       playbackAttemptId,
       manifestRequestTimeoutMs: PLAYER_MANIFEST_REQUEST_TIMEOUT_MS,
       exploreSessionId: normalizeExploreSessionId(req.query.exploreSession),
@@ -442,7 +444,7 @@ router.get('/', ensureAuth, async (req, res) => {
       downloadedHeight,
       playerDrmServers: playerDrmServers(),
       playlist,
-      requestedPlaylistId: playlistId,
+      requestedPlaylistId: broadcast && !playlist ? '' : playlistId,
       requestedPlaylistIndex,
       playbackQueue,
     });
@@ -517,7 +519,7 @@ router.post('/queue', ensureAuth, async (req, res) => {
     if (!VIDEO_ID_PATTERN.test(videoId)) return res.status(400).json({ error: 'Invalid queue video ID' });
     if (videoId === currentVideoId) return res.status(409).json({ error: 'This video is already playing' });
     const [details, storedStatuses] = await Promise.all([
-      resolveWithin(getVideoDetails(videoId), 3_000).catch(() => null),
+      publisherBroadcast(videoId) || resolveWithin(getVideoDetails(videoId), 3_000).catch(() => null),
       Promise.resolve(db.getLiveStatuses([videoId])).catch(() => ({} as Record<string, string>)),
     ]);
     const liveStatus = details?.liveStatus || storedStatuses[videoId] || '';
@@ -608,7 +610,7 @@ router.get('/identity', ensureAuth, async (req, res) => {
       return res.status(400).json({ error: 'Invalid video ID' });
     }
 
-    const video = await getVideoDetails(videoId);
+    const video = publisherBroadcast(videoId) || await getVideoDetails(videoId);
     if (!video.title || video.title === videoId) await enrichFromNext(video);
     return res.json({
       title: video.title && video.title !== videoId ? video.title : '',
@@ -632,6 +634,8 @@ router.get('/details', ensureAuth, async (req, res) => {
       return res.status(400).json({ error: 'Invalid video ID' });
     }
 
+    const broadcast = publisherBroadcast(videoId);
+    if (broadcast) return res.json(broadcast);
     // Recommendation and details share the same bounded Watch Next snapshot.
     // Start them together so autoplay-next adds no serial upstream wait.
     const recommendNext = () => resolveRecommendedNextVideo(req.session.userId, videoId).catch(() => undefined);

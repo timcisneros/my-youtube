@@ -1417,8 +1417,9 @@ test('watch startup waits for the configured extraction budget before buffering'
   await expectNativePlayback(page, { provider: 'native-url' });
 });
 
-for (const { name, status, timeoutMs } of [
+for (const { name, status, timeoutMs, persistent } of [
   { name: 'retries temporary live extraction after Retry-After', status: 503 },
+  { name: 'offers manual retry when live extraction keeps returning 503', status: 503, persistent: true },
   { name: 'keeps temporary extraction retries within the startup deadline', status: 503, timeoutMs: 1000 },
   { name: 'does not retry an unavailable video', status: 404 },
 ]) {
@@ -1430,7 +1431,7 @@ for (const { name, status, timeoutMs } of [
         at: performance.now(),
         refresh: new URL(route.request().url()).searchParams.has('refresh'),
       });
-      if (requests.length === 1 || status === 404) {
+      if (requests.length === 1 || persistent || status === 404) {
         return route.fulfill({
           status,
           headers: status === 503 ? { 'Retry-After': '2', 'X-Stream-Extraction-Retry': '1' } : {},
@@ -1449,7 +1450,16 @@ for (const { name, status, timeoutMs } of [
     await page.route('**/watch/details?v=PLAYERTEST1', route => route.fulfill({ json: { detailsComplete: true } }));
     await page.route('**/api/events/video-details/PLAYERTEST1', route => route.fulfill({ status: 204 }));
     await page.routeWebSocket('**/ws/status?*', () => {});
-    await page.goto(timeoutMs || status === 404 ? '/auth/login' : '/auth/login?retry=1');
+    await page.goto(timeoutMs || persistent || status === 404 ? '/auth/login' : '/auth/login?retry=1');
+    const unexpectedRequests = [];
+    if (persistent) {
+      const origin = new URL(page.url()).origin;
+      await page.route(url => url.origin !== origin || url.pathname.startsWith('/api/cookies/'), route => {
+        const url = new URL(route.request().url());
+        unexpectedRequests.push(url.origin + url.pathname);
+        return route.abort();
+      });
+    }
     await page.setContent([
       '<nav><span id="stream-via"></span><span id="load-timer"></span></nav>',
       '<main><div class="player-embed" id="player-container">',
@@ -1463,6 +1473,18 @@ for (const { name, status, timeoutMs } of [
       await page.addScriptTag({ content: 'window.__visiblePlayerTimeoutMs = ' + timeoutMs });
     }
     await loadWatchPlayerRuntime(page);
+
+    if (persistent) {
+      const retry = page.getByRole('button', { name: 'Retry', exact: true });
+      await expect(retry).toBeVisible({ timeout: 10_000 });
+      // This fixture starts at the player load, after any watch-page prefetch.
+      expect(requests.map(request => request.refresh)).toEqual([false, false, false]);
+      expect(await page.evaluate(() => window._playbackSession.terminal)).toBe(true);
+      await retry.click();
+      await expect(page).toHaveURL(/\/auth\/login\?retry=1$/);
+      expect(unexpectedRequests).toEqual([]);
+      return;
+    }
 
     if (timeoutMs || status === 404) {
       await expect(page.locator('#player-container')).toHaveClass(/player-fallback/);

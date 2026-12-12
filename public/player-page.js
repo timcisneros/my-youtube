@@ -2217,6 +2217,7 @@
     }
   }
   function createWatchControls({
+    bootstrap,
     video,
     player,
     engine,
@@ -2343,6 +2344,7 @@
       setPlayerGlobal
     });
     var ccBtn = captionButton.button;
+    if (bootstrap.publisherLive) ccBtn.style.display = "none";
     rightPill.appendChild(ccBtn);
     var settingsBtn = document.createElement("button");
     settingsBtn.className = "player-settings-btn yt-hd-badge";
@@ -2405,7 +2407,7 @@
     overflowMenu.appendChild(speedRow.button);
     var captionRow = makeOverflowRow(menuIconPaths.captions, "Subtitles/CC", "Off", true);
     var _captionOverflowStateSpan = captionRow.stateSpan;
-    overflowMenu.appendChild(captionRow.button);
+    if (!bootstrap.publisherLive) overflowMenu.appendChild(captionRow.button);
     var pictureInPictureRow = makeOverflowRow(
       menuIconPaths.pictureInPicture,
       "Picture in picture",
@@ -2548,7 +2550,7 @@
     overflowMenu.appendChild(audioOnlyRow.button);
     var downloadRow = makeOverflowRow(menuIconPaths.download, "Download", "", false);
     downloadRow.button.id = "download-btn";
-    overflowMenu.appendChild(downloadRow.button);
+    if (!bootstrap.publisherLive) overflowMenu.appendChild(downloadRow.button);
     container.appendChild(overflowMenu);
     var qualityMenu = document.createElement("div");
     qualityMenu.className = "player-quality-menu player-menu-hidden";
@@ -3344,6 +3346,7 @@
       });
     }
     function loadDetails() {
+      if (bootstrap.publisherLive) return Promise.resolve();
       if (signal.aborted) return Promise.resolve(null);
       if (detailsLoadPromise) return detailsLoadPromise;
       detailsShouldRefresh = true;
@@ -3401,6 +3404,7 @@
       }
     }
     function scheduleDetails() {
+      if (bootstrap.publisherLive) return;
       setPageTimeout(function() {
         if (signal.aborted) return;
         setPlayerGlobal("_loadDetails", loadDetails);
@@ -3424,7 +3428,7 @@
       }, 0);
     }
     function onPlaybackReady() {
-      if (isStreamLive()) applyDetails({ liveStatus: "is_live" });
+      if (!bootstrap.publisherLive && isStreamLive()) applyDetails({ liveStatus: "is_live" });
     }
     addPlayerCleanup(stopDetailsRefresh);
     resolveInitialPlayerIdentity();
@@ -3552,6 +3556,7 @@
 
   // player/watch-page/extraction-status.js
   function createWatchExtractionStatus({
+    bootstrap,
     videoId,
     signal,
     clearPlayerTimeout,
@@ -3676,6 +3681,11 @@
     }
     function startStatusEvents() {
       if (signal.aborted || statusSource || statusWs) return;
+      if (bootstrap.publisherLive) {
+        setStreamVia("publisher/hls");
+        _fireExtractionDone();
+        return;
+      }
       statusStopped = false;
       statusFallbackStarted = false;
       setStreamVia("extracting...");
@@ -4022,7 +4032,7 @@
           navigator.mediaSession.metadata = new MediaMetadata({
             title: "" + (bootstrap.title || ""),
             artist: "" + (bootstrap.channelTitle || ""),
-            artwork: [
+            artwork: bootstrap.publisherLive ? [] : [
               { src: "/api/stream/" + videoId + "/poster", sizes: "1280x720", type: "image/jpeg" },
               { src: "/api/stream/" + videoId + "/thumb", sizes: "320x180", type: "image/jpeg" }
             ]
@@ -7127,8 +7137,10 @@
         });
         const timeline = installWatchTimeline({ ...feature, controls, adoptedPlaybackHandoff });
         updateAdoptedLiveChat(adoptedPlaybackHandoff);
-        installWatchSponsorBlock({ ...feature, controls, timeline, playerSeekTo });
-        installWatchPreviews({ ...feature, timeline, getStreamToken });
+        if (!bootstrap.publisherLive) {
+          installWatchSponsorBlock({ ...feature, controls, timeline, playerSeekTo });
+          installWatchPreviews({ ...feature, timeline, getStreamToken });
+        }
         controls.installMenus();
         await nextTask();
         if (!isActive()) return;
@@ -7143,13 +7155,13 @@
           setMediaSessionAction,
           setResolvedPlayerTitle: details.setResolvedPlayerTitle
         });
-        installWatchDownloads({ ...feature, dlBtn: controls.downloadButton, getStreamToken });
+        if (!bootstrap.publisherLive) installWatchDownloads({ ...feature, dlBtn: controls.downloadButton, getStreamToken });
         playback.prepareVideo();
         installWatchMediaSession({ ...feature, playerSeekTo, updateNextMediaActions: queue.updateNextMediaActions });
         const loadChapters = installWatchChapters({ ...feature, controls, timeline, playerSeekTo, getStreamToken });
         await nextTask();
         if (!isActive()) return;
-        installWatchCaptions({
+        if (!bootstrap.publisherLive) installWatchCaptions({
           ...feature,
           ...controls.captions,
           getStreamToken,
