@@ -5549,7 +5549,8 @@
     }
     return true;
   }
-  function hlsLiveRefillTimeRemaining(provider) {
+  function hlsLiveRefillTimeRemaining(provider, bufferAhead) {
+    if (!provider.live || bufferAhead >= 0.5) return 0;
     var now = performance.now();
     var playhead = provider.video.currentTime || 0;
     var deadline = now;
@@ -5576,8 +5577,8 @@
       scheduleStallRecoveryVerification(this, this.stallRecoveryStage, STALL_REFILL_VERIFICATION_MS, confirmedNoProgress);
       return;
     }
-    if (this.stallRecoveryStage > 0 && this.live && ahead < 0.5) {
-      var remaining = hlsLiveRefillTimeRemaining(this);
+    if (this.stallRecoveryStage > 0) {
+      var remaining = hlsLiveRefillTimeRemaining(this, ahead);
       if (remaining > 0) {
         scheduleStallRecoveryVerification(this, this.stallRecoveryStage, Math.min(remaining, STALL_REFILL_VERIFICATION_MS), confirmedNoProgress);
         return;
@@ -13633,6 +13634,7 @@
     }
     var now = performance.now();
     var ahead = getBufferAhead(this.video);
+    if (hlsLiveRefillTimeRemaining(this, ahead) > 0) return;
     if (this.autoSwitchRetryAt) {
       if (now < this.autoSwitchRetryAt || ahead < ABR_DOWNGRADE_BUFFER && countKeys(this.activeRanges)) return;
       this.autoSwitchRetryAt = 0;

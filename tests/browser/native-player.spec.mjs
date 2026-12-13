@@ -16866,6 +16866,59 @@ test('native HLS lets the first live audio segment finish before an automatic do
   });
 });
 
+test('native HLS lets a live refill finish before an automatic downgrade', async ({ page }) => {
+  await page.goto('/auth/login');
+  await setPlayerContent(page, '<video id="player"></video>');
+
+  const result = await page.evaluate(() => {
+    const high = { id: '480p', height: 480, bandwidth: 900_000 };
+    const low = { id: '360p', height: 360, bandwidth: 500_000 };
+    const boundary = 11737275;
+    const fetchStartedAt = performance.now();
+    const pending = { start: boundary, end: boundary + 5, state: 'fetching', _fetchStartedAt: fetchStartedAt };
+    const lookAhead = { ...pending, start: boundary + 10, end: boundary + 15 };
+    const switches = [];
+    const provider = {
+      live: true,
+      startupBufferComplete: true,
+      video: {
+        currentTime: boundary - 0.09,
+        buffered: { length: 1, start: () => boundary - 5, end: () => boundary },
+      },
+      host: { abrConfig: { enabled: true } },
+      activeVariant: high,
+      variants: [low, high],
+      _videoTrack: { segments: [pending] },
+      activeAudio: { segments: [lookAhead] },
+      bandwidth: 600_000,
+      bandwidthSamples: 1,
+      _lowerVariant: () => low,
+      _switchVariant(variant) { switches.push(variant.id); },
+    };
+    const check = () => {
+      window.NativeHlsProviderForTest._maybeSwitchAuto.call(provider);
+      return switches.splice(0);
+    };
+
+    const videoRefill = check();
+    provider._videoTrack.segments = [lookAhead];
+    provider.activeAudio.segments = [pending];
+    const audioRefill = check();
+    provider.activeAudio.segments = [{ ...pending, _fetchStartedAt: fetchStartedAt - 36_000 }];
+    const expiredRefill = check();
+    provider.activeAudio.segments = [lookAhead];
+    const onlyLookAhead = check();
+    return { videoRefill, audioRefill, expiredRefill, onlyLookAhead };
+  });
+
+  expect(result).toEqual({
+    videoRefill: [],
+    audioRefill: [],
+    expiredRefill: ['360p'],
+    onlyLookAhead: ['360p'],
+  });
+});
+
 test('native HLS refills the previous rendition after an automatic switch fails', async ({ page }) => {
   await page.goto('/auth/login');
   await setPlayerContent(page, '<video id="player"></video>');

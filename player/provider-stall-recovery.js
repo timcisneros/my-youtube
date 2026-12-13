@@ -102,7 +102,8 @@ export function resumeHlsAfterServerRecovery() {
   return true;
 }
 
-function hlsLiveRefillTimeRemaining(provider) {
+export function hlsLiveRefillTimeRemaining(provider, bufferAhead) {
+  if (!provider.live || bufferAhead >= 0.5) return 0;
   var now = performance.now();
   var playhead = provider.video.currentTime || 0;
   var deadline = now;
@@ -142,10 +143,10 @@ export function reportHlsStall(options) {
     scheduleStallRecoveryVerification(this, this.stallRecoveryStage, STALL_REFILL_VERIFICATION_MS, confirmedNoProgress);
     return;
   }
-  if (this.stallRecoveryStage > 0 && this.live && ahead < 0.5) {
+  if (this.stallRecoveryStage > 0) {
     // Rebuilding would cancel the segment that can refill the playhead.
     // Verify again within its existing network deadline.
-    var remaining = hlsLiveRefillTimeRemaining(this);
+    var remaining = hlsLiveRefillTimeRemaining(this, ahead);
     if (remaining > 0) {
       scheduleStallRecoveryVerification(this, this.stallRecoveryStage, Math.min(remaining, STALL_REFILL_VERIFICATION_MS), confirmedNoProgress);
       return;

@@ -213,7 +213,7 @@ import {
   evictExpiredHlsLiveSegments,
   hlsStartupMediaWorkInFlight,
 } from './hls-manifest-refresh.js';
-import { resumeHlsAfterServerRecovery, reportHlsStall } from './provider-stall-recovery.js';
+import { hlsLiveRefillTimeRemaining, resumeHlsAfterServerRecovery, reportHlsStall } from './provider-stall-recovery.js';
 import {
   appendHlsTrackInitIfNeeded,
   restoreHlsTrackSourceBuffer,
@@ -3048,6 +3048,8 @@ NativeHlsProvider.prototype._maybeSwitchAuto = function () {
   }
   var now = performance.now();
   var ahead = getBufferAhead(this.video);
+  // A downgrade would cancel the fragment that can refill a stalled playhead.
+  if (hlsLiveRefillTimeRemaining(this, ahead) > 0) return;
   if (this.autoSwitchRetryAt) {
     if (now < this.autoSwitchRetryAt || (ahead < ABR_DOWNGRADE_BUFFER && countKeys(this.activeRanges))) return;
     this.autoSwitchRetryAt = 0;
