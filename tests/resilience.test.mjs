@@ -532,6 +532,52 @@ if (signedIn) {
 });
 
 describe('yt-dlp YouTube challenge support', () => {
+  it('uses the caption cache during cold guest startup without running an extractor', () => {
+    const directory = mkdtempSync(path.join(os.tmpdir(), 'cached-captions-'));
+    try {
+      const binary = path.join(directory, 'yt-dlp');
+      const calls = path.join(directory, 'calls');
+      writeFileSync(calls, '');
+      writeFileSync(binary, '#!/bin/sh\n[ "$1" = --version ] || echo extraction >> "$CAPTION_TEST_CALLS"\n', { mode: 0o700 });
+      const scenario = spawnSync(process.execPath, ['--import', 'tsx', '--eval', `
+        import assert from 'node:assert/strict';
+        import { readFileSync } from 'node:fs';
+        globalThis.fetch = async () => { throw new Error('network disabled'); };
+        const { mountSubtitleRoutes } = await import('./routes/stream/subtitles.ts');
+        const { captionInfoCache } = await import('./routes/stream/shared.ts');
+        const routes = new Map();
+        mountSubtitleRoutes({ get: (pathname, handler) => routes.set(pathname, handler) });
+        const videoId = 'CACHEONLY01';
+        const list = async () => {
+          let payload;
+          await routes.get('/:videoId/subtitles')({ params: { videoId }, query: { cacheOnly: '1' } }, {
+            set() {},
+            json: value => { payload = value; },
+            status: status => assert.fail('Caption listing returned ' + status),
+          });
+          return payload;
+        };
+        assert.deepEqual(await list(), []);
+        captionInfoCache.set(videoId, {
+          data: { subtitles: { en: [{ ext: 'vtt', url: 'https://example.test/caption' }] } },
+          expires: Date.now() + 60_000,
+        });
+        assert.deepEqual(await list(), [{ lang: 'en', name: 'English', auto: false }]);
+        assert.equal(readFileSync(process.env.CAPTION_TEST_CALLS, 'utf8'), '');
+      `], {
+        cwd: new URL('..', import.meta.url),
+        env: { ...process.env, APP_ROOT: directory, REDIS_URL: '', QUEUE_REDIS_URL: '',
+          YTDLP_BIN: binary, COOKIES_FILE_PATH: path.join(directory, 'unused-cookies.txt'),
+          YT_COOKIES_FROM_BROWSER: '', CAPTION_TEST_CALLS: calls },
+        encoding: 'utf8',
+        timeout: 15000,
+      });
+      assert.strictEqual(scenario.status, 0, scenario.stderr || scenario.error?.message);
+    } finally {
+      rmSync(directory, { recursive: true, force: true });
+    }
+  });
+
   it('starts signed-in playback before the fallback and protects the configured cookie file', () => {
     const directory = mkdtempSync(path.join(os.tmpdir(), 'configured-extractor-'));
     try {

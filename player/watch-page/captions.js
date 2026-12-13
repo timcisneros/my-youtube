@@ -1076,12 +1076,13 @@ export function installWatchCaptions({
   });
 
   var _subtitleListPromise = null;
-  function requestSubtitleList(forceRefresh) {
+  function requestSubtitleList(forceRefresh, cacheOnly) {
     var listUrl = '/api/stream/' + videoId + '/subtitles?token=' + getStreamToken()
+      + (cacheOnly ? '&cacheOnly=1' : '')
       + (forceRefresh ? '&refresh=1&captionListRefresh=' + Date.now() : '');
     return withPlayerRequestDeadline(function (signal) {
       return fetch(listUrl, {
-        cache: forceRefresh ? 'no-store' : 'default',
+        cache: forceRefresh || cacheOnly ? 'no-store' : 'default',
         signal: signal
       }).then(function (response) {
         if (!response.ok) throw new Error('Subtitle listing unavailable');
@@ -1096,8 +1097,9 @@ export function installWatchCaptions({
     options = options || {};
     if (options.reload || options.forceRefresh) _subtitleListPromise = null;
     if (_subtitleListPromise) return _subtitleListPromise;
-    _subtitleListPromise = requestSubtitleList(!!options.forceRefresh)
-      .catch(function () { return requestSubtitleList(true); })
+    var cacheOnly = options.cacheOnly === true && !options.forceRefresh;
+    _subtitleListPromise = requestSubtitleList(!!options.forceRefresh, cacheOnly)
+      .catch(function () { return cacheOnly ? [] : requestSubtitleList(true); })
       .then(function (langs) {
         window._subtitleList = langs;
         var mapped = langs.map(function (sub, idx) {
@@ -1131,7 +1133,7 @@ export function installWatchCaptions({
   // caption track uses the full-opacity outline before the first click.
   // This only lists tracks; caption content remains lazy until enabled.
   var releaseCaptionExtractionListener = null;
-  window._loadSubtitles().then(function (langs) {
+  window._loadSubtitles({ cacheOnly: true }).then(function (langs) {
     if (langs.length || typeof onExtractionDone !== 'function') return;
     releaseCaptionExtractionListener = onExtractionDone(function () {
       window._loadSubtitles({ reload: true, forceRefresh: true });

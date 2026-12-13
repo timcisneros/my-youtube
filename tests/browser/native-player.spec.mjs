@@ -9922,7 +9922,10 @@ test('watch captions recover when fast startup metadata initially has no tracks'
   await page.route('**/api/stream/PLAYERTEST1/subtitles**', route => {
     const url = new URL(route.request().url());
     if (url.pathname.endsWith('/subtitles')) {
-      listRequests.push({ refresh: url.searchParams.get('refresh') });
+      listRequests.push({
+        cacheOnly: url.searchParams.get('cacheOnly'),
+        refresh: url.searchParams.get('refresh'),
+      });
       return route.fulfill({
         status: 200,
         contentType: 'application/json',
@@ -9968,7 +9971,10 @@ test('watch captions recover when fast startup metadata initially has no tracks'
   await page.locator('.yt-cc-toggle').click();
   await expect(page.locator('.custom-caption-container')).toContainText('Late-discovered captions');
   await expect(page.locator('.yt-cc-toggle')).toHaveClass(/yt-cc-active/);
-  expect(listRequests).toEqual([{ refresh: null }, { refresh: '1' }]);
+  expect(listRequests).toEqual([
+    { cacheOnly: '1', refresh: null },
+    { cacheOnly: null, refresh: '1' },
+  ]);
 });
 
 test('watch captions retry a transient cue failure with a refreshed source', async ({ page }) => {
