@@ -23676,6 +23676,25 @@ test('native HLS sliding live fixture advances its playlist window', async ({ pa
   expect(shakaRequests).toHaveLength(0);
 });
 
+test('native HLS keeps epoch-sized media sequences on a playable timeline', async ({ page }) => {
+  await page.goto('/auth/login');
+  await setPlayerContent(page, '<video id="player"></video>');
+  const sequence = 1_797_105_279;
+  const window = await page.evaluate(async firstSequence => {
+    const url = location.origin + '/api/stream/PLAYERTEST1/hls/v360.m3u8?fixtureHls=sliding';
+    const text = await fetch(url).then(response => response.text());
+    const playlist = text
+      .replace(/^#EXT-X-MEDIA-SEQUENCE:\d+/m, '#EXT-X-MEDIA-SEQUENCE:' + firstSequence)
+      .replace(/^#EXT-X-TARGETDURATION:\d+/m, '#EXT-X-TARGETDURATION:8');
+    const parsed = globalThis.NativeDashProviderForTest.parseHlsPlaylist(playlist, url);
+    return { sequence: parsed.mediaSequence, end: parsed.segments.at(-1).end };
+  }, sequence);
+
+  expect(window.sequence).toBe(sequence);
+  expect(window.end).toBeGreaterThan(0);
+  expect(window.end).toBeLessThan(60);
+});
+
 test('native HLS sliding live fixture recovers a confirmed origin epoch reset without accepting one stale response', async ({ page }) => {
   await page.goto('/auth/login');
   await setPlayerContent(page, '<video id="player"></video>');

@@ -1,5 +1,5 @@
 export function createWatchExtractionStatus({
-  bootstrap, videoId, signal, clearPlayerTimeout, setPlayerTimeout, addPlayerCleanup, setPlayerGlobal
+  videoId, signal, clearPlayerTimeout, setPlayerTimeout, addPlayerCleanup, setPlayerGlobal
 }) {
   function setStreamVia(text) {
     var el = document.getElementById('stream-via');
@@ -112,11 +112,6 @@ export function createWatchExtractionStatus({
   }
   function startStatusEvents() {
     if (signal.aborted || statusSource || statusWs) return;
-    if (bootstrap.publisherLive) {
-      setStreamVia('publisher/hls');
-      _fireExtractionDone();
-      return;
-    }
     statusStopped = false;
     statusFallbackStarted = false;
     setStreamVia('extracting...');

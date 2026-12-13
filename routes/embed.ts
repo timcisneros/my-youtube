@@ -8,7 +8,6 @@ import {
   videoIdFromSharedUrl,
 } from '../lib/video-sharing.js';
 import { getCachedVideoDetails, getVideoDetails } from '../youtube/index.js';
-import { publisherBroadcast } from '../lib/publisher-live.js';
 import { isCloudflareTunnelProfile } from '../lib/cloudflare-access.js';
 
 const router = Router();
@@ -19,8 +18,6 @@ function isLinkPreviewRequest(req) {
 }
 
 async function resolveShareMetadata(req, videoId: string) {
-  const broadcast = publisherBroadcast(videoId);
-  if (broadcast) return buildVideoShareMetadata(req, videoId, broadcast, createShareVideoToken(videoId));
   const [cachedDetails, storedDetails] = await Promise.all([
     getCachedVideoDetails(videoId).catch(() => null),
     Promise.resolve(db.getVideoDisplayMetadata(videoId)).catch(() => null),
@@ -42,7 +39,7 @@ const publicWatchRoute: RequestHandler = async (req, res, next) => {
   if (!videoId) return res.redirect('/auth/login');
   if (!VIDEO_ID_RE.test(videoId)) return res.status(400).end('Invalid video ID');
   res.vary('User-Agent');
-  if (!isLinkPreviewRequest(req) || publisherBroadcast(videoId)) {
+  if (!isLinkPreviewRequest(req)) {
     res.set('Cache-Control', 'no-store');
     return res.redirect(loginRedirectPath(req.originalUrl));
   }
@@ -66,7 +63,6 @@ const publicWatchRoute: RequestHandler = async (req, res, next) => {
 const oembedRoute: RequestHandler = async (req, res) => {
   const videoId = videoIdFromSharedUrl(req.query.url);
   if (!videoId) return res.status(400).json({ error: 'Invalid shared video URL' });
-  if (publisherBroadcast(videoId)) return res.status(404).end();
 
   try {
     const share = await resolveShareMetadata(req, videoId);

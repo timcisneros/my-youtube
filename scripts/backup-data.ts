@@ -18,9 +18,9 @@ const run = promisify(execFile);
 const sqliteFilePattern = /\.db$/i;
 const sqliteCompanionPattern = /\.db-(?:wal|shm|journal)$/i;
 
-// A feed writer can remove segments at any point during a backup. Preserve
-// the catalog, but leave rolling media to the writer after a restore.
-function isRollingFeed(root: string, candidate: string) {
+// Older data volumes can still contain rolling media from retired publisher
+// feeds. Preserve operator metadata and skip the generated media.
+function isRetiredPublisherMedia(root: string, candidate: string) {
   return path.dirname(candidate) === path.join(root, 'publisher-live')
     && /^[A-Za-z0-9_-]{11}$/.test(path.basename(candidate));
 }
@@ -29,7 +29,7 @@ async function findSqliteDatabases(directory: string, root = directory): Promise
   const databases: string[] = [];
   for (const entry of await readdir(directory, { withFileTypes: true })) {
     const entryPath = path.join(directory, entry.name);
-    if (isRollingFeed(root, entryPath)) continue;
+    if (isRetiredPublisherMedia(root, entryPath)) continue;
     if (entry.isDirectory()) {
       databases.push(...await findSqliteDatabases(entryPath, root));
     } else if (entry.isFile() && sqliteFilePattern.test(entry.name)) {
@@ -61,7 +61,7 @@ async function createDataBackup(sourceDirectory: string, archivePath: string) {
       errorOnExist: true,
       filter(candidate) {
         const name = path.basename(candidate);
-        return !isRollingFeed(source, candidate) && !sqliteFilePattern.test(name) && !sqliteCompanionPattern.test(name);
+        return !isRetiredPublisherMedia(source, candidate) && !sqliteFilePattern.test(name) && !sqliteCompanionPattern.test(name);
       },
     });
 

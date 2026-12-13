@@ -18,7 +18,7 @@ export function installWatchMediaSession({
         navigator.mediaSession.metadata = new MediaMetadata({
           title: '' + (bootstrap.title || '') + '',
           artist: '' + (bootstrap.channelTitle || '') + '',
-          artwork: bootstrap.publisherLive ? [] : [
+          artwork: [
             { src: '/api/stream/' + videoId + '/poster', sizes: '1280x720', type: 'image/jpeg' },
             { src: '/api/stream/' + videoId + '/thumb', sizes: '320x180', type: 'image/jpeg' }
           ]

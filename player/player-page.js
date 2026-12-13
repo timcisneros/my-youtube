@@ -117,10 +117,8 @@ function mountWatchPage() {
       });
       const timeline = installWatchTimeline({ ...feature, controls, adoptedPlaybackHandoff });
       updateAdoptedLiveChat(adoptedPlaybackHandoff);
-      if (!bootstrap.publisherLive) {
-        installWatchSponsorBlock({ ...feature, controls, timeline, playerSeekTo });
-        installWatchPreviews({ ...feature, timeline, getStreamToken });
-      }
+      installWatchSponsorBlock({ ...feature, controls, timeline, playerSeekTo });
+      installWatchPreviews({ ...feature, timeline, getStreamToken });
       controls.installMenus();
 
       await nextTask();
@@ -131,14 +129,14 @@ function mountWatchPage() {
         isAudioOnly: controls.isAudioOnly, isLivePlayback, playerRuntimeScope: runtime.scope,
         setMediaSessionAction, setResolvedPlayerTitle: details.setResolvedPlayerTitle
       });
-      if (!bootstrap.publisherLive) installWatchDownloads({ ...feature, dlBtn: controls.downloadButton, getStreamToken });
+      installWatchDownloads({ ...feature, dlBtn: controls.downloadButton, getStreamToken });
       playback.prepareVideo();
       installWatchMediaSession({ ...feature, playerSeekTo, updateNextMediaActions: queue.updateNextMediaActions });
       const loadChapters = installWatchChapters({ ...feature, controls, timeline, playerSeekTo, getStreamToken });
 
       await nextTask();
       if (!isActive()) return;
-      if (!bootstrap.publisherLive) installWatchCaptions({
+      installWatchCaptions({
         ...feature, ...controls.captions, getStreamToken,
         isLivePlayback, seekTo: playerSeekTo, onExtractionDone: status.onExtractionDone
       });

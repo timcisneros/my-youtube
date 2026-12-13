@@ -1,6 +1,4 @@
 import express from 'express';
-import { hasPublisherFeeds } from '../../lib/publisher-live.js';
-import { servePublisherLive } from './publisher.js';
 import { validateStreamToken } from '../../auth.js';
 import { isPlayerFixtureVideo } from './player-fixture.js';
 const router = express.Router();
@@ -28,8 +26,6 @@ router.use('/:videoId', (req, res, next) => {
   }
   next();
 });
-
-if (hasPublisherFeeds) router.use('/:videoId', servePublisherLive);
 
 // Import sub-modules and mount routes
 import { getCached } from './extraction.js';
