@@ -1,8 +1,9 @@
 import { randomUUID } from 'node:crypto';
 import { Agent as UndiciAgent, setGlobalDispatcher } from 'undici';
+import { isHlsVideoFormat } from '../../lib/extraction-richness.js';
 import LRUMap from '../../lib/lru-map.js';
 import { SharedLRUMap, hasRedis, getRedisClient } from '../../lib/cache.js';
-import { fetchWithBodyTimeout } from '../../lib/bounded-fetch.js';
+import { closeYouTubeUpstream, fetchWithBodyTimeout } from '../../lib/bounded-fetch.js';
 import { incrementMetric, observeMetric, setMetricGauge } from '../../lib/performance-metrics.js';
 import { insertPriorityItem } from '../../lib/ordered-priority-queue.js';
 import { DOWNLOADS_DIR } from '../../lib/download-files.js';
@@ -573,8 +574,10 @@ function isClientGone(err) {
     || (err.message && err.message.includes('closed or destroyed'));
 }
 
-// Cache yt-dlp output per videoId (TTL 4 hours)
-const formatCache = new SharedLRUMap(200, 'fmt', {
+const { youtubeProxyCacheSuffix } = runtimeConfig.streaming;
+
+// Share signed playback data only with workers using the same upstream path.
+const formatCache = new SharedLRUMap(200, 'fmt' + youtubeProxyCacheSuffix, {
   maxRedisBytes: runtimeConfig.streaming.extractionCacheMaximumBytes,
   maxL1Bytes: runtimeConfig.streaming.formatCacheMaximumBytes,
   maxL1ValueBytes: runtimeConfig.streaming.formatCacheMaximumValueBytes,
@@ -582,26 +585,26 @@ const formatCache = new SharedLRUMap(200, 'fmt', {
 // Caption discovery is a separate capability generation from signed playback
 // formats. Keeping its metadata independently prevents a fast playback-only
 // extraction from satisfying (or overwriting) a caption request.
-const captionInfoCache = new SharedLRUMap(200, 'caption-info-v1', {
+const captionInfoCache = new SharedLRUMap(200, 'caption-info-v1' + youtubeProxyCacheSuffix, {
   maxRedisBytes: runtimeConfig.streaming.extractionCacheMaximumBytes,
   maxL1Bytes: 16 * 1024 * 1024,
   maxL1ValueBytes: runtimeConfig.streaming.formatCacheMaximumValueBytes,
 });
 // Cache generated MPD per videoId
-const mpdCache = new SharedLRUMap(500, 'mpd', { maxL1Bytes: 32 * 1024 * 1024, maxL1ValueBytes: 2 * 1024 * 1024 });
+const mpdCache = new SharedLRUMap(500, 'mpd' + youtubeProxyCacheSuffix, { maxL1Bytes: 32 * 1024 * 1024, maxL1ValueBytes: 2 * 1024 * 1024 });
 // Fast lookup: "videoId:itag" -> direct YouTube CDN URL
-const urlLookup = new SharedLRUMap(2000, 'url', { maxL1Bytes: 16 * 1024 * 1024, maxL1ValueBytes: 64 * 1024 });
+const urlLookup = new SharedLRUMap(2000, 'url' + youtubeProxyCacheSuffix, { maxL1Bytes: 16 * 1024 * 1024, maxL1ValueBytes: 64 * 1024 });
 // Cache MP4 probe results to avoid redundant Range requests for same format
 const mp4ProbeCache = new LRUMap(500);
 // Provider-derived earliest sequence and retention capacity for active live
 // representations. This is shared across workers so one manifest generation
 // owns boundary discovery instead of every worker probing the same CDN edge.
-const liveSequenceWindowCache = new SharedLRUMap(500, 'live-sequence-window-v1', {
+const liveSequenceWindowCache = new SharedLRUMap(500, 'live-sequence-window-v1' + youtubeProxyCacheSuffix, {
   maxL1Bytes: 2 * 1024 * 1024,
   maxL1ValueBytes: 16 * 1024,
 });
 // HLS manifest URL cache
-const hlsCache = new SharedLRUMap(300, 'hls', { maxL1Bytes: 16 * 1024 * 1024, maxL1ValueBytes: 2 * 1024 * 1024 });
+const hlsCache = new SharedLRUMap(300, 'hls' + youtubeProxyCacheSuffix, { maxL1Bytes: 16 * 1024 * 1024, maxL1ValueBytes: 2 * 1024 * 1024 });
 // In-memory VTT cache: "videoId:lang" -> { vtt: string, expires: number }
 const vttCache = new SharedLRUMap(100, 'vtt', {
   maxL1Bytes: runtimeConfig.streaming.captionCacheMaximumBytes,
@@ -611,7 +614,7 @@ const vttCache = new SharedLRUMap(100, 'vtt', {
 const storyboardUrlCache = new LRUMap(500);
 // Live storyboard results, including short-lived misses, are shared so a cold
 // cluster does not repeat the same Innertube/yt-dlp fallback per worker.
-const liveStoryboardCache = new SharedLRUMap(100, 'live-storyboard-v1', { maxL1Bytes: 8 * 1024 * 1024, maxL1ValueBytes: 2 * 1024 * 1024 });
+const liveStoryboardCache = new SharedLRUMap(100, 'live-storyboard-v1' + youtubeProxyCacheSuffix, { maxL1Bytes: 8 * 1024 * 1024, maxL1ValueBytes: 2 * 1024 * 1024 });
 // Extraction status visible to the client via /status endpoint
 const extractionStatus = new LRUMap(100);
 
@@ -641,7 +644,7 @@ const BG_MAX_AGE = 60 * 60 * 1000; // 1 hour
 // Select the best HLS variant: prefer original-language, then highest resolution
 function selectBestHlsFormat(formats, language) {
   const candidates = formats
-    .filter(f => f.protocol && f.protocol.startsWith('m3u8') && f.url && f.vcodec && f.vcodec !== 'none')
+    .filter(isHlsVideoFormat)
     .sort((a, b) => (b.height || 0) - (a.height || 0));
   const origLang = language || '';
   const isOrig = f => (f.format_note && /original/i.test(f.format_note))
@@ -655,7 +658,7 @@ async function closeStreamInfrastructure() {
     waiter.reject(new Error('stream-infrastructure-closing'));
   }
   updateOutboundMediaMetrics();
-  await mediaDispatcher.close();
+  await Promise.all([mediaDispatcher.close(), closeYouTubeUpstream()]);
 }
 
 export {

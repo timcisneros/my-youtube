@@ -3,7 +3,9 @@
  * deadlines. Native fetch resolves as soon as headers arrive, which otherwise
  * lets a stalled JSON/image body pin a request indefinitely.
  */
+import { fetch as undiciFetch, ProxyAgent, type RequestInit as UndiciRequestInit } from 'undici';
 import { incrementMetric, observeMetric } from './performance-metrics.js';
+import { runtimeConfig } from './runtime-config.js';
 import { parseJsonBuffer } from './upstream-parser.js';
 
 interface BoundedFetchOptions {
@@ -15,6 +17,41 @@ interface TransientRetryOptions {
   attempts?: number;
   baseDelayMs?: number;
   signal?: AbortSignal;
+}
+
+function isYouTubeUpstream(url: URL) {
+  return url.protocol === 'https:' && !url.port
+    && (/^([a-z0-9-]+\.)*(youtube|googlevideo|ytimg|ggpht|googleusercontent)\.com$/.test(url.hostname)
+      || url.hostname === 'youtubei.googleapis.com');
+}
+
+const youtubeProxy = runtimeConfig.streaming.youtubeProxyUrl
+  ? new ProxyAgent({
+      uri: runtimeConfig.streaming.youtubeProxyUrl,
+      connections: runtimeConfig.streaming.originConnections,
+    }).compose(dispatch => (options, handler) => {
+      // Check each origin, including redirects, before opening a tunnel.
+      if (!options.origin || !isYouTubeUpstream(new URL(options.origin))) {
+        throw new Error('Redirect outside YouTube upstream origins');
+      }
+      return dispatch(options, handler);
+    })
+  : null;
+
+async function fetchUpstream(url: string | URL, init?: RequestInit): Promise<Response> {
+  if (!youtubeProxy || !isYouTubeUpstream(new URL(url))) return fetch(url, init);
+  // Use the matching npm Undici fetch and dispatcher. Node's bundled fetch
+  // may expect an earlier dispatcher API than this version of Undici.
+  const response = await undiciFetch(url, { ...(init as UndiciRequestInit), dispatcher: youtubeProxy });
+  return new Response(response.body, {
+    status: response.status,
+    statusText: response.statusText,
+    headers: [...response.headers],
+  });
+}
+
+async function closeYouTubeUpstream() {
+  await youtubeProxy?.close();
 }
 
 async function readBodyBounded(response: Response, maxBytes: number, label = 'upstream-body-too-large') {
@@ -152,7 +189,7 @@ async function fetchWithBodyTimeout(
   const startedAt = performance.now();
   const host = upstreamHostLabel(new URL(url).hostname);
   try {
-    const response = await fetch(url, { ...init, signal: controller.signal });
+    const response = await fetchUpstream(url, { ...init, signal: controller.signal });
     incrementMetric('upstream_fetch_total', { host, status: `${Math.floor(response.status / 100)}xx` });
     if (!response.body) {
       cleanup();
@@ -197,6 +234,8 @@ async function fetchWithBodyTimeout(
 }
 
 export {
+  closeYouTubeUpstream,
+  fetchUpstream,
   fetchWithBodyTimeout,
   isTransientUpstreamError,
   readBodyBounded,

@@ -448,8 +448,9 @@ describe('YouTube extraction reliability', () => {
     assert.equal(circuit.isOpen, false);
   });
 
-  for (const { name, signedInStalls } of [
+  for (const { name, signedInStalls, guestHlsOnly } of [
     { name: 'uses a viable fallback when signed-in extraction stalls', signedInStalls: true },
+    { name: 'accepts guest HLS when signed-in extraction stalls', signedInStalls: true, guestHlsOnly: true },
     { name: 'tries each extraction backend only once after a sign-in challenge', signedInStalls: false },
   ]) {
     it(name, () => {
@@ -474,7 +475,11 @@ if (!signedInStalls) {
 if (signedIn) {
   setInterval(() => {}, 1000);
 } else {
-  console.log(JSON.stringify({ formats: [
+  const hlsOnly = process.env.FIXTURE_GUEST_HLS_ONLY === '1';
+  console.log(JSON.stringify({ formats: hlsOnly ? [
+    { url: 'https://example.test/audio.m3u8', protocol: 'm3u8_native', acodec: 'mp4a', vcodec: 'none' },
+    { url: 'https://example.test/video.m3u8', protocol: 'm3u8_native', acodec: 'none', vcodec: 'avc1' },
+  ] : [
     { url: 'https://example.test/audio', acodec: 'mp4a', vcodec: 'none' },
     { url: 'https://example.test/video', acodec: 'none', vcodec: 'avc1' },
   ] }));
@@ -497,6 +502,9 @@ if (signedIn) {
             if (signedInStalls) {
               assert.equal(result?._extractedVia, 'yt-dlp-alt:guest');
               assert.equal(result.formats.length, 2);
+              if (process.env.FIXTURE_GUEST_HLS_ONLY === '1') {
+                assert.equal(result.formats[1].protocol, 'm3u8_native');
+              }
             } else {
               assert.equal(result, null);
             }
@@ -510,7 +518,8 @@ if (signedIn) {
           cwd: new URL('..', import.meta.url),
           env: { ...process.env, APP_ROOT: directory, REDIS_URL: '', QUEUE_REDIS_URL: '',
             YTDLP_BIN: binary, COOKIES_FILE_PATH: cookiePath, YT_COOKIES_FROM_BROWSER: 'firefox:unused-fixture-profile',
-            FIXTURE_EXTRACTION_CALLS: calls, FIXTURE_SIGNED_IN_STALLS: signedInStalls ? '1' : '0' },
+            FIXTURE_EXTRACTION_CALLS: calls, FIXTURE_SIGNED_IN_STALLS: signedInStalls ? '1' : '0',
+            FIXTURE_GUEST_HLS_ONLY: guestHlsOnly ? '1' : '0' },
           encoding: 'utf8',
           timeout: 12000,
         });

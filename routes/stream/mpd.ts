@@ -1,4 +1,4 @@
-import { operationalEnvironment } from '../../lib/runtime-config.js';
+import { operationalEnvironment, runtimeConfig } from '../../lib/runtime-config.js';
 import fs from 'fs';
 import { mediaMetadataDatabase as db } from '../../lib/database-repositories.js';
 import logger from '../../lib/logger.js';
@@ -612,7 +612,7 @@ async function buildMPD(videoId, options: {
       + `${avoidHls ? 'no-hls' : 'hls'}:${avoidDash ? 'no-dash' : 'dash'}:`
       + `${avoidProgressive ? 'no-progressive' : 'progressive'}`,
   async () => {
-    const manifestLockKey = `manifest:${videoId}`;
+    const manifestLockKey = `manifest${runtimeConfig.streaming.youtubeProxyCacheSuffix}:${videoId}`;
     let manifestLockToken: LockHandle | null = null;
     let manifestLockRenewTimer: NodeJS.Timeout | null = null;
 

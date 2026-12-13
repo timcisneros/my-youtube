@@ -148,7 +148,8 @@ async function extractFormats(videoId, options: {
   const refreshKind = options.preferCaptions ? 'captions' : options.preferRich ? 'rich' : 'any';
   const capabilityKey = refreshKind === 'any' ? videoId : `${refreshKind}:${videoId}`;
   const flightKey = options.forceRefresh ? `refresh:${capabilityKey}` : capabilityKey;
-  const extractionLockKey = options.forceRefresh ? `extract-refresh:${capabilityKey}` : `extract:${capabilityKey}`;
+  const lockPrefix = options.forceRefresh ? 'extract-refresh' : 'extract';
+  const extractionLockKey = `${lockPrefix}${runtimeConfig.streaming.youtubeProxyCacheSuffix}:${capabilityKey}`;
   const cached = options.forceRefresh
     ? null
     : options.preferCaptions ? getCachedCaptions(videoId) : getCached(videoId);
