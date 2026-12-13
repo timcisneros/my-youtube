@@ -18,7 +18,7 @@ import { countKeys, wait } from './runtime-utils.js';
 export function fetchHlsReloadPlaylist(url, track, useDeliveryDirectives, timeoutMs, signal) {
   var self = this;
   var requestUrl = useDeliveryDirectives ? hlsBlockingReloadUrl(url, track) : url;
-  var requestOptions = timeoutMs || signal ? { timeoutMs: timeoutMs, signal: signal } : undefined;
+  var requestOptions = { timeoutMs: timeoutMs, signal: signal, holdOnTimeout: false };
   if (requestUrl === url) return this._fetchPlaylistText(url, requestOptions);
   this.blockingReloadRequestCount++;
   return this._fetchPlaylistText(requestUrl, requestOptions).then(function (text) {

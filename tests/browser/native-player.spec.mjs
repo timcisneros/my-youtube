@@ -13297,6 +13297,99 @@ test('native networking holds transient server restart during HLS playback and r
   expect(state.stats.fallbackReason).toBe('');
 });
 
+test('native HLS keeps refreshing after an upstream playlist failure without a server outage', async ({ page }) => {
+  let failingPath = '';
+  let failedRefreshes = 0;
+  await page.route('**/api/stream/PLAYERTEST1/hls/*.m3u8?**', route => {
+    if (new URL(route.request().url()).pathname !== failingPath) return route.continue();
+    failingPath = '';
+    failedRefreshes++;
+    return route.fulfill({ status: 502, headers: { 'X-Stream-Upstream-Error': '1' } });
+  });
+  await page.goto('/auth/login');
+  await setPlayerContent(page, '<video id="player" muted playsinline></video>');
+
+  await page.evaluate(async () => {
+    const video = document.getElementById('player');
+    video.canPlayType = () => '';
+    const engine = new window.PlayerEngine(video, { videoId: 'PLAYERTEST1', streamToken: '' });
+    const events = [];
+    engine.on('server-down', () => events.push('down'));
+    window.__engine = engine;
+    window.__recoveryEvents = events;
+    engine.getPlayer().configure({ abr: { enabled: false } });
+    await engine.init();
+    await engine.load('/api/stream/PLAYERTEST1/hls.m3u8?fixtureHls=sliding&fixtureLiveKey=origin-502');
+    await video.play();
+  });
+  await page.waitForFunction(() => document.getElementById('player').getVideoPlaybackQuality().totalVideoFrames > 0);
+  const before = await page.evaluate(() => {
+    const video = document.getElementById('player');
+    const provider = window.__engine._provider;
+    return {
+      path: new URL(provider.activeVariant.url, location.href).pathname,
+      frames: video.getVideoPlaybackQuality().totalVideoFrames,
+      sequence: provider.mediaSequence,
+    };
+  });
+  failingPath = before.path;
+  await page.evaluate(async () => {
+    try { await window.__engine._provider._refreshMediaPlaylist('live'); } catch {}
+  });
+  await expect.poll(() => failedRefreshes).toBe(1);
+  expect(await page.evaluate(() => window.__recoveryEvents)).toEqual([]);
+  await page.waitForFunction(previous => {
+    const video = document.getElementById('player');
+    const provider = window.__engine._provider;
+    return provider.mediaSequence > previous.sequence && video.getVideoPlaybackQuality().totalVideoFrames > previous.frames;
+  }, before);
+});
+
+test('native HLS treats a playlist reload deadline as a request timeout', async ({ page }) => {
+  await page.goto('/auth/login');
+  await setPlayerContent(page, '<video id="player"></video>');
+
+  const result = await page.evaluate(async () => {
+    const url = '/api/stream/PLAYERTEST1/slow-hls-reload.m3u8';
+    const originalFetch = window.fetch;
+    let requests = 0;
+    window.fetch = function (input, options) {
+      if (input !== url) return originalFetch(input, options);
+      requests++;
+      if (requests > 1) return Promise.resolve(new Response('#EXTM3U'));
+      return new Promise((_resolve, reject) => {
+        options.signal.addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError')), { once: true });
+      });
+    };
+    const video = document.getElementById('player');
+    const engine = new window.PlayerEngine(video, { videoId: 'PLAYERTEST1', streamToken: '' });
+    try {
+      await engine.init();
+      engine._startServerProbe = () => {};
+      engine._waitForServerRecovery = () => Promise.resolve();
+      const nativeHls = window.NativeHlsProviderForTest;
+      const provider = {
+        host: window.createNativeProviderHostForTest(engine),
+        _fetchPlaylistText: nativeHls._fetchPlaylistText,
+        _recordServiceWorkerFetch() {},
+      };
+      let timeoutError = '';
+      try { await nativeHls._fetchReloadPlaylist.call(provider, url, {}, false, 100); }
+      catch (error) { timeoutError = error.name; }
+      const playlist = await nativeHls._fetchReloadPlaylist.call(provider, url, {}, false, 100);
+      return {
+        timeoutError, playlist, requests,
+        holds: engine.getPlayer().getStats().networkHoldCount,
+      };
+    } finally {
+      engine.destroy();
+      window.fetch = originalFetch;
+    }
+  });
+
+  expect(result).toEqual({ timeoutError: 'TimeoutError', playlist: '#EXTM3U', requests: 2, holds: 0 });
+});
+
 test('native networking does not hold permanent media statuses', async ({ page }) => {
   let segmentAttempts = 0;
   const shakaRequests = [];

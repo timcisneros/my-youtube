@@ -18,11 +18,13 @@ import {
   dedup,
   fetchWithConnTimeout,
   getOutboundMediaState,
+  hlsCache,
   runYtdlpTaskWithAdmission,
 } from '../routes/stream/shared.js';
 import { compactExtractionResult, mergeCaptionMetadata } from '../lib/extraction-result.js';
 import { hasCaptionTracks } from '../lib/extraction-richness.js';
 import { listAvailableSubtitleTracks } from '../routes/stream/subtitles.js';
+import { mountHlsRoutes } from '../routes/stream/hls.js';
 import { channelHandleFromEndpoint, channelHandleFromUrl, normalizeChannelHandle } from '../lib/channel-handle.js';
 import { normalizeInnertubePlayerResponse } from '../lib/innertube-player.js';
 import { isCurrentManifestShape, selectProgressiveFormats, sourceMP4Ranges } from '../routes/stream/mpd.js';
@@ -3317,6 +3319,41 @@ describe('Remaining performance coordination', () => {
       await assert.rejects(response.arrayBuffer());
     } finally {
       await new Promise(resolve => server.close(resolve));
+    }
+  });
+
+  it('identifies upstream HLS failures in master and media responses', async t => {
+    const videoId = 'HLSERRTEST1';
+    const url = 'https://manifest.googlevideo.com/test-live.m3u8';
+    const originalFetch = globalThis.fetch;
+    let upstreamFailure;
+    t.mock.method(globalThis, 'fetch', async (input, init) => {
+      if (String(input) !== url) return originalFetch(input, init);
+      if (upstreamFailure instanceof Error) throw upstreamFailure;
+      return new Response(null, { status: upstreamFailure });
+    });
+    hlsCache.set(videoId, { url, headers: {}, expires: Date.now() + 60_000 });
+    t.after(() => hlsCache.delete(videoId));
+    const routes = new Map();
+    mountHlsRoutes({ get: (route, handler) => routes.set(route, handler) });
+
+    async function request(route, failure) {
+      upstreamFailure = failure;
+      const req = Object.assign(new EventEmitter(), { params: { videoId }, query: { u: url }, headers: {} });
+      const headers = new Map();
+      const res = Object.assign(new EventEmitter(), {
+        status(code) { this.statusCode = code; return this; },
+        set(name, value) { headers.set(name.toLowerCase(), value); return this; },
+        end() { this.writableFinished = true; return this; },
+      });
+      await routes.get(route)(req, res);
+      return { status: res.statusCode, upstream: headers.get('x-stream-upstream-error') || null };
+    }
+
+    for (const route of ['/:videoId/hls.m3u8', '/:videoId/hls-proxy']) {
+      assert.deepEqual(await request(route, 502), { status: 502, upstream: '1' });
+      assert.deepEqual(await request(route, new Error('upstream-header-timeout')), { status: 502, upstream: '1' });
+      assert.deepEqual(await request(route, new Error('unexpected application failure')), { status: 502, upstream: null });
     }
   });
 });
