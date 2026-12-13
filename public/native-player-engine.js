@@ -10642,6 +10642,19 @@
   }
 
   // player/hls-manifest-refresh.js
+  function hlsReloadTimeoutMs(url, track, targetDuration, scheduledRefresh) {
+    var timeoutMs = Math.max(1500, Math.min(1e4, (targetDuration || 2) * 2e3));
+    if (!scheduledRefresh || track.serverControl?.canBlockReload) return timeoutMs;
+    try {
+      var parsed = new URL(url, window.location.href);
+      if (parsed.origin === window.location.origin && /^\/api\/stream\/[^/]+\/hls-proxy$/.test(parsed.pathname)) {
+        return SEGMENT_REQUEST_TIMEOUT_MS;
+      }
+    } catch (err) {
+      return timeoutMs;
+    }
+    return timeoutMs;
+  }
   function fetchHlsReloadPlaylist(url, track, useDeliveryDirectives, timeoutMs, signal) {
     var self = this;
     var requestUrl = useDeliveryDirectives ? hlsBlockingReloadUrl(url, track) : url;
@@ -10667,7 +10680,7 @@
     this.playlistRefreshGeneration = refreshGeneration;
     var beforeAudio = hlsDeliveryCursor(selectedAudio);
     var blockingRefresh = this.live && (reason === "live" || reason === "live-low-buffer");
-    var refreshTimeoutMs = Math.max(1500, Math.min(1e4, (selectedAudio.targetDuration || this.targetDuration || 2) * 2e3));
+    var refreshTimeoutMs = hlsReloadTimeoutMs(selectedAudio.url, selectedAudio, selectedAudio.targetDuration || this.targetDuration, blockingRefresh);
     var refreshPromise = this._fetchReloadPlaylist(
       selectedAudio.url,
       selectedAudio,
@@ -10746,11 +10759,15 @@
       var beforeVideo = hlsDeliveryCursor(self);
       var beforeAudio = hlsDeliveryCursor(selectedAudio);
       var blockingRefresh = self.live && (reason === "live" || reason === "live-low-buffer");
-      var refreshTimeoutMs = Math.max(1500, Math.min(1e4, (self.targetDuration || 2) * 2e3));
-      var videoPlaylist = self._fetchReloadPlaylist(selectedVariant.url, self, blockingRefresh, refreshTimeoutMs, transitionSignal);
-      var audioPlaylist = selectedAudio && selectedAudio.url ? self._fetchReloadPlaylist(selectedAudio.url, selectedAudio, blockingRefresh, refreshTimeoutMs, transitionSignal) : Promise.resolve(null);
-      var videoFetch = settleHlsPlaylistFetch(videoPlaylist, "video", refreshTimeoutMs);
-      var audioFetch = selectedAudio && selectedAudio.url ? settleHlsPlaylistFetch(audioPlaylist, "audio", refreshTimeoutMs) : Promise.resolve(null);
+      var videoTimeoutMs = hlsReloadTimeoutMs(selectedVariant.url, self, self.targetDuration, blockingRefresh);
+      var videoPlaylist = self._fetchReloadPlaylist(selectedVariant.url, self, blockingRefresh, videoTimeoutMs, transitionSignal);
+      var videoFetch = settleHlsPlaylistFetch(videoPlaylist, "video", videoTimeoutMs);
+      var audioFetch = Promise.resolve(null);
+      if (selectedAudio && selectedAudio.url) {
+        var audioTimeoutMs = hlsReloadTimeoutMs(selectedAudio.url, selectedAudio, self.targetDuration, blockingRefresh);
+        var audioPlaylist = self._fetchReloadPlaylist(selectedAudio.url, selectedAudio, blockingRefresh, audioTimeoutMs, transitionSignal);
+        audioFetch = settleHlsPlaylistFetch(audioPlaylist, "audio", audioTimeoutMs);
+      }
       return Promise.all([videoFetch, audioFetch]).then(function(fetches) {
         if (refreshGeneration !== self.playlistRefreshGeneration || selectedVariant !== self.activeVariant || selectedAudio !== self.activeAudio) {
           self.staleManifestResponseCount = (self.staleManifestResponseCount || 0) + (selectedAudio ? 2 : 1);

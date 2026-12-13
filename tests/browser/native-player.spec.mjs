@@ -13345,6 +13345,67 @@ test('native HLS keeps refreshing after an upstream playlist failure without a s
   }, before);
 });
 
+test('native HLS accepts slow live playlists from the same-origin HLS proxy', async ({ page }) => {
+  await page.goto('/auth/login');
+  await setPlayerContent(page, '<video id="player"></video>');
+  await page.clock.install();
+
+  await page.evaluate(async () => {
+    const base = '/api/stream/PLAYERTEST1/hls-proxy?kind=playlist&track=';
+    const videoUrl = base + 'video';
+    const audioUrl = base + 'audio';
+    const playlist = [
+      '#EXTM3U', '#EXT-X-TARGETDURATION:5', '#EXT-X-MEDIA-SEQUENCE:101',
+      '#EXTINF:5,', '/fragment.m4s', '',
+    ].join('\n');
+    const sent = [];
+    const engine = new window.PlayerEngine(document.getElementById('player'), {
+      videoId: 'PLAYERTEST1', streamToken: '',
+    });
+    await engine.init();
+    const originalFetch = window.fetch;
+    window.fetch = (input, options) => {
+      if (input !== videoUrl && input !== audioUrl) return originalFetch(input, options);
+      sent.push(input === videoUrl ? 'video' : 'audio');
+      return new Promise((resolve, reject) => {
+        const timer = setTimeout(() => resolve(new Response(playlist)), 12_000);
+        options.signal.addEventListener('abort', () => {
+          clearTimeout(timer);
+          reject(new DOMException('Aborted', 'AbortError'));
+        }, { once: true });
+      });
+    };
+
+    const apply = () => ({ applied: true, advanced: true });
+    const hls = window.NativeHlsProviderForTest;
+    const provider = Object.assign(Object.create(hls), {
+      live: true,
+      targetDuration: 5,
+      host: window.createNativeProviderHostForTest(engine),
+      activeVariant: { id: 'video', url: videoUrl },
+      activeAudio: { id: 'audio', url: audioUrl },
+      _refreshContentSteering: () => Promise.resolve(),
+      _applyContentSteeringToActiveVariant: () => null,
+      _loadMediaPlaylist: apply,
+      _loadAudioPlaylist: apply,
+      _reconcileTrackLifecycle: () => Promise.resolve(),
+      _tick() {},
+      _recordServiceWorkerFetch() {},
+    });
+    const refreshed = provider._refreshMediaPlaylist('live').then(outcome => ({
+      sent, applied: outcome.applied, partial: outcome.partial, error: '',
+    }), error => ({ sent, applied: false, partial: false, error: error.message }));
+    window.__slowLivePlaylistResult = refreshed.finally(() => {
+      engine.destroy();
+      window.fetch = originalFetch;
+    });
+  });
+
+  await page.clock.runFor(13_000);
+  const result = await page.evaluate(() => window.__slowLivePlaylistResult);
+  expect(result).toEqual({ sent: ['video', 'audio'], applied: true, partial: false, error: '' });
+});
+
 test('native HLS treats a playlist reload deadline as a request timeout', async ({ page }) => {
   await page.goto('/auth/login');
   await setPlayerContent(page, '<video id="player"></video>');
