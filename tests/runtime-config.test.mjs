@@ -53,6 +53,13 @@ describe('central runtime configuration', () => {
     }
   });
 
+  it('accepts only a full release revision for readiness reporting', () => {
+    const revision = 'a'.repeat(40);
+    assert.equal(loadRuntimeConfig({}).environment.releaseSha, '');
+    assert.equal(loadRuntimeConfig({ APP_RELEASE_SHA: revision }).environment.releaseSha, revision);
+    assert.throws(() => loadRuntimeConfig({ APP_RELEASE_SHA: revision.slice(0, 7) }), /APP_RELEASE_SHA/);
+  });
+
   it('keeps YouTube extraction and media on the configured upstream connection', async t => {
     const tunnels = [];
     const endpoint = createHttpServer((_request, response) => response.end('direct response'));

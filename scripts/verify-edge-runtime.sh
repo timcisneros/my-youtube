@@ -18,19 +18,19 @@ cleanup() {
 trap cleanup EXIT INT TERM
 
 docker network create "$network_name" >/dev/null
+fixture_revision=0123456789abcdef0123456789abcdef01234567
 docker run -d --name "$app_container" --network "$network_name" --network-alias web \
   -e PLAYER_FIXTURES=1 \
   -e WEB_CONCURRENCY=1 \
+  -e APP_RELEASE_SHA="$fixture_revision" \
   -e SESSION_SECRET=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef \
   -e PORT=3000 \
   "$app_image" >/dev/null
 mkdir "$temp_dir/runtime"
 printf '%s\n' 'upstream app_web { server web:3000; keepalive 64; }' \
   >"$temp_dir/runtime/active-upstream.conf"
-fixture_revision=0123456789abcdef0123456789abcdef01234567
-app_peer=$(docker inspect --format '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$app_container")
-[ -n "$app_peer" ]
-printf '"/health/ready|%s:3000" %s;\n' "$app_peer" "$fixture_revision" \
+# Simulate a peer address from before a restart.
+printf '"/health/ready|203.0.113.10:3000" %s;\n' "$fixture_revision" \
   >"$temp_dir/runtime/readiness-release.conf"
 cat >"$temp_dir/runtime/operator-cookie-boundary.conf" <<'NGINX'
 location ~* "^/(api/cookies(/|$)|api/subscriptions/(fetch|fetch-cookies)(/|$))" {

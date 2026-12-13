@@ -137,6 +137,9 @@ function mountHealthRoutes(app: Express, sessionBackend: SessionBackend) {
   // topology. Optional queue/cache failures remain visible as degraded in
   // /health without unnecessarily removing a useful single-process instance.
   app.get('/health/ready', async (_req, res) => {
+    if (runtimeConfig.environment.releaseSha) {
+      res.set('X-My-YouTube-Release', runtimeConfig.environment.releaseSha);
+    }
     const readiness: Record<string, {
       status: string;
       backend?: string;

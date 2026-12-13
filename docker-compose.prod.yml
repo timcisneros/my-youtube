@@ -77,10 +77,16 @@ services:
   web_blue:
     <<: *web_service
     image: ${APP_IMAGE:?Set APP_IMAGE}:${WEB_BLUE_RELEASE:?Set WEB_BLUE_RELEASE}
+    environment:
+      <<: *web_environment
+      APP_RELEASE_SHA: ${WEB_BLUE_RELEASE:?Set WEB_BLUE_RELEASE}
 
   web_green:
     <<: *web_service
     image: ${APP_IMAGE:?Set APP_IMAGE}:${WEB_GREEN_RELEASE:?Set WEB_GREEN_RELEASE}
+    environment:
+      <<: *web_environment
+      APP_RELEASE_SHA: ${WEB_GREEN_RELEASE:?Set WEB_GREEN_RELEASE}
 
   edge:
     # The gateway is deliberately not replaced during ordinary application

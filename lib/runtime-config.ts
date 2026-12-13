@@ -141,6 +141,10 @@ function loadRuntimeConfig(env: RuntimeEnvironment = process.env) {
   if (production && !validProductionSecret(sessionSecret)) {
     throw new Error('Production requires SESSION_SECRET with at least 32 non-placeholder characters');
   }
+  const releaseSha = textValue(env, 'APP_RELEASE_SHA');
+  if (releaseSha && !/^[0-9a-f]{40}$/.test(releaseSha)) {
+    throw new Error('APP_RELEASE_SHA must be a full lowercase hexadecimal commit SHA');
+  }
 
   const redisUrl = optionalUrl(env, 'REDIS_URL', ['redis:', 'rediss:']);
   const cacheRedisUrl = optionalUrl(env, 'CACHE_REDIS_URL', ['redis:', 'rediss:']) || redisUrl;
@@ -204,6 +208,7 @@ function loadRuntimeConfig(env: RuntimeEnvironment = process.env) {
       production,
       fixtureMode: booleanValue(env, 'PLAYER_FIXTURES'),
       deploymentProfile: textValue(env, 'DEPLOYMENT_PROFILE'),
+      releaseSha,
     }),
     http: Object.freeze({
       port: integerValue(env, 'PORT', 3000, 1, 65_535),
