@@ -8676,7 +8676,8 @@ test('watch page renders centralized startup playback and event-driven autoplay-
   expect(player).toContain("var blocked = err && err.name === 'NotAllowedError';");
   expect(controls).toContain("ccSvg.style.opacity = (ccActive || textTracks.length > 0) ? '1' : '0.3';");
   expect(captions).toContain('// Resolve availability once during startup');
-  expect(captions).toMatch(/setPlayerGlobal\('_loadSubtitles', function \(options\)[\s\S]*window\._loadSubtitles\(\)\.then/);
+  expect(captions).toContain("setPlayerGlobal('_loadSubtitles', function (options)");
+  expect(captions).toContain('window._loadSubtitles({ cacheOnly: true }).then');
   expect(captions).toContain('function loadCaptionTrackCues(track, options)');
   expect(captions).toContain('function transcriptOverlapLength(history, current)');
   expect(captions).toContain("setPlayerGlobal('_loadTranscript', loadTranscript);");
