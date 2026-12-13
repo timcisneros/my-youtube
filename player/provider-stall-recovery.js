@@ -121,6 +121,12 @@ export function reportHlsStall(options) {
   // ordinary transient `waiting` events remain non-destructive.
   if (getBufferAhead(this.video) >= 0.5 && !confirmedNoProgress) return;
   if (this._jumpSmallGap()) return;
+  if (this.stallRecoveryStage > 0 && this.trackTransitionInFlight) {
+    // The transition owns the track and SourceBuffers. Recheck after it has
+    // time to finish so declining a concurrent rebuild cannot end playback.
+    scheduleStallRecoveryVerification(this, this.stallRecoveryStage, STALL_REFILL_VERIFICATION_MS, confirmedNoProgress);
+    return;
+  }
   this.stallReports++;
   this.lastError = 'stall';
   this.host?.recordTelemetry('recovery', { lastError: 'stall' });

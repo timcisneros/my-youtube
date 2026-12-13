@@ -15068,6 +15068,49 @@ test('native HLS recovery never replays the end of a stale live playlist', async
   expect(results.timeshifted).toEqual({ recovered: true, position: 84, seeks: [] });
 });
 
+test('native HLS stall recovery waits for an in-flight track transition', async ({ page }) => {
+  await page.clock.install();
+  await page.goto('/auth/login');
+  await page.addScriptTag({ path: 'public/player-abr-controller.js' });
+  await page.addScriptTag({ path: 'public/native-player-engine.js' });
+
+  await page.evaluate(() => {
+    const hls = window.NativeHlsProviderForTest;
+    const provider = {
+      live: true,
+      video: { currentTime: 100, buffered: { length: 0 } },
+      host: { recordTelemetry() {} },
+      activeVariant: { id: '360' },
+      trackTransitionInFlight: { reason: 'auto' },
+      stallRecoveryStage: 1,
+      stallReports: 1,
+      rebuilds: 0,
+      reportStall: hls.reportStall,
+      _tick() {},
+      _jumpSmallGap() { return false; },
+      _tryNativeRecovery(reason) {
+        this.rebuilds++;
+        if (this.trackTransitionInFlight) return hls._tryNativeRecovery.call(this, reason);
+        return Promise.resolve(true);
+      },
+      _completeNativeRuntimeTerminal(reason) { this.terminalReason = reason; },
+    };
+    window.__stallProvider = provider;
+    provider.reportStall({ confirmedNoProgress: true });
+  });
+  await page.clock.runFor(100);
+  const state = () => page.evaluate(() => ({
+    stage: window.__stallProvider.stallRecoveryStage,
+    rebuilds: window.__stallProvider.rebuilds,
+    terminalReason: window.__stallProvider.terminalReason || '',
+  }));
+  expect(await state()).toEqual({ stage: 1, rebuilds: 0, terminalReason: '' });
+
+  await page.evaluate(() => { window.__stallProvider.trackTransitionInFlight = null; });
+  await page.clock.runFor(2600);
+  expect(await state()).toEqual({ stage: 2, rebuilds: 1, terminalReason: '' });
+});
+
 test('native HLS stall recovery repairs buffers without changing quality', async ({ page }) => {
   const shakaRequests = [];
   await page.route('**/vendor/shaka/shaka-player.compiled.js', route => {
@@ -16567,6 +16610,100 @@ test('native HLS waits for a video append to commit before switching quality aut
     return { duringAppend, switches };
   });
   expect(result).toEqual({ duringAppend: [], switches: ['high'] });
+});
+
+test('native HLS lets the first live audio segment finish before an automatic downgrade', async ({ page }) => {
+  await page.goto('/auth/login');
+  await setPlayerContent(page, '<video id="player"></video>');
+
+  const result = await page.evaluate(() => {
+    const hls = window.NativeHlsProviderForTest;
+    const start = 11_731_810;
+    const firstRange = { length: 1, start: () => start, end: () => start + 5 };
+    const high = { id: '360p', height: 360, bandwidth: 650_000 };
+    const low = { id: '240p', height: 240, bandwidth: 350_000 };
+    const switches = [];
+    const provider = {
+      host: {
+        abrConfig: { enabled: true },
+        recordTelemetry() {},
+        markStartupReady() {},
+      },
+      live: true,
+      liveWindow: { start: start - 15, end: start + 20 },
+      startupLiveTarget: start,
+      startupBufferComplete: false,
+      // Chromium briefly exposes the video range before any audio is appended.
+      video: { currentTime: start, buffered: firstRange },
+      sb: { buffered: firstRange },
+      audioSb: { buffered: { length: 0 } },
+      activeAudio: { id: 'audio' },
+      activeVariant: high,
+      variants: [low, high],
+      bandwidth: 500_000,
+      bandwidthSamples: 1,
+      _startupBufferGoal: () => 5,
+      _lowerVariant: () => low,
+      _candidateVariants() { return this.variants; },
+      _chooseForBudget: () => low,
+      _switchVariant(variant) { switches.push(variant.id); },
+    };
+    hls._checkBufferMilestones.call(provider);
+    hls._maybeSwitchAuto.call(provider);
+    const beforeAudio = { ready: provider.startupBufferComplete, switches: switches.slice() };
+
+    provider.audioSb.buffered = firstRange;
+    hls._checkBufferMilestones.call(provider);
+    hls._maybeSwitchAuto.call(provider);
+    return { beforeAudio, afterAudio: { ready: provider.startupBufferComplete, switches } };
+  });
+
+  expect(result).toEqual({
+    beforeAudio: { ready: false, switches: [] },
+    afterAudio: { ready: true, switches: ['240p'] },
+  });
+});
+
+test('native HLS keeps startup focused on the first video segment when audio arrives first', async ({ page }) => {
+  await page.goto('/auth/login');
+  await setPlayerContent(page, '<video id="player"></video>');
+
+  const result = await page.evaluate(() => {
+    const hls = window.NativeHlsProviderForTest;
+    const start = 3_422_110;
+    const range = { length: 1, start: () => start, end: () => start + 5 };
+    const video = {
+      kind: 'video',
+      segments: [
+        { id: 'previous', start: start - 5, end: start },
+        { id: 'startup', start, end: start + 5, state: 'fetching' },
+        { id: 'following', start: start + 5, end: start + 10 },
+      ],
+    };
+    const audio = {
+      kind: 'audio',
+      segments: [{ start, end: start + 5, state: 'appended' }],
+    };
+    const provider = {
+      host: { recordTelemetry() {}, markStartupReady() {} },
+      live: true,
+      liveWindow: { start: start - 10, end: start + 15 },
+      startupLiveTarget: start,
+      startupBufferComplete: false,
+      video: { currentTime: start, buffered: range },
+      sb: { buffered: { length: 0 } },
+      audioSb: { buffered: range },
+      activeAudio: audio,
+      _schedulerTime: () => start,
+      _startupBufferGoal: () => 5,
+      _bufferAheadGoal: () => 30,
+    };
+    hls._checkBufferMilestones.call(provider);
+    const candidates = hls._buildSegmentCandidates.call(provider, 5, [video, audio]);
+    return { ready: provider.startupBufferComplete, requests: candidates.map(candidate => candidate.seg.id) };
+  });
+
+  expect(result).toEqual({ ready: false, requests: [] });
 });
 
 test('native DASH and HLS replace preserved startup quality when playback revisits it', async ({ page }) => {

@@ -5553,6 +5553,10 @@
     this._tick(true);
     if (getBufferAhead(this.video) >= 0.5 && !confirmedNoProgress) return;
     if (this._jumpSmallGap()) return;
+    if (this.stallRecoveryStage > 0 && this.trackTransitionInFlight) {
+      scheduleStallRecoveryVerification(this, this.stallRecoveryStage, STALL_REFILL_VERIFICATION_MS, confirmedNoProgress);
+      return;
+    }
     this.stallReports++;
     this.lastError = "stall";
     this.host?.recordTelemetry("recovery", { lastError: "stall" });
@@ -11830,6 +11834,17 @@
   NativeHlsProvider.prototype._cancelTrackTransitionForViewerIntent = cancelHlsTrackTransitionForViewerIntent;
   NativeHlsProvider.prototype._rollbackTrackTransition = rollbackHlsTrackTransition;
   NativeHlsProvider.prototype._flushPendingTrackSwitch = flushPendingHlsTrackSwitch;
+  function hlsBufferAheadAt(provider, target, tolerance) {
+    var ahead = getBufferAheadAt(provider.video, target, tolerance);
+    if (provider.startupBufferComplete) return ahead;
+    if (provider.sb && !provider.suppressedVideoGapTrack) {
+      ahead = Math.min(ahead, getBufferAheadAt(provider.sb, target, tolerance));
+    }
+    if (provider.audioSb && !provider.suppressedAudioGapTrack) {
+      ahead = Math.min(ahead, getBufferAheadAt(provider.audioSb, target, tolerance));
+    }
+    return ahead;
+  }
   NativeHlsProvider.prototype._tick = function(force) {
     var hasScheduledMedia = this.audioOnly ? this.audioSegments.length : this.segments.length;
     if (this.destroyed || !this.sb && !this.audioSb || !hasScheduledMedia) return;
@@ -11839,7 +11854,7 @@
     if (endedVodSchedulerIsIdle(this)) return;
     this._updateLivePositionStats();
     this._jumpSmallGap();
-    var ahead = getBufferAhead(this.video);
+    var ahead = hlsBufferAheadAt(this, this.video.currentTime, 0.5);
     this._maybeRefreshLiveLowBuffer(ahead);
     if (this._recoverLiveWindowDrift(ahead)) return;
     if (this.variantSwitchInFlight || this.trackTransitionInFlight) return;
@@ -11884,7 +11899,7 @@
     if (this.live && this.liveWindow && ct < this.liveWindow.start) ct = this.liveWindow.start;
     var goal = windowGoal || this._bufferAheadGoal();
     var readyGoal = Math.min(goal, this._bufferAheadGoal());
-    var startupCriticalOnly = (!this.startupBufferComplete || this.seekBufferPending) && getBufferAheadAt(this.video, startupReadinessTarget(this), 0.05) < 1e-3 && getBufferAhead(this.video) < 0.1;
+    var startupCriticalOnly = (!this.startupBufferComplete || this.seekBufferPending) && hlsBufferAheadAt(this, startupReadinessTarget(this), 0.05) < 1e-3 && hlsBufferAheadAt(this, this.video.currentTime, 0.5) < 0.1;
     var candidates = [];
     tracks = tracks || this._mediaTracks();
     for (var i = 0; i < tracks.length; i++) {
@@ -11896,7 +11911,7 @@
         var seg = track.segments[j];
         if (seg.gap || seg.state === "expired" || seg.end <= trackStart - 0.05 || seg.start >= trackTarget || isSegmentBusyOrDone(seg)) continue;
         var priority = segmentPriority(seg, trackStart, readyGoal);
-        var startupDependency = this.live && this.lowLatencyPlaylist ? seg.start <= ct + 0.05 && seg.end > trackStart - 0.05 : priority === 0;
+        var startupDependency = this.live && this.lowLatencyPlaylist ? seg.start <= ct + 0.05 && seg.end > trackStart - 0.05 : priority === 0 && (!this.live || seg.end > trackStart);
         if (startupCriticalOnly && !startupDependency) continue;
         candidates.push({ track, seg, priority });
       }
@@ -12972,7 +12987,7 @@
   NativeHlsProvider.prototype._checkBufferMilestones = function() {
     var goal = this.seekBufferPending ? this._seekBufferGoal() : this._startupBufferGoal();
     var readinessTarget = startupReadinessTarget(this);
-    var bufferedAhead = getBufferAheadAt(this.video, readinessTarget, 0.5);
+    var bufferedAhead = hlsBufferAheadAt(this, readinessTarget, 0.5);
     var ready = bufferedAhead > 0 && bufferedAhead + 0.05 >= startupBufferRequirement(this, goal);
     if (ready && !this.startupBufferComplete) {
       markStartupBufferReady(this);
@@ -13565,6 +13580,10 @@
     if (this._videoTrack?._appendOwner) return;
     if (this.audioOnly || this.suppressedVideoGapTrack || this.qualityReplacementInFlight || !this.host.abrConfig.enabled || this.variantSwitchInFlight || this.trackTransitionInFlight || this.variants.length < 2 || !this.activeVariant) return;
     if (!automaticAbrSwitchHasRunway(this)) return;
+    if (!this.startupBufferComplete && this.audioSb && !this.suppressedAudioGapTrack) {
+      var startupTarget = startupReadinessTarget(this);
+      if (getBufferAheadAt(this.sb, startupTarget, 0.5) > 0 && getBufferAheadAt(this.audioSb, startupTarget, 0.5) <= 0) return;
+    }
     var now = performance.now();
     if (sampleFramePressure(this, now)) {
       var smootherVariant = this._lowerVariant();
