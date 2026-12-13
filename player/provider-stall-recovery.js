@@ -1,4 +1,4 @@
-import { STALL_REBUILD_VERIFICATION_MS, STALL_REFILL_VERIFICATION_MS } from './playback-config.js';
+import { SEGMENT_REQUEST_TIMEOUT_MS, STALL_REBUILD_VERIFICATION_MS, STALL_REFILL_VERIFICATION_MS } from './playback-config.js';
 import {
   markSegmentsForTime,
   prepareSegmentsForRefill,
@@ -102,6 +102,20 @@ export function resumeHlsAfterServerRecovery() {
   return true;
 }
 
+function hlsLiveRefillTimeRemaining(provider) {
+  var now = performance.now();
+  var playhead = provider.video.currentTime || 0;
+  var deadline = now;
+  for (var track of [provider._videoTrack, provider.activeAudio]) {
+    for (var segment of track?.segments || []) {
+      if (segment.state !== 'fetching' || !Number.isFinite(segment._fetchStartedAt)) continue;
+      if (segment.start > playhead + 0.5 || segment.end <= playhead) continue;
+      deadline = Math.max(deadline, segment._fetchStartedAt + SEGMENT_REQUEST_TIMEOUT_MS);
+    }
+  }
+  return deadline - now;
+}
+
 export function reportHlsStall(options) {
   // A waiting event or a pending verification timer can bypass the engine's
   // network hold. Leave buffered media intact until the provider can refill.
@@ -119,13 +133,23 @@ export function reportHlsStall(options) {
   // range around currentTime while the playback clock never advances. Only
   // the engine's elapsed no-progress watchdog may override this cheap guard;
   // ordinary transient `waiting` events remain non-destructive.
-  if (getBufferAhead(this.video) >= 0.5 && !confirmedNoProgress) return;
+  var ahead = getBufferAhead(this.video);
+  if (ahead >= 0.5 && !confirmedNoProgress) return;
   if (this._jumpSmallGap()) return;
   if (this.stallRecoveryStage > 0 && this.trackTransitionInFlight) {
     // The transition owns the track and SourceBuffers. Recheck after it has
     // time to finish so declining a concurrent rebuild cannot end playback.
     scheduleStallRecoveryVerification(this, this.stallRecoveryStage, STALL_REFILL_VERIFICATION_MS, confirmedNoProgress);
     return;
+  }
+  if (this.stallRecoveryStage > 0 && this.live && ahead < 0.5) {
+    // Rebuilding would cancel the segment that can refill the playhead.
+    // Verify again within its existing network deadline.
+    var remaining = hlsLiveRefillTimeRemaining(this);
+    if (remaining > 0) {
+      scheduleStallRecoveryVerification(this, this.stallRecoveryStage, Math.min(remaining, STALL_REFILL_VERIFICATION_MS), confirmedNoProgress);
+      return;
+    }
   }
   this.stallReports++;
   this.lastError = 'stall';

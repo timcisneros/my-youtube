@@ -270,6 +270,7 @@ function NativeHlsProvider(host, playlistUrl) {
   this.bandwidthTtfbAccumulator = 0;
   this.bandwidthTtfbWeight = 0;
   this.lastSwitchAt = 0;
+  this.autoSwitchRetryAt = 0;
   this.variantSwitchInFlight = false;
   this.pendingManualVariantSwitch = null;
   this.pendingAudioTrackSwitch = null;
@@ -2995,6 +2996,11 @@ NativeHlsProvider.prototype._switchVariant = function (variant, clearBuffer, rea
     return self._rollbackTrackTransition(transaction).then(function () {
       self._finishTrackTransition(transaction, false);
       self.variantSwitchInFlight = false;
+      if (err?.name !== 'AbortError' && (reason === 'low-buffer' || reason === 'bandwidth' || reason === 'dropped-frames')) {
+        // Give the restored rendition time to refill before trying another
+        // automatic switch that would cancel its media requests.
+        self.autoSwitchRetryAt = performance.now() + Math.max(ABR_SWITCH_COOLDOWN_MS, (self.targetDuration || 0) * 2000);
+      }
       if (self._flushPendingTrackSwitch()) return;
       if (reason === 'quota-recovery' || reason === 'append-recovery' || reason === 'stall-recovery') self._handleFatal(err);
       else self._tick(true);
@@ -3041,6 +3047,11 @@ NativeHlsProvider.prototype._maybeSwitchAuto = function () {
       && getBufferAheadAt(this.audioSb, startupTarget, 0.5) <= 0) return;
   }
   var now = performance.now();
+  var ahead = getBufferAhead(this.video);
+  if (this.autoSwitchRetryAt) {
+    if (now < this.autoSwitchRetryAt || (ahead < ABR_DOWNGRADE_BUFFER && countKeys(this.activeRanges))) return;
+    this.autoSwitchRetryAt = 0;
+  }
   if (sampleFramePressure(this, now)) {
     var smootherVariant = this._lowerVariant();
     if (smootherVariant) {
@@ -3049,7 +3060,6 @@ NativeHlsProvider.prototype._maybeSwitchAuto = function () {
       return;
     }
   }
-  var ahead = getBufferAhead(this.video);
   var abr = this.host.abrConfig || {};
   var downgradeFactor = abr.bandwidthDowngradeTarget || 0.95;
   var currentSustainable = (this.activeVariant.bandwidth || 0)

@@ -5549,6 +5549,19 @@
     }
     return true;
   }
+  function hlsLiveRefillTimeRemaining(provider) {
+    var now = performance.now();
+    var playhead = provider.video.currentTime || 0;
+    var deadline = now;
+    for (var track of [provider._videoTrack, provider.activeAudio]) {
+      for (var segment of track?.segments || []) {
+        if (segment.state !== "fetching" || !Number.isFinite(segment._fetchStartedAt)) continue;
+        if (segment.start > playhead + 0.5 || segment.end <= playhead) continue;
+        deadline = Math.max(deadline, segment._fetchStartedAt + SEGMENT_REQUEST_TIMEOUT_MS);
+      }
+    }
+    return deadline - now;
+  }
   function reportHlsStall(options) {
     if (this.host?.serverDown) return;
     var confirmedNoProgress = !!(options && options.confirmedNoProgress);
@@ -5556,11 +5569,19 @@
     if (this._jumpManifestGap && this._jumpManifestGap()) return;
     var reopeningEndedVod = prepareVodStreamRefill(this);
     this._tick(true);
-    if (getBufferAhead(this.video) >= 0.5 && !confirmedNoProgress) return;
+    var ahead = getBufferAhead(this.video);
+    if (ahead >= 0.5 && !confirmedNoProgress) return;
     if (this._jumpSmallGap()) return;
     if (this.stallRecoveryStage > 0 && this.trackTransitionInFlight) {
       scheduleStallRecoveryVerification(this, this.stallRecoveryStage, STALL_REFILL_VERIFICATION_MS, confirmedNoProgress);
       return;
+    }
+    if (this.stallRecoveryStage > 0 && this.live && ahead < 0.5) {
+      var remaining = hlsLiveRefillTimeRemaining(this);
+      if (remaining > 0) {
+        scheduleStallRecoveryVerification(this, this.stallRecoveryStage, Math.min(remaining, STALL_REFILL_VERIFICATION_MS), confirmedNoProgress);
+        return;
+      }
     }
     this.stallReports++;
     this.lastError = "stall";
@@ -11068,6 +11089,7 @@
     this.bandwidthTtfbAccumulator = 0;
     this.bandwidthTtfbWeight = 0;
     this.lastSwitchAt = 0;
+    this.autoSwitchRetryAt = 0;
     this.variantSwitchInFlight = false;
     this.pendingManualVariantSwitch = null;
     this.pendingAudioTrackSwitch = null;
@@ -13553,6 +13575,9 @@
       return self._rollbackTrackTransition(transaction).then(function() {
         self._finishTrackTransition(transaction, false);
         self.variantSwitchInFlight = false;
+        if (err?.name !== "AbortError" && (reason === "low-buffer" || reason === "bandwidth" || reason === "dropped-frames")) {
+          self.autoSwitchRetryAt = performance.now() + Math.max(ABR_SWITCH_COOLDOWN_MS, (self.targetDuration || 0) * 2e3);
+        }
         if (self._flushPendingTrackSwitch()) return;
         if (reason === "quota-recovery" || reason === "append-recovery" || reason === "stall-recovery") self._handleFatal(err);
         else self._tick(true);
@@ -13590,6 +13615,11 @@
       if (getBufferAheadAt(this.sb, startupTarget, 0.5) > 0 && getBufferAheadAt(this.audioSb, startupTarget, 0.5) <= 0) return;
     }
     var now = performance.now();
+    var ahead = getBufferAhead(this.video);
+    if (this.autoSwitchRetryAt) {
+      if (now < this.autoSwitchRetryAt || ahead < ABR_DOWNGRADE_BUFFER && countKeys(this.activeRanges)) return;
+      this.autoSwitchRetryAt = 0;
+    }
     if (sampleFramePressure(this, now)) {
       var smootherVariant = this._lowerVariant();
       if (smootherVariant) {
@@ -13598,7 +13628,6 @@
         return;
       }
     }
-    var ahead = getBufferAhead(this.video);
     var abr = this.host.abrConfig || {};
     var downgradeFactor = abr.bandwidthDowngradeTarget || 0.95;
     var currentSustainable = (this.activeVariant.bandwidth || 0) <= effectiveBandwidthEstimate(this, this.host?.abrConfig) * downgradeFactor;

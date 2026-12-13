@@ -15167,6 +15167,48 @@ test('native HLS recovery never replays the end of a stale live playlist', async
   expect(results.timeshifted).toEqual({ recovered: true, position: 84, seeks: [] });
 });
 
+test('native HLS stall recovery gives a pending live refill its request deadline', async ({ page }) => {
+  await page.goto('/auth/login');
+  await setPlayerContent(page, '<video id="player"></video>');
+  await page.clock.install();
+
+  await page.evaluate(() => {
+    const requestStartedAt = performance.now();
+    const playhead = 11736064.91;
+    const createProvider = segment => ({
+      live: true,
+      video: { currentTime: playhead, buffered: { length: 0 } },
+      host: { recordTelemetry() {} },
+      activeVariant: { id: '360' },
+      _videoTrack: { segments: [{ ...segment, state: 'fetching', _fetchStartedAt: requestStartedAt }] },
+      stallRecoveryStage: 1,
+      stallReports: 1,
+      rebuilds: 0,
+      reportStall: window.NativeHlsProviderForTest.reportStall,
+      _tick() {},
+      _jumpSmallGap: () => false,
+      _tryNativeRecovery() {
+        this.rebuilds++;
+        return Promise.resolve(true);
+      },
+    });
+    const refill = createProvider({ start: 11736065, end: 11736070 });
+    const lookAhead = createProvider({ start: 11736075, end: 11736080 });
+    for (const provider of [refill, lookAhead]) provider.reportStall({ confirmedNoProgress: true });
+    window.__liveStallProviders = { refill, lookAhead };
+  });
+
+  const rebuilds = () => page.evaluate(() => {
+    const { refill, lookAhead } = window.__liveStallProviders;
+    return { refill: refill.rebuilds, lookAhead: lookAhead.rebuilds };
+  });
+  expect(await rebuilds()).toEqual({ refill: 0, lookAhead: 1 });
+  await page.clock.runFor(12_000);
+  expect(await rebuilds()).toEqual({ refill: 0, lookAhead: 1 });
+  await page.clock.runFor(24_000);
+  expect(await rebuilds()).toEqual({ refill: 1, lookAhead: 1 });
+});
+
 test('native HLS stall recovery waits for an in-flight track transition', async ({ page }) => {
   await page.clock.install();
   await page.goto('/auth/login');
@@ -16761,6 +16803,66 @@ test('native HLS lets the first live audio segment finish before an automatic do
     beforeAudio: { ready: false, switches: [] },
     afterAudio: { ready: true, switches: ['240p'] },
   });
+});
+
+test('native HLS refills the previous rendition after an automatic switch fails', async ({ page }) => {
+  await page.goto('/auth/login');
+  await setPlayerContent(page, '<video id="player"></video>');
+  await page.clock.install();
+
+  const state = await page.evaluate(async () => {
+    const previous = { id: '360p', url: '/previous.m3u8', height: 360, bandwidth: 650_000 };
+    const candidate = { id: '240p', url: '/candidate.m3u8', height: 240, bandwidth: 350_000 };
+    const attempts = [];
+    const refills = [];
+    const provider = Object.assign(Object.create(window.NativeHlsProviderForTest), {
+      live: true,
+      targetDuration: 5,
+      startupBufferComplete: true,
+      activeVariant: previous,
+      variants: [previous, candidate],
+      segments: [{ start: 10, end: 15 }],
+      audioRenditions: [],
+      activeRanges: {},
+      host: { abrConfig: { enabled: true }, setAbrEnabled(enabled) { this.abrConfig.enabled = enabled; } },
+      video: { currentTime: 10, buffered: { length: 0 } },
+      bandwidth: 500_000,
+      bandwidthSamples: 1,
+      mediaSource: { readyState: 'open' },
+      _abortRequests() {},
+      _lowerVariant: () => candidate,
+      _refreshMediaPlaylist() {
+        attempts.push(this.activeVariant.id);
+        if (attempts.length === 1) return Promise.reject(new Error('hls-video-playlist-refresh-timeout'));
+        return new Promise(() => {});
+      },
+      _tick() {
+        this._maybeSwitchAuto();
+        if (!this.trackTransitionInFlight) {
+          refills.push(this.activeVariant.id);
+          this.activeRanges = { 'previous-segment': true };
+        }
+      },
+    });
+    window.__abrFailureProvider = { provider, attempts, refills };
+    provider._maybeSwitchAuto();
+    for (let i = 0; i < 20; i++) await Promise.resolve();
+    return { attempts: attempts.slice(), refills: refills.slice(), active: provider.activeVariant.id };
+  });
+  expect(state).toEqual({ attempts: ['240p'], refills: ['360p'], active: '360p' });
+
+  // A slow previous-rendition segment should still get a chance to finish
+  // after the retry delay elapses.
+  await page.clock.fastForward(12_000);
+  const afterRefill = await page.evaluate(() => {
+    const { provider, attempts } = window.__abrFailureProvider;
+    provider._maybeSwitchAuto();
+    const whileDownloading = attempts.slice();
+    provider.activeRanges = {};
+    provider._maybeSwitchAuto();
+    return { whileDownloading, afterDownload: attempts.slice() };
+  });
+  expect(afterRefill).toEqual({ whileDownloading: ['240p'], afterDownload: ['240p', '240p'] });
 });
 
 test('native HLS keeps startup focused on the first video segment when audio arrives first', async ({ page }) => {
