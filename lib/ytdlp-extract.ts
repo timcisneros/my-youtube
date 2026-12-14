@@ -1,3 +1,4 @@
+import { runtimeConfig } from './runtime-config.js';
 /**
  * Core yt-dlp extraction functions — shared between the web server
  * (routes/stream/extraction.ts) and the standalone worker (lib/extract.ts).
@@ -18,6 +19,7 @@ import {
 } from '../ytdlp.js';
 import { fetchScheduledStart } from '../extractors.js';
 import { parseExtractionJsonBuffer } from './upstream-parser.js';
+import { isHlsVideoFormat } from './extraction-richness.js';
 import { classifyPermanentYouTubeUnavailable } from './extraction-errors.js';
 
 const execFileAsync = promisify(execFile);
@@ -40,6 +42,7 @@ interface ExtractionAttemptOptions {
 interface ExtractionFormat {
   url?: string;
   protocol?: string;
+  vcodec?: string;
   [key: string]: unknown;
 }
 
@@ -103,8 +106,10 @@ async function extractViaYtdlp(
     }
     const initialUsedBrowserCookies = initialArgs.includes('--cookies-from-browser');
     const initialUsedCookieFile = initialArgs.includes('--cookies');
-    // Give player challenges the remaining deadline and let the app coordinate retries.
-    const initialTimeout = initialUsedCookieFile
+    // Allow the shared deadline for signed-in extraction and a configured
+    // proxy path. A guest extraction through an extra network hop can reach
+    // viable formats after the usual direct-connection subprocess budget.
+    const initialTimeout = initialUsedCookieFile || runtimeConfig.streaming.youtubeProxyUrl
       ? Math.max(1, options.deadlineAt ? options.deadlineAt - Date.now() : 75_000)
       : remainingTimeout(options, 30_000);
     const requestArgs = initialUsedCookieFile ? AUTHENTICATED_REQUEST_ARGS : [];
@@ -242,14 +247,23 @@ async function extractViaYtdlpAlt(
     const stdout = await withSlot(async () => {
       const result = await execFileAsync(YTDLP_BIN, [
         ...ytdlpBaseArgs(), ...YOUTUBE_INCOMPLETE_LIVE_FORMAT_ARGS, '--write-auto-subs', '-j', '--', videoId
-      ], { timeout: remainingTimeout(options, 18000), signal: options.signal, maxBuffer: 50 * 1024 * 1024, encoding: 'buffer' });
+      ], {
+        timeout: runtimeConfig.streaming.youtubeProxyUrl
+          ? Math.max(1, options.deadlineAt ? options.deadlineAt - Date.now() : 75_000)
+          : remainingTimeout(options, 18_000),
+        signal: options.signal,
+        maxBuffer: 50 * 1024 * 1024,
+        encoding: 'buffer',
+      });
       if (result.stderr.length) console.warn(`[${logTag} ${videoId}]`, result.stderr.toString().trim());
       return result.stdout;
     }, { signal: options.signal, priority: options.priority });
     const info = await parseExtractionJsonBuffer(stdout, 'yt-dlp-alt:guest') as ExtractionInfo;
-    const fmts = (info.formats || []).filter(f => f.url && (!f.protocol || f.protocol === 'https' || f.protocol === 'http'));
-    if (fmts.length === 0) return null;
-    console.log(`[${logTag} ${videoId}] guest session returned ${fmts.length} direct formats`);
+    const playable = (info.formats || []).filter(f => f?.url && (
+      !f.protocol || f.protocol === 'https' || f.protocol === 'http' || isHlsVideoFormat(f)
+    ));
+    if (!playable.length) return null;
+    console.log(`[${logTag} ${videoId}] guest session returned ${playable.length} playback formats`);
     return info;
   } catch (err: unknown) {
     const e = err as Error & { stderr?: string | Buffer };

@@ -26,6 +26,11 @@ function hasCaptionTracks(info) {
   )));
 }
 
+function isHlsVideoFormat(format: { url?: string; protocol?: string; vcodec?: string } | null | undefined) {
+  return Boolean(format?.url && format.vcodec && format.vcodec !== 'none'
+    && typeof format.protocol === 'string' && format.protocol.startsWith('m3u8'));
+}
+
 function hasAdaptiveMedia(info) {
   const formats = Array.isArray(info?.formats) ? info.formats : [];
   const isDirectSource = f => !!f.url && (!f.protocol || f.protocol === 'https' || f.protocol === 'http');
@@ -55,6 +60,7 @@ export {
   extractionRichness,
   mediaExtractionRichness,
   hasAdaptiveMedia,
+  isHlsVideoFormat,
   hasCaptionTracks,
   usableExtraction,
 };

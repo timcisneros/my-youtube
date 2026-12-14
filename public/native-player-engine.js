@@ -1593,7 +1593,11 @@
     if (!response || opts && opts.disableNetworkHold) return false;
     if (!(response.status === 401 || response.status === 403 || response.status >= 500)) return false;
     var uri = response.originalUri || response.uri;
-    if (type === NativeNetworkingEngine.RequestType.MANIFEST && isApplicationStreamRequest(uri) && manifestExtractionRetryMs(response) !== null) return false;
+    var applicationStream = isApplicationStreamRequest(uri);
+    if (applicationStream && response.status >= 500 && headerValue(response.headers, "x-stream-upstream-error") === "1") {
+      return false;
+    }
+    if (type === NativeNetworkingEngine.RequestType.MANIFEST && applicationStream && manifestExtractionRetryMs(response) !== null) return false;
     if (type === NativeNetworkingEngine.RequestType.SEGMENT && (response.status === 403 || response.status === 404 || response.status === 410 || response.status === 416)) {
       return false;
     }
@@ -1604,6 +1608,7 @@
   function shouldHoldNetworkError(engine, type, err, opts, uri) {
     if (opts && opts.disableNetworkHold) return false;
     if (!err || err.name === "AbortError") return false;
+    if (opts && opts.holdOnTimeout === false && err.name === "TimeoutError" && isOnline()) return false;
     return shouldHoldNetworkRequest(engine, type, opts, uri) && /network|Failed to fetch|Load failed/i.test(err.message || "");
   }
   function isApplicationStreamRequest(uri) {
@@ -3419,7 +3424,7 @@
   }
   function playbackFailureSourceRetryPolicy(code, kind, recoveryAction, permanent) {
     if (permanent || recoveryAction === "terminal") return "none";
-    if (kind === "authentication" || /(?:range-http-(?:401|403|404|410)|segment-http-(?:401|403|404|410)|signed-url|url-expir)/i.test(String(code || ""))) {
+    if (kind === "authentication" || code === "hls-video-decode-error" || /(?:range-http-(?:401|403|404|410)|segment-http-(?:401|403|404|410)|signed-url|url-expir)/i.test(String(code || ""))) {
       return "refresh-current";
     }
     return "avoid-current";
@@ -5544,6 +5549,20 @@
     }
     return true;
   }
+  function hlsLiveRefillTimeRemaining(provider, bufferAhead) {
+    if (!provider.live || bufferAhead >= 0.5) return 0;
+    var now = performance.now();
+    var playhead = provider.video.currentTime || 0;
+    var deadline = now;
+    for (var track of [provider._videoTrack, provider.activeAudio]) {
+      for (var segment of track?.segments || []) {
+        if (segment.state !== "fetching" || !Number.isFinite(segment._fetchStartedAt)) continue;
+        if (segment.start > playhead + 0.5 || segment.end <= playhead) continue;
+        deadline = Math.max(deadline, segment._fetchStartedAt + SEGMENT_REQUEST_TIMEOUT_MS);
+      }
+    }
+    return deadline - now;
+  }
   function reportHlsStall(options) {
     if (this.host?.serverDown) return;
     var confirmedNoProgress = !!(options && options.confirmedNoProgress);
@@ -5551,8 +5570,20 @@
     if (this._jumpManifestGap && this._jumpManifestGap()) return;
     var reopeningEndedVod = prepareVodStreamRefill(this);
     this._tick(true);
-    if (getBufferAhead(this.video) >= 0.5 && !confirmedNoProgress) return;
+    var ahead = getBufferAhead(this.video);
+    if (ahead >= 0.5 && !confirmedNoProgress) return;
     if (this._jumpSmallGap()) return;
+    if (this.stallRecoveryStage > 0 && this.trackTransitionInFlight) {
+      scheduleStallRecoveryVerification(this, this.stallRecoveryStage, STALL_REFILL_VERIFICATION_MS, confirmedNoProgress);
+      return;
+    }
+    if (this.stallRecoveryStage > 0) {
+      var remaining = hlsLiveRefillTimeRemaining(this, ahead);
+      if (remaining > 0) {
+        scheduleStallRecoveryVerification(this, this.stallRecoveryStage, Math.min(remaining, STALL_REFILL_VERIFICATION_MS), confirmedNoProgress);
+        return;
+      }
+    }
     this.stallReports++;
     this.lastError = "stall";
     this.host?.recordTelemetry("recovery", { lastError: "stall" });
@@ -10612,10 +10643,23 @@
   }
 
   // player/hls-manifest-refresh.js
+  function hlsReloadTimeoutMs(url, track, targetDuration, scheduledRefresh) {
+    var timeoutMs = Math.max(1500, Math.min(1e4, (targetDuration || 2) * 2e3));
+    if (!scheduledRefresh || track.serverControl?.canBlockReload) return timeoutMs;
+    try {
+      var parsed = new URL(url, window.location.href);
+      if (parsed.origin === window.location.origin && /^\/api\/stream\/[^/]+\/hls-proxy$/.test(parsed.pathname)) {
+        return SEGMENT_REQUEST_TIMEOUT_MS;
+      }
+    } catch (err) {
+      return timeoutMs;
+    }
+    return timeoutMs;
+  }
   function fetchHlsReloadPlaylist(url, track, useDeliveryDirectives, timeoutMs, signal) {
     var self = this;
     var requestUrl = useDeliveryDirectives ? hlsBlockingReloadUrl(url, track) : url;
-    var requestOptions = timeoutMs || signal ? { timeoutMs, signal } : void 0;
+    var requestOptions = { timeoutMs, signal, holdOnTimeout: false };
     if (requestUrl === url) return this._fetchPlaylistText(url, requestOptions);
     this.blockingReloadRequestCount++;
     return this._fetchPlaylistText(requestUrl, requestOptions).then(function(text) {
@@ -10637,7 +10681,7 @@
     this.playlistRefreshGeneration = refreshGeneration;
     var beforeAudio = hlsDeliveryCursor(selectedAudio);
     var blockingRefresh = this.live && (reason === "live" || reason === "live-low-buffer");
-    var refreshTimeoutMs = Math.max(1500, Math.min(1e4, (selectedAudio.targetDuration || this.targetDuration || 2) * 2e3));
+    var refreshTimeoutMs = hlsReloadTimeoutMs(selectedAudio.url, selectedAudio, selectedAudio.targetDuration || this.targetDuration, blockingRefresh);
     var refreshPromise = this._fetchReloadPlaylist(
       selectedAudio.url,
       selectedAudio,
@@ -10716,11 +10760,15 @@
       var beforeVideo = hlsDeliveryCursor(self);
       var beforeAudio = hlsDeliveryCursor(selectedAudio);
       var blockingRefresh = self.live && (reason === "live" || reason === "live-low-buffer");
-      var refreshTimeoutMs = Math.max(1500, Math.min(1e4, (self.targetDuration || 2) * 2e3));
-      var videoPlaylist = self._fetchReloadPlaylist(selectedVariant.url, self, blockingRefresh, refreshTimeoutMs, transitionSignal);
-      var audioPlaylist = selectedAudio && selectedAudio.url ? self._fetchReloadPlaylist(selectedAudio.url, selectedAudio, blockingRefresh, refreshTimeoutMs, transitionSignal) : Promise.resolve(null);
-      var videoFetch = settleHlsPlaylistFetch(videoPlaylist, "video", refreshTimeoutMs);
-      var audioFetch = selectedAudio && selectedAudio.url ? settleHlsPlaylistFetch(audioPlaylist, "audio", refreshTimeoutMs) : Promise.resolve(null);
+      var videoTimeoutMs = hlsReloadTimeoutMs(selectedVariant.url, self, self.targetDuration, blockingRefresh);
+      var videoPlaylist = self._fetchReloadPlaylist(selectedVariant.url, self, blockingRefresh, videoTimeoutMs, transitionSignal);
+      var videoFetch = settleHlsPlaylistFetch(videoPlaylist, "video", videoTimeoutMs);
+      var audioFetch = Promise.resolve(null);
+      if (selectedAudio && selectedAudio.url) {
+        var audioTimeoutMs = hlsReloadTimeoutMs(selectedAudio.url, selectedAudio, self.targetDuration, blockingRefresh);
+        var audioPlaylist = self._fetchReloadPlaylist(selectedAudio.url, selectedAudio, blockingRefresh, audioTimeoutMs, transitionSignal);
+        audioFetch = settleHlsPlaylistFetch(audioPlaylist, "audio", audioTimeoutMs);
+      }
       return Promise.all([videoFetch, audioFetch]).then(function(fetches) {
         if (refreshGeneration !== self.playlistRefreshGeneration || selectedVariant !== self.activeVariant || selectedAudio !== self.activeAudio) {
           self.staleManifestResponseCount = (self.staleManifestResponseCount || 0) + (selectedAudio ? 2 : 1);
@@ -11059,6 +11107,7 @@
     this.bandwidthTtfbAccumulator = 0;
     this.bandwidthTtfbWeight = 0;
     this.lastSwitchAt = 0;
+    this.autoSwitchRetryAt = 0;
     this.variantSwitchInFlight = false;
     this.pendingManualVariantSwitch = null;
     this.pendingAudioTrackSwitch = null;
@@ -11830,6 +11879,17 @@
   NativeHlsProvider.prototype._cancelTrackTransitionForViewerIntent = cancelHlsTrackTransitionForViewerIntent;
   NativeHlsProvider.prototype._rollbackTrackTransition = rollbackHlsTrackTransition;
   NativeHlsProvider.prototype._flushPendingTrackSwitch = flushPendingHlsTrackSwitch;
+  function hlsBufferAheadAt(provider, target, tolerance) {
+    var ahead = getBufferAheadAt(provider.video, target, tolerance);
+    if (provider.startupBufferComplete) return ahead;
+    if (provider.sb && !provider.suppressedVideoGapTrack) {
+      ahead = Math.min(ahead, getBufferAheadAt(provider.sb, target, tolerance));
+    }
+    if (provider.audioSb && !provider.suppressedAudioGapTrack) {
+      ahead = Math.min(ahead, getBufferAheadAt(provider.audioSb, target, tolerance));
+    }
+    return ahead;
+  }
   NativeHlsProvider.prototype._tick = function(force) {
     var hasScheduledMedia = this.audioOnly ? this.audioSegments.length : this.segments.length;
     if (this.destroyed || !this.sb && !this.audioSb || !hasScheduledMedia) return;
@@ -11839,7 +11899,7 @@
     if (endedVodSchedulerIsIdle(this)) return;
     this._updateLivePositionStats();
     this._jumpSmallGap();
-    var ahead = getBufferAhead(this.video);
+    var ahead = hlsBufferAheadAt(this, this.video.currentTime, 0.5);
     this._maybeRefreshLiveLowBuffer(ahead);
     if (this._recoverLiveWindowDrift(ahead)) return;
     if (this.variantSwitchInFlight || this.trackTransitionInFlight) return;
@@ -11884,7 +11944,7 @@
     if (this.live && this.liveWindow && ct < this.liveWindow.start) ct = this.liveWindow.start;
     var goal = windowGoal || this._bufferAheadGoal();
     var readyGoal = Math.min(goal, this._bufferAheadGoal());
-    var startupCriticalOnly = (!this.startupBufferComplete || this.seekBufferPending) && getBufferAheadAt(this.video, startupReadinessTarget(this), 0.05) < 1e-3 && getBufferAhead(this.video) < 0.1;
+    var startupCriticalOnly = (!this.startupBufferComplete || this.seekBufferPending) && hlsBufferAheadAt(this, startupReadinessTarget(this), 0.05) < 1e-3 && hlsBufferAheadAt(this, this.video.currentTime, 0.5) < 0.1;
     var candidates = [];
     tracks = tracks || this._mediaTracks();
     for (var i = 0; i < tracks.length; i++) {
@@ -11896,7 +11956,7 @@
         var seg = track.segments[j];
         if (seg.gap || seg.state === "expired" || seg.end <= trackStart - 0.05 || seg.start >= trackTarget || isSegmentBusyOrDone(seg)) continue;
         var priority = segmentPriority(seg, trackStart, readyGoal);
-        var startupDependency = this.live && this.lowLatencyPlaylist ? seg.start <= ct + 0.05 && seg.end > trackStart - 0.05 : priority === 0;
+        var startupDependency = this.live && this.lowLatencyPlaylist ? seg.start <= ct + 0.05 && seg.end > trackStart - 0.05 : priority === 0 && (!this.live || seg.end > trackStart);
         if (startupCriticalOnly && !startupDependency) continue;
         candidates.push({ track, seg, priority });
       }
@@ -12972,7 +13032,7 @@
   NativeHlsProvider.prototype._checkBufferMilestones = function() {
     var goal = this.seekBufferPending ? this._seekBufferGoal() : this._startupBufferGoal();
     var readinessTarget = startupReadinessTarget(this);
-    var bufferedAhead = getBufferAheadAt(this.video, readinessTarget, 0.5);
+    var bufferedAhead = hlsBufferAheadAt(this, readinessTarget, 0.5);
     var ready = bufferedAhead > 0 && bufferedAhead + 0.05 >= startupBufferRequirement(this, goal);
     if (ready && !this.startupBufferComplete) {
       markStartupBufferReady(this);
@@ -13533,6 +13593,9 @@
       return self._rollbackTrackTransition(transaction).then(function() {
         self._finishTrackTransition(transaction, false);
         self.variantSwitchInFlight = false;
+        if (err?.name !== "AbortError" && (reason === "low-buffer" || reason === "bandwidth" || reason === "dropped-frames")) {
+          self.autoSwitchRetryAt = performance.now() + Math.max(ABR_SWITCH_COOLDOWN_MS, (self.targetDuration || 0) * 2e3);
+        }
         if (self._flushPendingTrackSwitch()) return;
         if (reason === "quota-recovery" || reason === "append-recovery" || reason === "stall-recovery") self._handleFatal(err);
         else self._tick(true);
@@ -13565,7 +13628,17 @@
     if (this._videoTrack?._appendOwner) return;
     if (this.audioOnly || this.suppressedVideoGapTrack || this.qualityReplacementInFlight || !this.host.abrConfig.enabled || this.variantSwitchInFlight || this.trackTransitionInFlight || this.variants.length < 2 || !this.activeVariant) return;
     if (!automaticAbrSwitchHasRunway(this)) return;
+    if (!this.startupBufferComplete && this.audioSb && !this.suppressedAudioGapTrack) {
+      var startupTarget = startupReadinessTarget(this);
+      if (getBufferAheadAt(this.sb, startupTarget, 0.5) > 0 && getBufferAheadAt(this.audioSb, startupTarget, 0.5) <= 0) return;
+    }
     var now = performance.now();
+    var ahead = getBufferAhead(this.video);
+    if (hlsLiveRefillTimeRemaining(this, ahead) > 0) return;
+    if (this.autoSwitchRetryAt) {
+      if (now < this.autoSwitchRetryAt || ahead < ABR_DOWNGRADE_BUFFER && countKeys(this.activeRanges)) return;
+      this.autoSwitchRetryAt = 0;
+    }
     if (sampleFramePressure(this, now)) {
       var smootherVariant = this._lowerVariant();
       if (smootherVariant) {
@@ -13574,7 +13647,6 @@
         return;
       }
     }
-    var ahead = getBufferAhead(this.video);
     var abr = this.host.abrConfig || {};
     var downgradeFactor = abr.bandwidthDowngradeTarget || 0.95;
     var currentSustainable = (this.activeVariant.bandwidth || 0) <= effectiveBandwidthEstimate(this, this.host?.abrConfig) * downgradeFactor;
@@ -15671,6 +15743,10 @@
         if (!e || self.destroyed || self._serverDown || self._recovering) return;
         console.warn("[player-engine] video error code=" + e.code + " provider=" + self._providerName);
         self._telemetry.record("video-error", { lastError: "video-error-" + e.code });
+        if (self._providerName === "native-hls" && e.code === MediaError.MEDIA_ERR_DECODE) {
+          self._completeNativeTerminalError(nativeTerminalError(self._provider, "hls-video-decode-error"));
+          return;
+        }
         if (self._provider && self._provider.handleVideoError) {
           self._setRecovering(true);
           self._provider.handleVideoError(e).then(function() {

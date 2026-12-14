@@ -12,8 +12,8 @@ RUN pnpm run build
 # Application build stage — extraction tools and production-only dependencies
 # are unnecessary when Compose builds only the edge target.
 FROM builder AS app-builder
-ARG YT_DLP_VERSION=2026.12.06
-ARG YT_DLP_SHA256=72dc239eb5d7706361f166198753981d5353ef2d44672d0a5034a57ce595b26d
+ARG YT_DLP_VERSION=2026.12.12
+ARG YT_DLP_SHA256=64dc23fcd1838b1c085d20b4e60c63add7d8847f93348f58f28dc91ddf9a07cf
 RUN apk add --no-cache python3 ffmpeg curl && \
     curl --fail --location --show-error \
       "https://github.com/yt-dlp/yt-dlp/releases/download/${YT_DLP_VERSION}/yt-dlp" \

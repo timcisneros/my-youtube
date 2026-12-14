@@ -322,8 +322,14 @@ function shouldHoldNetworkResponse(engine, type, response, opts) {
   if (!response || opts && opts.disableNetworkHold) return false;
   if (!(response.status === 401 || response.status === 403 || response.status >= 500)) return false;
   var uri = response.originalUri || response.uri;
+  var applicationStream = isApplicationStreamRequest(uri);
+  if (applicationStream && response.status >= 500 && headerValue(response.headers, 'x-stream-upstream-error') === '1') {
+    // A healthy app can receive a failure from one origin. Let the provider
+    // recover that media request without holding the other tracks.
+    return false;
+  }
   if (type === NativeNetworkingEngine.RequestType.MANIFEST
-    && isApplicationStreamRequest(uri) && manifestExtractionRetryMs(response) !== null) return false;
+    && applicationStream && manifestExtractionRetryMs(response) !== null) return false;
   if (type === NativeNetworkingEngine.RequestType.SEGMENT
     && (response.status === 403 || response.status === 404 || response.status === 410 || response.status === 416)) {
     // Expired signed URLs are per-URL failures, not server outages. Holding
@@ -346,6 +352,9 @@ function shouldHoldNetworkResponse(engine, type, response, opts) {
 function shouldHoldNetworkError(engine, type, err, opts, uri) {
   if (opts && opts.disableNetworkHold) return false;
   if (!err || err.name === "AbortError") return false;
+  // An online playlist reload can have a shorter deadline than other
+  // requests. Let its provider schedule the next refresh independently.
+  if (opts && opts.holdOnTimeout === false && err.name === 'TimeoutError' && isOnline()) return false;
   return shouldHoldNetworkRequest(engine, type, opts, uri) && /network|Failed to fetch|Load failed/i.test(err.message || "");
 }
 

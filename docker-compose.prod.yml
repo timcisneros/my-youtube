@@ -34,6 +34,7 @@ x-web-service: &web_service
     YTDLP_MAX_QUEUE: 16
     YTDLP_QUEUE_TIMEOUT_MS: 75000
     EXTRACTION_DEADLINE_MS: ${EXTRACTION_DEADLINE_MS:-75000}
+    YOUTUBE_UPSTREAM_PROXY_URL: ${YOUTUBE_UPSTREAM_PROXY_URL:-}
     INNERTUBE_HEDGE_DELAY_MS: 750
     WATCH_TIME_WRITE_DELAY_MS: 5000
     WATCH_TIME_MAX_PENDING: 1000
@@ -76,10 +77,16 @@ services:
   web_blue:
     <<: *web_service
     image: ${APP_IMAGE:?Set APP_IMAGE}:${WEB_BLUE_RELEASE:?Set WEB_BLUE_RELEASE}
+    environment:
+      <<: *web_environment
+      APP_RELEASE_SHA: ${WEB_BLUE_RELEASE:?Set WEB_BLUE_RELEASE}
 
   web_green:
     <<: *web_service
     image: ${APP_IMAGE:?Set APP_IMAGE}:${WEB_GREEN_RELEASE:?Set WEB_GREEN_RELEASE}
+    environment:
+      <<: *web_environment
+      APP_RELEASE_SHA: ${WEB_GREEN_RELEASE:?Set WEB_GREEN_RELEASE}
 
   edge:
     # The gateway is deliberately not replaced during ordinary application
@@ -120,6 +127,32 @@ services:
     volumes:
       - app_data:/data:ro
       - ./backups:/backup
+
+  youtube_ipv6:
+    profiles: [youtube-ipv6]
+    image: ${APP_IMAGE:?Set APP_IMAGE}:${YOUTUBE_IPV6_RELAY_RELEASE:-${RELEASE_SHA:?Set RELEASE_SHA}}
+    command: ["node", "dist/scripts/youtube-ipv6-relay.js"]
+    restart: unless-stopped
+    networks:
+      - default
+      - youtube_ipv6_egress
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "--silent", "--max-time", "7", "--output", "/dev/null", "--proxy", "http://127.0.0.1:3128", "https://www.youtube.com/robots.txt"]
+      interval: 60s
+      start_period: 25s
+      start_interval: 4s
+      timeout: 8s
+      retries: 3
+    mem_limit: 72m
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+
+networks:
+  youtube_ipv6_egress:
+    enable_ipv6: true
 
 volumes:
   app_data:

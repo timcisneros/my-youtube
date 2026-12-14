@@ -261,8 +261,10 @@ function mountSubtitleRoutes(router) {
       const forceRefresh = req.query.refresh === '1';
       const cachedInfo = getCachedCaptions(videoId);
       // The watch page refreshes this list after media extraction completes.
-      // Avoid starting a second signed-in extractor for a cold passive lookup.
-      if (!forceRefresh && !hasCaptionTracks(cachedInfo) && ytdlpArgs().includes('--cookies')) {
+      // A passive lookup can reuse tracks without competing with playback for
+      // an extraction slot.
+      if (!forceRefresh && !hasCaptionTracks(cachedInfo)
+        && (req.query.cacheOnly === '1' || ytdlpArgs().includes('--cookies'))) {
         res.set('Cache-Control', 'private, no-store');
         return res.json([]);
       }

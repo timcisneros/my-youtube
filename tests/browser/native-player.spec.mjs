@@ -1649,6 +1649,50 @@ test('watch failover retries the same protocol with fresh URLs before avoiding i
   await expect(page.locator('.player-error')).toHaveCount(0);
 });
 
+test('watch rebuilds an HLS MediaSource after Chromium reports a fatal decode error', async ({ page }) => {
+  const recoveryRequests = [];
+  await page.route('**/api/stream/PLAYERTEST1/dash.mpd**', route => {
+    const query = new URL(route.request().url()).searchParams;
+    if (query.has('refresh')) recoveryRequests.push(query.get('avoid'));
+    if (query.get('avoid')) {
+      return route.fulfill({ status: 503, json: { error: 'This stream has no other protocol' } });
+    }
+    return route.fulfill({
+      json: { source: { type: 'hls', url: '/api/stream/PLAYERTEST1/hls.m3u8?fixtureHls=live' } },
+    });
+  });
+  await page.route('**/watch/details?v=PLAYERTEST1', route => route.fulfill({ json: { detailsComplete: true } }));
+  await page.route('**/api/events/video-details/PLAYERTEST1', route => route.fulfill({ status: 204 }));
+  await page.routeWebSocket('**/ws/status?*', () => {});
+  await page.goto('/auth/login');
+  await page.setContent([
+    '<nav><span id="stream-via"></span><span id="load-timer"></span></nav>',
+    '<div class="player-embed" id="player-container"><div class="player-loading"></div>',
+    '<video id="player" class="player-video" muted playsinline></video></div>',
+    '<template id="player-bootstrap">', JSON.stringify({
+      videoId: 'PLAYERTEST1', title: 'Fatal HLS decode fixture', liveStatus: 'is_live',
+    }), '</template>',
+  ].join(''));
+  await loadWatchPlayerRuntime(page);
+
+  const generation = await page.waitForFunction(() => {
+    const engine = window._playerEngine;
+    const video = document.querySelector('#player');
+    const mediaSource = engine?._provider?.mediaSource;
+    if (!video.getVideoPlaybackQuality().totalVideoFrames || mediaSource?.readyState !== 'open'
+      || [...mediaSource.sourceBuffers].some(buffer => buffer.updating)) return false;
+    mediaSource.endOfStream('decode');
+    return engine._loadGeneration;
+  });
+  await page.waitForFunction(previousGeneration => {
+    const engine = window._playerEngine;
+    const video = document.querySelector('#player');
+    return engine?._loadGeneration > previousGeneration && engine._providerName === 'native-hls'
+      && !video.error && !video.paused && video.getVideoPlaybackQuality().totalVideoFrames > 0;
+  }, await generation.jsonValue(), { timeout: 10_000 });
+  expect(recoveryRequests).toEqual([null]);
+});
+
 test('recovery tickets expose typed source retry policy instead of page error parsing', async ({ page }) => {
   await page.setContent('<video id="video"></video>');
   await page.addScriptTag({ content: 'window.__disablePlayerTelemetry = true;' });
@@ -8676,7 +8720,8 @@ test('watch page renders centralized startup playback and event-driven autoplay-
   expect(player).toContain("var blocked = err && err.name === 'NotAllowedError';");
   expect(controls).toContain("ccSvg.style.opacity = (ccActive || textTracks.length > 0) ? '1' : '0.3';");
   expect(captions).toContain('// Resolve availability once during startup');
-  expect(captions).toMatch(/setPlayerGlobal\('_loadSubtitles', function \(options\)[\s\S]*window\._loadSubtitles\(\)\.then/);
+  expect(captions).toContain("setPlayerGlobal('_loadSubtitles', function (options)");
+  expect(captions).toContain('window._loadSubtitles({ cacheOnly: true }).then');
   expect(captions).toContain('function loadCaptionTrackCues(track, options)');
   expect(captions).toContain('function transcriptOverlapLength(history, current)');
   expect(captions).toContain("setPlayerGlobal('_loadTranscript', loadTranscript);");
@@ -9922,7 +9967,10 @@ test('watch captions recover when fast startup metadata initially has no tracks'
   await page.route('**/api/stream/PLAYERTEST1/subtitles**', route => {
     const url = new URL(route.request().url());
     if (url.pathname.endsWith('/subtitles')) {
-      listRequests.push({ refresh: url.searchParams.get('refresh') });
+      listRequests.push({
+        cacheOnly: url.searchParams.get('cacheOnly'),
+        refresh: url.searchParams.get('refresh'),
+      });
       return route.fulfill({
         status: 200,
         contentType: 'application/json',
@@ -9968,7 +10016,10 @@ test('watch captions recover when fast startup metadata initially has no tracks'
   await page.locator('.yt-cc-toggle').click();
   await expect(page.locator('.custom-caption-container')).toContainText('Late-discovered captions');
   await expect(page.locator('.yt-cc-toggle')).toHaveClass(/yt-cc-active/);
-  expect(listRequests).toEqual([{ refresh: null }, { refresh: '1' }]);
+  expect(listRequests).toEqual([
+    { cacheOnly: '1', refresh: null },
+    { cacheOnly: null, refresh: '1' },
+  ]);
 });
 
 test('watch captions retry a transient cue failure with a refreshed source', async ({ page }) => {
@@ -13291,6 +13342,160 @@ test('native networking holds transient server restart during HLS playback and r
   expect(state.stats.fallbackReason).toBe('');
 });
 
+test('native HLS keeps refreshing after an upstream playlist failure without a server outage', async ({ page }) => {
+  let failingPath = '';
+  let failedRefreshes = 0;
+  await page.route('**/api/stream/PLAYERTEST1/hls/*.m3u8?**', route => {
+    if (new URL(route.request().url()).pathname !== failingPath) return route.continue();
+    failingPath = '';
+    failedRefreshes++;
+    return route.fulfill({ status: 502, headers: { 'X-Stream-Upstream-Error': '1' } });
+  });
+  await page.goto('/auth/login');
+  await setPlayerContent(page, '<video id="player" muted playsinline></video>');
+
+  await page.evaluate(async () => {
+    const video = document.getElementById('player');
+    video.canPlayType = () => '';
+    const engine = new window.PlayerEngine(video, { videoId: 'PLAYERTEST1', streamToken: '' });
+    const events = [];
+    engine.on('server-down', () => events.push('down'));
+    window.__engine = engine;
+    window.__recoveryEvents = events;
+    engine.getPlayer().configure({ abr: { enabled: false } });
+    await engine.init();
+    await engine.load('/api/stream/PLAYERTEST1/hls.m3u8?fixtureHls=sliding&fixtureLiveKey=origin-502');
+    await video.play();
+  });
+  await page.waitForFunction(() => document.getElementById('player').getVideoPlaybackQuality().totalVideoFrames > 0);
+  const before = await page.evaluate(() => {
+    const video = document.getElementById('player');
+    const provider = window.__engine._provider;
+    return {
+      path: new URL(provider.activeVariant.url, location.href).pathname,
+      frames: video.getVideoPlaybackQuality().totalVideoFrames,
+      sequence: provider.mediaSequence,
+    };
+  });
+  failingPath = before.path;
+  await page.evaluate(async () => {
+    try { await window.__engine._provider._refreshMediaPlaylist('live'); } catch {}
+  });
+  await expect.poll(() => failedRefreshes).toBe(1);
+  expect(await page.evaluate(() => window.__recoveryEvents)).toEqual([]);
+  await page.waitForFunction(previous => {
+    const video = document.getElementById('player');
+    const provider = window.__engine._provider;
+    return provider.mediaSequence > previous.sequence && video.getVideoPlaybackQuality().totalVideoFrames > previous.frames;
+  }, before);
+});
+
+test('native HLS accepts slow live playlists from the same-origin HLS proxy', async ({ page }) => {
+  await page.goto('/auth/login');
+  await setPlayerContent(page, '<video id="player"></video>');
+  await page.clock.install();
+
+  await page.evaluate(async () => {
+    const base = '/api/stream/PLAYERTEST1/hls-proxy?kind=playlist&track=';
+    const videoUrl = base + 'video';
+    const audioUrl = base + 'audio';
+    const playlist = [
+      '#EXTM3U', '#EXT-X-TARGETDURATION:5', '#EXT-X-MEDIA-SEQUENCE:101',
+      '#EXTINF:5,', '/fragment.m4s', '',
+    ].join('\n');
+    const sent = [];
+    const engine = new window.PlayerEngine(document.getElementById('player'), {
+      videoId: 'PLAYERTEST1', streamToken: '',
+    });
+    await engine.init();
+    const originalFetch = window.fetch;
+    window.fetch = (input, options) => {
+      if (input !== videoUrl && input !== audioUrl) return originalFetch(input, options);
+      sent.push(input === videoUrl ? 'video' : 'audio');
+      return new Promise((resolve, reject) => {
+        const timer = setTimeout(() => resolve(new Response(playlist)), 12_000);
+        options.signal.addEventListener('abort', () => {
+          clearTimeout(timer);
+          reject(new DOMException('Aborted', 'AbortError'));
+        }, { once: true });
+      });
+    };
+
+    const apply = () => ({ applied: true, advanced: true });
+    const hls = window.NativeHlsProviderForTest;
+    const provider = Object.assign(Object.create(hls), {
+      live: true,
+      targetDuration: 5,
+      host: window.createNativeProviderHostForTest(engine),
+      activeVariant: { id: 'video', url: videoUrl },
+      activeAudio: { id: 'audio', url: audioUrl },
+      _refreshContentSteering: () => Promise.resolve(),
+      _applyContentSteeringToActiveVariant: () => null,
+      _loadMediaPlaylist: apply,
+      _loadAudioPlaylist: apply,
+      _reconcileTrackLifecycle: () => Promise.resolve(),
+      _tick() {},
+      _recordServiceWorkerFetch() {},
+    });
+    const refreshed = provider._refreshMediaPlaylist('live').then(outcome => ({
+      sent, applied: outcome.applied, partial: outcome.partial, error: '',
+    }), error => ({ sent, applied: false, partial: false, error: error.message }));
+    window.__slowLivePlaylistResult = refreshed.finally(() => {
+      engine.destroy();
+      window.fetch = originalFetch;
+    });
+  });
+
+  await page.clock.runFor(13_000);
+  const result = await page.evaluate(() => window.__slowLivePlaylistResult);
+  expect(result).toEqual({ sent: ['video', 'audio'], applied: true, partial: false, error: '' });
+});
+
+test('native HLS treats a playlist reload deadline as a request timeout', async ({ page }) => {
+  await page.goto('/auth/login');
+  await setPlayerContent(page, '<video id="player"></video>');
+
+  const result = await page.evaluate(async () => {
+    const url = '/api/stream/PLAYERTEST1/slow-hls-reload.m3u8';
+    const originalFetch = window.fetch;
+    let requests = 0;
+    window.fetch = function (input, options) {
+      if (input !== url) return originalFetch(input, options);
+      requests++;
+      if (requests > 1) return Promise.resolve(new Response('#EXTM3U'));
+      return new Promise((_resolve, reject) => {
+        options.signal.addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError')), { once: true });
+      });
+    };
+    const video = document.getElementById('player');
+    const engine = new window.PlayerEngine(video, { videoId: 'PLAYERTEST1', streamToken: '' });
+    try {
+      await engine.init();
+      engine._startServerProbe = () => {};
+      engine._waitForServerRecovery = () => Promise.resolve();
+      const nativeHls = window.NativeHlsProviderForTest;
+      const provider = {
+        host: window.createNativeProviderHostForTest(engine),
+        _fetchPlaylistText: nativeHls._fetchPlaylistText,
+        _recordServiceWorkerFetch() {},
+      };
+      let timeoutError = '';
+      try { await nativeHls._fetchReloadPlaylist.call(provider, url, {}, false, 100); }
+      catch (error) { timeoutError = error.name; }
+      const playlist = await nativeHls._fetchReloadPlaylist.call(provider, url, {}, false, 100);
+      return {
+        timeoutError, playlist, requests,
+        holds: engine.getPlayer().getStats().networkHoldCount,
+      };
+    } finally {
+      engine.destroy();
+      window.fetch = originalFetch;
+    }
+  });
+
+  expect(result).toEqual({ timeoutError: 'TimeoutError', playlist: '#EXTM3U', requests: 2, holds: 0 });
+});
+
 test('native networking does not hold permanent media statuses', async ({ page }) => {
   let segmentAttempts = 0;
   const shakaRequests = [];
@@ -15068,6 +15273,91 @@ test('native HLS recovery never replays the end of a stale live playlist', async
   expect(results.timeshifted).toEqual({ recovered: true, position: 84, seeks: [] });
 });
 
+test('native HLS stall recovery gives a pending live refill its request deadline', async ({ page }) => {
+  await page.goto('/auth/login');
+  await setPlayerContent(page, '<video id="player"></video>');
+  await page.clock.install();
+
+  await page.evaluate(() => {
+    const requestStartedAt = performance.now();
+    const playhead = 11736064.91;
+    const createProvider = segment => ({
+      live: true,
+      video: { currentTime: playhead, buffered: { length: 0 } },
+      host: { recordTelemetry() {} },
+      activeVariant: { id: '360' },
+      _videoTrack: { segments: [{ ...segment, state: 'fetching', _fetchStartedAt: requestStartedAt }] },
+      stallRecoveryStage: 1,
+      stallReports: 1,
+      rebuilds: 0,
+      reportStall: window.NativeHlsProviderForTest.reportStall,
+      _tick() {},
+      _jumpSmallGap: () => false,
+      _tryNativeRecovery() {
+        this.rebuilds++;
+        return Promise.resolve(true);
+      },
+    });
+    const refill = createProvider({ start: 11736065, end: 11736070 });
+    const lookAhead = createProvider({ start: 11736075, end: 11736080 });
+    for (const provider of [refill, lookAhead]) provider.reportStall({ confirmedNoProgress: true });
+    window.__liveStallProviders = { refill, lookAhead };
+  });
+
+  const rebuilds = () => page.evaluate(() => {
+    const { refill, lookAhead } = window.__liveStallProviders;
+    return { refill: refill.rebuilds, lookAhead: lookAhead.rebuilds };
+  });
+  expect(await rebuilds()).toEqual({ refill: 0, lookAhead: 1 });
+  await page.clock.runFor(12_000);
+  expect(await rebuilds()).toEqual({ refill: 0, lookAhead: 1 });
+  await page.clock.runFor(24_000);
+  expect(await rebuilds()).toEqual({ refill: 1, lookAhead: 1 });
+});
+
+test('native HLS stall recovery waits for an in-flight track transition', async ({ page }) => {
+  await page.clock.install();
+  await page.goto('/auth/login');
+  await page.addScriptTag({ path: 'public/player-abr-controller.js' });
+  await page.addScriptTag({ path: 'public/native-player-engine.js' });
+
+  await page.evaluate(() => {
+    const hls = window.NativeHlsProviderForTest;
+    const provider = {
+      live: true,
+      video: { currentTime: 100, buffered: { length: 0 } },
+      host: { recordTelemetry() {} },
+      activeVariant: { id: '360' },
+      trackTransitionInFlight: { reason: 'auto' },
+      stallRecoveryStage: 1,
+      stallReports: 1,
+      rebuilds: 0,
+      reportStall: hls.reportStall,
+      _tick() {},
+      _jumpSmallGap() { return false; },
+      _tryNativeRecovery(reason) {
+        this.rebuilds++;
+        if (this.trackTransitionInFlight) return hls._tryNativeRecovery.call(this, reason);
+        return Promise.resolve(true);
+      },
+      _completeNativeRuntimeTerminal(reason) { this.terminalReason = reason; },
+    };
+    window.__stallProvider = provider;
+    provider.reportStall({ confirmedNoProgress: true });
+  });
+  await page.clock.runFor(100);
+  const state = () => page.evaluate(() => ({
+    stage: window.__stallProvider.stallRecoveryStage,
+    rebuilds: window.__stallProvider.rebuilds,
+    terminalReason: window.__stallProvider.terminalReason || '',
+  }));
+  expect(await state()).toEqual({ stage: 1, rebuilds: 0, terminalReason: '' });
+
+  await page.evaluate(() => { window.__stallProvider.trackTransitionInFlight = null; });
+  await page.clock.runFor(2600);
+  expect(await state()).toEqual({ stage: 2, rebuilds: 1, terminalReason: '' });
+});
+
 test('native HLS stall recovery repairs buffers without changing quality', async ({ page }) => {
   const shakaRequests = [];
   await page.route('**/vendor/shaka/shaka-player.compiled.js', route => {
@@ -16567,6 +16857,213 @@ test('native HLS waits for a video append to commit before switching quality aut
     return { duringAppend, switches };
   });
   expect(result).toEqual({ duringAppend: [], switches: ['high'] });
+});
+
+test('native HLS lets the first live audio segment finish before an automatic downgrade', async ({ page }) => {
+  await page.goto('/auth/login');
+  await setPlayerContent(page, '<video id="player"></video>');
+
+  const result = await page.evaluate(() => {
+    const hls = window.NativeHlsProviderForTest;
+    const start = 11_731_810;
+    const firstRange = { length: 1, start: () => start, end: () => start + 5 };
+    const high = { id: '360p', height: 360, bandwidth: 650_000 };
+    const low = { id: '240p', height: 240, bandwidth: 350_000 };
+    const switches = [];
+    const provider = {
+      host: {
+        abrConfig: { enabled: true },
+        recordTelemetry() {},
+        markStartupReady() {},
+      },
+      live: true,
+      liveWindow: { start: start - 15, end: start + 20 },
+      startupLiveTarget: start,
+      startupBufferComplete: false,
+      // Chromium briefly exposes the video range before any audio is appended.
+      video: { currentTime: start, buffered: firstRange },
+      sb: { buffered: firstRange },
+      audioSb: { buffered: { length: 0 } },
+      activeAudio: { id: 'audio' },
+      activeVariant: high,
+      variants: [low, high],
+      bandwidth: 500_000,
+      bandwidthSamples: 1,
+      _startupBufferGoal: () => 5,
+      _lowerVariant: () => low,
+      _candidateVariants() { return this.variants; },
+      _chooseForBudget: () => low,
+      _switchVariant(variant) { switches.push(variant.id); },
+    };
+    hls._checkBufferMilestones.call(provider);
+    hls._maybeSwitchAuto.call(provider);
+    const beforeAudio = { ready: provider.startupBufferComplete, switches: switches.slice() };
+
+    provider.audioSb.buffered = firstRange;
+    hls._checkBufferMilestones.call(provider);
+    hls._maybeSwitchAuto.call(provider);
+    return { beforeAudio, afterAudio: { ready: provider.startupBufferComplete, switches } };
+  });
+
+  expect(result).toEqual({
+    beforeAudio: { ready: false, switches: [] },
+    afterAudio: { ready: true, switches: ['240p'] },
+  });
+});
+
+test('native HLS lets a live refill finish before an automatic downgrade', async ({ page }) => {
+  await page.goto('/auth/login');
+  await setPlayerContent(page, '<video id="player"></video>');
+
+  const result = await page.evaluate(() => {
+    const high = { id: '480p', height: 480, bandwidth: 900_000 };
+    const low = { id: '360p', height: 360, bandwidth: 500_000 };
+    const boundary = 11737275;
+    const fetchStartedAt = performance.now();
+    const pending = { start: boundary, end: boundary + 5, state: 'fetching', _fetchStartedAt: fetchStartedAt };
+    const lookAhead = { ...pending, start: boundary + 10, end: boundary + 15 };
+    const switches = [];
+    const provider = {
+      live: true,
+      startupBufferComplete: true,
+      video: {
+        currentTime: boundary - 0.09,
+        buffered: { length: 1, start: () => boundary - 5, end: () => boundary },
+      },
+      host: { abrConfig: { enabled: true } },
+      activeVariant: high,
+      variants: [low, high],
+      _videoTrack: { segments: [pending] },
+      activeAudio: { segments: [lookAhead] },
+      bandwidth: 600_000,
+      bandwidthSamples: 1,
+      _lowerVariant: () => low,
+      _switchVariant(variant) { switches.push(variant.id); },
+    };
+    const check = () => {
+      window.NativeHlsProviderForTest._maybeSwitchAuto.call(provider);
+      return switches.splice(0);
+    };
+
+    const videoRefill = check();
+    provider._videoTrack.segments = [lookAhead];
+    provider.activeAudio.segments = [pending];
+    const audioRefill = check();
+    provider.activeAudio.segments = [{ ...pending, _fetchStartedAt: fetchStartedAt - 36_000 }];
+    const expiredRefill = check();
+    provider.activeAudio.segments = [lookAhead];
+    const onlyLookAhead = check();
+    return { videoRefill, audioRefill, expiredRefill, onlyLookAhead };
+  });
+
+  expect(result).toEqual({
+    videoRefill: [],
+    audioRefill: [],
+    expiredRefill: ['360p'],
+    onlyLookAhead: ['360p'],
+  });
+});
+
+test('native HLS refills the previous rendition after an automatic switch fails', async ({ page }) => {
+  await page.goto('/auth/login');
+  await setPlayerContent(page, '<video id="player"></video>');
+  await page.clock.install();
+
+  const state = await page.evaluate(async () => {
+    const previous = { id: '360p', url: '/previous.m3u8', height: 360, bandwidth: 650_000 };
+    const candidate = { id: '240p', url: '/candidate.m3u8', height: 240, bandwidth: 350_000 };
+    const attempts = [];
+    const refills = [];
+    const provider = Object.assign(Object.create(window.NativeHlsProviderForTest), {
+      live: true,
+      targetDuration: 5,
+      startupBufferComplete: true,
+      activeVariant: previous,
+      variants: [previous, candidate],
+      segments: [{ start: 10, end: 15 }],
+      audioRenditions: [],
+      activeRanges: {},
+      host: { abrConfig: { enabled: true }, setAbrEnabled(enabled) { this.abrConfig.enabled = enabled; } },
+      video: { currentTime: 10, buffered: { length: 0 } },
+      bandwidth: 500_000,
+      bandwidthSamples: 1,
+      mediaSource: { readyState: 'open' },
+      _abortRequests() {},
+      _lowerVariant: () => candidate,
+      _refreshMediaPlaylist() {
+        attempts.push(this.activeVariant.id);
+        if (attempts.length === 1) return Promise.reject(new Error('hls-video-playlist-refresh-timeout'));
+        return new Promise(() => {});
+      },
+      _tick() {
+        this._maybeSwitchAuto();
+        if (!this.trackTransitionInFlight) {
+          refills.push(this.activeVariant.id);
+          this.activeRanges = { 'previous-segment': true };
+        }
+      },
+    });
+    window.__abrFailureProvider = { provider, attempts, refills };
+    provider._maybeSwitchAuto();
+    for (let i = 0; i < 20; i++) await Promise.resolve();
+    return { attempts: attempts.slice(), refills: refills.slice(), active: provider.activeVariant.id };
+  });
+  expect(state).toEqual({ attempts: ['240p'], refills: ['360p'], active: '360p' });
+
+  // A slow previous-rendition segment should still get a chance to finish
+  // after the retry delay elapses.
+  await page.clock.fastForward(12_000);
+  const afterRefill = await page.evaluate(() => {
+    const { provider, attempts } = window.__abrFailureProvider;
+    provider._maybeSwitchAuto();
+    const whileDownloading = attempts.slice();
+    provider.activeRanges = {};
+    provider._maybeSwitchAuto();
+    return { whileDownloading, afterDownload: attempts.slice() };
+  });
+  expect(afterRefill).toEqual({ whileDownloading: ['240p'], afterDownload: ['240p', '240p'] });
+});
+
+test('native HLS keeps startup focused on the first video segment when audio arrives first', async ({ page }) => {
+  await page.goto('/auth/login');
+  await setPlayerContent(page, '<video id="player"></video>');
+
+  const result = await page.evaluate(() => {
+    const hls = window.NativeHlsProviderForTest;
+    const start = 3_422_110;
+    const range = { length: 1, start: () => start, end: () => start + 5 };
+    const video = {
+      kind: 'video',
+      segments: [
+        { id: 'previous', start: start - 5, end: start },
+        { id: 'startup', start, end: start + 5, state: 'fetching' },
+        { id: 'following', start: start + 5, end: start + 10 },
+      ],
+    };
+    const audio = {
+      kind: 'audio',
+      segments: [{ start, end: start + 5, state: 'appended' }],
+    };
+    const provider = {
+      host: { recordTelemetry() {}, markStartupReady() {} },
+      live: true,
+      liveWindow: { start: start - 10, end: start + 15 },
+      startupLiveTarget: start,
+      startupBufferComplete: false,
+      video: { currentTime: start, buffered: range },
+      sb: { buffered: { length: 0 } },
+      audioSb: { buffered: range },
+      activeAudio: audio,
+      _schedulerTime: () => start,
+      _startupBufferGoal: () => 5,
+      _bufferAheadGoal: () => 30,
+    };
+    hls._checkBufferMilestones.call(provider);
+    const candidates = hls._buildSegmentCandidates.call(provider, 5, [video, audio]);
+    return { ready: provider.startupBufferComplete, requests: candidates.map(candidate => candidate.seg.id) };
+  });
+
+  expect(result).toEqual({ ready: false, requests: [] });
 });
 
 test('native DASH and HLS replace preserved startup quality when playback revisits it', async ({ page }) => {

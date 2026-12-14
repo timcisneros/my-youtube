@@ -18,11 +18,13 @@ import {
   dedup,
   fetchWithConnTimeout,
   getOutboundMediaState,
+  hlsCache,
   runYtdlpTaskWithAdmission,
 } from '../routes/stream/shared.js';
 import { compactExtractionResult, mergeCaptionMetadata } from '../lib/extraction-result.js';
 import { hasCaptionTracks } from '../lib/extraction-richness.js';
 import { listAvailableSubtitleTracks } from '../routes/stream/subtitles.js';
+import { mountHlsRoutes } from '../routes/stream/hls.js';
 import { channelHandleFromEndpoint, channelHandleFromUrl, normalizeChannelHandle } from '../lib/channel-handle.js';
 import { normalizeInnertubePlayerResponse } from '../lib/innertube-player.js';
 import { isCurrentManifestShape, selectProgressiveFormats, sourceMP4Ranges } from '../routes/stream/mpd.js';
@@ -448,8 +450,9 @@ describe('YouTube extraction reliability', () => {
     assert.equal(circuit.isOpen, false);
   });
 
-  for (const { name, signedInStalls } of [
+  for (const { name, signedInStalls, guestHlsOnly } of [
     { name: 'uses a viable fallback when signed-in extraction stalls', signedInStalls: true },
+    { name: 'accepts guest HLS when signed-in extraction stalls', signedInStalls: true, guestHlsOnly: true },
     { name: 'tries each extraction backend only once after a sign-in challenge', signedInStalls: false },
   ]) {
     it(name, () => {
@@ -474,7 +477,11 @@ if (!signedInStalls) {
 if (signedIn) {
   setInterval(() => {}, 1000);
 } else {
-  console.log(JSON.stringify({ formats: [
+  const hlsOnly = process.env.FIXTURE_GUEST_HLS_ONLY === '1';
+  console.log(JSON.stringify({ formats: hlsOnly ? [
+    { url: 'https://example.test/audio.m3u8', protocol: 'm3u8_native', acodec: 'mp4a', vcodec: 'none' },
+    { url: 'https://example.test/video.m3u8', protocol: 'm3u8_native', acodec: 'none', vcodec: 'avc1' },
+  ] : [
     { url: 'https://example.test/audio', acodec: 'mp4a', vcodec: 'none' },
     { url: 'https://example.test/video', acodec: 'none', vcodec: 'avc1' },
   ] }));
@@ -497,6 +504,9 @@ if (signedIn) {
             if (signedInStalls) {
               assert.equal(result?._extractedVia, 'yt-dlp-alt:guest');
               assert.equal(result.formats.length, 2);
+              if (process.env.FIXTURE_GUEST_HLS_ONLY === '1') {
+                assert.equal(result.formats[1].protocol, 'm3u8_native');
+              }
             } else {
               assert.equal(result, null);
             }
@@ -510,7 +520,8 @@ if (signedIn) {
           cwd: new URL('..', import.meta.url),
           env: { ...process.env, APP_ROOT: directory, REDIS_URL: '', QUEUE_REDIS_URL: '',
             YTDLP_BIN: binary, COOKIES_FILE_PATH: cookiePath, YT_COOKIES_FROM_BROWSER: 'firefox:unused-fixture-profile',
-            FIXTURE_EXTRACTION_CALLS: calls, FIXTURE_SIGNED_IN_STALLS: signedInStalls ? '1' : '0' },
+            FIXTURE_EXTRACTION_CALLS: calls, FIXTURE_SIGNED_IN_STALLS: signedInStalls ? '1' : '0',
+            FIXTURE_GUEST_HLS_ONLY: guestHlsOnly ? '1' : '0' },
           encoding: 'utf8',
           timeout: 12000,
         });
@@ -523,6 +534,52 @@ if (signedIn) {
 });
 
 describe('yt-dlp YouTube challenge support', () => {
+  it('uses the caption cache during cold guest startup without running an extractor', () => {
+    const directory = mkdtempSync(path.join(os.tmpdir(), 'cached-captions-'));
+    try {
+      const binary = path.join(directory, 'yt-dlp');
+      const calls = path.join(directory, 'calls');
+      writeFileSync(calls, '');
+      writeFileSync(binary, '#!/bin/sh\n[ "$1" = --version ] || echo extraction >> "$CAPTION_TEST_CALLS"\n', { mode: 0o700 });
+      const scenario = spawnSync(process.execPath, ['--import', 'tsx', '--eval', `
+        import assert from 'node:assert/strict';
+        import { readFileSync } from 'node:fs';
+        globalThis.fetch = async () => { throw new Error('network disabled'); };
+        const { mountSubtitleRoutes } = await import('./routes/stream/subtitles.ts');
+        const { captionInfoCache } = await import('./routes/stream/shared.ts');
+        const routes = new Map();
+        mountSubtitleRoutes({ get: (pathname, handler) => routes.set(pathname, handler) });
+        const videoId = 'CACHEONLY01';
+        const list = async () => {
+          let payload;
+          await routes.get('/:videoId/subtitles')({ params: { videoId }, query: { cacheOnly: '1' } }, {
+            set() {},
+            json: value => { payload = value; },
+            status: status => assert.fail('Caption listing returned ' + status),
+          });
+          return payload;
+        };
+        assert.deepEqual(await list(), []);
+        captionInfoCache.set(videoId, {
+          data: { subtitles: { en: [{ ext: 'vtt', url: 'https://example.test/caption' }] } },
+          expires: Date.now() + 60_000,
+        });
+        assert.deepEqual(await list(), [{ lang: 'en', name: 'English', auto: false }]);
+        assert.equal(readFileSync(process.env.CAPTION_TEST_CALLS, 'utf8'), '');
+      `], {
+        cwd: new URL('..', import.meta.url),
+        env: { ...process.env, APP_ROOT: directory, REDIS_URL: '', QUEUE_REDIS_URL: '',
+          YTDLP_BIN: binary, COOKIES_FILE_PATH: path.join(directory, 'unused-cookies.txt'),
+          YT_COOKIES_FROM_BROWSER: '', CAPTION_TEST_CALLS: calls },
+        encoding: 'utf8',
+        timeout: 15000,
+      });
+      assert.strictEqual(scenario.status, 0, scenario.stderr || scenario.error?.message);
+    } finally {
+      rmSync(directory, { recursive: true, force: true });
+    }
+  });
+
   it('starts signed-in playback before the fallback and protects the configured cookie file', () => {
     const directory = mkdtempSync(path.join(os.tmpdir(), 'configured-extractor-'));
     try {
@@ -3262,6 +3319,41 @@ describe('Remaining performance coordination', () => {
       await assert.rejects(response.arrayBuffer());
     } finally {
       await new Promise(resolve => server.close(resolve));
+    }
+  });
+
+  it('identifies upstream HLS failures in master and media responses', async t => {
+    const videoId = 'HLSERRTEST1';
+    const url = 'https://manifest.googlevideo.com/test-live.m3u8';
+    const originalFetch = globalThis.fetch;
+    let upstreamFailure;
+    t.mock.method(globalThis, 'fetch', async (input, init) => {
+      if (String(input) !== url) return originalFetch(input, init);
+      if (upstreamFailure instanceof Error) throw upstreamFailure;
+      return new Response(null, { status: upstreamFailure });
+    });
+    hlsCache.set(videoId, { url, headers: {}, expires: Date.now() + 60_000 });
+    t.after(() => hlsCache.delete(videoId));
+    const routes = new Map();
+    mountHlsRoutes({ get: (route, handler) => routes.set(route, handler) });
+
+    async function request(route, failure) {
+      upstreamFailure = failure;
+      const req = Object.assign(new EventEmitter(), { params: { videoId }, query: { u: url }, headers: {} });
+      const headers = new Map();
+      const res = Object.assign(new EventEmitter(), {
+        status(code) { this.statusCode = code; return this; },
+        set(name, value) { headers.set(name.toLowerCase(), value); return this; },
+        end() { this.writableFinished = true; return this; },
+      });
+      await routes.get(route)(req, res);
+      return { status: res.statusCode, upstream: headers.get('x-stream-upstream-error') || null };
+    }
+
+    for (const route of ['/:videoId/hls.m3u8', '/:videoId/hls-proxy']) {
+      assert.deepEqual(await request(route, 502), { status: 502, upstream: '1' });
+      assert.deepEqual(await request(route, new Error('upstream-header-timeout')), { status: 502, upstream: '1' });
+      assert.deepEqual(await request(route, new Error('unexpected application failure')), { status: 502, upstream: null });
     }
   });
 });

@@ -1,7 +1,9 @@
 import { operationalEnvironment } from '../../lib/runtime-config.js';
 import { Readable } from 'stream';
 import { pipeline } from 'stream/promises';
+import type { Response as ExpressResponse } from 'express';
 import { isYouTubeCdnUrl } from '../../extractors.js';
+import { isTransientUpstreamError } from '../../lib/bounded-fetch.js';
 import {
   appendHlsReloadParams,
   rewriteHlsManifest,
@@ -82,6 +84,14 @@ async function readBoundedHlsManifest(response: Response) {
   return Buffer.concat(chunks.map(chunk => Buffer.from(chunk)), total).toString('utf8');
 }
 
+function sendHlsError(res: ExpressResponse, status: number, upstream: boolean) {
+  if (upstream && status >= 500) {
+    res.set('X-Stream-Upstream-Error', '1');
+    res.set('Retry-After', '2');
+  }
+  return res.status(status).end();
+}
+
 function mountHlsRoutes(router) {
   // HLS manifest proxy — rewrites segment URLs to go through our proxy
   router.get('/:videoId/hls.m3u8', async (req, res) => {
@@ -118,7 +128,7 @@ function mountHlsRoutes(router) {
 
       if (!upstream.ok) {
         await upstream.body?.cancel().catch(() => {});
-        return res.status(upstream.status).end();
+        return sendHlsError(res, upstream.status, true);
       }
       const token = typeof req.query.token === 'string' ? req.query.token : '';
       let body = await readBoundedHlsManifest(upstream);
@@ -128,7 +138,7 @@ function mountHlsRoutes(router) {
       res.set('Cache-Control', 'no-cache');
       res.send(body);
     } catch (err) {
-      if (!res.headersSent) res.status(502).end();
+      if (!res.headersSent) sendHlsError(res, 502, isTransientUpstreamError(err));
     }
   });
 
@@ -215,8 +225,7 @@ function mountHlsRoutes(router) {
 
       if (!upstream.ok && upstream.status !== 206) {
         await upstream.body?.cancel().catch(() => {});
-        if (upstream.status >= 500) res.set('Retry-After', '2');
-        return res.status(upstream.status).end();
+        return sendHlsError(res, upstream.status, true);
       }
       res.status(upstream.status);
       const ct = upstream.headers.get('content-type');
@@ -248,7 +257,7 @@ function mountHlsRoutes(router) {
     } catch (err) {
       if (isClientGone(err)) return;
       console.error('[hls-proxy] error:', err.message);
-      if (!res.headersSent) res.status(502).end();
+      if (!res.headersSent) sendHlsError(res, 502, isTransientUpstreamError(err));
     }
   });
 }

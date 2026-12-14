@@ -1,4 +1,4 @@
-import { operationalEnvironment } from './lib/runtime-config.js';
+import { operationalEnvironment, runtimeConfig } from './lib/runtime-config.js';
 import fs from 'fs';
 import path from 'path';
 import os from 'os';
@@ -44,7 +44,10 @@ const CHROMIUM_ROOTS = [
 const FIREFOX_ROOT = path.join(home, '.mozilla/firefox');
 
 function ytdlpBaseArgs() {
-  return ['--no-warnings', '--js-runtimes', JS_RUNTIME, '--user-agent', 'Mozilla/5.0'];
+  const args = ['--no-warnings', '--js-runtimes', JS_RUNTIME, '--user-agent', 'Mozilla/5.0'];
+  const { youtubeProxyUrl } = runtimeConfig.streaming;
+  if (youtubeProxyUrl) args.push('--proxy', youtubeProxyUrl);
+  return args;
 }
 
 function ytdlpArgs() {

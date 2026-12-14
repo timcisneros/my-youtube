@@ -285,6 +285,12 @@ import { merge } from './runtime-utils.js';
       if (!e || self.destroyed || self._serverDown || self._recovering) return;
       console.warn('[player-engine] video error code=' + e.code + ' provider=' + self._providerName);
       self._telemetry.record('video-error', { lastError: 'video-error-' + e.code });
+      if (self._providerName === 'native-hls' && e.code === MediaError.MEDIA_ERR_DECODE) {
+        // Appends and rendition changes cannot clear the media element's decode
+        // error. Let source recovery attach a fresh MediaSource.
+        self._completeNativeTerminalError(nativeTerminalError(self._provider, 'hls-video-decode-error'));
+        return;
+      }
       if (self._provider && self._provider.handleVideoError) {
         self._setRecovering(true);
         self._provider.handleVideoError(e).then(function () {

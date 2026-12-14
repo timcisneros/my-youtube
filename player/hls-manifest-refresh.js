@@ -12,13 +12,29 @@ import {
   settleHlsPlaylistFetch,
 } from './manifest-refresh.js';
 import { abortError, clonePlain } from './media-utils.js';
-import { MIN_BUFFER_AHEAD } from './playback-config.js';
+import { MIN_BUFFER_AHEAD, SEGMENT_REQUEST_TIMEOUT_MS } from './playback-config.js';
 import { countKeys, wait } from './runtime-utils.js';
+
+function hlsReloadTimeoutMs(url, track, targetDuration, scheduledRefresh) {
+  var timeoutMs = Math.max(1500, Math.min(10000, (targetDuration || 2) * 2000));
+  if (!scheduledRefresh || track.serverControl?.canBlockReload) return timeoutMs;
+  try {
+    var parsed = new URL(url, window.location.href);
+    if (parsed.origin === window.location.origin && /^\/api\/stream\/[^/]+\/hls-proxy$/.test(parsed.pathname)) {
+      // Proxied playlists share the upstream queue and connection deadline
+      // with media segments. Wait for the proxy to finish or report an error.
+      return SEGMENT_REQUEST_TIMEOUT_MS;
+    }
+  } catch (err) {
+    return timeoutMs;
+  }
+  return timeoutMs;
+}
 
 export function fetchHlsReloadPlaylist(url, track, useDeliveryDirectives, timeoutMs, signal) {
   var self = this;
   var requestUrl = useDeliveryDirectives ? hlsBlockingReloadUrl(url, track) : url;
-  var requestOptions = timeoutMs || signal ? { timeoutMs: timeoutMs, signal: signal } : undefined;
+  var requestOptions = { timeoutMs: timeoutMs, signal: signal, holdOnTimeout: false };
   if (requestUrl === url) return this._fetchPlaylistText(url, requestOptions);
   this.blockingReloadRequestCount++;
   return this._fetchPlaylistText(requestUrl, requestOptions).then(function (text) {
@@ -43,7 +59,7 @@ export function refreshHlsAudioOnlyPlaylist(reason) {
   this.playlistRefreshGeneration = refreshGeneration;
   var beforeAudio = hlsDeliveryCursor(selectedAudio);
   var blockingRefresh = this.live && (reason === 'live' || reason === 'live-low-buffer');
-  var refreshTimeoutMs = Math.max(1500, Math.min(10000, (selectedAudio.targetDuration || this.targetDuration || 2) * 2000));
+  var refreshTimeoutMs = hlsReloadTimeoutMs(selectedAudio.url, selectedAudio, selectedAudio.targetDuration || this.targetDuration, blockingRefresh);
   var refreshPromise = this._fetchReloadPlaylist(
     selectedAudio.url,
     selectedAudio,
@@ -139,15 +155,15 @@ export function refreshHlsMediaPlaylist(reason, recoveryTrackKind) {
     var beforeVideo = hlsDeliveryCursor(self);
     var beforeAudio = hlsDeliveryCursor(selectedAudio);
     var blockingRefresh = self.live && (reason === 'live' || reason === 'live-low-buffer');
-    var refreshTimeoutMs = Math.max(1500, Math.min(10000, (self.targetDuration || 2) * 2000));
-    var videoPlaylist = self._fetchReloadPlaylist(selectedVariant.url, self, blockingRefresh, refreshTimeoutMs, transitionSignal);
-    var audioPlaylist = selectedAudio && selectedAudio.url
-      ? self._fetchReloadPlaylist(selectedAudio.url, selectedAudio, blockingRefresh, refreshTimeoutMs, transitionSignal)
-      : Promise.resolve(null);
-    var videoFetch = settleHlsPlaylistFetch(videoPlaylist, 'video', refreshTimeoutMs);
-    var audioFetch = selectedAudio && selectedAudio.url
-      ? settleHlsPlaylistFetch(audioPlaylist, 'audio', refreshTimeoutMs)
-      : Promise.resolve(null);
+    var videoTimeoutMs = hlsReloadTimeoutMs(selectedVariant.url, self, self.targetDuration, blockingRefresh);
+    var videoPlaylist = self._fetchReloadPlaylist(selectedVariant.url, self, blockingRefresh, videoTimeoutMs, transitionSignal);
+    var videoFetch = settleHlsPlaylistFetch(videoPlaylist, 'video', videoTimeoutMs);
+    var audioFetch = Promise.resolve(null);
+    if (selectedAudio && selectedAudio.url) {
+      var audioTimeoutMs = hlsReloadTimeoutMs(selectedAudio.url, selectedAudio, self.targetDuration, blockingRefresh);
+      var audioPlaylist = self._fetchReloadPlaylist(selectedAudio.url, selectedAudio, blockingRefresh, audioTimeoutMs, transitionSignal);
+      audioFetch = settleHlsPlaylistFetch(audioPlaylist, 'audio', audioTimeoutMs);
+    }
     return Promise.all([videoFetch, audioFetch]).then(function (fetches) {
       if (
         refreshGeneration !== self.playlistRefreshGeneration

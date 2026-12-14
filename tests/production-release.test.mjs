@@ -1,10 +1,14 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { chmodSync, copyFileSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { once } from 'node:events';
+import { request } from 'node:http';
+import { connect, createServer, Socket } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { test } from 'node:test';
 import { mkdtempSync } from 'node:fs';
+import { createYouTubeIpv6Relay } from '../scripts/youtube-ipv6-relay.ts';
 
 const repositoryRoot = resolve(import.meta.dirname, '..');
 const releaseScript = join(repositoryRoot, 'deploy', 'production-release.sh');
@@ -28,6 +32,12 @@ function createHarness() {
   const dockerMock = `#!/bin/sh
 printf '%s|%s|%s\\n' "\${RELEASE_SHA:-unset}" "\${DATABASE_MIGRATION_PHASE:-unset}" "$*" >> "$RELEASE_TEST_LOG"
 case " $* " in
+  *" config --services "*)
+    if [ "$TEST_IPV6_RELAY" = 1 ]; then echo youtube_ipv6; fi
+    ;;
+  *" up -d --no-deps --wait --wait-timeout 35 youtube_ipv6 "*)
+    if [ "$FAIL_IPV6_RELAY" = 1 ]; then exit 1; fi
+    ;;
   *" up -d --no-deps web_blue "*) printf '%s\\n' "$WEB_BLUE_RELEASE" > "$RELEASE_TEST_LOG.web_blue" ;;
   *" up -d --no-deps web_green "*) printf '%s\\n' "$WEB_GREEN_RELEASE" > "$RELEASE_TEST_LOG.web_green" ;;
   *" ps --quiet web_blue "*) printf '%s\\n' web_blue ;;
@@ -147,6 +157,72 @@ test('production release keeps the healthy app serving while validating the inac
   assert.ok(migrate < candidate, 'migration should finish before candidate startup');
   assert.ok(candidate < edge, 'the candidate should be healthy before the gateway publishes it');
   assert.doesNotMatch(log, /stop edge web_(?:blue|green)/);
+  assert.doesNotMatch(log, /up .* youtube_ipv6/);
+});
+
+test('production release waits for the enabled IPv6 relay before starting the new slot', t => {
+  const harness = createHarness();
+  t.after(() => rmSync(harness.root, { recursive: true, force: true }));
+  const healthy = 'a'.repeat(40);
+  const candidate = 'b'.repeat(40);
+  harness.run('deploy', healthy, { TEST_IPV6_RELAY: '1' });
+  const before = harness.log().length;
+  assert.throws(() => harness.run('deploy', candidate, { TEST_IPV6_RELAY: '1', FAIL_IPV6_RELAY: '1' }));
+  assert.equal(harness.state('current'), healthy);
+  assert.doesNotMatch(harness.log().slice(before), /up .* web_green/);
+  const log = harness.log();
+  assert.ok(log.indexOf('up -d --no-deps --wait --wait-timeout 35 youtube_ipv6') < log.indexOf('up -d --no-deps web_blue'));
+});
+
+async function listenLocally(t, server) {
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => server.close());
+  return server.address().port;
+}
+
+function openTunnel(port, target) {
+  return new Promise((resolve, reject) => {
+    const req = request({ method: 'CONNECT', host: '127.0.0.1', port, path: target });
+    req.once('error', reject);
+    req.once('connect', (response, socket) => resolve({ status: response.statusCode, socket }));
+    req.end();
+  });
+}
+
+test('the private relay forwards only YouTube HTTPS tunnels over IPv6', async t => {
+  const echoPort = await listenLocally(t, createServer(socket => socket.once('data', chunk => socket.end(chunk))));
+  const destinations = [];
+  const port = await listenLocally(t, createYouTubeIpv6Relay(options => {
+    destinations.push(options);
+    return connect({ host: '127.0.0.1', port: echoPort });
+  }));
+
+  for (const target of ['youtube.com.example.org:443', 'youtube.com:80', '127.0.0.1:443', '0.999.0.999:443']) {
+    const denied = await openTunnel(port, target);
+    denied.socket.destroy();
+    assert.equal(denied.status, 403);
+  }
+  assert.deepEqual(destinations, []);
+
+  const tunnel = await openTunnel(port, 'R1.GOOGLEVIDEO.COM:443');
+  t.after(() => tunnel.socket.destroy());
+  assert.equal(tunnel.status, 200);
+  const packet = once(tunnel.socket, 'data');
+  tunnel.socket.write('media');
+  assert.equal((await packet)[0].toString(), 'media');
+  assert.deepEqual(destinations, [{ port: 443, host: 'r1.googlevideo.com', family: 6 }]);
+});
+
+test('the private relay reports an IPv6 connection failure without direct fallback', async t => {
+  const port = await listenLocally(t, createYouTubeIpv6Relay(() => {
+    const upstream = new Socket();
+    process.nextTick(() => upstream.destroy(new Error('IPv6 unavailable')));
+    return upstream;
+  }));
+  const tunnel = await openTunnel(port, 'www.youtube.com:443');
+  tunnel.socket.destroy();
+  assert.equal(tunnel.status, 502);
 });
 
 test('production release rejects a healthy response from the previous slot', t => {

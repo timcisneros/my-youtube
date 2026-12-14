@@ -213,7 +213,7 @@ import {
   evictExpiredHlsLiveSegments,
   hlsStartupMediaWorkInFlight,
 } from './hls-manifest-refresh.js';
-import { resumeHlsAfterServerRecovery, reportHlsStall } from './provider-stall-recovery.js';
+import { hlsLiveRefillTimeRemaining, resumeHlsAfterServerRecovery, reportHlsStall } from './provider-stall-recovery.js';
 import {
   appendHlsTrackInitIfNeeded,
   restoreHlsTrackSourceBuffer,
@@ -270,6 +270,7 @@ function NativeHlsProvider(host, playlistUrl) {
   this.bandwidthTtfbAccumulator = 0;
   this.bandwidthTtfbWeight = 0;
   this.lastSwitchAt = 0;
+  this.autoSwitchRetryAt = 0;
   this.variantSwitchInFlight = false;
   this.pendingManualVariantSwitch = null;
   this.pendingAudioTrackSwitch = null;
@@ -1055,6 +1056,19 @@ NativeHlsProvider.prototype._rollbackTrackTransition = rollbackHlsTrackTransitio
 
 NativeHlsProvider.prototype._flushPendingTrackSwitch = flushPendingHlsTrackSwitch;
 
+function hlsBufferAheadAt(provider, target, tolerance) {
+  var ahead = getBufferAheadAt(provider.video, target, tolerance);
+  if (provider.startupBufferComplete) return ahead;
+  // MSE can expose the first appended track until both tracks have data.
+  if (provider.sb && !provider.suppressedVideoGapTrack) {
+    ahead = Math.min(ahead, getBufferAheadAt(provider.sb, target, tolerance));
+  }
+  if (provider.audioSb && !provider.suppressedAudioGapTrack) {
+    ahead = Math.min(ahead, getBufferAheadAt(provider.audioSb, target, tolerance));
+  }
+  return ahead;
+}
+
 NativeHlsProvider.prototype._tick = function (force) {
   var hasScheduledMedia = this.audioOnly ? this.audioSegments.length : this.segments.length;
   if (this.destroyed || (!this.sb && !this.audioSb) || !hasScheduledMedia) return;
@@ -1064,7 +1078,7 @@ NativeHlsProvider.prototype._tick = function (force) {
   if (endedVodSchedulerIsIdle(this)) return;
   this._updateLivePositionStats();
   this._jumpSmallGap();
-  var ahead = getBufferAhead(this.video);
+  var ahead = hlsBufferAheadAt(this, this.video.currentTime, 0.5);
   this._maybeRefreshLiveLowBuffer(ahead);
   if (this._recoverLiveWindowDrift(ahead)) return;
   if (this.variantSwitchInFlight || this.trackTransitionInFlight) return;
@@ -1115,13 +1129,13 @@ NativeHlsProvider.prototype._buildSegmentCandidates = function (windowGoal, trac
   var goal = windowGoal || this._bufferAheadGoal();
   var readyGoal = Math.min(goal, this._bufferAheadGoal());
   // Do not let future media divide the connection with the only video/audio
-  // fragments capable of producing the first frame. Once any media covers
+  // fragments capable of producing the first frame. Once playable media covers
   // the startup target, allow the following segment through: a resume point
   // near the end of a segment may otherwise leave less than 100ms ahead and
   // keep the scheduler pinned to an already-appended segment forever.
   var startupCriticalOnly = (!this.startupBufferComplete || this.seekBufferPending)
-    && getBufferAheadAt(this.video, startupReadinessTarget(this), 0.05) < 0.001
-    && getBufferAhead(this.video) < 0.1;
+    && hlsBufferAheadAt(this, startupReadinessTarget(this), 0.05) < 0.001
+    && hlsBufferAheadAt(this, this.video.currentTime, 0.5) < 0.1;
   var candidates = [];
   tracks = tracks || this._mediaTracks();
   for (var i = 0; i < tracks.length; i++) {
@@ -1140,7 +1154,7 @@ NativeHlsProvider.prototype._buildSegmentCandidates = function (windowGoal, trac
       var priority = segmentPriority(seg, trackStart, readyGoal);
       var startupDependency = this.live && this.lowLatencyPlaylist
         ? seg.start <= ct + 0.05 && seg.end > trackStart - 0.05
-        : priority === 0;
+        : priority === 0 && (!this.live || seg.end > trackStart);
       if (startupCriticalOnly && !startupDependency) continue;
       candidates.push({ track: track, seg: seg, priority: priority });
     }
@@ -2371,7 +2385,7 @@ NativeHlsProvider.prototype._checkBufferMilestones = function () {
   // declared EXTINF duration. Treat a 50ms margin as satisfying the goal so
   // startup does not remain pinned to the first live segment forever.
   var readinessTarget = startupReadinessTarget(this);
-  var bufferedAhead = getBufferAheadAt(this.video, readinessTarget, 0.5);
+  var bufferedAhead = hlsBufferAheadAt(this, readinessTarget, 0.5);
   var ready = bufferedAhead > 0 && bufferedAhead + 0.05 >= startupBufferRequirement(this, goal);
   if (ready && !this.startupBufferComplete) {
     markStartupBufferReady(this);
@@ -2982,6 +2996,11 @@ NativeHlsProvider.prototype._switchVariant = function (variant, clearBuffer, rea
     return self._rollbackTrackTransition(transaction).then(function () {
       self._finishTrackTransition(transaction, false);
       self.variantSwitchInFlight = false;
+      if (err?.name !== 'AbortError' && (reason === 'low-buffer' || reason === 'bandwidth' || reason === 'dropped-frames')) {
+        // Give the restored rendition time to refill before trying another
+        // automatic switch that would cancel its media requests.
+        self.autoSwitchRetryAt = performance.now() + Math.max(ABR_SWITCH_COOLDOWN_MS, (self.targetDuration || 0) * 2000);
+      }
       if (self._flushPendingTrackSwitch()) return;
       if (reason === 'quota-recovery' || reason === 'append-recovery' || reason === 'stall-recovery') self._handleFatal(err);
       else self._tick(true);
@@ -3020,7 +3039,21 @@ NativeHlsProvider.prototype._maybeSwitchAuto = function () {
   if (this._videoTrack?._appendOwner) return;
   if (this.audioOnly || this.suppressedVideoGapTrack || this.qualityReplacementInFlight || !this.host.abrConfig.enabled || this.variantSwitchInFlight || this.trackTransitionInFlight || this.variants.length < 2 || !this.activeVariant) return;
   if (!automaticAbrSwitchHasRunway(this)) return;
+  if (!this.startupBufferComplete && this.audioSb && !this.suppressedAudioGapTrack) {
+    var startupTarget = startupReadinessTarget(this);
+    // With the first video segment ready, a variant switch would cancel
+    // the audio request that can make the buffered video playable.
+    if (getBufferAheadAt(this.sb, startupTarget, 0.5) > 0
+      && getBufferAheadAt(this.audioSb, startupTarget, 0.5) <= 0) return;
+  }
   var now = performance.now();
+  var ahead = getBufferAhead(this.video);
+  // A downgrade would cancel the fragment that can refill a stalled playhead.
+  if (hlsLiveRefillTimeRemaining(this, ahead) > 0) return;
+  if (this.autoSwitchRetryAt) {
+    if (now < this.autoSwitchRetryAt || (ahead < ABR_DOWNGRADE_BUFFER && countKeys(this.activeRanges))) return;
+    this.autoSwitchRetryAt = 0;
+  }
   if (sampleFramePressure(this, now)) {
     var smootherVariant = this._lowerVariant();
     if (smootherVariant) {
@@ -3029,7 +3062,6 @@ NativeHlsProvider.prototype._maybeSwitchAuto = function () {
       return;
     }
   }
-  var ahead = getBufferAhead(this.video);
   var abr = this.host.abrConfig || {};
   var downgradeFactor = abr.bandwidthDowngradeTarget || 0.95;
   var currentSustainable = (this.activeVariant.bandwidth || 0)

@@ -1,3 +1,5 @@
+import { createHash } from 'node:crypto';
+
 type RuntimeEnvironment = NodeJS.ProcessEnv;
 type WorkerCapability = 'extraction' | 'downloads' | 'rss-refresh' | 'playlist-refresh';
 
@@ -139,6 +141,10 @@ function loadRuntimeConfig(env: RuntimeEnvironment = process.env) {
   if (production && !validProductionSecret(sessionSecret)) {
     throw new Error('Production requires SESSION_SECRET with at least 32 non-placeholder characters');
   }
+  const releaseSha = textValue(env, 'APP_RELEASE_SHA');
+  if (releaseSha && !/^[0-9a-f]{40}$/.test(releaseSha)) {
+    throw new Error('APP_RELEASE_SHA must be a full lowercase hexadecimal commit SHA');
+  }
 
   const redisUrl = optionalUrl(env, 'REDIS_URL', ['redis:', 'rediss:']);
   const cacheRedisUrl = optionalUrl(env, 'CACHE_REDIS_URL', ['redis:', 'rediss:']) || redisUrl;
@@ -155,6 +161,10 @@ function loadRuntimeConfig(env: RuntimeEnvironment = process.env) {
       || parsedPublicBaseUrl.pathname !== '/' || parsedPublicBaseUrl.search || parsedPublicBaseUrl.hash) {
       throw new Error('PUBLIC_BASE_URL must be an HTTP(S) origin without credentials, path, query, or fragment');
     }
+  }
+  const youtubeProxyUrl = optionalUrl(env, 'YOUTUBE_UPSTREAM_PROXY_URL', ['http:', 'https:']);
+  if (youtubeProxyUrl && new URL(youtubeProxyUrl).origin + '/' !== youtubeProxyUrl) {
+    throw new Error('YOUTUBE_UPSTREAM_PROXY_URL must be an HTTP(S) origin without credentials, path, query, or fragment');
   }
   const downloadStorageMode = textValue(env, 'DOWNLOAD_STORAGE_MODE', 'local').toLowerCase();
   if (downloadStorageMode !== 'local') {
@@ -198,6 +208,7 @@ function loadRuntimeConfig(env: RuntimeEnvironment = process.env) {
       production,
       fixtureMode: booleanValue(env, 'PLAYER_FIXTURES'),
       deploymentProfile: textValue(env, 'DEPLOYMENT_PROFILE'),
+      releaseSha,
     }),
     http: Object.freeze({
       port: integerValue(env, 'PORT', 3000, 1, 65_535),
@@ -287,6 +298,11 @@ function loadRuntimeConfig(env: RuntimeEnvironment = process.env) {
       maximumSeries: integerValue(env, 'MAX_METRIC_SERIES', 2_000, 100, 1_000_000),
     }),
     streaming: Object.freeze({
+      youtubeProxyUrl,
+      // Signed formats from a different egress can fail even while fresh.
+      youtubeProxyCacheSuffix: youtubeProxyUrl
+        ? '-' + createHash('sha256').update(youtubeProxyUrl).digest('hex').slice(0, 16)
+        : '',
       basicExtractionTtlMs: integerValue(env, 'BASIC_EXTRACTION_TTL_MS', 45_000, 1_000, 600_000),
       dispatcherConnections: streamingDispatcherConnections,
       outboundGlobalConcurrency: integerValue(

@@ -7,7 +7,7 @@ import { execFile } from 'child_process';
 import { promisify } from 'util';
 import os from 'os';
 import { withYtSlot } from './youtube/shared.js';
-import { readJsonBounded, readTextBounded } from './lib/bounded-fetch.js';
+import { fetchUpstream, readJsonBounded, readTextBounded } from './lib/bounded-fetch.js';
 import { parseEmbeddedJsonBuffer } from './lib/upstream-parser.js';
 import { normalizeInnertubePlayerResponse } from './lib/innertube-player.js';
 import { classifyPermanentYouTubeUnavailable } from './lib/extraction-errors.js';
@@ -100,7 +100,7 @@ function remainingTimeout(options, capMs) {
 async function performClientVersionRefresh() {
   const request = requestController(undefined, 8000);
   try {
-    const resp = await fetch('https://www.youtube.com/', {
+    const resp = await fetchUpstream('https://www.youtube.com/', {
       signal: request.signal,
       headers: { 'User-Agent': USER_AGENT, 'Accept-Language': 'en' },
     });
@@ -247,7 +247,7 @@ async function extractViaInnertube(videoId, options: ExtractorOptions = {}) {
 
     const request = requestController(options.signal, remainingTimeout(options, 12000));
     try {
-      const resp = await fetch(`https://www.youtube.com/youtubei/v1/player?key=${INNERTUBE_KEY}`, {
+      const resp = await fetchUpstream(`https://www.youtube.com/youtubei/v1/player?key=${INNERTUBE_KEY}`, {
         method: 'POST',
         signal: request.signal,
         headers: {
@@ -327,7 +327,7 @@ async function fetchLiveStoryboardSpec(videoId: string, options: LiveStoryboardO
     const data = await runRequest(async () => {
       const request = requestController(options.signal, remainingTimeout(options, 10_000));
       try {
-        const resp = await fetch(`https://www.youtube.com/youtubei/v1/player?key=${INNERTUBE_KEY}`, {
+        const resp = await fetchUpstream(`https://www.youtube.com/youtubei/v1/player?key=${INNERTUBE_KEY}`, {
           method: 'POST',
           signal: request.signal,
           headers: {
@@ -388,7 +388,7 @@ async function fetchScheduledStart(videoId: string, parentSignal?: AbortSignal):
     return await withYtSlot(async () => {
       const request = requestController(parentSignal, 6000);
       try {
-        const resp = await fetch(`https://www.youtube.com/youtubei/v1/player?key=${INNERTUBE_KEY}`, {
+        const resp = await fetchUpstream(`https://www.youtube.com/youtubei/v1/player?key=${INNERTUBE_KEY}`, {
           method: 'POST',
           signal: request.signal,
           headers: { 'Content-Type': 'application/json', 'User-Agent': USER_AGENT, 'X-Goog-Visitor-Id': visitorData },
