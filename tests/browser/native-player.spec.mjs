@@ -1649,6 +1649,50 @@ test('watch failover retries the same protocol with fresh URLs before avoiding i
   await expect(page.locator('.player-error')).toHaveCount(0);
 });
 
+test('watch rebuilds an HLS MediaSource after Chromium reports a fatal decode error', async ({ page }) => {
+  const recoveryRequests = [];
+  await page.route('**/api/stream/PLAYERTEST1/dash.mpd**', route => {
+    const query = new URL(route.request().url()).searchParams;
+    if (query.has('refresh')) recoveryRequests.push(query.get('avoid'));
+    if (query.get('avoid')) {
+      return route.fulfill({ status: 503, json: { error: 'This stream has no other protocol' } });
+    }
+    return route.fulfill({
+      json: { source: { type: 'hls', url: '/api/stream/PLAYERTEST1/hls.m3u8?fixtureHls=live' } },
+    });
+  });
+  await page.route('**/watch/details?v=PLAYERTEST1', route => route.fulfill({ json: { detailsComplete: true } }));
+  await page.route('**/api/events/video-details/PLAYERTEST1', route => route.fulfill({ status: 204 }));
+  await page.routeWebSocket('**/ws/status?*', () => {});
+  await page.goto('/auth/login');
+  await page.setContent([
+    '<nav><span id="stream-via"></span><span id="load-timer"></span></nav>',
+    '<div class="player-embed" id="player-container"><div class="player-loading"></div>',
+    '<video id="player" class="player-video" muted playsinline></video></div>',
+    '<template id="player-bootstrap">', JSON.stringify({
+      videoId: 'PLAYERTEST1', title: 'Fatal HLS decode fixture', liveStatus: 'is_live',
+    }), '</template>',
+  ].join(''));
+  await loadWatchPlayerRuntime(page);
+
+  const generation = await page.waitForFunction(() => {
+    const engine = window._playerEngine;
+    const video = document.querySelector('#player');
+    const mediaSource = engine?._provider?.mediaSource;
+    if (!video.getVideoPlaybackQuality().totalVideoFrames || mediaSource?.readyState !== 'open'
+      || [...mediaSource.sourceBuffers].some(buffer => buffer.updating)) return false;
+    mediaSource.endOfStream('decode');
+    return engine._loadGeneration;
+  });
+  await page.waitForFunction(previousGeneration => {
+    const engine = window._playerEngine;
+    const video = document.querySelector('#player');
+    return engine?._loadGeneration > previousGeneration && engine._providerName === 'native-hls'
+      && !video.error && !video.paused && video.getVideoPlaybackQuality().totalVideoFrames > 0;
+  }, await generation.jsonValue(), { timeout: 10_000 });
+  expect(recoveryRequests).toEqual([null]);
+});
+
 test('recovery tickets expose typed source retry policy instead of page error parsing', async ({ page }) => {
   await page.setContent('<video id="video"></video>');
   await page.addScriptTag({ content: 'window.__disablePlayerTelemetry = true;' });

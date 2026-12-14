@@ -203,6 +203,13 @@ start_slot() {
   wait_for_service "web_$slot"
 }
 
+start_upstream_relay() {
+  services=$(compose config --services) || return 1
+  if printf '%s\n' "$services" | grep -qx youtube_ipv6; then
+    compose up -d --no-deps --wait --wait-timeout 35 youtube_ipv6
+  fi
+}
+
 rollback_after_failure() {
   status=$?
   trap - EXIT INT TERM
@@ -252,6 +259,7 @@ deploy_release() {
   find "$deploy_dir/backups" -type f -name 'app-data-*.tar.gz' -mtime +30 -delete
 
   compose run --rm --no-deps migrate
+  start_upstream_relay
   start_slot "$target_slot"
 
   if [ -z "$active_slot" ]; then

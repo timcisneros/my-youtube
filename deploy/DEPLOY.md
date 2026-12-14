@@ -72,6 +72,15 @@ docker login ghcr.io
 Keep TLS at the host reverse proxy or tunnel and forward it to
 `127.0.0.1:8080` (or `PRODUCTION_PORT`). The app port itself is never published.
 
+On a host with working Docker IPv6 egress, set `COMPOSE_PROFILES=youtube-ipv6`
+and `YOUTUBE_UPSTREAM_PROXY_URL=http://youtube_ipv6:3128` in `.env.production`
+to use the internal YouTube relay. The relay accepts HTTPS tunnels to the app's
+YouTube upstreams and has no published ports or access to the application
+volume. The controller starts it and verifies a YouTube request over IPv6 before
+starting the candidate web slot. After the first rollout, set
+`YOUTUBE_IPV6_RELAY_RELEASE` to the deployed commit to keep the relay running
+across application releases. Upgrade that pin when deploying relay changes.
+
 ### GitHub production environment
 
 Create a GitHub environment named `production` and configure:

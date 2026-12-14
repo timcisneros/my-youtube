@@ -7,6 +7,7 @@ import { fetch as undiciFetch, ProxyAgent, type RequestInit as UndiciRequestInit
 import { incrementMetric, observeMetric } from './performance-metrics.js';
 import { runtimeConfig } from './runtime-config.js';
 import { parseJsonBuffer } from './upstream-parser.js';
+import { isYouTubeUpstream } from './youtube-upstream.js';
 
 interface BoundedFetchOptions {
   headerTimeoutMs?: number;
@@ -17,12 +18,6 @@ interface TransientRetryOptions {
   attempts?: number;
   baseDelayMs?: number;
   signal?: AbortSignal;
-}
-
-function isYouTubeUpstream(url: URL) {
-  return url.protocol === 'https:' && !url.port
-    && (/^([a-z0-9-]+\.)*(youtube|googlevideo|ytimg|ggpht|googleusercontent)\.com$/.test(url.hostname)
-      || url.hostname === 'youtubei.googleapis.com');
 }
 
 const youtubeProxy = runtimeConfig.streaming.youtubeProxyUrl

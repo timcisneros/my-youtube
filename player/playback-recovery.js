@@ -21,7 +21,7 @@ function playbackFailureSourceRetryPolicy(code, kind, recoveryAction, permanent)
   // Classification belongs at the engine boundary where raw provider and
   // transport errors become the typed failure contract. Page orchestration
   // must never infer recovery behavior by parsing an error message.
-  if (kind === 'authentication'
+  if (kind === 'authentication' || code === 'hls-video-decode-error'
     || /(?:range-http-(?:401|403|404|410)|segment-http-(?:401|403|404|410)|signed-url|url-expir)/i.test(String(code || ''))) {
     return 'refresh-current';
   }

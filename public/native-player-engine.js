@@ -3424,7 +3424,7 @@
   }
   function playbackFailureSourceRetryPolicy(code, kind, recoveryAction, permanent) {
     if (permanent || recoveryAction === "terminal") return "none";
-    if (kind === "authentication" || /(?:range-http-(?:401|403|404|410)|segment-http-(?:401|403|404|410)|signed-url|url-expir)/i.test(String(code || ""))) {
+    if (kind === "authentication" || code === "hls-video-decode-error" || /(?:range-http-(?:401|403|404|410)|segment-http-(?:401|403|404|410)|signed-url|url-expir)/i.test(String(code || ""))) {
       return "refresh-current";
     }
     return "avoid-current";
@@ -15743,6 +15743,10 @@
         if (!e || self.destroyed || self._serverDown || self._recovering) return;
         console.warn("[player-engine] video error code=" + e.code + " provider=" + self._providerName);
         self._telemetry.record("video-error", { lastError: "video-error-" + e.code });
+        if (self._providerName === "native-hls" && e.code === MediaError.MEDIA_ERR_DECODE) {
+          self._completeNativeTerminalError(nativeTerminalError(self._provider, "hls-video-decode-error"));
+          return;
+        }
         if (self._provider && self._provider.handleVideoError) {
           self._setRecovering(true);
           self._provider.handleVideoError(e).then(function() {
