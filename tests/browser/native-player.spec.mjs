@@ -3531,6 +3531,94 @@ test('native video element recovery success remains native and non-terminal', as
   expect(state.stats.recoveryCount).toBe(1);
 });
 
+for (const [mode, manifest] of [['dash', 'dash.mpd'], ['hls', 'hls.m3u8?fixtureHls=1']]) {
+  test(`managed-only browser plays ${mode} with remote playback disabled before attachment`, async ({ page }) => {
+    await page.goto('/auth/login');
+    await setPlayerContent(page, '<video id="player" muted playsinline></video>');
+    const state = await page.evaluate(async (manifest) => {
+      const video = document.getElementById('player');
+      video.muted = true;
+      // Use the browser's real buffer implementation under the iPhone-only API name.
+      Object.defineProperty(window, 'ManagedMediaSource', { configurable: true, value: window.MediaSource });
+      Object.defineProperty(window, 'MediaSource', { configurable: true, value: undefined });
+      const src = Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype, 'src');
+      let disabledAtAttach = false;
+      Object.defineProperty(video, 'src', {
+        get: src.get,
+        set(url) {
+          if (url.startsWith('blob:')) disabledAtAttach = this.disableRemotePlayback;
+          src.set.call(this, url);
+        },
+      });
+      const engine = new window.PlayerEngine(video, { videoId: 'PLAYERTEST1' });
+      await engine.init();
+      await engine.load('/api/stream/PLAYERTEST1/' + manifest);
+      await video.play();
+      const provider = window._playerProvider;
+      const width = video.videoWidth;
+      await engine.unload();
+      return { provider, width, disabledAtAttach, restored: !video.disableRemotePlayback, standard: typeof window.MediaSource };
+    }, manifest);
+    expect(state).toMatchObject({ provider: 'native-' + mode, disabledAtAttach: true, restored: true, standard: 'undefined' });
+    expect(state.width).toBeGreaterThan(0);
+  });
+}
+
+test('without either media source API, network and inline DASH use the authenticated MP4', async ({ page }) => {
+  const tokens = [];
+  await page.route('**/api/stream/PLAYERTEST1/progressive?*', route => {
+    const url = new URL(route.request().url());
+    tokens.push(url.searchParams.get('token'));
+    url.pathname += '.mp4';
+    return route.continue({ url: url.href });
+  });
+  await page.goto('/auth/login');
+  await setPlayerContent(page, '<video id="player" muted playsinline></video>');
+  const results = await page.evaluate(async () => {
+    Object.defineProperty(window, 'MediaSource', { configurable: true, value: undefined });
+    Object.defineProperty(window, 'ManagedMediaSource', { configurable: true, value: undefined });
+    const video = document.getElementById('player');
+    video.muted = true;
+    const engine = new window.PlayerEngine(video, { videoId: 'PLAYERTEST1', streamToken: 'fixture-token' });
+    await engine.init();
+    const manifest = '/api/stream/PLAYERTEST1/dash.mpd';
+    const text = await (await fetch(manifest)).text();
+    const results = [];
+    for (const url of [manifest, 'data:application/dash+xml;base64,' + btoa(text)]) {
+      await engine.load(url);
+      await video.play();
+      results.push([window._playerProvider, engine.getPlayer().getStats().mode, video.videoWidth > 0]);
+      await engine.unload();
+    }
+    return results;
+  });
+  expect(results).toEqual([['native-url', 'progressive', true], ['native-url', 'progressive', true]]);
+  expect(tokens.length).toBeGreaterThanOrEqual(2);
+  expect(new Set(tokens)).toEqual(new Set(['fixture-token']));
+});
+
+test('without either media source API, a live manifest selects native HLS and unrelated URLs stay unsupported', async ({ page }) => {
+  await page.goto('/auth/login');
+  await setPlayerContent(page, '<video id="player" muted playsinline></video>');
+  await page.route('**/unrelated.mpd', route => route.fulfill({ contentType: 'application/dash+xml', body: '<MPD type="static"/>' }));
+  const state = await page.evaluate(async () => {
+    Object.defineProperty(window, 'MediaSource', { configurable: true, value: undefined });
+    Object.defineProperty(window, 'ManagedMediaSource', { configurable: true, value: undefined });
+    const video = document.getElementById('player');
+    video.canPlayType = type => /mpegurl|mp4/i.test(type) ? 'probably' : '';
+    const engine = new window.PlayerEngine(video, { videoId: 'PLAYERTEST1' });
+    await engine.init();
+    const sources = [];
+    engine._loadResolvedSource = source => sources.push(source);
+    await engine.load('data:application/dash+xml;base64,' + btoa('<MPD type="dynamic"/>'));
+    const error = await engine.load('/unrelated.mpd').catch(err => err.message);
+    engine.destroy();
+    return { sources, error };
+  });
+  expect(state.sources).toEqual([{ type: 'hls', url: '/api/stream/PLAYERTEST1/hls.m3u8' }]);
+  expect(state.error).toBe('mse-unavailable');
+});
+
 test('native load MSE unavailable stays native with explicit terminal reason', async ({ page }) => {
   const shakaRequests = [];
   await page.route('**/vendor/shaka/shaka-player.compiled.js', route => {
@@ -3545,6 +3633,7 @@ test('native load MSE unavailable stays native with explicit terminal reason', a
       configurable: true,
       value: null,
     });
+    Object.defineProperty(window, 'ManagedMediaSource', { configurable: true, value: null });
     const video = document.getElementById('player');
     video.canPlayType = () => '';
     const engine = new window.PlayerEngine(video, { videoId: 'TESTVIDEO01', streamToken: 'test-token' });
