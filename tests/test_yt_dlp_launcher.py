@@ -52,6 +52,102 @@ class LauncherTests(unittest.TestCase):
         self.assertEqual(result['formats'], [{'format_id': '18'}])
         self.assertEqual(launcher['CompactCaptions']().run({}), ([], {}))
 
+    def test_layout_matches_track_length_and_rejects_ambiguous_data(self):
+        def track(size, end):
+            return {'itag': 140, 'contentLength': str(size),
+                    'initRange': {'start': '0', 'end': '9'},
+                    'indexRange': {'start': '10', 'end': str(end)}}
+        ranges = launcher['capture_ranges']([track(500, 30), track(600, 31), track(600, 32), {}])
+        self.assertEqual(ranges[('140', '500')], ('0-9', '10-30'))
+        self.assertIsNone(ranges[('140', '600')])
+        self.assertNotIn(('140', '700'), ranges)
+
+    def test_only_use_complete_vod_results(self):
+        class TestYdl:
+            def add_info_extractor(self, ie):
+                ie.ranges = {('140', '200'): ('0-5', '6-20')}
+
+            def extract_info(self, *args, **kwargs):
+                return self.info
+
+            def sanitize_info(self, info, **kwargs):
+                return info
+        ydl = TestYdl()
+        audio = {'format_id': '140-drc', 'filesize': 200, 'protocol': 'https',
+                 'url': 'https://example.org/a', 'ext': 'm4a', 'vcodec': 'none'}
+        video = {'format_id': '134', 'protocol': 'https', 'url': 'https://example.org/v',
+                 'ext': 'mp4', 'acodec': 'none'}
+        start = launcher['startup_info']
+        ydl.info = {'id': 'example1234', 'duration': 65, 'live_status': 'not_live', 'formats': [audio, video]}
+        self.assertEqual(start(ydl, 'example1234')['formats'][0]['init_range'], '0-5')
+        self.assertIsNone(start(ydl, 'differentid'))
+        ydl.info['live_status'] = 'is_live'
+        self.assertIsNone(start(ydl, 'example1234'))
+        ydl.info.update(live_status='not_live', formats=[audio])
+        self.assertIsNone(start(ydl, 'example1234'))
+
+    def test_public_player_cache_observes_replace_and_remove(self):
+        with TemporaryDirectory() as root, patch.dict(os.environ, XDG_CACHE_HOME=root):
+            directory, section = launcher['configure_player_cache']()
+            instance = launcher['PlaybackRuntime']()
+            key = 'player:https://example.org/code'
+            with yt_dlp.YoutubeDL({'quiet': True}, auto_init=False) as ydl:
+                ydl.cache.store(section, key, 'old')
+                instance.player = 'old'
+                instance.reuse_player(ydl, (directory, section))
+                self.assertEqual(ydl.cache.load(section, key), 'old')
+                self.assertEqual(ydl.cache.load(section, key), 'old')
+                ydl.cache.store(section, key, 'replacement')
+                self.assertEqual(ydl.cache.load(section, key), 'replacement')
+                next((directory / section).glob('player*.json')).unlink()
+                self.assertIsNone(ydl.cache.load(section, key))
+
+    def test_worker_uses_fresh_jars_and_recovers_from_invalid_requests(self):
+        import io
+        import json
+        import sys
+
+        with TemporaryDirectory() as root, patch.dict(os.environ, XDG_CACHE_HOME=root):
+            first, second = root + '/one', root + '/two'
+            ids = ['oneVID00001', 'twoVID00002']
+            body = '\n'.join(['bad request', json.dumps([ids[0], first]), json.dumps([ids[1], second])])
+            results = io.StringIO()
+            jars = []
+
+            def fake(ydl, video):
+                jars.append(ydl.cookiejar)
+                return {'id': video}
+
+            with patch.object(sys, 'stdin', io.StringIO(body)), patch.object(sys, 'stdout', results), \
+                    patch.dict(launcher['serve'].__globals__, startup_info=fake):
+                launcher['serve'](['--js-runtimes', 'node'])
+            self.assertEqual(list(map(json.loads, results.getvalue().splitlines())),
+                             [None, {'id': ids[0]}, {'id': ids[1]}])
+            self.assertIsNot(jars[0], jars[1])
+
+    def test_sandbox_reuses_program_without_retaining_globals(self):
+        from types import SimpleNamespace
+        provider = SimpleNamespace(runtime_info=SimpleNamespace(path='node'))
+
+        def construct(player, preprocessed, requests):
+            import json
+            return ('const data=' + json.dumps({'program': player, 'requests': requests}) + ';'
+                    'console.log(JSON.stringify([data.program, data.requests, typeof process, typeof globalThis.old]));'
+                    'globalThis.old = data.requests;')
+        runtime = launcher['PlaybackRuntime']()
+        try:
+            import json
+            first = runtime.call(provider, construct, 'fixture', ['one'])
+            pid = runtime.process.pid
+            second = runtime.call(provider, construct, 'fixture', ['two'])
+            self.assertEqual(runtime.process.pid, pid)
+            self.assertEqual(json.loads(first), ['fixture', ['one'], 'undefined', 'undefined'])
+            self.assertEqual(json.loads(second), ['fixture', ['two'], 'undefined', 'undefined'])
+            runtime.call(provider, construct, 'changed', [])
+            self.assertNotEqual(runtime.process.pid, pid)
+        finally:
+            runtime.close()
+
 
 if __name__ == '__main__':
     unittest.main()

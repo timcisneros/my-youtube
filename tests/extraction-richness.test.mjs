@@ -8,6 +8,8 @@ import {
   hasCaptionTracks,
   mediaExtractionRichness,
 } from '../lib/extraction-richness.ts';
+import { PlaybackWorker } from '../lib/playback-worker.ts';
+import { captureStartupBytes, startupRange, PREFIX_BYTES } from '../routes/stream/startup-bytes.ts';
 import { firstUsable } from '../lib/extraction-strategy.ts';
 
 function format(overrides = {}) {
@@ -177,5 +179,62 @@ describe('interactive extraction quality grace', () => {
     assert.strictEqual(result, basic);
     assert.ok(Date.now() - startedAt < 500);
     assert.equal(hungAttemptAborted, true);
+  });
+});
+
+describe('interactive playback helper', () => {
+  test('isolates requests, returns immediately when busy and restarts after cancellation or crash', {
+    skip: process.platform === 'win32',
+  }, async () => {
+    const child = new PlaybackWorker(process.execPath, ['-e', `
+      require('node:readline').createInterface({input: process.stdin}).on('line', input => {
+        const [id, snapshot] = JSON.parse(input);
+        if (id === 'hang') return;
+        if (id === 'exit') process.exit(1);
+        if (id === 'unsupported') return console.log('null');
+        process.stdout.write('{');
+        setImmediate(() => console.log(JSON.stringify({id, snapshot}).slice(1)));
+      });
+    `]);
+    try {
+      const call = (id, signal) => child.extract(id, 'snapshot-' + id, 5000, signal);
+      const first = call('first');
+      assert.equal(await call('busy'), null);
+      assert.deepEqual(JSON.parse(await first), { id: 'first', snapshot: 'snapshot-first' });
+      assert.equal(await call('unsupported'), null);
+      assert.deepEqual(JSON.parse(await call('second')), { id: 'second', snapshot: 'snapshot-second' });
+      const controller = new AbortController();
+      const aborted = call('hang', controller.signal);
+      controller.abort();
+      assert.equal(await aborted, null);
+      assert.equal(await call('exit'), null);
+      assert.equal(await child.extract('hang', '', 30), null);
+      assert.equal(JSON.parse(await call('last')).id, 'last');
+    } finally {
+      child.stop();
+    }
+  });
+
+  test('shares only complete, bounded byte ranges from the same signed MP4 generation', async () => {
+    const make = (range, body = 'abcdefgh', type = 'audio/mp4') => new Response(body, {
+      status: 206, headers: { 'content-type': type, 'content-range': range },
+    });
+    const source = 'https://example.test/track?generation=1';
+    captureStartupBytes(source, make('bytes 0-7/100'));
+    for (const range of ['bytes=-2', 'bytes=0-', 'bytes=3-1', 'bytes=3-8', 'bytes=0-1,3-5']) {
+      assert.equal(await startupRange(source, range), null);
+    }
+    assert.equal(await startupRange(source + '2', 'bytes=0-1'), null);
+    const part = await startupRange(source, 'bytes=2-5');
+    assert.equal(part.status, 206);
+    assert.equal(part.headers.get('content-range'), 'bytes 2-5/100');
+    assert.equal(part.headers.get('content-length'), '4');
+    assert.equal(await part.text(), 'cdef');
+    assert.equal(await (await startupRange(source, 'bytes=0-7')).text(), 'abcdefgh');
+    for (const response of [make('bytes 2-9/100'), make('bytes 0-8/100'), make('bytes 0-7/6'),
+      make('bytes 0-7/100', 'abcdefgh', 'text/plain'), make(`bytes 0-${PREFIX_BYTES}/999999`), new Response('error')]) {
+      captureStartupBytes('invalid', response);
+      assert.equal(await startupRange('invalid', 'bytes=0-1'), null);
+    }
   });
 });
