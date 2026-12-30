@@ -64,7 +64,8 @@ import { publishVideoStatus } from '../lib/video-status-topic.js';
 import { mountBatchRoutes } from '../routes/stream/assets.js';
 import { mountDashRoutes } from '../routes/stream/dash-routes.js';
 import { cleanupVideoDownloads, getVideoDownloads, mountDownloadRoutes } from '../routes/stream/downloads.js';
-import { formatCache } from '../routes/stream/shared.js';
+import { extractionInflight, formatCache, mpdCache } from '../routes/stream/shared.js';
+import { extractFormats } from '../routes/stream/extraction.js';
 import { renderPerformanceMetrics } from '../lib/performance-metrics.js';
 import {
   findEarliestAvailableSequence,
@@ -426,6 +427,45 @@ function httpRequest(port, method, urlPath, body, headers = {}) {
 }
 
 describe('Manifest extraction responses', () => {
+  it('answers recovery probes without charging admission, evicting data or extracting media', async () => {
+    const app = express();
+    const router = express.Router();
+    mountDashRoutes(router);
+    app.use(router);
+    let admissions = 0;
+    app.extractionRateCheck = () => { admissions++; return false; };
+    const server = app.listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    const videoId = 'PROBETEST01';
+    const manifest = { data: '<MPD/>', expires: Date.now() + 60_000 };
+    mpdCache.set(videoId, manifest);
+    try {
+      for (const path of ['/PROBETEST02/dash.mpd', '/' + videoId + '/dash.mpd?refresh=1']) {
+        const response = await httpRequest(server.address().port, 'HEAD', path);
+        assert.equal(response.status, 204);
+        assert.equal(response.headers['cache-control'], 'no-store');
+      }
+      assert.equal(admissions, 0);
+      assert.deepEqual(mpdCache.get(videoId), manifest);
+    } finally {
+      mpdCache.deleteLocal(videoId);
+      await new Promise(resolve => server.close(resolve));
+    }
+  });
+
+  it('joins a running playback refresh when another request arrives on a cache miss', async () => {
+    const videoId = 'JOINFETCH01';
+    const info = { formats: [{ format_id: 'fixture' }] };
+    for (const key of ['refresh:' + videoId, 'refresh:rich:' + videoId]) {
+      extractionInflight.set(key, Promise.resolve(info));
+      try {
+        assert.equal(await extractFormats(videoId), info);
+      } finally {
+        extractionInflight.delete(key);
+      }
+    }
+  });
+
   it('uses Retry-After for temporary outcomes and keeps unavailable videos as 404', async () => {
     const app = express();
     const router = express.Router();

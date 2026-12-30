@@ -8963,7 +8963,7 @@ test('Up next prefetch waits for VOD playback and stays idle during a livestream
       requests.push(url);
       return Promise.resolve(new Response(null, { status: 204 }));
     };
-    function startQueue(live) {
+    function startQueue(live, deferQueuePreload = false) {
       document.body.innerHTML = `
         <video></video><aside id="player-queue">
           <button id="player-queue-collapse"></button><button id="player-queue-clear"></button>
@@ -8972,7 +8972,7 @@ test('Up next prefetch waits for VOD playback and stays idle during a livestream
         </aside>`;
       const cleanup = [];
       const queue = window.WatchQueueTest.createWatchQueue({
-        bootstrap: { playbackQueue: { currentIndex: 0, items: [
+        bootstrap: { deferQueuePreload, playbackQueue: { currentIndex: 0, items: [
           { videoId: 'PLAYERTEST1' }, { videoId: 'QUEUEITEM02' },
         ] } },
         videoId: 'PLAYERTEST1', video: document.querySelector('video'),
@@ -8985,19 +8985,27 @@ test('Up next prefetch waits for VOD playback and stays idle during a livestream
       queue.onPlaybackStarted();
       queue.onPlaybackStarted();
       const duringPlayback = requests.splice(0);
+      const video = document.querySelector('video');
+      Object.defineProperty(video, 'duration', { value: 90 });
+      for (const time of [5, 32, 46, 60]) {
+        Object.defineProperty(video, 'currentTime', { configurable: true, value: time });
+        video.dispatchEvent(new Event('timeupdate'));
+      }
+      const nearEnd = requests.splice(0);
       cleanup.forEach(task => task());
-      return { beforePlayback, duringPlayback };
+      return { beforePlayback, duringPlayback, nearEnd };
     }
     try {
-      return { vod: startQueue(false), live: startQueue(true) };
+      return { vod: startQueue(false), live: startQueue(true), small: startQueue(false, true) };
     } finally {
       window.fetch = originalFetch;
     }
   });
 
   expect(result).toEqual({
-    vod: { beforePlayback: [], duringPlayback: ['/api/stream/QUEUEITEM02/prefetch'] },
-    live: { beforePlayback: [], duringPlayback: [] },
+    vod: { beforePlayback: [], duringPlayback: ['/api/stream/QUEUEITEM02/prefetch'], nearEnd: [] },
+    live: { beforePlayback: [], duringPlayback: [], nearEnd: [] },
+    small: { beforePlayback: [], duringPlayback: [], nearEnd: ['/api/stream/QUEUEITEM02/prefetch'] },
   });
 });
 
