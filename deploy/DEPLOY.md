@@ -125,6 +125,20 @@ starting the candidate web slot. After the first rollout, set
 `YOUTUBE_IPV6_RELAY_RELEASE` to the deployed commit to keep the relay running
 across application releases. Upgrade that pin when deploying relay changes.
 
+### Playback startup
+
+The single-extractor production profile keeps a playback helper running.
+It compiles the shared public player program and opens a fresh cookie jar for
+each video. Set `YTDLP_PLAYBACK_WORKER=0` to use the ordinary command line.
+
+To exercise the helper before traffic reaches a new web slot, set
+`YTDLP_WARMUP_VIDEO` to the 11-character ID of a public test video. This
+optional startup check requests format metadata through your configured
+YouTube session. It discards the response without streaming media or writing
+to a viewer's history. The helper gets up to 25 seconds. An unavailable
+test video leaves normal playback recovery enabled. Leave the setting empty
+to skip the check.
+
 ### GitHub production environment
 
 Create a GitHub environment named `production` and configure:

@@ -1,7 +1,7 @@
 import { spawn, type ChildProcessByStdio } from 'node:child_process';
 import type { Readable, Writable } from 'node:stream';
 import { operationalEnvironment, runtimeConfig } from './runtime-config.js';
-import { YTDLP_BIN, ytdlpBaseArgs } from '../ytdlp.js';
+import { YTDLP_BIN, ytdlpArgs, ytdlpBaseArgs, withYtdlpCookieSnapshot } from '../ytdlp.js';
 
 type Worker = ChildProcessByStdio<Writable, Readable, null>;
 const MAX_BYTES = 4 * 1024 * 1024;
@@ -47,6 +47,15 @@ class PlaybackWorker {
     });
   }
 
+  // Optional deployment check. Exercise the real interpreter and discard
+  // the manifest metadata before the new server starts accepting viewers.
+  async prepare(videoId: string, args: string[]) {
+    if (!/^[A-Za-z0-9_-]{11}$/.test(videoId) || !args.includes('--cookies')) return false;
+    return withYtdlpCookieSnapshot(args, async snapshot => Boolean(await this.extract(
+      videoId, snapshot[snapshot.indexOf('--cookies') + 1], 25_000,
+    )));
+  }
+
   stop() {
     const child = this.child;
     this.child = null;
@@ -62,7 +71,7 @@ class PlaybackWorker {
     this.start();
     return new Promise(resolve => {
       const abort = () => this.stop();
-      const timer = setTimeout(abort, Math.min(timeoutMs, 12_000));
+      const timer = setTimeout(abort, timeoutMs);
       signal?.addEventListener('abort', abort, { once: true });
       this.pending = data => {
         this.pending = null;
@@ -80,4 +89,14 @@ const playbackWorker = operationalEnvironment.YTDLP_PLAYBACK_WORKER === '1'
   && YTDLP_BIN === 'yt-dlp' && process.platform === 'linux'
   ? new PlaybackWorker(YTDLP_BIN, ytdlpBaseArgs()) : null;
 
-export { PlaybackWorker, playbackWorker };
+async function startPlaybackWorker() {
+  if (!playbackWorker) return;
+  playbackWorker.start();
+  const videoId = operationalEnvironment.YTDLP_WARMUP_VIDEO;
+  if (!videoId) return;
+  const ready = await playbackWorker.prepare(videoId, ytdlpArgs()).catch(() => false);
+  if (ready) console.log('[playback] Startup format check passed');
+  else console.warn('[playback] Startup format check unavailable, continuing with normal recovery');
+}
+
+export { PlaybackWorker, playbackWorker, startPlaybackWorker };

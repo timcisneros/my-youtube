@@ -9,7 +9,7 @@ import {
   scheduleDownloadStorageReconciliation,
   stopDownloadStorageMaintenance,
 } from '../download-storage.js';
-import { playbackWorker } from '../playback-worker.js';
+import { playbackWorker, startPlaybackWorker } from '../playback-worker.js';
 import { closeQueue, initQueue } from '../extraction-queue.js';
 import { closeLiveChatBrokers } from '../live-chat-broker.js';
 import logger from '../logger.js';
@@ -37,8 +37,8 @@ async function prepareServerDatabase(fixtureMode: boolean) {
 }
 
 async function startServerQueues() {
-  playbackWorker?.start();
   await Promise.all([
+    startPlaybackWorker(),
     initQueue(),
     initRssRefreshQueue(),
     initDownloadQueue(),

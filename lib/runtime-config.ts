@@ -14,6 +14,7 @@ const operationalTextKeys = new Set([
   'STREAM_SECRET',
   'WIDEVINE_LICENSE_URL',
   'YTDLP_BIN',
+  'YTDLP_WARMUP_VIDEO',
   'YTDLP_JS_RUNTIME',
   'YT_COOKIES_FROM_BROWSER',
 ]);

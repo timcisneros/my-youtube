@@ -119,7 +119,7 @@ async function extractViaYtdlp(
     try {
       if (playbackWorker && deferAutomaticCaptions && !options.bypassCircuitBreaker) {
         const fast = await withYtdlpCookieSnapshot(initialArgs, args => playbackWorker.extract(
-          videoId, args[args.indexOf('--cookies') + 1], initialTimeout, options.signal,
+          videoId, args[args.indexOf('--cookies') + 1], Math.min(initialTimeout, 12_000), options.signal,
         ));
         if (fast) return fast;
         if (!canAttempt(options)) return null;
