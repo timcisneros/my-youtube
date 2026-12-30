@@ -5,6 +5,7 @@ import {
   replaceBufferedVideoQualityRange,
   sameVideoQuality,
 } from './buffered-quality.js';
+import { supportsMediaType } from './media-source.js';
 import { abortError, isRenderableTextMime } from './media-utils.js';
 import {
   AbrController,
@@ -474,7 +475,7 @@ function capabilityAllowed(provider, rep) {
 function capabilityPlayable(provider, rep) {
   if (!rep) return false;
   if (provider && provider.name === 'native-hls') {
-    if (!window.MediaSource || !rep.mimeType || !rep.codecs || !window.MediaSource.isTypeSupported(mime(rep))) return false;
+    if (!rep.mimeType || !rep.codecs || !supportsMediaType(mime(rep))) return false;
   }
   var cap = rep.capability || defaultCapability(rep);
   rep.capability = cap;
@@ -711,7 +712,7 @@ function hasAnyRole(rep, roles) {
 }
 
 function isSupported(mimeType, codecs) {
-  return !!(mimeType && codecs && window.MediaSource && MediaSource.isTypeSupported(mimeType + '; codecs="' + codecs + '"'));
+  return !!(mimeType && codecs && supportsMediaType(mimeType + '; codecs="' + codecs + '"'));
 }
 
 function isSupportedRepresentation(rep) {

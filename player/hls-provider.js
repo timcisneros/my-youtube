@@ -1,5 +1,6 @@
 // HLS playback, rendition switching, and media scheduling.
 
+import { attachMediaSource, detachMediaSource, supportsMediaType } from './media-source.js';
 import {
   appendHlsInitBuffer,
   hlsInitTimescaleKey,
@@ -571,8 +572,8 @@ NativeHlsProvider.prototype.load = function () {
       return chapterPromise.then(function () {
         return self._probeCapabilities(self.variants.concat(self.audioRenditions));
       }).then(function () {
-        self.unsupportedVideoCount = self.variants.filter(function (variant) { return !MediaSource.isTypeSupported(mime(variant)); }).length;
-        self.unsupportedAudioCount = self.audioRenditions.filter(function (rendition) { return !MediaSource.isTypeSupported(mime(rendition)); }).length;
+        self.unsupportedVideoCount = self.variants.filter(function (variant) { return !supportsMediaType(mime(variant)); }).length;
+        self.unsupportedAudioCount = self.audioRenditions.filter(function (rendition) { return !supportsMediaType(mime(rendition)); }).length;
         self.unsupportedCapabilityCount = self.variants.concat(self.audioRenditions).filter(function (rep) { return !capabilityAllowed(self, rep); }).length;
         return self._refreshContentSteering('initial');
       }).then(function () {
@@ -600,12 +601,9 @@ NativeHlsProvider.prototype.load = function () {
     });
   }).then(function () {
     return new Promise(function (resolve, reject) {
-      self.mediaSource = new MediaSource();
-      self.objectUrl = URL.createObjectURL(self.mediaSource);
-      self.video.src = self.objectUrl;
-      self.mediaSource.addEventListener('sourceopen', function () {
+      attachMediaSource(self, function () {
         self._open().then(resolve).catch(reject);
-      }, { once: true });
+      });
     });
   });
 };
@@ -672,12 +670,12 @@ NativeHlsProvider.prototype._loadMediaPlaylist = function (text, url, expectedVa
   var rawCodecs = (this.activeVariant && (this.activeVariant.rawCodecs || this.activeVariant.codecs)) || parsed.codecs || 'avc1.42c01f';
   var codecs = videoCodecsOnly(rawCodecs) || rawCodecs;
   this.mimeType = 'video/mp4; codecs="' + codecs + '"';
-  if (!MediaSource.isTypeSupported(this.mimeType)) throw new Error('hls-codec-unsupported');
+  if (!supportsMediaType(this.mimeType)) throw new Error('hls-codec-unsupported');
   this.muxedTsAudio = !!(isTs && this.activeVariant && !this.activeVariant.audioGroup && (this.activeVariant.audioCodecs || audioCodecsOnly(rawCodecs)));
   if (this.muxedTsAudio) {
     var audioCodecs = this.activeVariant.audioCodecs || audioCodecsOnly(rawCodecs) || 'mp4a.40.2';
     this.audioMimeType = 'audio/mp4; codecs="' + audioCodecs + '"';
-    if (!MediaSource.isTypeSupported(this.audioMimeType)) throw new Error('hls-audio-codec-unsupported');
+    if (!supportsMediaType(this.audioMimeType)) throw new Error('hls-audio-codec-unsupported');
   }
   if (isTs) {
     return Promise.all([
@@ -783,7 +781,7 @@ NativeHlsProvider.prototype._loadAudioPlaylist = function (text, url, expectedAu
   }
   var codecs = this.activeAudio.codecs || audioCodecsOnly((this.activeVariant && this.activeVariant.codecs) || '') || 'mp4a.40.2';
   this.audioMimeType = 'audio/mp4; codecs="' + codecs + '"';
-  if (!MediaSource.isTypeSupported(this.audioMimeType)) throw new Error('hls-audio-codec-unsupported');
+  if (!supportsMediaType(this.audioMimeType)) throw new Error('hls-audio-codec-unsupported');
   this._syncPresentationState();
   var outcome = hlsTrackRefreshOutcome(
     'audio',
@@ -934,8 +932,8 @@ NativeHlsProvider.prototype._reloadMasterPlaylist = function () {
     });
     self.blacklisted = {};
     return self._probeCapabilities(self.variants.concat(self.audioRenditions)).then(function () {
-      self.unsupportedVideoCount = self.variants.filter(function (variant) { return !MediaSource.isTypeSupported(mime(variant)); }).length;
-      self.unsupportedAudioCount = self.audioRenditions.filter(function (rendition) { return !MediaSource.isTypeSupported(mime(rendition)); }).length;
+      self.unsupportedVideoCount = self.variants.filter(function (variant) { return !supportsMediaType(mime(variant)); }).length;
+      self.unsupportedAudioCount = self.audioRenditions.filter(function (rendition) { return !supportsMediaType(mime(rendition)); }).length;
       self.unsupportedCapabilityCount = self.variants.concat(self.audioRenditions).filter(function (rep) { return !capabilityAllowed(self, rep); }).length;
       return self._refreshContentSteering('master-refresh');
     });
@@ -2776,7 +2774,7 @@ NativeHlsProvider.prototype._probeCapabilities = function (reps) {
 };
 
 NativeHlsProvider.prototype._isCapabilityAllowed = function (rep) {
-  if (!rep || !rep.mimeType || !rep.codecs || !MediaSource.isTypeSupported(mime(rep))) return false;
+  if (!rep || !rep.mimeType || !rep.codecs || !supportsMediaType(mime(rep))) return false;
   var cap = rep.capability || defaultCapability(rep);
   rep.capability = cap;
   return cap.supported !== false && cap.smooth !== false;
@@ -3839,8 +3837,7 @@ NativeHlsProvider.prototype.quiesce = function (reason) {
 
 NativeHlsProvider.prototype.destroy = function () {
   this.quiesce('destroy');
-  try { if (this.mediaSource && this.mediaSource.readyState === 'open') this.mediaSource.endOfStream(); } catch (e) {}
-  if (this.objectUrl) URL.revokeObjectURL(this.objectUrl);
+  detachMediaSource(this);
 };
 
 function hlsDefaultIv(mediaSequence) {

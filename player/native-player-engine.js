@@ -1,5 +1,6 @@
 import { NativeDashProvider } from './dash-provider.js';
 import { NativeHlsProvider } from './hls-provider.js';
+import { mediaSourceClass } from './media-source.js';
 import { abortError, clamp, clonePlain } from './media-utils.js';
 import {
   NativeNetworkingEngine,
@@ -779,7 +780,7 @@ import { merge } from './runtime-utils.js';
     if (source.type === 'hls') {
       var hlsUrl = stampUri(this, url);
       if (shouldUseFirstPartyHls(hlsUrl) || !canPlayNativeHls(this.video)) {
-        if (!window.MediaSource) throw new Error('mse-unavailable');
+        if (!mediaSourceClass()) throw new Error('mse-unavailable');
         this._provider = new NativeHlsProvider(this._providerHost, hlsUrl);
       } else {
         this._provider = new NativeUrlProvider(this._providerHost, hlsUrl, 'hls', []);
@@ -825,7 +826,21 @@ import { merge } from './runtime-utils.js';
         if (manifest.json.scheduledStart) jsonErr.scheduledStart = manifest.json.scheduledStart;
         throw jsonErr;
       }
-      if (!window.MediaSource) throw new Error('mse-unavailable');
+      if (!mediaSourceClass()) {
+        // A warm watch page embeds the same manifest as a data URL. Only
+        // substitute streams for this video's own manifest, never external MPDs.
+        var streamPath = '/api/stream/' + encodeURIComponent(self.videoId) + '/';
+        var target = new URL(source.url, window.location.href);
+        var inline = source.url.indexOf('data:application/dash+xml;base64,') === 0;
+        if (inline || (target.origin === window.location.origin && target.pathname === streamPath + 'dash.mpd')) {
+          if (/<MPD\b[^>]*\btype=["']dynamic["']/i.test(manifest.text)) {
+            if (canPlayNativeHls(self.video)) return self._loadResolvedSource({ type: 'hls', url: streamPath + 'hls.m3u8' });
+          } else if (self.video.canPlayType('video/mp4')) {
+            return self._loadResolvedSource({ type: 'progressive', url: streamPath + 'progressive' });
+          }
+        }
+        throw new Error('mse-unavailable');
+      }
       self._provider = new NativeDashProvider(self._providerHost, manifest.url, manifest.text);
       self._providerName = self._provider.name;
       if (!self.background) window._playerProvider = self._providerName;
@@ -1612,7 +1627,7 @@ import { merge } from './runtime-utils.js';
   }
 
   function shouldUseFirstPartyHls(url) {
-    return !!(window.MediaSource && url && url.indexOf('/api/stream/') !== -1 && /\.m3u8(\?|$)/i.test(url));
+    return !!(mediaSourceClass() && url && url.indexOf('/api/stream/') !== -1 && /\.m3u8(\?|$)/i.test(url));
   }
 
   function isHlsMimeType(mimeType) {

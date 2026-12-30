@@ -1,5 +1,6 @@
 // DASH playback, rendition switching, media scheduling, and DRM negotiation.
 
+import { attachMediaSource, detachMediaSource, supportsMediaType } from './media-source.js';
 import { dynamicTemplateLiveWindow, generationKeyForRep, normalizeKid, parseMPD } from './dash-manifest.js';
 import { isSequenceLivePart, parseSidx, sequenceLiveMp4Payload } from './media-bytes.js';
 import { abortError, clamp } from './media-utils.js';
@@ -425,16 +426,13 @@ NativeDashProvider.prototype.load = function () {
   self.host.setAssetUri(self.manifestUrl);
   return self._ensureDrmReady().then(function () {
   return new Promise(function (resolve, reject) {
-    self.mediaSource = new MediaSource();
-    self.objectUrl = URL.createObjectURL(self.mediaSource);
-    self.video.src = self.objectUrl;
-    self.mediaSource.addEventListener('sourceopen', function () {
+    attachMediaSource(self, function () {
       self._open().then(function () {
         self.host.emitPlayerEvent('loaded');
         self.host.emitPlayerEvent('trackschanged');
         resolve();
       }).catch(reject);
-    }, { once: true });
+    });
   });
   });
   });
@@ -1357,7 +1355,7 @@ NativeDashProvider.prototype._prepareSegmentGeneration = function (rep, sb, seg,
     return Promise.reject(err);
   }
   if (nextMime && nextMime !== currentMime) {
-    if (!window.MediaSource || !MediaSource.isTypeSupported(nextMime)) {
+    if (!supportsMediaType(nextMime)) {
       this.lastPeriodTransitionReason = 'unsupported-codec';
       this.lastPeriodTransitionError = 'dash-period-codec-change-unsupported';
       return Promise.reject(new Error('dash-period-codec-change-unsupported'));
@@ -3005,10 +3003,7 @@ NativeDashProvider.prototype.quiesce = function (reason) {
 
 NativeDashProvider.prototype.destroy = function () {
   this.quiesce('destroy');
-  try {
-    if (this.mediaSource && this.mediaSource.readyState === 'open') this.mediaSource.endOfStream();
-  } catch (e) {}
-  if (this.objectUrl) URL.revokeObjectURL(this.objectUrl);
+  detachMediaSource(this);
 };
 
 function hexToBase64Url(value) {

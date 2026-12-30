@@ -1,5 +1,43 @@
 /* Generated from player/native-player-engine.js by pnpm run build:player-page. */
 (() => {
+  // player/media-source.js
+  function mediaSourceClass() {
+    for (var Source of [window.MediaSource, window.ManagedMediaSource]) {
+      if (typeof Source === "function" && typeof Source.isTypeSupported === "function") return Source;
+    }
+    return null;
+  }
+  function supportsMediaType(type) {
+    var Source = mediaSourceClass();
+    return !!Source && Source.isTypeSupported(type);
+  }
+  function attachMediaSource(provider, onOpen) {
+    var Source = mediaSourceClass();
+    if (!Source) throw new Error("mse-unavailable");
+    var video = provider.video;
+    if (Source !== window.MediaSource && !video.disableRemotePlayback && !video.hasAttribute("disableremoteplayback")) {
+      video.disableRemotePlayback = true;
+      video.setAttribute("disableremoteplayback", "");
+      provider.restoreRemotePlayback = true;
+    }
+    provider.mediaSource = new Source();
+    provider.mediaSource.addEventListener("sourceopen", onOpen, { once: true });
+    provider.objectUrl = URL.createObjectURL(provider.mediaSource);
+    video.src = provider.objectUrl;
+  }
+  function detachMediaSource(provider) {
+    try {
+      if (provider.mediaSource && provider.mediaSource.readyState === "open") provider.mediaSource.endOfStream();
+    } catch (e) {
+    }
+    if (provider.objectUrl) URL.revokeObjectURL(provider.objectUrl);
+    if (provider.restoreRemotePlayback) {
+      provider.video.disableRemotePlayback = false;
+      provider.video.removeAttribute("disableremoteplayback");
+      provider.restoreRemotePlayback = false;
+    }
+  }
+
   // player/media-utils.js
   function mergeUnique(a, b) {
     var out = [];
@@ -4137,7 +4175,7 @@
   function capabilityPlayable(provider, rep) {
     if (!rep) return false;
     if (provider && provider.name === "native-hls") {
-      if (!window.MediaSource || !rep.mimeType || !rep.codecs || !window.MediaSource.isTypeSupported(mime(rep))) return false;
+      if (!rep.mimeType || !rep.codecs || !supportsMediaType(mime(rep))) return false;
     }
     var cap = rep.capability || defaultCapability(rep);
     rep.capability = cap;
@@ -4357,7 +4395,7 @@
     return false;
   }
   function isSupported(mimeType, codecs) {
-    return !!(mimeType && codecs && window.MediaSource && MediaSource.isTypeSupported(mimeType + '; codecs="' + codecs + '"'));
+    return !!(mimeType && codecs && supportsMediaType(mimeType + '; codecs="' + codecs + '"'));
   }
   function isSupportedRepresentation(rep) {
     if (!isSupported(rep.mimeType, rep.codecs)) return false;
@@ -6155,16 +6193,13 @@
       self.host.setAssetUri(self.manifestUrl);
       return self._ensureDrmReady().then(function() {
         return new Promise(function(resolve, reject) {
-          self.mediaSource = new MediaSource();
-          self.objectUrl = URL.createObjectURL(self.mediaSource);
-          self.video.src = self.objectUrl;
-          self.mediaSource.addEventListener("sourceopen", function() {
+          attachMediaSource(self, function() {
             self._open().then(function() {
               self.host.emitPlayerEvent("loaded");
               self.host.emitPlayerEvent("trackschanged");
               resolve();
             }).catch(reject);
-          }, { once: true });
+          });
         });
       });
     });
@@ -7020,7 +7055,7 @@
       return Promise.reject(err);
     }
     if (nextMime && nextMime !== currentMime) {
-      if (!window.MediaSource || !MediaSource.isTypeSupported(nextMime)) {
+      if (!supportsMediaType(nextMime)) {
         this.lastPeriodTransitionReason = "unsupported-codec";
         this.lastPeriodTransitionError = "dash-period-codec-change-unsupported";
         return Promise.reject(new Error("dash-period-codec-change-unsupported"));
@@ -8569,11 +8604,7 @@
   };
   NativeDashProvider.prototype.destroy = function() {
     this.quiesce("destroy");
-    try {
-      if (this.mediaSource && this.mediaSource.readyState === "open") this.mediaSource.endOfStream();
-    } catch (e) {
-    }
-    if (this.objectUrl) URL.revokeObjectURL(this.objectUrl);
+    detachMediaSource(this);
   };
   function hexToBase64Url(value) {
     var hex = String(value || "").replace(/-/g, "").replace(/^0x/i, "").toLowerCase();
@@ -11408,10 +11439,10 @@
           return self._probeCapabilities(self.variants.concat(self.audioRenditions));
         }).then(function() {
           self.unsupportedVideoCount = self.variants.filter(function(variant) {
-            return !MediaSource.isTypeSupported(mime(variant));
+            return !supportsMediaType(mime(variant));
           }).length;
           self.unsupportedAudioCount = self.audioRenditions.filter(function(rendition) {
-            return !MediaSource.isTypeSupported(mime(rendition));
+            return !supportsMediaType(mime(rendition));
           }).length;
           self.unsupportedCapabilityCount = self.variants.concat(self.audioRenditions).filter(function(rep) {
             return !capabilityAllowed(self, rep);
@@ -11442,12 +11473,9 @@
       });
     }).then(function() {
       return new Promise(function(resolve, reject) {
-        self.mediaSource = new MediaSource();
-        self.objectUrl = URL.createObjectURL(self.mediaSource);
-        self.video.src = self.objectUrl;
-        self.mediaSource.addEventListener("sourceopen", function() {
+        attachMediaSource(self, function() {
           self._open().then(resolve).catch(reject);
-        }, { once: true });
+        });
       });
     });
   };
@@ -11511,12 +11539,12 @@
     var rawCodecs = this.activeVariant && (this.activeVariant.rawCodecs || this.activeVariant.codecs) || parsed.codecs || "avc1.42c01f";
     var codecs = videoCodecsOnly(rawCodecs) || rawCodecs;
     this.mimeType = 'video/mp4; codecs="' + codecs + '"';
-    if (!MediaSource.isTypeSupported(this.mimeType)) throw new Error("hls-codec-unsupported");
+    if (!supportsMediaType(this.mimeType)) throw new Error("hls-codec-unsupported");
     this.muxedTsAudio = !!(isTs && this.activeVariant && !this.activeVariant.audioGroup && (this.activeVariant.audioCodecs || audioCodecsOnly(rawCodecs)));
     if (this.muxedTsAudio) {
       var audioCodecs = this.activeVariant.audioCodecs || audioCodecsOnly(rawCodecs) || "mp4a.40.2";
       this.audioMimeType = 'audio/mp4; codecs="' + audioCodecs + '"';
-      if (!MediaSource.isTypeSupported(this.audioMimeType)) throw new Error("hls-audio-codec-unsupported");
+      if (!supportsMediaType(this.audioMimeType)) throw new Error("hls-audio-codec-unsupported");
     }
     if (isTs) {
       return Promise.all([
@@ -11617,7 +11645,7 @@
     }
     var codecs = this.activeAudio.codecs || audioCodecsOnly(this.activeVariant && this.activeVariant.codecs || "") || "mp4a.40.2";
     this.audioMimeType = 'audio/mp4; codecs="' + codecs + '"';
-    if (!MediaSource.isTypeSupported(this.audioMimeType)) throw new Error("hls-audio-codec-unsupported");
+    if (!supportsMediaType(this.audioMimeType)) throw new Error("hls-audio-codec-unsupported");
     this._syncPresentationState();
     var outcome = hlsTrackRefreshOutcome(
       "audio",
@@ -11766,10 +11794,10 @@
       self.blacklisted = {};
       return self._probeCapabilities(self.variants.concat(self.audioRenditions)).then(function() {
         self.unsupportedVideoCount = self.variants.filter(function(variant) {
-          return !MediaSource.isTypeSupported(mime(variant));
+          return !supportsMediaType(mime(variant));
         }).length;
         self.unsupportedAudioCount = self.audioRenditions.filter(function(rendition) {
-          return !MediaSource.isTypeSupported(mime(rendition));
+          return !supportsMediaType(mime(rendition));
         }).length;
         self.unsupportedCapabilityCount = self.variants.concat(self.audioRenditions).filter(function(rep) {
           return !capabilityAllowed(self, rep);
@@ -13379,7 +13407,7 @@
     });
   };
   NativeHlsProvider.prototype._isCapabilityAllowed = function(rep) {
-    if (!rep || !rep.mimeType || !rep.codecs || !MediaSource.isTypeSupported(mime(rep))) return false;
+    if (!rep || !rep.mimeType || !rep.codecs || !supportsMediaType(mime(rep))) return false;
     var cap = rep.capability || defaultCapability(rep);
     rep.capability = cap;
     return cap.supported !== false && cap.smooth !== false;
@@ -14375,11 +14403,7 @@
   };
   NativeHlsProvider.prototype.destroy = function() {
     this.quiesce("destroy");
-    try {
-      if (this.mediaSource && this.mediaSource.readyState === "open") this.mediaSource.endOfStream();
-    } catch (e) {
-    }
-    if (this.objectUrl) URL.revokeObjectURL(this.objectUrl);
+    detachMediaSource(this);
   };
   function hlsDefaultIv(mediaSequence) {
     var out = new Uint8Array(16);
@@ -16164,7 +16188,7 @@
       if (source.type === "hls") {
         var hlsUrl = stampUri(this, url);
         if (shouldUseFirstPartyHls(hlsUrl) || !canPlayNativeHls(this.video)) {
-          if (!window.MediaSource) throw new Error("mse-unavailable");
+          if (!mediaSourceClass()) throw new Error("mse-unavailable");
           this._provider = new NativeHlsProvider(this._providerHost, hlsUrl);
         } else {
           this._provider = new NativeUrlProvider(this._providerHost, hlsUrl, "hls", []);
@@ -16209,7 +16233,19 @@
           if (manifest.json.scheduledStart) jsonErr.scheduledStart = manifest.json.scheduledStart;
           throw jsonErr;
         }
-        if (!window.MediaSource) throw new Error("mse-unavailable");
+        if (!mediaSourceClass()) {
+          var streamPath = "/api/stream/" + encodeURIComponent(self.videoId) + "/";
+          var target = new URL(source.url, window.location.href);
+          var inline = source.url.indexOf("data:application/dash+xml;base64,") === 0;
+          if (inline || target.origin === window.location.origin && target.pathname === streamPath + "dash.mpd") {
+            if (/<MPD\b[^>]*\btype=["']dynamic["']/i.test(manifest.text)) {
+              if (canPlayNativeHls(self.video)) return self._loadResolvedSource({ type: "hls", url: streamPath + "hls.m3u8" });
+            } else if (self.video.canPlayType("video/mp4")) {
+              return self._loadResolvedSource({ type: "progressive", url: streamPath + "progressive" });
+            }
+          }
+          throw new Error("mse-unavailable");
+        }
         self._provider = new NativeDashProvider(self._providerHost, manifest.url, manifest.text);
         self._providerName = self._provider.name;
         if (!self.background) window._playerProvider = self._providerName;
@@ -16936,7 +16972,7 @@
       return /\.(m3u8|mp4|m4v|webm)(\?|$)/i.test(url);
     }
     function shouldUseFirstPartyHls(url) {
-      return !!(window.MediaSource && url && url.indexOf("/api/stream/") !== -1 && /\.m3u8(\?|$)/i.test(url));
+      return !!(mediaSourceClass() && url && url.indexOf("/api/stream/") !== -1 && /\.m3u8(\?|$)/i.test(url));
     }
     function isHlsMimeType(mimeType) {
       return /mpegurl|vnd\.apple\.mpegurl/i.test(mimeType || "");
