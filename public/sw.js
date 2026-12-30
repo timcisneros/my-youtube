@@ -73,6 +73,13 @@ function getOfflineFormatMeta(formatKey) {
   return lookup;
 }
 
+var APP_ICONS = [
+  '/favicon.svg',
+  '/apple-touch-icon.png',
+  '/icon-192.png',
+  '/icon-512.png',
+  '/icon-maskable-512.png'
+];
 var STATIC_ASSETS = [
   RUNTIME_ASSET_URLS.idbHelpers,
   RUNTIME_ASSET_URLS.serviceWorkerMediaPolicy,
@@ -85,9 +92,8 @@ var STATIC_ASSETS = [
   RUNTIME_ASSET_URLS.style,
   '/fonts/roboto.css',
   '/fonts/roboto-latin.woff2',
-  '/manifest.json',
-  '/favicon.svg'
-];
+  '/manifest.json?v=2'
+].concat(APP_ICONS);
 var VERSIONED_RUNTIME_ASSETS = [
   RUNTIME_ASSET_URLS.idbHelpers,
   RUNTIME_ASSET_URLS.serviceWorkerMediaPolicy,
@@ -121,9 +127,8 @@ var STATIC_PATHS = [
   '/style.css',
   '/fonts/roboto.css',
   '/fonts/roboto-latin.woff2',
-  '/manifest.json',
-  '/favicon.svg'
-];
+  '/manifest.json'
+].concat(APP_ICONS);
 
 function runtimeAssetName(pathname) {
   var match = String(pathname || '').match(/^\/assets\/[a-f0-9]{16}\/([A-Za-z0-9][A-Za-z0-9._-]*)$/);
@@ -589,7 +594,8 @@ function buildOfflineWatchPage(bundle) {
     + '  <meta name="viewport" content="width=device-width, initial-scale=1">\n'
     + '  <title>' + title + '</title>\n'
     + '  <link rel="stylesheet" href="' + RUNTIME_ASSET_URLS.style + '">\n'
-    + '  <link rel="manifest" href="/manifest.json">\n'
+    + '  <link rel="manifest" href="/manifest.json?v=2">\n'
+    + '  <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png">\n'
     + '  <link rel="icon" href="/favicon.svg" type="image/svg+xml">\n'
     + '</head>\n'
     + '<body>\n'

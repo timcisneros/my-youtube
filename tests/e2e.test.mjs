@@ -48,7 +48,8 @@ async function httpReq(port, method, urlPath, opts = {}) {
             if (match) sessionCookie = match[0];
           }
         }
-        const body = Buffer.concat(chunks).toString('utf8');
+        const bytes = Buffer.concat(chunks);
+        const body = opts.binary ? bytes : bytes.toString('utf8');
         resolve({ status: res.statusCode, body, headers: res.headers });
       });
     });
@@ -102,9 +103,16 @@ function startServer(port, appRoot, playerFixtures, fixtureEnvironment = {}, nod
   return { serverProcess, ready };
 }
 
+function checkInstallLinks(html) {
+  assert.match(html, /rel="apple-touch-icon" sizes="180x180" href="\/apple-touch-icon\.png"/);
+  const manifest = html.match(/rel="manifest" href="(\/manifest\.json[^"]*)"/);
+  assert.ok(manifest, 'Page should advertise the install manifest');
+  return manifest[1];
+}
+
 it('serves the service-worker bootstrap while control requests are rate limited', async t => {
   const appRoot = await mkdtemp(path.join(tmpdir(), 'my-youtube-offline-bootstrap-'));
-  const { serverProcess, ready } = startServer(OFFLINE_BOOTSTRAP_PORT, appRoot, true, {
+  const { serverProcess, ready } = startServer(OFFLINE_BOOTSTRAP_PORT, appRoot, false, {
     CONTROL_RATE_BURST: '1', CONTROL_RATE_PER_SECOND: '0.1',
   });
   t.after(async () => {
@@ -114,9 +122,27 @@ it('serves the service-worker bootstrap while control requests are rate limited'
 
   await ready;
   const request = url => httpReq(OFFLINE_BOOTSTRAP_PORT, 'GET', url);
-  assert.strictEqual((await request('/auth/login')).status, 200);
+  const login = await request('/auth/login');
+  assert.strictEqual(login.status, 200);
+  const manifestUrl = checkInstallLinks(login.body);
   assert.strictEqual((await request('/auth/login')).status, 429);
-  const assets = ['/offline', '/sw.js', '/sw-register.js', '/manifest.json', '/favicon.svg',
+
+  const manifest = await request(manifestUrl);
+  assert.strictEqual(manifest.status, 200);
+  const { icons } = JSON.parse(manifest.body);
+  for (const [size, purpose] of [[192, 'any'], [512, 'any'], [512, 'maskable']]) {
+    assert.ok(icons.some(icon => icon.sizes === `${size}x${size}` && (icon.purpose || 'any') === purpose));
+  }
+  for (const icon of [...icons, { src: '/apple-touch-icon.png', sizes: '180x180' }]) {
+    const response = await httpReq(OFFLINE_BOOTSTRAP_PORT, 'GET', icon.src, { binary: true });
+    assert.strictEqual(response.status, 200, icon.src);
+    assert.strictEqual(response.headers['content-type'], 'image/png');
+    assert.strictEqual(response.body.subarray(0, 8).toString('hex'), '89504e470d0a1a0a');
+    const width = response.body.readUInt32BE(16);
+    const height = response.body.readUInt32BE(20);
+    assert.strictEqual(`${width}x${height}`, icon.sizes, icon.src);
+  }
+  const assets = ['/offline', '/sw.js', '/sw-register.js', '/favicon.svg',
     '/fonts/roboto.css', '/fonts/roboto-latin.woff2'];
   for (const asset of assets) {
     assert.strictEqual((await request(asset)).status, 200, asset);
@@ -316,6 +342,7 @@ it('ignores a retired publisher feed on the normal watch and manifest routes', a
   await httpReq(PUBLISHER_PORT, 'POST', '/auth/free');
   const watch = await get('/watch?v=' + videoId);
   assert.strictEqual(watch.status, 200);
+  checkInstallLinks(watch.body);
   const token = streamTokenFromWatch(watch.body);
   assert.ok(token);
   const base = '/api/stream/' + videoId;

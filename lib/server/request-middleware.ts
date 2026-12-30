@@ -55,6 +55,10 @@ const serviceWorkerBootstrapPaths = new Set([
   '/fonts/roboto-latin.woff2',
   '/manifest.json',
   '/favicon.svg',
+  '/apple-touch-icon.png',
+  '/icon-192.png',
+  '/icon-512.png',
+  '/icon-maskable-512.png',
 ]);
 
 function mountRequestMiddleware(app: Express, fixtureMode: boolean) {
