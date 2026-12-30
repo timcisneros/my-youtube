@@ -1136,7 +1136,10 @@ export function installWatchCaptions({
   window._loadSubtitles({ cacheOnly: true }).then(function (langs) {
     if (langs.length || typeof onExtractionDone !== 'function') return;
     releaseCaptionExtractionListener = onExtractionDone(function () {
-      window._loadSubtitles({ reload: true, forceRefresh: true });
+      // Read the tracks just published with the stream. Starting another
+      // extraction here would block the next play on single-slot servers.
+      // The CC button and saved caption preference can still request a refresh.
+      window._loadSubtitles({ reload: true, cacheOnly: true });
     });
   });
   function onCaptionTracksChanged() {

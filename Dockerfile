@@ -42,6 +42,7 @@ FROM node:22-alpine AS app
 RUN apk add --no-cache python3 ffmpeg tini curl
 COPY --from=app-builder /opt/yt-dlp /opt/yt-dlp
 COPY --from=app-builder /usr/local/bin/yt-dlp /usr/local/bin/yt-dlp
+COPY scripts/yt-dlp-launcher.py /opt/yt-dlp/__main__.py
 WORKDIR /app
 COPY --from=app-builder /app/package.json /app/pnpm-lock.yaml /app/pnpm-workspace.yaml ./
 COPY --from=app-builder /app/node_modules ./node_modules
@@ -50,7 +51,7 @@ COPY --from=app-builder /app/public ./public
 COPY --from=app-builder /app/views ./views
 # Don't run as root
 RUN addgroup -S myyt && adduser -S myyt -G myyt && \
-    mkdir -p /app/data && chown -R myyt:myyt /app/data
+    mkdir -p /app/data /home/myyt/.cache/yt-dlp && chown -R myyt:myyt /app/data /home/myyt/.cache
 USER myyt
 EXPOSE 3000
 # Use tini as init for proper signal handling

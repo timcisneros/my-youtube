@@ -835,7 +835,9 @@ import { merge } from './runtime-utils.js';
         if (inline || (target.origin === window.location.origin && target.pathname === streamPath + 'dash.mpd')) {
           if (/<MPD\b[^>]*\btype=["']dynamic["']/i.test(manifest.text)) {
             if (canPlayNativeHls(self.video)) return self._loadResolvedSource({ type: 'hls', url: streamPath + 'hls.m3u8' });
-          } else if (self.video.canPlayType('video/mp4')) {
+          } else {
+            // A bare container probe can be inconclusive without codecs.
+            // Give the actual file a chance before retrying the same MPD.
             return self._loadResolvedSource({ type: 'progressive', url: streamPath + 'progressive' });
           }
         }

@@ -1070,7 +1070,7 @@
     window._loadSubtitles({ cacheOnly: true }).then(function(langs) {
       if (langs.length || typeof onExtractionDone !== "function") return;
       releaseCaptionExtractionListener = onExtractionDone(function() {
-        window._loadSubtitles({ reload: true, forceRefresh: true });
+        window._loadSubtitles({ reload: true, cacheOnly: true });
       });
     });
     function onCaptionTracksChanged() {

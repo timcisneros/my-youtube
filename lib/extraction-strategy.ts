@@ -1,4 +1,4 @@
-import { operationalEnvironment } from './runtime-config.js';
+import { operationalEnvironment, runtimeConfig } from './runtime-config.js';
 /**
  * Bounded extraction strategy shared by web and worker processes.
  *
@@ -309,7 +309,12 @@ async function extractWithStrategy(
         // DVR and the adaptive ladder do not arrive as a late cache upgrade.
         // The guest extractor returns immediately when no auth source exists,
         // avoiding a duplicate of an already-guest primary request.
-        delayMs: configuredSessionFirst ? configuredFallbackDelayMs : learnedHedgeDelay(
+        // On a one-slot host a second subprocess can only start after the
+        // first one exits, competing with parsing its successful output.
+        // firstUsable releases this fallback immediately on primary failure.
+        delayMs: configuredSessionFirst ? (
+          runtimeConfig.streaming.extractionConcurrency === 1 ? deadlineMs : configuredFallbackDelayMs
+        ) : learnedHedgeDelay(
           preferredSource,
           'yt-dlp-alt',
           interactivePlayback ? 0 : INNERTUBE_HEDGE_DELAY_MS,

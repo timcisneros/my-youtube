@@ -48,7 +48,10 @@ x-web-service: &web_service
     SINGLEFLIGHT_MAX_KEYS: 200
     PAGINATION_MAX_PAGE: 2500
     METRICS_TOKEN: ${METRICS_TOKEN:-}
-  volumes: *app_volumes
+  # Reuse prepared player programs across the two release slots.
+  volumes:
+    - app_data:/app/data
+    - player_cache:/home/myyt/.cache/yt-dlp
   healthcheck:
     test: ["CMD", "curl", "--fail", "--silent", "--max-time", "4", "--output", "/dev/null", "http://127.0.0.1:3000/health/ready"]
     interval: 10s
@@ -158,6 +161,7 @@ networks:
     enable_ipv6: true
 
 volumes:
+  player_cache:
   app_data:
     name: ${APP_DATA_VOLUME:?Set APP_DATA_VOLUME in .env.production}
   thumbnail_cache:

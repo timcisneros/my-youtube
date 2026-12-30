@@ -118,7 +118,13 @@ async function extractViaYtdlp(
     try {
       const result = await withYtdlpCookieSnapshot(initialArgs, args => execFileAsync(YTDLP_BIN, [
         ...args, ...requestArgs, ...YOUTUBE_INCOMPLETE_LIVE_FORMAT_ARGS, ...captionArgs, '-j', '--', videoId
-      ], { timeout: initialTimeout, signal: options.signal, maxBuffer: 50 * 1024 * 1024, encoding: 'buffer' }));
+      ], {
+        // The Docker launcher can reuse the public player and compact the
+        // same subtitle tracks as the parser before transferring large JSON.
+        // External yt-dlp installations keep their ordinary CLI behavior.
+        env: { ...process.env, MY_YOUTUBE_PLAYBACK_JSON: '1' },
+        timeout: initialTimeout, signal: options.signal, maxBuffer: 50 * 1024 * 1024, encoding: 'buffer',
+      }));
       if (result.stderr.length) console.warn(`[${logTag} ${videoId}]`, result.stderr.toString().trim());
       stdout = result.stdout;
       usedBrowserCookies = initialUsedBrowserCookies;
