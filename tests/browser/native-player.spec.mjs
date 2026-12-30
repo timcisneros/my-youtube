@@ -17513,6 +17513,49 @@ test('native DASH parser supports SegmentList URL and byte-range segments', asyn
   expect(shakaRequests).toHaveLength(0);
 });
 
+test('native DASH combines the first media range and recovers from stale startup hints', async ({ page }) => {
+  await page.goto('/auth/login');
+  await setPlayerContent(page, '<video id="player"></video>');
+  const results = await page.evaluate(async () => {
+    const api = window.NativeDashProviderForTest;
+    const bytes = new Uint8Array(56);
+    const view = new DataView(bytes.buffer);
+    view.setUint32(8, 44);
+    bytes.set([115, 105, 100, 120], 12);
+    view.setUint32(24, 1000);
+    view.setUint16(38, 1);
+    view.setUint32(40, 4);
+    view.setUint32(44, 4000);
+    bytes.set([1, 2, 3, 4], 52);
+    async function check(end, pendingStartTime, truncate) {
+      const mpd = `<MPD type="static" mediaPresentationDuration="PT4S"><Period>
+        <AdaptationSet mimeType="video/mp4"><Representation id="v1" codecs="avc1.42c01f">
+        <SupplementalProperty schemeIdUri="urn:my-youtube:startup-end" value="${end}"/>
+        <BaseURL>/single/video.mp4</BaseURL>
+        <SegmentBase indexRange="8-51"><Initialization range="0-7"/></SegmentBase>
+        </Representation></AdaptationSet></Period></MPD>`;
+      const rep = api.parseMPD(mpd, 'https://example.test/dash/manifest.mpd').video[0];
+      const calls = [];
+      await api._prepareRep.call({
+        activeVideo: rep, host: { pendingStartTime },
+        _fetchRange(url, range) {
+          calls.push([range.start, range.end]);
+          if (truncate && range.end > 51) return Promise.resolve(new ArrayBuffer(0));
+          return Promise.resolve(bytes.slice(range.start, range.end + 1).buffer);
+        },
+      }, rep);
+      return { calls, init: rep.initData.byteLength, first: Array.from(new Uint8Array(rep.segments[0]._data)) };
+    }
+    return Promise.all([check(55, 0), check(55, 2), check(54, 0), check(55, 0, true), check(9999999, 0)]);
+  });
+  const ordinary = { calls: [[0, 7], [8, 51]], init: 8, first: [] };
+  expect(results).toEqual([
+    { calls: [[0, 55]], init: 8, first: [1, 2, 3, 4] },
+    ordinary, { calls: [[0, 54]], init: 8, first: [] },
+    { ...ordinary, calls: [[0, 55], ...ordinary.calls] }, ordinary,
+  ]);
+});
+
 test('native DASH parser supports inherited SegmentBase index ranges and sidx expansion', async ({ page }) => {
   const shakaRequests = await blockShakaScript(page);
   await page.goto('/auth/login');

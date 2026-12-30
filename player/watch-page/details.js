@@ -426,6 +426,12 @@ export function createWatchDetails({
       function loadInitialPlayerDetails() {
         if (!document.hidden) loadDetails();
       }
+      // On single-extractor hosts playback.js already starts details on
+      // playing. Leave a deadline for paused, blocked or failed playback.
+      if (bootstrap.deferQueuePreload) {
+        setPageTimeout(loadInitialPlayerDetails, 2500);
+        return;
+      }
       if (window.requestIdleCallback) {
         var task = window.requestIdleCallback(loadInitialPlayerDetails, { timeout: 1000 });
         addPlayerCleanup(function () {

@@ -129,7 +129,16 @@ across application releases. Upgrade that pin when deploying relay changes.
 
 The single-extractor production profile keeps a playback helper running.
 It compiles the shared public player program and opens a fresh cookie jar for
-each video. Set `YTDLP_PLAYBACK_WORKER=0` to use the ordinary command line.
+each video. It reuses the public script URL for up to ten minutes and
+discards that hint if extraction fails. Set `YTDLP_PLAYBACK_WORKER=0` to use
+the ordinary command line. Each production web slot requests a soft memory
+reservation of 208 MiB to reduce paging under pressure. The existing 640 MiB
+limit still applies.
+
+For regular on-demand MP4 streams, the server can include the end offset of
+the first segment in the DASH manifest. Compatible clients request that
+segment together with its initialization and index. Missing hints, seeks and
+offline playback still use the original ranges.
 
 To exercise the helper before traffic reaches a new web slot, set
 `YTDLP_WARMUP_VIDEO` to the 11-character ID of a public test video. This

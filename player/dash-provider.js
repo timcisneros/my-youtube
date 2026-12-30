@@ -630,20 +630,51 @@ NativeDashProvider.prototype._prepareRep = function (rep) {
       throw err;
     });
   }
-  return Promise.all([
-    this._fetchRange(rep.baseUrl, rep.initRange, { measureBandwidth: false, phase: 'metadata' }),
-    this._fetchRange(rep.baseUrl, rep.indexRange, { measureBandwidth: false, phase: 'metadata' })
-  ]).then(function (parts) {
-    rep.initData = parts[0];
-    cacheInitData(rep, rep.generationKey || generationKeyForRep(rep), parts[0]);
-    rep.segments = parseSidx(parts[1], rep.indexRange.end).map(function (segment) {
+  function prepareRanges(initData, indexData, prefix) {
+    var segments = parseSidx(indexData, rep.indexRange.end).map(function (segment) {
       segment.url = rep.baseUrl;
       return segment;
     });
-    if (!rep.segments.length) throw new Error('empty-sidx-' + rep.id);
-    if (!rep.duration && rep.segments.length) rep.duration = rep.segments[rep.segments.length - 1].end;
+    if (!segments.length) throw new Error('empty-sidx-' + rep.id);
+    // Treat the manifest hint only as an optimization. The received index
+    // remains authoritative even if a signed source was refreshed in flight.
+    var first = segments[0];
+    if (prefix && first.range.start > rep.indexRange.end && first.range.end === prefix.byteLength - 1) {
+      first._data = prefix.slice(first.range.start);
+      first.state = 'fetched';
+    }
+    rep.initData = initData;
+    cacheInitData(rep, rep.generationKey || generationKeyForRep(rep), initData);
+    rep.segments = segments;
+    if (!rep.duration) rep.duration = segments[segments.length - 1].end;
     return rep;
+  }
+  function regularRanges() {
+    return Promise.all([
+      self._fetchRange(rep.baseUrl, rep.initRange, { measureBandwidth: false, phase: 'metadata' }),
+      self._fetchRange(rep.baseUrl, rep.indexRange, { measureBandwidth: false, phase: 'metadata' })
+    ]).then(function (parts) { return prepareRanges(parts[0], parts[1]); });
+  }
+  // One ordinary byte range per track instead of separate init, index and
+  // media round trips. Leave seeks, offline cache keys and quality changes alone.
+  var end = rep.startupEnd;
+  var combined = Number.isSafeInteger(end) && end < 256 * 1024
+    && rep.initRange && rep.initRange.start === 0 && rep.indexRange
+    && rep.initRange.end + 1 === rep.indexRange.start && end > rep.indexRange.end
+    && !this.live && !this.startupBufferComplete && !this.host.offlinePlayback
+    && !this.seekBufferPending && startupReadinessTarget(this) === 0
+    && (rep === this.audio || rep === this.activeVideo);
+  var load = combined ? this._fetchRange(rep.baseUrl, { start: 0, end: end }, {
+    measureBandwidth: rep.kind === 'video', phase: 'metadata', attempts: 1
+  }).then(function (prefix) {
+    if (prefix.byteLength !== end + 1) throw new Error('incomplete-startup-range');
+    return prepareRanges(prefix.slice(0, rep.initRange.end + 1),
+      prefix.slice(rep.indexRange.start, rep.indexRange.end + 1), prefix);
   }).catch(function (err) {
+    if (err.name === 'AbortError' || err.staleRequestGeneration || err.sourceExhausted || self.destroyed) throw err;
+    return regularRanges();
+  }) : regularRanges();
+  return load.catch(function (err) {
     self.host.reportServerDown('range-fetch');
     throw err;
   });

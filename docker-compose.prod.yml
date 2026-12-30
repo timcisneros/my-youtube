@@ -60,6 +60,9 @@ x-web-service: &web_service
     timeout: 5s
     retries: 6
     start_period: 30s
+  # Prefer keeping the frequently used runtime and extractor pages resident.
+  # This is a soft target. Both slots can still reclaim memory under pressure.
+  mem_reservation: 208m
   mem_limit: 640m
   security_opt:
     - no-new-privileges:true

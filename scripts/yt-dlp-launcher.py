@@ -167,6 +167,7 @@ class PlaybackRuntime:
     def __init__(self):
         self.process = self.player = self.cache_entry = None
         self.scripts = {}
+        self.script_hint = None
 
     def reuse_player(self, ydl, cache):
         # Avoid re-reading several MB of JSON on a small host. Observe expiry,
@@ -202,6 +203,7 @@ class PlaybackRuntime:
             self.process.stdout.close()
         self.process = self.player = self.cache_entry = None
         self.scripts.clear()
+        self.script_hint = None
 
     def call(self, provider, construct, player, requests):
         # The pinned package emits a self-contained script with one request
@@ -294,6 +296,28 @@ runtime = PlaybackRuntime()
 
 
 class StartupIE(PlaybackIE):
+    # The app only keeps signed WebVTT URLs. Skip building five other
+    # representations of each track during the time-critical request.
+    _SUBTITLE_FORMATS = ('vtt',)
+
+    def _download_ytcfg(self, client, video_id):
+        # This client only reads the public script path before discarding
+        # its config. Never retain the config itself or any visitor data.
+        if client != 'tv_downgraded' or not self._get_default_ytcfg(client).get('DISCARD_FETCHED_CONFIG'):
+            return super()._download_ytcfg(client, video_id)
+        if runtime.script_hint:
+            url, expires = runtime.script_hint
+            if time.monotonic() < expires:
+                return {'PLAYER_JS_URL': url}
+        runtime.script_hint = None
+        cfg = super()._download_ytcfg(client, video_id)
+        url = self._extract_player_url(cfg, raw=True)
+        if url and url.startswith('/s/player/'):
+            url = 'https://www.youtube.com' + url
+        if url and len(url) < 512 and '..' not in url and PUBLIC_SCRIPT.fullmatch(url):
+            runtime.script_hint = url, time.monotonic() + 600
+        return cfg
+
     def _load_player(self, video_id, player_url, fatal=True):
         # Share only public, versioned player scripts. Each extractor keeps
         # its own request data and independent cookie jar.
@@ -393,6 +417,8 @@ def serve(args):
         except Exception:
             # Use the ordinary CLI for diagnostics, alternate clients and live streams.
             encoded = 'null'
+        if encoded == 'null':
+            runtime.script_hint = None
         print(encoded, flush=True)
     runtime.close()
 

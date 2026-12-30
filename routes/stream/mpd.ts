@@ -29,7 +29,7 @@ import { extractFormats, BASIC_EXTRACTION_TTL_MS } from './extraction.js';
 import { mediaExtractionRichness, RICH_EXTRACTION } from '../../lib/extraction-richness.js';
 import { notifyExtractionStep, notifyExtractionDone } from './status.js';
 import { incrementMetric, observeMetric, setMetricGauge } from '../../lib/performance-metrics.js';
-import { captureStartupBytes, PREFIX_BYTES } from './startup-bytes.js';
+import { captureStartupBytes, startupSegmentEnd, PREFIX_BYTES } from './startup-bytes.js';
 import { readBodyBounded } from '../../lib/bounded-fetch.js';
 
 function recordManifestBuild(
@@ -243,6 +243,7 @@ function generateMPD(videoId, duration, formats, rangeMap) {
       const r = rangeMap[f.format_id];
       if (!r) continue;
       xml += `<Representation id="${escapeXML(f.format_id)}" bandwidth="${f.tbr ? Math.round(f.tbr * 1000) : 0}" width="${f.width || 0}" height="${f.height || 0}" codecs="${escapeXML(f.vcodec)}">\n`;
+      if (r.startupEnd) xml += `<SupplementalProperty schemeIdUri="urn:my-youtube:startup-end" value="${r.startupEnd}"/>\n`;
       xml += `<BaseURL>/api/stream/${videoId}/fmt/${f.format_id}</BaseURL>\n`;
       xml += `<SegmentBase indexRange="${r.indexRange}"><Initialization range="${r.initRange}"/></SegmentBase>\n`;
       xml += `</Representation>\n`;
@@ -258,6 +259,7 @@ function generateMPD(videoId, duration, formats, rangeMap) {
       const r = rangeMap[f.format_id];
       if (!r) continue;
       xml += `<Representation id="${escapeXML(f.format_id)}" bandwidth="${f.tbr ? Math.round(f.tbr * 1000) : 0}" codecs="${escapeXML(f.acodec)}" audioSamplingRate="${f.asr || 44100}">\n`;
+      if (r.startupEnd) xml += `<SupplementalProperty schemeIdUri="urn:my-youtube:startup-end" value="${r.startupEnd}"/>\n`;
       xml += `<BaseURL>/api/stream/${videoId}/fmt/${f.format_id}</BaseURL>\n`;
       xml += `<SegmentBase indexRange="${r.indexRange}"><Initialization range="${r.initRange}"/></SegmentBase>\n`;
       xml += `</Representation>\n`;
@@ -900,7 +902,7 @@ async function buildMPD(videoId, options: {
         const sourceRanges = sourceMP4Ranges(f) || mp4ProbeCache.get(probeKey);
         if (sourceRanges) {
           probedFormatsCount++;
-          const warm = !isLive && priority === 'playback' && (f === selected.videos[0] || f === selected.audios[0]);
+          const warm = !isLive && priority !== 'background' && (f === selected.videos[0] || f === selected.audios[0]);
           if (await validateDirectMP4Source(f, warm)) {
             rangeMap[f.format_id] = sourceRanges;
             mp4ProbeCache.set(probeKey, sourceRanges);
@@ -916,7 +918,9 @@ async function buildMPD(videoId, options: {
           }
         } catch (e) { if (e.name !== 'AbortError') console.warn(`[stream ${videoId}] probe failed for ${f.format_id}:`, e.message); }
       });
-      await probeFormats(manifestFormats);
+      // Start both tracks before the optional qualities. Keep the original
+      // presentation order and validate every representation as before.
+      await probeFormats([...selected.audios, ...selected.videos]);
 
       // If the preferred ladder did not produce both tracks, try only a small
       // bounded reserve set before falling back to HLS/progressive playback.
@@ -932,6 +936,14 @@ async function buildMPD(videoId, options: {
         manifestFormats = [...manifestFormats, ...reserve];
         videoCount = manifestFormats.filter(f => f.vcodec && f.vcodec !== 'none' && rangeMap[f.format_id]).length;
         audioCount = manifestFormats.filter(f => f.acodec && f.acodec !== 'none' && rangeMap[f.format_id]).length;
+      }
+      if (!isLive && priority !== 'background' && videoCount && audioCount) {
+        for (const f of [selected.videos[0], selected.audios[0]]) {
+          const layout = rangeMap[f.format_id];
+          if (!layout) continue;
+          const startupEnd = startupSegmentEnd(f.url, layout.indexRange);
+          if (startupEnd) rangeMap[f.format_id] = { ...layout, startupEnd };
+        }
       }
       dashProbeMs = Date.now() - probeStartedAt;
 

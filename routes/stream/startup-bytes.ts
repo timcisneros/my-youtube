@@ -1,4 +1,3 @@
-import { readBodyBounded } from '../../lib/bounded-fetch.js';
 import LRUMap from '../../lib/lru-map.js';
 
 // A DASH player asks for the initialization box, the index and the first
@@ -6,7 +5,8 @@ import LRUMap from '../../lib/lru-map.js';
 // Use the exact signed source as the key so refreshes cannot mix generations.
 const PREFIX_BYTES = 256 * 1024;
 const prefixes = new LRUMap<string, {
-  expires: number; length: number; total: number; type: string; bytes: Promise<Buffer | null>;
+  expires: number; total: number; type: string; buffer: Buffer; received: number;
+  complete: Promise<boolean>;
 }>(24);
 
 function captureStartupBytes(url: string, response: Response) {
@@ -14,13 +14,61 @@ function captureStartupBytes(url: string, response: Response) {
   const type = response.headers.get('content-type') || '';
   const length = Number(range?.[1]) + 1;
   const total = Number(range?.[2]);
-  if (response.status !== 206 || !range || !Number.isSafeInteger(total) || length > total
+  if (response.status !== 206 || !response.body || !range || !Number.isSafeInteger(total) || length > total
     || length > PREFIX_BYTES || !/^(video|audio)\/mp4\b/i.test(type) || response.headers.has('content-encoding')) {
     void response.body?.cancel().catch(() => {});
     return;
   }
-  const bytes = readBodyBounded(response, PREFIX_BYTES).then(buf => buf.length === length ? buf : null, () => null);
-  prefixes.set(url, { length, total, type, bytes, expires: Date.now() + 60_000 });
+  // The index usually arrives in the first network chunk, long before the
+  // whole prefix. It can inform the manifest while the rest downloads.
+  const reader = response.body.getReader();
+  const entry = {
+    total, type, buffer: Buffer.alloc(length), received: 0,
+    complete: Promise.resolve(false), expires: Date.now() + 60_000,
+  };
+  async function readPrefix() {
+    try {
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) return entry.received === length;
+        if (value.length > length - entry.received) {
+          void reader.cancel().catch(() => {});
+          return false;
+        }
+        entry.buffer.set(value, entry.received);
+        entry.received += value.length;
+      }
+    } finally {
+      reader.releaseLock();
+    }
+  }
+  entry.complete = readPrefix().catch(() => false);
+  prefixes.set(url, entry);
+}
+
+// A direct first SIDX reference tells the native player exactly how many
+// bytes to request for initialization, the index and one media segment.
+// Unknown layouts retain the ordinary independent range requests.
+function startupSegmentEnd(url: string, indexRange: string): number | null {
+  const prefix = prefixes.get(url);
+  if (!prefix || prefix.expires <= Date.now()) return null;
+  const buf = prefix.buffer;
+  const match = /^(\d+)-(\d+)$/.exec(indexRange);
+  if (!match) return null;
+  const start = Number(match[1]);
+  const end = Number(match[2]);
+  const size = end - start + 1;
+  if (end >= prefix.received || size < 44 || size !== buf.readUInt32BE(start)
+    || buf.toString('latin1', start + 4, start + 8) !== 'sidx') return null;
+  const version = buf[start + 8];
+  if (version > 1 || (version === 1 && size < 52)) return null;
+  const offset = version === 0 ? buf.readUInt32BE(start + 24) : Number(buf.readBigUInt64BE(start + 28));
+  const records = start + (version === 0 ? 32 : 40);
+  const count = buf.readUInt16BE(records - 2);
+  if (!count || records + count * 12 !== end + 1) return null;
+  const length = buf.readUInt32BE(records);
+  const last = end + offset + length;
+  return length && last < Math.min(buf.length, PREFIX_BYTES) ? last : null;
 }
 
 async function startupRange(url: string, range: string) {
@@ -30,9 +78,8 @@ async function startupRange(url: string, range: string) {
   if (!match) return null;
   const start = Number(match[1]);
   const end = Number(match[2]);
-  if (start > end || end >= entry.length) return null;
-  const buf = await entry.bytes;
-  if (!buf) return null;
+  if (start > end || end >= entry.buffer.length || !await entry.complete) return null;
+  const buf = entry.buffer;
   return new Response(new Uint8Array(buf.subarray(start, end + 1)), {
     status: 206,
     headers: {
@@ -44,4 +91,4 @@ async function startupRange(url: string, range: string) {
   });
 }
 
-export { captureStartupBytes, startupRange, PREFIX_BYTES };
+export { captureStartupBytes, startupSegmentEnd, startupRange, PREFIX_BYTES };

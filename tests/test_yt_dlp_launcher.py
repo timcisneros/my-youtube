@@ -71,6 +71,25 @@ class LauncherTests(unittest.TestCase):
                     'https://www.youtube.com/watch?v=oneVID00001'):
             self.assertIsNone(pattern.fullmatch(url))
 
+    def test_script_hint_is_public_short_lived_and_client_specific(self):
+        runtime = launcher['runtime']
+        self.addCleanup(setattr, runtime, 'script_hint', None)
+        ie = launcher['StartupIE']()
+        self.assertEqual(ie._SUBTITLE_FORMATS, ('vtt',))
+        config = {'PLAYER_JS_URL': '/s/player/123abc/js/en_US/base.js', 'visitorData': 'private'}
+        with patch.object(launcher['YoutubeIE'], '_download_ytcfg', return_value=config) as download:
+            self.assertIs(ie._download_ytcfg('tv_downgraded', 'oneVID00001'), config)
+            self.assertEqual(ie._download_ytcfg('tv_downgraded', 'twoVID00002'),
+                             {'PLAYER_JS_URL': 'https://www.youtube.com' + config['PLAYER_JS_URL']})
+            self.assertEqual(download.call_count, 1)
+            self.assertIs(ie._download_ytcfg('web', 'twoVID00002'), config)
+            self.assertEqual(download.call_count, 2)
+            runtime.script_hint = runtime.script_hint[0], time.monotonic() - 1
+            download.return_value = {'PLAYER_JS_URL': '/s/player/abc/base.js?secret=private'}
+            ie._download_ytcfg('tv_downgraded', 'twoVID00002')
+            self.assertIsNone(runtime.script_hint)
+            self.assertEqual(download.call_count, 3)
+
     def test_layout_matches_track_length_and_rejects_ambiguous_data(self):
         def track(size, end):
             return {'itag': 140, 'contentLength': str(size),

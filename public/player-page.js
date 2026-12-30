@@ -3414,6 +3414,10 @@
         function loadInitialPlayerDetails() {
           if (!document.hidden) loadDetails();
         }
+        if (bootstrap.deferQueuePreload) {
+          setPageTimeout(loadInitialPlayerDetails, 2500);
+          return;
+        }
         if (window.requestIdleCallback) {
           var task = window.requestIdleCallback(loadInitialPlayerDetails, { timeout: 1e3 });
           addPlayerCleanup(function() {

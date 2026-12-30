@@ -284,7 +284,11 @@ async function extractWithStrategy(
 
     const primaryStartedAt = Date.now();
     const interactivePlayback = (options.priority || 'playback') === 'playback';
-    const configuredSessionFirst = interactivePlayback && !options.forceRefresh
+    // A queued VOD can use the same warm process. Keep its low admission
+    // priority and avoid scheduling a second extractor on a one-slot host.
+    const queuedPlayback = options.priority === 'prefetch' && runtimeConfig.streaming.extractionConcurrency === 1
+      && operationalEnvironment.YTDLP_PLAYBACK_WORKER === '1';
+    const configuredSessionFirst = (interactivePlayback || queuedPlayback) && !options.forceRefresh
       && !options.preferRich && !options.preferCaptions && ytdlpArgs().includes('--cookies');
     // Give the configured session a head start while reserving time for
     // other backends, even when the signed-in subprocess stalls.

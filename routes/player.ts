@@ -278,6 +278,9 @@ router.get('/', ensureAuth, async (req, res) => {
 
   const videoP = getInitialPlayerDetails(videoId).catch(() => null);
 
+  // Safari issues a second manifest request when it cannot reuse the HTML
+  // preload. On single-slot hosts the eager build above is sufficient.
+  const preloadManifest = !inlineMPD && runtimeConfig.streaming.extractionConcurrency !== 1;
   // Flush shell with the native player + preload in head. Runtime asset hashes
   // are captured at process startup, so the dev command watches generated JS
   // and restarts after rebuilds before it can emit stale immutable cache keys.
@@ -287,14 +290,14 @@ router.get('/', ensureAuth, async (req, res) => {
     activeTab: null,
     mainClass: 'player-page',
     extraHead: `<link rel="preload" href="/api/stream/${videoId}/poster" as="image" fetchpriority="high">\n` +
-      (inlineMPD ? '' : `  <link rel="preload" href="/api/stream/${videoId}/dash.mpd?token=${streamToken}&attempt=${playbackAttemptId}" as="fetch" crossorigin fetchpriority="high">\n`) +
+      (!preloadManifest ? '' : `  <link rel="preload" href="/api/stream/${videoId}/dash.mpd?token=${streamToken}&attempt=${playbackAttemptId}" as="fetch" crossorigin fetchpriority="high">\n`) +
       `  <script src="${runtimeAssetUrl('player-telemetry.min.js')}" defer fetchpriority="low"><\/script>\n` +
       `  <script src="${runtimeAssetUrl('playback-session.js')}" defer fetchpriority="high"><\/script>\n` +
       `  <script src="${runtimeAssetUrl('player-recovery-coordinator.js')}" defer fetchpriority="high"><\/script>\n` +
       `  <script src="${runtimeAssetUrl('player-abr-controller.js')}" defer fetchpriority="high"><\/script>\n` +
       `  <script src="${runtimeAssetUrl('native-player-engine.min.js')}" defer fetchpriority="high"><\/script>\n` +
       `  <script src="${runtimeAssetUrl('player-runtime.js')}" defer fetchpriority="high"><\/script>\n` +
-      `  <script src="${runtimeAssetUrl('player-page.min.js')}" defer fetchpriority="low"><\/script>`
+      `  <script src="${runtimeAssetUrl('player-page.min.js')}" defer fetchpriority="high"><\/script>`
   });
 
   // Start local, optional page data only after the browser has received the

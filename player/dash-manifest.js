@@ -214,6 +214,10 @@ function parseMPD(text, manifestUrl) {
         rep.baseUrl = resolveUrl(baseText, manifestUrl);
         rep.initRange = parseRange(init.getAttribute('range'));
         rep.indexRange = parseRange(inheritedAttr(segmentBaseChain, 'indexRange'));
+        var startup = directChildren(r, 'SupplementalProperty').find(function (item) {
+          return item.getAttribute('schemeIdUri') === 'urn:my-youtube:startup-end';
+        });
+        if (startup) rep.startupEnd = Number(startup.getAttribute('value'));
         rep.generationKey = generationKeyForRep(rep);
         rep.periodGenerations = [periodGenerationForRep(rep)];
         reps.push(rep);

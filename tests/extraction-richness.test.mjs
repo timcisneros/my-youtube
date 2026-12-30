@@ -12,7 +12,7 @@ import {
   mediaExtractionRichness,
 } from '../lib/extraction-richness.ts';
 import { PlaybackWorker } from '../lib/playback-worker.ts';
-import { captureStartupBytes, startupRange, PREFIX_BYTES } from '../routes/stream/startup-bytes.ts';
+import { captureStartupBytes, startupSegmentEnd, startupRange, PREFIX_BYTES } from '../routes/stream/startup-bytes.ts';
 import { firstUsable } from '../lib/extraction-strategy.ts';
 
 function format(overrides = {}) {
@@ -243,6 +243,51 @@ describe('interactive playback helper', () => {
       assert.equal(JSON.parse(await call('last')).id, 'last');
     } finally {
       child.stop();
+    }
+  });
+
+  test('offers a bounded combined request only for complete direct SIDX references', async () => {
+    for (const version of [0, 1]) {
+      const base = 8;
+      const size = version ? 52 : 44;
+      const index = base + size - 1;
+      const range = base + '-' + index;
+      const bytes = Buffer.alloc(index + 21);
+      bytes.writeUInt32BE(size, base);
+      bytes.write('sidx', base + 4);
+      bytes[base + 8] = version;
+      bytes.writeUInt32BE(2, base + (version ? 32 : 24));
+      bytes.writeUInt16BE(1, index - 13);
+      bytes.writeUInt32BE(18, index - 11);
+      const url = 'https://example.test/first-' + version;
+      const hint = async () => {
+        captureStartupBytes(url, new Response(bytes, { status: 206, headers: {
+          'content-type': 'video/mp4', 'content-range': 'bytes 0-' + (bytes.length - 1) + '/400',
+        } }));
+        await startupRange(url, 'bytes=0-1');
+        return startupSegmentEnd(url, range);
+      };
+      let controller;
+      const part = new ReadableStream({ start(c) { controller = c; } });
+      captureStartupBytes(url, new Response(part, { status: 206, headers: {
+        'content-type': 'audio/mp4', 'content-range': 'bytes 0-' + (bytes.length - 1) + '/400',
+      } }));
+      controller.enqueue(bytes.subarray(0, index + 1));
+      await new Promise(resolve => setImmediate(resolve));
+      assert.equal(startupSegmentEnd(url, range), index + 20);
+      controller.close();
+      assert.equal(await startupRange(url, 'bytes=0-1'), null);
+      assert.equal(await hint(), index + 20);
+      assert.equal(await startupSegmentEnd(url, '0-12'), null);
+      assert.equal(await startupSegmentEnd(url, '8-99999'), null);
+      assert.equal(await startupSegmentEnd(url + '-new', range), null);
+      for (const invalidSize of [19, 0, 0x80000001]) {
+        bytes.writeUInt32BE(invalidSize, index - 11);
+        assert.equal(await hint(), null);
+      }
+      bytes.writeUInt32BE(18, index - 11);
+      bytes[base + 8] = 2;
+      assert.equal(await hint(), null);
     }
   });
 

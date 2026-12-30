@@ -117,7 +117,11 @@ async function extractViaYtdlp(
     const deferAutomaticCaptions = initialUsedCookieFile && options.priority === 'playback' && !options.preferCaptions;
     const captionArgs = deferAutomaticCaptions ? [] : ['--write-auto-subs'];
     try {
-      if (playbackWorker && deferAutomaticCaptions && !options.bypassCircuitBreaker) {
+      // A queued successor already owns a slot and can use the same fast
+      // VOD path. Keep full captions in the CLI fallback for prefetch.
+      const useWorker = initialUsedCookieFile && !options.preferCaptions
+        && (options.priority === 'playback' || options.priority === 'prefetch');
+      if (playbackWorker && useWorker && !options.bypassCircuitBreaker) {
         const fast = await withYtdlpCookieSnapshot(initialArgs, args => playbackWorker.extract(
           videoId, args[args.indexOf('--cookies') + 1], Math.min(initialTimeout, 12_000), options.signal,
         ));
