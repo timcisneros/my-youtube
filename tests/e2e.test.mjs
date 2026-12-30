@@ -5,6 +5,7 @@ import { execFileSync, spawn } from 'node:child_process';
 import { exportJWK, generateKeyPair, SignJWT } from 'jose';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
+import { existsSync } from 'node:fs';
 import path from 'node:path';
 import { stopChild } from './helpers/child-process.mjs';
 
@@ -583,6 +584,7 @@ it('isolates guest and persistent libraries, protects the old library and revoke
   assert.equal((await a('/downloads')).status, 302);
   assert.equal((await a('/auth/register', { username: 'owner', password })).status, 409);
   assert.equal((await a('/auth/register', { username, password }, 'https://unrelated.example')).status, 403);
+  assert.equal((await a('/auth/register', { username, password }, 'null')).status, 403);
   assert.equal((await a('/auth/free', {})).status, 303);
   assert.equal((await b('/auth/free', {})).status, 303);
   assert.equal((await a('/api/subscriptions/import', channel + ',,Private A')).status, 200);
@@ -677,4 +679,49 @@ it('protects the production owner library through activation, restarts and sessi
   assert.equal((await request('/auth/logout', {})).status, 303);
   assert.equal((await request('/auth/free', {})).status, 303);
   assert.doesNotMatch((await request('/subscriptions')).body, /Original owner library/);
+});
+
+it('accepts native browser account forms without supplying an Origin header in the test', async t => {
+  const { chromium } = await import('@playwright/test');
+  const executablePath = process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE || undefined;
+  if (!process.env.CI && !executablePath && !existsSync(chromium.executablePath())) {
+    return t.skip('Install Playwright Chromium to exercise native form submissions');
+  }
+  const browser = await chromium.launch({ executablePath });
+  t.after(() => browser.close());
+  const appRoot = await mkdtemp(path.join(tmpdir(), 'my-youtube-browser-account-'));
+  const port = 13598;
+  const { serverProcess, ready } = startServer(port, appRoot, false);
+  t.after(async () => {
+    await stopChild(serverProcess);
+    await rm(appRoot, { recursive: true, force: true });
+  });
+  await ready;
+  const baseURL = 'http://127.0.0.1:' + port;
+  const page = await browser.newPage({ baseURL });
+  const submit = async (name, status) => {
+    const [response] = await Promise.all([
+      page.waitForResponse(r => r.request().method() === 'POST'),
+      page.getByRole('button', { name, exact: true }).click(),
+    ]);
+    assert.equal(response.status(), status, name);
+    assert.equal(await response.request().headerValue('origin'), baseURL);
+  };
+
+  await page.goto('/auth/register');
+  await page.getByLabel('Username').fill('form-user');
+  await page.getByLabel('New password').fill('first browser test password');
+  await submit('Create an account', 200);
+  const code = await page.locator('#recovery-code').innerText();
+  await page.goto('/auth/logout');
+  await submit('Sign out', 303);
+
+  await page.goto('/auth/recover?returnTo=%2Fauth%2Faccount');
+  await page.getByLabel('Username').fill('form-user');
+  await page.getByLabel('Recovery code').fill(code);
+  await page.getByLabel('New password').fill('second browser test password');
+  await submit('Set a new password', 200);
+  assert.notEqual(await page.locator('#recovery-code').innerText(), code);
+  await page.getByRole('link', { name: 'I’ve saved the code' }).click();
+  assert.equal(await page.locator('strong').innerText(), 'form-user');
 });
