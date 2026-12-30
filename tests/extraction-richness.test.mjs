@@ -1,3 +1,6 @@
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { test, describe } from 'node:test';
 import assert from 'node:assert/strict';
 import {
@@ -183,6 +186,34 @@ describe('interactive extraction quality grace', () => {
 });
 
 describe('interactive playback helper', () => {
+  test('prepares only the configured probe with a temporary cookie snapshot', async () => {
+    const tmp = await mkdtemp(join(tmpdir(), 'playback-warmup-'));
+    try {
+      const original = join(tmp, 'operator.txt');
+      await writeFile(original, '# test jar');
+      const worker = new PlaybackWorker('unused', []);
+      let request;
+      worker.extract = async (id, path, timeout) => {
+        request = { id, path, timeout };
+        assert.notEqual(path, original);
+        assert.equal(await readFile(path, 'utf8'), '# test jar');
+        return Buffer.from('{}');
+      };
+      const args = ['--cookies', original];
+      assert.equal(await worker.prepare('', args), false);
+      assert.equal(await worker.prepare('PLAYERTEST1', []), false);
+      assert.equal(await worker.prepare('bad/id', args), false);
+      assert.equal(request, undefined);
+      assert.equal(await worker.prepare('PLAYERTEST1', args), true);
+      assert.equal(request.id, 'PLAYERTEST1');
+      assert.equal(request.timeout, 25_000);
+      await assert.rejects(readFile(request.path), { code: 'ENOENT' });
+      assert.equal(await readFile(original, 'utf8'), '# test jar');
+    } finally {
+      await rm(tmp, { recursive: true, force: true });
+    }
+  });
+
   test('isolates requests, returns immediately when busy and restarts after cancellation or crash', {
     skip: process.platform === 'win32',
   }, async () => {
