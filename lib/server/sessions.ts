@@ -66,6 +66,11 @@ async function mountSessions(app: Express, fixtureMode: boolean, cloudflareTunne
       path: '/',
     }
   }));
+  // Never honor a cookie minted by the shared Enter screen.
+  app.use((req, _res, next) => {
+    if (req.session.userId === 'local') return req.session.regenerate(next);
+    next();
+  });
   app.use(bindCloudflareAccessSession());
 
   // Authenticated documents embed user-owned state. Browser and intermediary

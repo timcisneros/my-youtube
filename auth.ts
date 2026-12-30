@@ -47,7 +47,7 @@ router.post('/free', (req, res, next) => {
   const returnTo = safeReturnTo(req.query.returnTo);
   req.session.regenerate((regenerateError) => {
     if (regenerateError) return next(regenerateError);
-    req.session.userId = 'local';
+    req.session.userId = 'guest:' + crypto.randomUUID();
     return req.session.save((saveError) => {
       if (saveError) return next(saveError);
       return res.redirect(303, returnTo);
