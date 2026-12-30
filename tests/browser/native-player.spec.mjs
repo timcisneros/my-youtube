@@ -3585,6 +3585,7 @@ test('without either media source API, network and inline DASH use the authentic
     const text = await (await fetch(manifest)).text();
     const results = [];
     for (const url of [manifest, 'data:application/dash+xml;base64,' + btoa(text)]) {
+      if (url.startsWith('data:')) video.canPlayType = () => '';
       await engine.load(url);
       await video.play();
       results.push([window._playerProvider, engine.getPlayer().getStats().mode, video.videoWidth > 0]);
@@ -10057,6 +10058,30 @@ test('watch captions restore their enabled language after a page refresh', async
   await expect(page.locator('.yt-cc-toggle')).toHaveClass(/yt-cc-active/);
   await expect(page.locator('.custom-caption-container')).toContainText('English captions');
   expect(captionRequests.filter(path => path.endsWith('/en.vtt'))).toHaveLength(2);
+});
+
+test('finishing extraction rechecks cached captions without starting another extraction', async ({ page }) => {
+  const lists = [];
+  await page.route('**/api/stream/PLAYERTEST1/subtitles**', route => {
+    const params = new URL(route.request().url()).searchParams;
+    lists.push([params.get('cacheOnly'), params.get('refresh')]);
+    return route.fulfill({ json: lists.length === 1 ? [] : [{ lang: 'en', name: 'English', auto: true }] });
+  });
+  await page.goto('/auth/login');
+  await page.setContent('<main><div class="player-embed" id="player-container"><video id="player" muted playsinline></video></div></main>');
+  const manifest = await page.request.get('/api/stream/PLAYERTEST1/dash.mpd');
+  expect(manifest.ok()).toBe(true);
+  await page.evaluate(inlineMPD => {
+    localStorage.removeItem('player-captions-v1');
+    window.__playerBootstrap = {
+      inlineMPD,
+      videoId: 'PLAYERTEST1', streamToken: '', playerDrmServers: {}, duration: 10,
+      startTime: 0, savedPosition: 0, nativePlayerUrl: '/native-player-engine.js',
+    };
+  }, await manifest.text());
+  await loadWatchPlayerRuntime(page);
+  await expect.poll(() => page.evaluate(() => window._subtitleList?.length)).toBe(1);
+  expect(lists).toEqual([['1', null], ['1', null]]);
 });
 
 test('watch captions recover when fast startup metadata initially has no tracks', async ({ page }) => {
