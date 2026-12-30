@@ -6,7 +6,8 @@
     "public/playback-session.js",
     "public/player-runtime.js",
     "public/player-recovery-coordinator.js",
-    "scripts/backup-data.ts"
+    "scripts/backup-data.ts",
+    "scripts/provision-owner.ts"
   ],
   "ignore": [
     "tests/fixtures/*.mjs",

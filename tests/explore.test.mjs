@@ -104,8 +104,8 @@ describe('Explore algorithm', () => {
     const newerStart = olderStart + 60_000;
     try {
       for (const [channelId, videoId, duration, age] of [
-        ['EX_CH_A', 'EX_SESSION_LONG', 3600, 0],
-        ['EX_CH_B', 'EX_SESSION_SHORT', 480, 3_600_000],
+        ['EX_DURATION_A', 'EX_SESSION_LONG', 3600, 0],
+        ['EX_DURATION_B', 'EX_SESSION_SHORT', 480, 3_600_000],
       ]) {
         const title = `Video ${videoId}`;
         const publishedAt = new Date(now - age).toISOString();
@@ -133,6 +133,7 @@ describe('Explore algorithm', () => {
       assert.notStrictEqual(await getExploreVideos(TEST_USER, olderStart), older);
       assert.notStrictEqual(await getExploreVideos(TEST_USER), regular);
     } finally {
+      for (const id of ['EX_DURATION_A', 'EX_DURATION_B']) await db.deleteSubscription(TEST_USER, id);
       await db.resetRecommendations(TEST_USER);
       await invalidateExploreCache(TEST_USER);
     }

@@ -541,3 +541,140 @@ esac
   assert.doesNotMatch(completePage.body, /Saved Channel/);
   assert.match(completePage.body, /Fetched Channel/);
 });
+
+it('isolates guest and persistent libraries, protects the old library and revokes stale sessions', async t => {
+  const appRoot = await mkdtemp(path.join(tmpdir(), 'my-youtube-accounts-'));
+  const port = 13596;
+  const { serverProcess, ready } = startServer(port, appRoot, false);
+  t.after(async () => {
+    await stopChild(serverProcess);
+    await rm(appRoot, { recursive: true, force: true });
+  });
+  await ready;
+  const { default: Database } = await import('better-sqlite3');
+  const db = new Database(path.join(appRoot, 'data', 'tags.db'));
+  const sessions = new Database(path.join(appRoot, 'data', 'sessions.db'));
+  t.after(() => { db.close(); sessions.close(); });
+  db.prepare('INSERT INTO subscriptions(user_id,channel_id,title) VALUES(?,?,?)')
+    .run('local', 'UC' + 'x'.repeat(22), 'Private legacy channel');
+  function visitor() {
+    let cookie = '';
+    return async (route, body, origin) => {
+      const raw = typeof body === 'string';
+      const res = await fetch('http://localhost:' + port + route, {
+        method: body === undefined ? 'GET' : 'POST',
+        body: body === undefined || raw ? body : new URLSearchParams(body),
+        headers: { Cookie: cookie, Accept: 'text/html', ...(origin ? { Origin: origin } : {}) },
+        redirect: 'manual',
+      });
+      const next = res.headers.get('set-cookie');
+      if (next) cookie = next.split(';')[0];
+      return { status: res.status, body: await res.text(), headers: res.headers, cookie };
+    };
+  }
+  const a = visitor(), b = visitor(), other = visitor(), legacy = visitor();
+  const password = 'fixture password for the first user';
+  const username = 'example.one';
+  const channel = 'UC' + 'a'.repeat(22);
+  const legacyLogin = await legacy('/auth/free', {});
+  const sid = decodeURIComponent(legacyLogin.cookie.split('=')[1]).slice(2).split('.')[0];
+  sessions.prepare("UPDATE sessions SET data = json_set(data, '$.userId', 'local') WHERE sid = ?").run(sid);
+  assert.equal((await legacy('/subscriptions')).status, 302);
+  assert.equal((await a('/downloads')).status, 302);
+  assert.equal((await a('/auth/register', { username: 'owner', password })).status, 409);
+  assert.equal((await a('/auth/register', { username, password }, 'https://unrelated.example')).status, 403);
+  assert.equal((await a('/auth/free', {})).status, 303);
+  assert.equal((await b('/auth/free', {})).status, 303);
+  assert.equal((await a('/api/subscriptions/import', channel + ',,Private A')).status, 200);
+  assert.match((await a('/subscriptions')).body, /Private A/);
+  assert.doesNotMatch((await b('/subscriptions')).body, /Private A|Private legacy channel/);
+  const registered = await a('/auth/register', { username, password, userId: 'local' });
+  assert.equal(registered.status, 200);
+  const recovery = registered.body.match(/id="recovery-code">([\w-]{43})</)?.[1];
+  assert.ok(recovery);
+  assert.match(registered.headers.get('cache-control'), /no-store/);
+  const row = db.prepare('SELECT * FROM accounts WHERE username = ?').get(username);
+  assert.notEqual(row.user_id, 'local');
+  assert.notEqual(row.password_hash, password);
+  assert.notEqual(row.recovery_hash, recovery);
+  assert.equal((await b('/auth/register', { username: username.toUpperCase(), password })).status, 409);
+  assert.equal((await b('/auth/register', { username: 'example-two', password })).status, 200);
+  assert.equal((await b('/api/subscriptions/import', 'UC' + 'b'.repeat(22) + ',,Private B')).status, 200);
+  assert.doesNotMatch((await a('/subscriptions')).body, /Private B|Private legacy channel/);
+  assert.equal((await other('/auth/login', { username, password: 'incorrect' })).status, 401);
+  assert.equal((await other('/auth/login', { username, password })).status, 303);
+  assert.match((await other('/subscriptions')).body, /Private A/);
+  const nextPassword = password + ' changed';
+  assert.equal((await a('/auth/account', { action: 'password', current: password, password: nextPassword })).status, 303);
+  assert.equal((await other('/subscriptions')).status, 302);
+  assert.equal((await other('/auth/login', { username, password })).status, 401);
+  assert.equal((await other('/auth/recover', { username, code: recovery, password })).status, 200);
+  assert.equal((await a('/auth/recover', { username, code: recovery, password })).status, 401);
+  assert.equal((await other('/auth/account', { action: 'username', current: password, username: 'renamed' })).status, 303);
+  assert.match((await other('/auth/account')).body, /renamed/);
+  assert.equal((await other('/auth/account', { action: 'delete', current: password, confirm: 'wrong' })).status, 400);
+  assert.equal((await other('/auth/account', { action: 'delete', current: password, confirm: 'renamed' })).status, 303);
+  assert.equal((await other('/subscriptions')).status, 302);
+  assert.equal(db.prepare('SELECT count(*) AS n FROM subscriptions WHERE user_id=?').get(row.user_id).n, 0);
+  assert.equal(db.prepare("SELECT count(*) AS n FROM subscriptions WHERE user_id='local'").get().n, 1);
+  assert.match((await b('/subscriptions')).body, /Private B/);
+  assert.equal((await b('/auth/logout', {})).status, 303);
+  assert.equal((await b('/subscriptions')).status, 302);
+});
+
+it('protects the production owner library through activation, restarts and session renewal', async t => {
+  const { createHash, randomBytes } = await import('node:crypto');
+  const { default: Database } = await import('better-sqlite3');
+  const appRoot = await mkdtemp(path.join(tmpdir(), 'my-youtube-activation-'));
+  const port = 13597;
+  let child;
+  t.after(async () => {
+    if (child) await stopChild(child);
+    await rm(appRoot, { recursive: true, force: true });
+  });
+  const origin = 'https://accounts.example.test';
+  const env = {
+    NODE_ENV: 'production', SESSION_SECRET: randomBytes(32).toString('hex'), APP_ROOT: appRoot,
+    TRUST_PROXY_HOPS: '1', PUBLIC_BASE_URL: origin, DATABASE_URL: '', SKIP_DATABASE_MIGRATIONS: '1',
+  };
+  const run = (script, input = '', overrides = {}) => execFileSync(process.execPath,
+    [path.join(import.meta.dirname, '..', 'dist', script)], {
+      env: { ...process.env, ...env, ...overrides }, input, timeout: 15_000, stdio: 'pipe',
+    });
+  run('migrate.js', '', { SKIP_DATABASE_MIGRATIONS: '0' });
+  const db = new Database(path.join(appRoot, 'data', 'tags.db'));
+  db.prepare('INSERT INTO subscriptions(user_id,channel_id,title) VALUES(?,?,?)')
+    .run('local', 'UC' + 'z'.repeat(22), 'Original owner library');
+  db.close();
+  const code = randomBytes(32).toString('base64url');
+  const digest = createHash('sha256').update(code).digest('hex');
+  run('scripts/provision-owner.js', digest);
+  assert.throws(() => run('scripts/provision-owner.js', digest));
+  const start = async () => {
+    const server = startServer(port, appRoot, false, env);
+    child = server.serverProcess;
+    await server.ready;
+  };
+  await start();
+  const request = (route, body, secure = true) => httpReq(port, body ? 'POST' : 'GET', route, {
+    headers: { Origin: origin, 'Content-Type': 'application/x-www-form-urlencoded',
+      Accept: 'text/html', 'X-Forwarded-Proto': secure ? 'https' : 'http' },
+    body: body ? new URLSearchParams(body).toString() : undefined,
+  });
+  const username = 'owner';
+  const password = randomBytes(24).toString('hex');
+  assert.equal((await request('/auth/login', { username, password }, false)).status, 403);
+  assert.equal((await request('/auth/login', { username, password: 'pending' })).status, 401);
+  const result = await request('/auth/recover', { username, password, code });
+  assert.equal(result.status, 200);
+  assert.match(result.headers['set-cookie'][0], /^__Host-my-youtube-session=.*HttpOnly; Secure; SameSite=Lax/);
+  assert.match((await request('/subscriptions')).body, /Original owner library/);
+  await stopChild(child);
+  await start();
+  assert.equal((await request('/auth/recover', { username, password, code })).status, 401);
+  assert.equal((await request('/auth/login', { username, password })).status, 303);
+  assert.match((await request('/subscriptions')).body, /Original owner library/);
+  assert.equal((await request('/auth/logout', {})).status, 303);
+  assert.equal((await request('/auth/free', {})).status, 303);
+  assert.doesNotMatch((await request('/subscriptions')).body, /Original owner library/);
+});

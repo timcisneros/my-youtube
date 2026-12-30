@@ -1,3 +1,4 @@
+import { accountQueries } from './lib/database/postgres/accounts.js';
 import type { DatabaseAPI } from './types.js';
 import { close, ready, runInSavepoint } from './lib/database/postgres/connection.js';
 import { tagQueries } from './lib/database/postgres/tags.js';
@@ -14,6 +15,7 @@ import { maintenanceQueries } from './lib/database/postgres/maintenance.js';
 
 const api: DatabaseAPI = {
   _ready: ready,
+  ...accountQueries,
   ...tagQueries,
   ...subscriptionQueries,
   ...feedQueries,

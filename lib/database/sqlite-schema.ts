@@ -1,3 +1,4 @@
+import { accountSchema } from './accounts.js';
 import type Database from 'better-sqlite3';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -610,6 +611,7 @@ function initializeSqliteSchema(db: Database.Database) {
     reset_revision INTEGER NOT NULL
   )`);
   });
+  runSqliteSchemaMigration(schemaMigrationIds['individual-accounts-v1'], () => db.exec(accountSchema));
   db.exec(`
     DROP TRIGGER IF EXISTS trg_explore_watch_insert;
     DROP TRIGGER IF EXISTS trg_explore_watch_qualified;

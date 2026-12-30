@@ -398,7 +398,8 @@ function mountDownloadRoutes(router: import('express').Router) {
   // GET /api/stream/:videoId/offline-bundle — returns everything the SW needs for offline playback
   router.get('/:videoId/offline-bundle', async (req, res) => {
     const { videoId } = req.params;
-    const dl = await db.getDownload(videoId);
+    if (!req.session?.userId) return res.status(401).end();
+    const dl = await db.getOwnedDownload(req.session.userId, videoId);
     if (!dl || dl.status !== 'complete') return res.status(404).json({ error: 'Not downloaded' });
 
     const downloadedFormats = await listDownloadedFormats(videoId);
@@ -451,6 +452,7 @@ function mountDownloadRoutes(router: import('express').Router) {
 
   // POST /api/stream/:videoId/cache — trigger background download of all formats
   router.post('/:videoId/cache', express.json(), async (req, res) => {
+    if (!req.session?.userId) return res.status(401).end();
     let pendingStorageRelease: (() => Promise<void>) | null = null;
     try {
       const { videoId } = req.params;
@@ -477,7 +479,10 @@ function mountDownloadRoutes(router: import('express').Router) {
         .reduce((sum, entry) => sum + entry.size, 0);
       const pendingFormats = requiredFormats.filter(fmt => !persistedFormats.has(String(fmt.format_id))
         && !bgDownloads.has(`${videoId}:${fmt.format_id}`));
-      if (!pendingFormats.length) return res.status(204).end();
+      if (!pendingFormats.length) {
+        await db.saveDownloadOwner(req.session.userId, videoId);
+        return res.status(204).end();
+      }
       const queuedFormats = pendingFormats.map(fmt => ({
         formatId: String(fmt.format_id),
         url: fmt.url,
@@ -512,6 +517,7 @@ function mountDownloadRoutes(router: import('express').Router) {
         meta?.channelTitle || '',
         meta?.thumbnail || '',
       );
+      await db.saveDownloadOwner(req.session.userId, videoId);
       if (queueAvailable) {
         const queued = await enqueueDownload({
           videoId,

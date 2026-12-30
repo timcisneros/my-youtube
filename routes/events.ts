@@ -95,6 +95,11 @@ router.get('/download/:videoId', ensureAuth, async (req, res) => {
   if (!/^[A-Za-z0-9_-]{11}$/.test(videoId)) return res.status(400).end();
   const stream = openEventStream(req, res, DOWNLOAD_EVENT_MAX_AGE_MS);
   if (!stream) return;
+  if (!await db.getOwnedDownload(req.session.userId, videoId)) {
+    stream.send('none');
+    stream.close();
+    return;
+  }
   const topic = downloadProgressTopic(videoId);
   const sendTaskEvent = (event: { status: string; data?: Record<string, unknown> }) => {
     if (event.status === 'complete') {
@@ -111,7 +116,7 @@ router.get('/download/:videoId', ensureAuth, async (req, res) => {
   stream.addCleanup(unsubscribe);
   if (stream.closed) return;
 
-  const row = await db.getDownload(videoId);
+  const row = await db.getOwnedDownload(req.session.userId, videoId);
   if (stream.closed) return;
   if (row?.status === 'complete') {
     stream.send('complete', { status: 'complete', percent: 100 });

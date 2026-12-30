@@ -38,6 +38,11 @@ export const downloadQueries = {
     await query('DELETE FROM downloads WHERE video_id = $1', [videoId]);
   },
 
+  async getOwnedDownload(userId, videoId) {
+    return (await query(`SELECT d.* FROM downloads d JOIN download_owners o ON o.video_id = d.video_id
+      WHERE o.user_id = $1 AND o.video_id = $2`, [userId, videoId])).rows[0] || null;
+  },
+
   async getDownload(videoId) {
     const { rows } = await query('SELECT * FROM downloads WHERE video_id = $1', [videoId]);
     return rows[0] || null;
@@ -62,19 +67,17 @@ export const downloadQueries = {
     });
   },
 
-  async getDownloadsCursorPage(limit, cursor, direction) {
+  async getDownloadsCursorPage(limit, cursor, direction, userId) {
     const boundedLimit = Math.min(100, Math.max(1, Number(limit) || 40));
     const previous = direction === 'previous' && cursor !== null;
-    const { rows } = !cursor
-      ? await query('SELECT * FROM downloads ORDER BY created_at DESC, video_id ASC LIMIT $1', [boundedLimit + 1])
-      : await query(previous
-        ? `SELECT * FROM downloads
-           WHERE created_at > $1 OR (created_at = $1 AND video_id < $2)
-           ORDER BY created_at ASC, video_id DESC LIMIT $3`
-        : `SELECT * FROM downloads
-           WHERE created_at < $1 OR (created_at = $1 AND video_id > $2)
-           ORDER BY created_at DESC, video_id ASC LIMIT $3`,
-      [cursor.timestamp, cursor.id, boundedLimit + 1]);
+    const boundary = !cursor ? '' : previous
+      ? 'AND (created_at > $3 OR (created_at = $3 AND video_id < $4))'
+      : 'AND (created_at < $3 OR (created_at = $3 AND video_id > $4))';
+    const order = previous ? 'created_at ASC, video_id DESC' : 'created_at DESC, video_id ASC';
+    const { rows } = await query(`SELECT d.* FROM downloads d WHERE
+      ($1::text IS NULL OR EXISTS (SELECT 1 FROM download_owners o WHERE o.user_id = $1 AND o.video_id = d.video_id))
+      ${boundary} ORDER BY ${order} LIMIT $2`,
+    [userId ?? null, boundedLimit + 1, ...(cursor ? [cursor.timestamp, cursor.id] : [])]);
     const hasMore = rows.length > boundedLimit;
     const items = rows.slice(0, boundedLimit);
     if (previous) items.reverse();

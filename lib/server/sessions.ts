@@ -1,5 +1,6 @@
 import type { Express } from 'express';
 import session from 'express-session';
+import { accountDatabase as db } from '../database-repositories.js';
 import fs from 'node:fs';
 import path from 'node:path';
 import { getRedisClient, initRedis } from '../cache.js';
@@ -52,9 +53,10 @@ async function mountSessions(app: Express, fixtureMode: boolean, cloudflareTunne
     setMetricGauge('session_store_ready', 1, { backend: 'sqlite' });
   }
 
+  const secure = cloudflareTunnelProfile || runtimeConfig.environment.production;
   app.use(session({
     ...(sessionStore ? { store: sessionStore } : {}),
-    ...(cloudflareTunnelProfile ? { name: '__Host-my-youtube-session', proxy: true } : {}),
+    ...(secure ? { name: '__Host-my-youtube-session' } : {}),
     secret: runtimeConfig.session.secret,
     resave: false,
     saveUninitialized: false,
@@ -62,27 +64,36 @@ async function mountSessions(app: Express, fixtureMode: boolean, cloudflareTunne
       maxAge: 7 * 24 * 60 * 60 * 1000,
       httpOnly: true,
       sameSite: 'lax',
-      secure: cloudflareTunnelProfile,
+      secure,
       path: '/',
     }
   }));
-  // Never honor a cookie minted by the shared Enter screen.
-  app.use((req, _res, next) => {
-    if (req.session.userId === 'local') return req.session.regenerate(next);
-    next();
-  });
   app.use(bindCloudflareAccessSession());
-
-  // Authenticated documents embed user-owned state. Browser and intermediary
-  // caches must not retain those responses across an identity transition; the
-  // service worker separately persists only sanitized, device-local offline
-  // documents.
-  app.use((req, res, next) => {
-    const acceptsHtml = String(req.headers.accept || '').includes('text/html');
-    if (req.session.userId && (req.method === 'GET' || req.method === 'HEAD') && acceptsHtml) {
-      res.set('Cache-Control', 'private, no-store');
+  app.use(async (req, res, next) => {
+    if (!['GET', 'HEAD', 'OPTIONS'].includes(req.method)) {
+      const expected = runtimeConfig.http.publicBaseUrl?.replace(/\/$/, '') || req.protocol + '://' + req.get('host');
+      const origin = req.get('Origin');
+      const context = req.get('Sec-Fetch-Site');
+      if ((origin && origin !== expected) || (context && context !== 'same-origin' && context !== 'none')) {
+        return res.status(403).send('This action requires the same site.');
+      }
     }
-    next();
+    res.locals.externalAuth = cloudflareTunnelProfile;
+    const { userId, accountVersion } = req.session;
+    if (!userId || fixtureMode) return next();
+    res.set('Cache-Control', 'private, no-store');
+    if (cloudflareTunnelProfile) {
+      if (req.cloudflareAccess) return next();
+      return req.session.regenerate(next);
+    }
+    const account = await db.getAccountSession(userId);
+    if (account && account.version === accountVersion) {
+      res.locals.accountName = account.username;
+      return next();
+    }
+    if (userId.startsWith('guest:') && !accountVersion && !account) return next();
+    // Old shared cookies, deleted accounts and superseded sessions fail closed.
+    return req.session.regenerate(next);
   });
   return {
     backend,

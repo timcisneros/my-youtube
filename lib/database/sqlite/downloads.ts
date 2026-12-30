@@ -1,7 +1,7 @@
 import type { Download, SyncDatabaseAPI } from '../../../types.js';
 import type { SqliteConnection } from './connection.js';
 
-export function createDownloadQueries({ stmts }: SqliteConnection) {
+export function createDownloadQueries({ db, stmts }: SqliteConnection) {
   return {
     upsertDownload(videoId, title, channelTitle, thumbnail) {
       stmts.upsertDownload.run(videoId, title || '', channelTitle || '', thumbnail || '');
@@ -23,6 +23,11 @@ export function createDownloadQueries({ stmts }: SqliteConnection) {
       stmts.deleteDownload.run(videoId);
     },
 
+    getOwnedDownload(userId, videoId) {
+      return db.prepare(`SELECT d.* FROM downloads d JOIN download_owners o ON o.video_id = d.video_id
+        WHERE o.user_id = ? AND o.video_id = ?`).get(userId, videoId) as Download || null;
+    },
+
     getDownload(videoId) {
       // eslint-disable-next-line @typescript-eslint/no-explicit-any -- better-sqlite3 returns unknown
       return (stmts.getDownload.get(videoId) as any) || null;
@@ -40,10 +45,19 @@ export function createDownloadQueries({ stmts }: SqliteConnection) {
       return { items: stmts.getDownloadsPage.all(boundedLimit, boundedOffset) as Download[], totalResults };
     },
 
-    getDownloadsCursorPage(limit, cursor, direction) {
+    getDownloadsCursorPage(limit, cursor, direction, userId) {
       const boundedLimit = Math.min(100, Math.max(1, Number(limit) || 40));
       let rows: Download[];
-      if (!cursor) rows = stmts.getDownloadsCursorFirst.all(boundedLimit + 1) as Download[];
+      if (userId !== undefined) {
+        const previous = cursor && direction === 'previous';
+        const boundary = !cursor ? '' : previous
+          ? 'AND (created_at > ? OR (created_at = ? AND d.video_id < ?))'
+          : 'AND (created_at < ? OR (created_at = ? AND d.video_id > ?))';
+        const order = previous ? 'created_at ASC, d.video_id DESC' : 'created_at DESC, d.video_id ASC';
+        rows = db.prepare(`SELECT d.* FROM downloads d JOIN download_owners o ON o.video_id = d.video_id
+          WHERE o.user_id = ? ${boundary} ORDER BY ${order} LIMIT ?`)
+          .all(userId, ...(cursor ? [cursor.timestamp, cursor.timestamp, cursor.id] : []), boundedLimit + 1) as Download[];
+      } else if (!cursor) rows = stmts.getDownloadsCursorFirst.all(boundedLimit + 1) as Download[];
       else rows = (direction === 'previous'
         ? stmts.getDownloadsCursorPrevious.all(cursor.timestamp, cursor.timestamp, cursor.id, boundedLimit + 1)
         : stmts.getDownloadsCursorNext.all(cursor.timestamp, cursor.timestamp, cursor.id, boundedLimit + 1)) as Download[];

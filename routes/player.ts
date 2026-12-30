@@ -336,7 +336,7 @@ router.get('/', ensureAuth, async (req, res) => {
       tags: [],
       rating: 0,
     };
-    const safeDownloadedFormats = downloadedFormats || [];
+    const safeDownloadedFormats = safeBootstrap.download ? downloadedFormats || [] : [];
     let video = initialVideo;
     if (!video || !video.title) {
       if (safeBootstrap.display) {

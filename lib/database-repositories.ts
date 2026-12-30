@@ -57,13 +57,19 @@ const downloadDatabase = pickRepository([
   'completeDownload',
   'deleteDownload',
   'failDownload',
-  'getDownload',
+  'getOwnedDownload',
   'getDownloadsCursorPage',
+  'saveDownloadOwner',
+  'removeDownloadOwner',
   'getDownloadStorageUsage',
   'getThumbnailMetadata',
   'reconcileDownloadStorageBytes',
   'updateDownloadProgress',
   'upsertDownload',
+] as const);
+
+const accountDatabase = pickRepository([
+  'getAccount', 'getAccountSession', 'createAccount', 'updateAccount', 'deleteAccount',
 ] as const);
 
 const applicationDatabase = pickRepository([
@@ -87,7 +93,6 @@ const mediaMetadataDatabase = pickRepository([
   'getDuration',
   'getDurations',
   'getLiveStatus',
-  'getSubByChannel',
   'getThumbnailMetadata',
   'getVideoTopics',
   'getVideoDisplayMetadata',
@@ -166,6 +171,7 @@ const systemPlaylistDatabase = pickRepository([
 ] as const);
 
 export {
+  accountDatabase,
   applicationDatabase,
   downloadDatabase,
   exploreDatabase,

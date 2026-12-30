@@ -322,7 +322,8 @@ function prepareSqliteStatements(db: Database.Database) {
       COALESCE(duration.category_title, '') AS category_title
     FROM input
     LEFT JOIN display ON 1 = 1
-    LEFT JOIN downloads ON downloads.video_id = input.video_id
+    LEFT JOIN download_owners owner ON owner.user_id = input.user_id AND owner.video_id = input.video_id
+    LEFT JOIN downloads ON downloads.video_id = owner.video_id
     LEFT JOIN video_ratings rating
       ON rating.user_id = input.user_id AND rating.video_id = input.video_id
     LEFT JOIN watch_time watch

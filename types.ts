@@ -328,7 +328,22 @@ export interface ExploreWatchAttribution {
   completion: number;
 }
 
+export interface Account {
+  user_id: string;
+  username: string;
+  password_hash: string;
+  recovery_hash: string;
+  version: number;
+}
+
 export interface DatabaseAPI {
+  getAccount(username: string): MaybePromise<Account | null>;
+  getAccountSession(userId: string): MaybePromise<Pick<Account, 'username' | 'version'> | null>;
+  createAccount(account: Omit<Account, 'version'>): MaybePromise<boolean>;
+  updateAccount(account: Account): MaybePromise<boolean>;
+  deleteAccount(userId: string, version: number): MaybePromise<boolean>;
+  saveDownloadOwner(userId: string, videoId: string): MaybePromise<void>;
+  removeDownloadOwner(userId: string, videoId: string): MaybePromise<'missing' | 'shared' | 'last'>;
   addTag(userId: string, videoId: string, rawTag: string): MaybePromise<{ ok: boolean; tag?: string; error?: string }>;
   removeTag(userId: string, videoId: string, rawTag: string): MaybePromise<{ ok: boolean; error?: string }>;
   getTags(userId: string, videoId: string): MaybePromise<string[]>;
@@ -413,10 +428,11 @@ export interface DatabaseAPI {
   completeDownload(videoId: string): MaybePromise<void>;
   failDownload(videoId: string): MaybePromise<void>;
   deleteDownload(videoId: string): MaybePromise<void>;
+  getOwnedDownload(userId: string, videoId: string): MaybePromise<Download | null>;
   getDownload(videoId: string): MaybePromise<Download | null>;
   getAllDownloads(): MaybePromise<Download[]>;
   getDownloadsPage(limit: number, offset: number): MaybePromise<PageResult<Download>>;
-  getDownloadsCursorPage(limit: number, cursor: TimestampPageCursor | null, direction: PageCursorDirection): MaybePromise<CursorPageResult<Download>>;
+  getDownloadsCursorPage(limit: number, cursor: TimestampPageCursor | null, direction: PageCursorDirection, userId?: string): MaybePromise<CursorPageResult<Download>>;
   getDownloadStorageUsage(): MaybePromise<{ storedBytes: number; version: number }>;
   adjustDownloadStorageBytes(deltaBytes: number): MaybePromise<number>;
   reconcileDownloadStorageBytes(storedBytes: number, expectedVersion: number): MaybePromise<boolean>;

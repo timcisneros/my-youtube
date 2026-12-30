@@ -38,7 +38,13 @@ app.get('/metrics', serveMetrics);
 
 // Media routes skip compression, JSON parsing, and session storage.
 const { default: streamRouter } = await import('./routes/stream/index.js');
-app.use('/api/stream', streamRouter);
+// Download management needs a session as well as the media token. Keep
+// per-segment traffic outside session middleware.
+const libraryStreamPath = /^\/[^/]+\/(?:cache|offline-bundle)\/?$/i;
+app.use('/api/stream', (req, res, next) => {
+  if (libraryStreamPath.test(req.path)) return next();
+  return streamRouter(req, res, next);
+});
 const { default: shareMediaRouter } = await import('./routes/share-media.js');
 app.use('/share', shareMediaRouter);
 
@@ -56,6 +62,10 @@ app.post('/api/player-events', receivePlayerTelemetry);
 mountStaticPublicAssets(app);
 
 const sessions = await mountSessions(app, fixtureMode, cloudflareTunnelProfile);
+app.use('/api/stream', (req, res, next) => {
+  if (!libraryStreamPath.test(req.path)) return next();
+  return streamRouter(req, res, next);
+});
 app.use(createStreamingHtmlMiddleware());
 app.get('/offline', renderOffline);
 await prepareServerDatabase(fixtureMode);

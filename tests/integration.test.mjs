@@ -1,6 +1,7 @@
 import { describe, it, before, after, beforeEach } from 'node:test';
 import assert from 'node:assert';
 import http from 'node:http';
+import Database from 'better-sqlite3';
 import path from 'node:path';
 import fs from 'node:fs';
 import { fork } from 'node:child_process';
@@ -867,6 +868,7 @@ describe('Local download cleanup', () => {
     }).listen(0, '127.0.0.1');
     const app = express();
     const router = express.Router();
+    app.use((req, _res, next) => { req.session = { userId: TEST_USER }; next(); });
     mountDownloadRoutes(router);
     app.use(router);
     const server = app.listen(0, '127.0.0.1');
@@ -1627,6 +1629,7 @@ describe('Database layer (SQLite)', () => {
       await db.setWatchTime(TEST_USER, videoId, 42, 300);
       await db.setDuration(videoId, 300, 'not_live');
       await db.upsertDownload(videoId, 'Downloaded Bootstrap', 'Bootstrap Channel', '');
+      await db.saveDownloadOwner(TEST_USER, videoId);
       await db.completeDownload(videoId);
 
       const bootstrap = await db.getPlayerBootstrapData(TEST_USER, videoId, true);
@@ -2616,6 +2619,19 @@ describe('WebSocket status (no server)', () => {
 // 10. HTTP endpoint smoke tests
 // ---------------------------------------------------------------------------
 
+// Use the actual isolated guest identity when seeding request fixtures.
+function sessionUser(cookie) {
+  const sid = decodeURIComponent(cookie.split('=')[1]).slice(2).split('.')[0];
+  const sessions = new Database(path.join(process.env.APP_ROOT || path.join(import.meta.dirname, '..'), 'data', 'sessions.db'), { readonly: true });
+  try {
+    const id = JSON.parse(sessions.prepare('SELECT data FROM sessions WHERE sid = ?').get(sid).data).userId;
+    assert.match(id, /^guest:/);
+    return id;
+  } finally {
+    sessions.close();
+  }
+}
+
 describe('HTTP endpoint smoke tests', () => {
   const TEST_PORT = 13580;
   let child;
@@ -2959,7 +2975,7 @@ describe('HTTP endpoint smoke tests', () => {
     const cookie = login.headers['set-cookie']?.map(value => value.split(';')[0]).join('; ');
     assert.ok(cookie);
     const headers = { ...client, Cookie: cookie };
-    const userId = 'local';
+    const userId = sessionUser(cookie);
     const channelId = 'UCPlaybackQueueBrowseTest';
     const playlistId = 'local_queue_browse_test';
     const publishedAt = new Date().toISOString();
@@ -3041,7 +3057,7 @@ describe('HTTP endpoint smoke tests', () => {
     const cookie = login.headers['set-cookie']?.map(value => value.split(';')[0]).join('; ');
     assert.ok(cookie);
     const headers = { ...client, Cookie: cookie };
-    const userId = 'local';
+    const userId = sessionUser(cookie);
     const playlistId = 'local_queue_page_test';
     const items = Array.from({ length: 60 }, (_, index) => ({
       videoId: `QUEUE${String(index + 1).padStart(6, '0')}`,
@@ -3264,7 +3280,7 @@ describe('HTTP endpoint smoke tests', () => {
       assert.deepEqual(JSON.parse((await httpGet(TEST_PORT, url, headers)).body), { position: 0, duration: 12 });
       assert.deepEqual(await db.getVideoPopularity([videoId]), { [videoId]: 1 });
     } finally {
-      await db.setWatchTime('local', videoId, 0, 0, Date.now() * 1024 + 1023);
+      await db.setWatchTime(sessionUser(cookie), videoId, 0, 0, Date.now() * 1024 + 1023);
     }
   });
 
@@ -3308,12 +3324,11 @@ describe('HTTP endpoint smoke tests', () => {
       assert.equal(latest.status, 200);
       assert.deepEqual(JSON.parse(latest.body), { position: 100, duration: 300 });
     } finally {
-      await db.setWatchTime('local', videoId, 0, 0, Date.now() * 1024 + 1023);
+      await db.setWatchTime(sessionUser(cookie), videoId, 0, 0, Date.now() * 1024 + 1023);
     }
   });
 
   it('passes the Explore session through the watch page and credits only measured playback', async () => {
-    const userId = 'local';
     const videoId = 'EXSESSION01';
     const channelId = 'UCExploreAttributionTest';
     const title = 'Explore attribution fixture';
@@ -3324,6 +3339,7 @@ describe('HTTP endpoint smoke tests', () => {
     const cookie = login.headers['set-cookie']?.map(value => value.split(';')[0]).join('; ');
     assert.ok(cookie);
     const headers = { ...client, Cookie: cookie };
+    const userId = sessionUser(cookie);
     try {
       await db.upsertSubscriptions(userId, [{ channelId, title, thumbnail: '', description: '' }]);
       await db.setRssCache(channelId, { channelTitle: title, items: [{ videoId, channelId, title, publishedAt }] });

@@ -162,7 +162,8 @@ export const videoMetadataQueries = {
          ORDER BY rv.updated_at DESC
          LIMIT 1
        ) display ON TRUE
-       LEFT JOIN downloads download ON download.video_id = $2
+       LEFT JOIN download_owners owner ON owner.user_id = $1 AND owner.video_id = $2
+       LEFT JOIN downloads download ON download.video_id = owner.video_id
        LEFT JOIN video_ratings rating ON rating.user_id = $1 AND rating.video_id = $2
        LEFT JOIN watch_time watch ON watch.user_id = $1 AND watch.video_id = $2
        LEFT JOIN watch_history_resets history_reset ON history_reset.user_id = $1

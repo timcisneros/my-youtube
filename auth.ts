@@ -1,10 +1,7 @@
 import { operationalEnvironment } from './lib/runtime-config.js';
-import { Router } from 'express';
 import crypto from 'crypto';
-import { isCloudflareTunnelProfile } from './lib/cloudflare-access.js';
 import { runtimeConfig } from './lib/runtime-config.js';
 
-const router = Router();
 const MAX_RETURN_TO_LENGTH = 2_048;
 
 function safeReturnTo(value) {
@@ -12,7 +9,7 @@ function safeReturnTo(value) {
   if (!value.startsWith('/') || value.startsWith('//') || value.includes('\\') || /[\0\r\n]/.test(value)) return '/';
   try {
     const parsed = new URL(value, 'http://my-youtube.local');
-    if (parsed.origin !== 'http://my-youtube.local') return '/';
+    if (parsed.origin !== 'http://my-youtube.local' || parsed.pathname.startsWith('//')) return '/';
     return parsed.pathname + parsed.search;
   } catch {
     return '/';
@@ -32,34 +29,6 @@ function ensureAuth(req, res, next) {
   }
   next();
 }
-
-router.get('/login', (req, res) => {
-  const returnTo = safeReturnTo(req.query.returnTo);
-  if (req.session.userId) {
-    return res.redirect(returnTo);
-  }
-  res.set('Cache-Control', 'no-store');
-  res.render('login', { returnTo });
-});
-
-router.post('/free', (req, res, next) => {
-  if (isCloudflareTunnelProfile()) return res.status(404).end();
-  const returnTo = safeReturnTo(req.query.returnTo);
-  req.session.regenerate((regenerateError) => {
-    if (regenerateError) return next(regenerateError);
-    req.session.userId = 'guest:' + crypto.randomUUID();
-    return req.session.save((saveError) => {
-      if (saveError) return next(saveError);
-      return res.redirect(303, returnTo);
-    });
-  });
-});
-
-router.get('/logout', (req, res) => {
-  req.session.destroy(() => {
-    res.redirect(isCloudflareTunnelProfile() ? '/cdn-cgi/access/logout' : '/auth/login');
-  });
-});
 
 // Stream auth tokens — stateless HMAC-signed tokens for stream routes. Derive a
 // domain-separated fallback from the session secret so clustered workers agree
@@ -126,9 +95,9 @@ function validateShareVideoToken(videoId, token) {
   return signaturesMatch(sig, expected);
 }
 
-export default router;
 export {
   ensureAuth,
+  safeReturnTo,
   loginRedirectPath,
   createShareVideoToken,
   createStreamToken,

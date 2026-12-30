@@ -49,6 +49,50 @@ application release because rollback changes images, not database contents. The
 blue/green handoff does not intentionally interrupt application traffic; existing
 connections drain against the previous slot while new connections use the candidate.
 
+### Account upgrade
+
+Back up the application volume and run the expand migrations before the
+new web process starts. The shared `local` library is preserved. Old guest
+sessions lose access. Public registration cannot select a library ID or the
+reserved `owner` username.
+
+To activate an existing shared library, generate a private recovery code on
+the operator's machine. Send only its digest to the running application over
+SSH. Substitute the production host and active web container.
+
+```bash
+umask 077
+code_file=$(mktemp "$HOME/my-youtube-owner.XXXXXXXX")
+openssl rand -base64 32 | tr '+/' '-_' | tr -d '=\n' > "$code_file"
+sha256sum "$code_file" | cut -d' ' -f1 |
+  ssh HOST docker exec -i ACTIVE_WEB_CONTAINER node dist/scripts/provision-owner.js
+```
+
+Open `/auth/recover` over HTTPS, enter `owner` and the contents of the
+private file, choose a password, and save the replacement recovery code.
+The provisioning command refuses to overwrite an existing account.
+Keep any rollback target at or after the guest-isolation fix. Older images
+give all visitors access to the original library.
+
+### HTTPS on an IP address
+
+The Compose edge can publish a TLS listener with
+`PRODUCTION_TLS_BIND=0.0.0.0:443`. Set `PUBLIC_BASE_URL` to the HTTPS origin.
+A TLS listener requires an Nginx `.release-state/nginx/operator-*.conf` include
+with certificate paths under `/etc/nginx/runtime/tls`. Keep the key readable
+only by the Nginx master. Redirect HTTP application requests to the fixed
+HTTPS origin while retaining the readiness and ACME challenge paths.
+
+For the small-host IP deployment, the Certbot container mounts
+`.release-state/letsencrypt` at `/etc/letsencrypt` and
+`.release-state/nginx/acme` at `/webroot`. Serve only the latter directory's
+`.well-known/acme-challenge/` over HTTP. After initial webroot issuance,
+run `deploy/renew-ip-tls.sh PUBLIC_IP` twice daily as the deployment user.
+This helper expects Docker access, noninteractive sudo for the protected
+certificate files, and the `my-youtube-edge-1` gateway. It copies changed
+certificates and reloads Nginx after validating the configuration.
+Back up the ACME directory separately from the application data.
+
 ### One-time production host setup
 
 Install Docker Engine with the Compose plugin and `flock` (from `util-linux`).

@@ -44,6 +44,24 @@ The same codebase supports:
 - A single process, or clustered web/extraction workers on one storage domain.
 - Direct serving or Docker/Nginx/Varnish deployment.
 
+## Accounts and private libraries
+
+Create an account at `/auth/register` and keep the one-time recovery code
+somewhere private. Use `/auth/recover` if you lose your password. In **Account**
+you can change your username or password, replace a recovery code, sign out
+other sessions, or delete your account. Each change signs out other sessions.
+Sign-out also requests removal of offline data from the current browser.
+
+**Continue as guest** starts a separate library. To keep a guest library,
+choose **Guest account → Create an account** before signing out or losing the
+session cookie. Import a CSV or OPML file under **Subscriptions**. YouTube
+cookie operations remain restricted to verified operators. The optional
+Cloudflare Access profile continues to use the identity from Access.
+
+Production sign-in requires HTTPS. Configure `PUBLIC_BASE_URL` to match the
+HTTPS origin and set the trusted proxy hop count to match the deployment.
+See the [production guide](deploy/DEPLOY.md#account-upgrade) for existing libraries.
+
 ## Run locally
 
 Requirements: a current Node.js release with Corepack, `yt-dlp`, and `ffmpeg`.

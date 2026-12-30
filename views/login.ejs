@@ -1,21 +1,122 @@
+<%
+  const titles = {
+    login: 'Sign in', register: 'Create an account', recover: 'Set a new password',
+    code: 'Save your recovery code', account: guest ? 'Guest session' : 'Your account', logout: 'Sign out',
+  };
+  const suffix = '?returnTo=' + encodeURIComponent(returnTo);
+%>
 <!DOCTYPE html>
 <html lang="en">
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>my-youtube</title>
+  <title><%= titles[view] %> · my-youtube</title>
   <link rel="stylesheet" href="/fonts/roboto.css">
   <link rel="stylesheet" href="<%= runtimeAssetUrl('style.css') %>">
+  <style>
+    .login-page { padding: 24px 16px; min-height: 100svh; }
+    .login-card { max-width: 430px; padding: clamp(20px, 6vw, 36px); text-align: left; }
+    .brand { display:flex; gap:9px; align-items:center; font-size:16px; font-weight:700; margin-bottom:24px; }
+    .brand svg { width:30px; height:22px; }
+    h1 { font-size:1.55rem; line-height:1.25; margin:0 0 8px; }
+    p, small { color:#bbb; font-size:.925rem; }
+    label { display:block; margin:16px 0 6px; font-size:.9rem; font-weight:500; }
+    input, code { display:block; width:100%; color:inherit; background:#101010; border:1px solid #505050;
+      border-radius:7px; padding:12px; font-size:1rem; margin:6px 0; overflow-wrap:anywhere; }
+    code { margin:20px 0; user-select:all; }
+    :focus-visible { outline:2px solid #75caff; outline-offset:3px; }
+    .login-btn { font-size:.96rem; border-radius:22px; padding:12px 16px; margin:18px 0 0; }
+    .primary { background:#f1f1f1; color:#111; }
+    .links { display:flex; flex-wrap:wrap; gap:10px; justify-content:space-between; margin-top:16px; font-size:.92rem; }
+    .divider { margin-top:24px; padding-top:18px; border-top:1px solid #383838; }
+    details { margin-top:14px; border-top:1px solid #383838; padding-top:14px; }
+    summary { cursor:pointer; font-weight:500; }
+    details p { margin-top:10px; }
+    .danger, [role=alert] { color:#ff9f97; }
+    [role=alert] { margin:14px 0; }
+  </style>
 </head>
 <body>
-  <div class="login-page">
-    <div class="login-card">
-      <h1 class="login-brand">my-youtube</h1>
-      <p class="login-desc">Watch your YouTube subscriptions privately.</p>
-      <form action="/auth/free?returnTo=<%= encodeURIComponent(returnTo) %>" method="POST">
-        <button type="submit" class="login-btn login-btn-free">Enter</button>
-      </form>
-    </div>
-  </div>
+  <main class="login-page">
+    <section class="login-card">
+      <div class="brand"><svg viewBox="0 0 30 22" aria-hidden="true"><rect width="30" height="22" rx="6" fill="#f03"/><path d="M12 6L21 11L12 16Z" fill="#fff"/></svg>my-youtube</div>
+      <h1><%= titles[view] %></h1>
+      <% if (error) { %><p role="alert"><%= error %></p><% } %>
+      <% if (view === 'code') { %>
+        <p>Keep this code somewhere private. You’ll need it and your username to reset your password. It works once. Any previous code has expired.</p>
+        <code id="recovery-code"><%= code %></code>
+        <a href="<%= returnTo %>" class="login-btn primary">I’ve saved the code</a>
+      <% } else if (view === 'account' || view === 'logout') { %>
+        <% if (view === 'account' && guest) { %>
+          <p>Save this library to use it on other devices. Signing out of a guest session ends access to it.</p>
+          <a class="login-btn primary" href="/auth/register">Create an account</a>
+          <div class="links"><a href="/auth/login">Sign in to another library</a></div>
+        <% } else if (view === 'account') { %>
+          <p>Signed in as <strong><%= username %></strong></p>
+          <div class="links"><a href="/subscriptions">Manage subscriptions</a><a href="/playlists">My playlists</a></div>
+          <% for (const [action, title] of [['username','Change username'], ['password','Change password'], ['recovery','Replace recovery code'], ['sessions','Sign out other sessions'], ['delete','Delete account']]) { %>
+            <details <%= action === 'delete' ? 'class=danger' : '' %>>
+              <summary><%= title %></summary>
+              <form method="post" action="/auth/account?returnTo=%2Fauth%2Faccount">
+                <input type="hidden" name="action" value="<%= action %>">
+                <% if (action === 'username') { %>
+                  <label>New username<input name="username" required minlength="3" maxlength="32" autocomplete="username" autocapitalize="none"></label>
+                <% } else if (action === 'delete') { %>
+                  <p>This permanently removes your account, subscriptions, saved playlists and viewing history from this app. Your YouTube account stays unchanged.</p>
+                  <label>Type <%= username %> to confirm<input name="confirm" required autocapitalize="none" autocomplete="off"></label>
+                <% } else if (action === 'recovery') { %>
+                  <p>This invalidates your previous recovery code.</p>
+                <% } %>
+                <label>Current password<input type="password" name="current" required maxlength="256" autocomplete="current-password"></label>
+                <% if (action === 'password') { %>
+                  <label>New password<input name="password" type="password" required minlength="15" maxlength="256" autocomplete="new-password"></label>
+                  <small>Use at least 15 characters.</small>
+                <% } %>
+                <% if (action !== 'delete') { %><p>Other sessions will be signed out.</p><% } %>
+                <button type="submit" class="login-btn <%= action === 'delete' ? 'login-btn-free danger' : 'primary' %>"><%= title %></button>
+              </form>
+            </details>
+          <% } %>
+        <% } %>
+        <form class="divider" action="/auth/logout" method="post">
+          <p>Signing out clears offline storage on this device.</p>
+          <button type="submit" class="login-btn login-btn-free">Sign out</button>
+        </form>
+        <div class="links"><a href="/">Back to Today</a></div>
+      <% } else { %>
+        <% if (view === 'register') { %>
+          <p><%= guest ? 'Keep the subscriptions and playlists from this guest session.' : 'Your subscriptions, playlists and watch history stay in your own library.' %></p>
+        <% } else if (view === 'recover') { %>
+          <p>Enter your username and one-time recovery code. This signs out all other sessions.</p>
+        <% } else { %>
+          <p>Open your personal subscription feed.</p>
+        <% } %>
+        <form method="post" action="/auth/<%= view %><%= suffix %>">
+          <label>Username<input name="username" value="<%= username %>" required minlength="3" maxlength="32" autocomplete="username" autocapitalize="none" spellcheck="false"></label>
+          <% if (view === 'recover') { %>
+            <label>Recovery code<input name="code" type="password" required autocomplete="off"></label>
+          <% } %>
+          <% if (view === 'login') { %>
+            <label>Password<input name="password" type="password" required maxlength="256" autocomplete="current-password"></label>
+          <% } else { %>
+            <label>New password<input name="password" type="password" required minlength="15" maxlength="256" autocomplete="new-password"></label>
+            <small>Use at least 15 characters.</small>
+          <% } %>
+          <button type="submit" class="login-btn primary"><%= titles[view] %></button>
+        </form>
+        <div class="links">
+          <% if (view !== 'login') { %><a href="/auth/login<%= suffix %>">Sign in</a><% } %>
+          <% if (view !== 'register') { %><a href="/auth/register<%= suffix %>">Create account</a><% } %>
+          <% if (view === 'login') { %><a href="/auth/recover<%= suffix %>">Forgot password?</a><% } %>
+        </div>
+        <% if (view === 'login') { %>
+          <form class="divider" action="/auth/free?returnTo=<%= encodeURIComponent(returnTo) %>" method="POST">
+            <p>Guest libraries are temporary and stay separate from other accounts.</p>
+            <button type="submit" class="login-btn login-btn-free"><%= guest ? 'Return to guest library' : 'Continue as guest' %></button>
+          </form>
+        <% } %>
+      <% } %>
+    </section>
+  </main>
 </body>
 </html>

@@ -1,3 +1,4 @@
+import { accountSchema } from './accounts.js';
 import type { Pool, PoolClient } from 'pg';
 import { assertSchemaMigrationName, schemaMigrationAllowed, schemaMigrationIds } from '../database-schema-plan.js';
 import { calculateRssChannelStats, rankedRssItems } from '../explore-rss-snapshot.js';
@@ -558,6 +559,9 @@ function initializePostgresSchema(pool: Pool) {
       user_id TEXT PRIMARY KEY,
       reset_revision BIGINT NOT NULL
     )`);
+    });
+    await runPostgresSchemaMigration(pool, schemaMigrationIds['individual-accounts-v1'], async client => {
+      await client.query(accountSchema);
     });
     await pool.query(exploreRollupTriggerSQL);
     await pool.query("ALTER TABLE rss_cache ADD COLUMN IF NOT EXISTS etag TEXT NOT NULL DEFAULT ''");

@@ -30,6 +30,7 @@ const databaseSchemaPlan: readonly SchemaVersion[] = Object.freeze([
   { order: 150, id: 'explore-played-progress-v1', dialects: ['sqlite', 'postgres'], compatibility: 'expand' },
   { order: 160, id: 'watch-played-coverage-v1', dialects: ['sqlite', 'postgres'], compatibility: 'expand' },
   { order: 170, id: 'watch-history-reset-v1', dialects: ['sqlite', 'postgres'], compatibility: 'expand' },
+  { order: 180, id: 'individual-accounts-v1', dialects: ['sqlite', 'postgres'], compatibility: 'expand' },
 ]);
 
 const schemaMigrationIds = Object.freeze(Object.fromEntries(

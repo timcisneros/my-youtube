@@ -16,6 +16,7 @@
       </div>
     <% } else if (videos.length === 0) { %>
       <p class="empty" id="empty-msg">No new videos from your subscriptions today.</p>
+      <p class="empty"><a href="/subscriptions">Import or manage your subscriptions</a></p>
       <script nonce="<%= cspNonce %>">
         (function() {
           var d = new Date();

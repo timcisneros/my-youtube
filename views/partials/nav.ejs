@@ -8,6 +8,10 @@
     <a href="/playlists" class="<%= activeTab === 'playlists' ? 'active' : '' %>">Playlists</a>
     <a href="/downloads" class="<%= activeTab === 'downloads' ? 'active' : '' %>">Downloads</a>
     <span class="nav-status"><span class="stream-via" id="stream-via"></span><span class="load-timer" id="load-timer"></span></span>
-    <a href="/auth/logout" class="nav-logout">Logout</a>
+    <% if (typeof externalAuth !== 'undefined' && externalAuth) { %>
+      <a href="/auth/logout" class="nav-logout">Sign out</a>
+    <% } else { %>
+      <a href="/auth/account" class="nav-logout"><%= typeof accountName !== 'undefined' ? 'Account' : 'Guest account' %></a>
+    <% } %>
   </div>
 </nav>

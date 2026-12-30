@@ -89,14 +89,10 @@ async function _fetchChannelThumbnailInner(channelId) {
   }
 }
 
-// Get channel info — memory cache -> DB channels -> DB subscriptions -> RSS -> scrape
+// Get channel info — memory cache -> DB channels -> RSS -> scrape
 async function _getChannelInfo(channelId) {
-  // Try DB channels table
-  const [storedChannel, sub] = await Promise.all([
-    db.getChannel(channelId),
-    db.getSubByChannel(channelId),
-  ]);
-  const ch = storedChannel;
+  // Shared channel metadata must never be sourced from another user's import.
+  const ch = await db.getChannel(channelId);
   const storedThumbnail = trustedChannelThumbnail(ch?.thumbnail);
   if (ch && ch.title && storedThumbnail) {
     const data = { ...ch, thumbnail: storedThumbnail };
@@ -104,24 +100,15 @@ async function _getChannelInfo(channelId) {
     return data;
   }
 
-  // Try DB subscriptions table
-  const subscriptionThumbnail = trustedChannelThumbnail(sub?.thumbnail);
-  if (sub && sub.title && subscriptionThumbnail) {
-    const data = { channelId, title: sub.title, thumbnail: subscriptionThumbnail, channelHandle: ch?.channelHandle || '' };
-    await db.upsertChannel(channelId, data.title, data.thumbnail, data.channelHandle);
-    cache.channelInfo.set(channelId, { data, expires: Date.now() + CHANNEL_TTL });
-    return data;
-  }
-
   // Fetch title and thumbnail in parallel
-  const needsTitle = !(ch && ch.title) && !(sub && sub.title);
-  const needsThumb = !storedThumbnail && !subscriptionThumbnail;
+  const needsTitle = !ch?.title;
+  const needsThumb = !storedThumbnail;
   const [fetchedTitle, fetchedThumb] = await Promise.all([
     needsTitle ? fetchChannelRSS(channelId).then(r => r.channelTitle).catch(() => '') : '',
     needsThumb ? fetchChannelThumbnail(channelId) : '',
   ]);
-  const title = (ch && ch.title) || (sub && sub.title) || fetchedTitle || 'Unknown Channel';
-  const thumbnail = storedThumbnail || subscriptionThumbnail || trustedChannelThumbnail(fetchedThumb);
+  const title = ch?.title || fetchedTitle || 'Unknown Channel';
+  const thumbnail = storedThumbnail || trustedChannelThumbnail(fetchedThumb);
   const data = { channelId, title, thumbnail, channelHandle: ch?.channelHandle || '' };
   await db.upsertChannel(channelId, title, thumbnail, data.channelHandle);
   const ttl = thumbnail && title !== 'Unknown Channel' ? CHANNEL_TTL : CHANNEL_NEGATIVE_TTL;

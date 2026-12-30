@@ -29,6 +29,33 @@ describe(`DatabaseAPI behavioral contract (${process.env.DATABASE_URL ? 'postgre
     await db.unsavePlaylist(userId, playlistId);
   });
 
+  it('keeps account credentials, libraries and download ownership separate', async () => {
+    const id = 'account-' + suffix;
+    const account = { user_id: id, username: id, password_hash: 'test', recovery_hash: 'test' };
+    assert.equal(await db.createAccount(account), true);
+    assert.equal(await db.createAccount({ ...account, user_id: id + '-other' }), false);
+    const saved = await db.getAccount(id);
+    assert.deepEqual(await db.getAccountSession(id), { username: id, version: 1 });
+    assert.equal(await db.updateAccount({ ...saved, username: id + '-new' }), true);
+    assert.equal(await db.updateAccount(saved), false);
+    await db.upsertSubscriptions(id, [{ channelId, title: 'My channel' }]);
+    await db.upsertDownload(videoId, 'Library video', '', '');
+    await db.saveDownloadOwner(id, videoId);
+    assert.equal(await db.getOwnedDownload(userId, videoId), null);
+    assert.equal((await db.getPlayerBootstrapData(userId, videoId, true)).download, null);
+    assert.equal((await db.getDownloadsCursorPage(2, null, 'next', userId)).items.length, 0);
+    assert.equal(await db.removeDownloadOwner(userId, videoId), 'missing');
+    await db.saveDownloadOwner(userId, videoId);
+    assert.equal(await db.removeDownloadOwner(userId, videoId), 'shared');
+    assert.equal((await db.getOwnedDownload(id, videoId)).title, 'Library video');
+    assert.equal(await db.deleteAccount(id, 1), false);
+    assert.equal(await db.deleteAccount(id, 2), true);
+    assert.equal(await db.getAccountSession(id), null);
+    assert.deepEqual(await db.getSubscriptions(id), []);
+    assert.equal(await db.getOwnedDownload(id, videoId), null);
+    await db.deleteDownload(videoId);
+  });
+
   it('normalizes tags and preserves duplicate-write idempotence', async () => {
     assert.deepEqual(await db.addTag(userId, videoId, 'Architecture'), {
       ok: true,

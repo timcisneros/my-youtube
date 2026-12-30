@@ -27,7 +27,7 @@ async function mountProductionRoutes(app: Express) {
     { default: eventsRouter },
     { default: sponsorBlockRouter },
   ] = await Promise.all([
-    import('../../auth.js'),
+    import('../../routes/accounts.js'),
     import('../../routes/today.js'),
     import('../../routes/activity.js'),
     import('../../routes/subscriptions.js'),

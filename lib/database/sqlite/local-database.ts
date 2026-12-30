@@ -1,3 +1,4 @@
+import { createAccountQueries } from './accounts.js';
 import type { DatabaseAPI } from '../../../types.js';
 import { openSqliteConnection } from './connection.js';
 import { createTagQueries } from './tags.js';
@@ -15,6 +16,7 @@ import { createMaintenanceQueries } from './maintenance.js';
 export async function createLocalSqliteDatabase(ownsSqliteDatabase: boolean): Promise<DatabaseAPI> {
   const connection = await openSqliteConnection(ownsSqliteDatabase);
   return {
+    ...createAccountQueries(connection),
     ...createTagQueries(connection),
     ...createSubscriptionQueries(connection),
     ...createFeedQueries(connection),
