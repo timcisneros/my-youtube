@@ -52,6 +52,25 @@ class LauncherTests(unittest.TestCase):
         self.assertEqual(result['formats'], [{'format_id': '18'}])
         self.assertEqual(launcher['CompactCaptions']().run({}), ([], {}))
 
+    def test_startup_tracks_keep_source_and_default_audio(self):
+        track = launcher['startup_tracks']
+        video = {'mimeType': 'video/mp4', 'itag': 134}
+        original = {'mimeType': 'audio/mp4', 'audioTrack': {'displayName': 'Dutch original'}}
+        selected = {'mimeType': 'audio/mp4', 'audioTrack': {'audioIsDefault': True}}
+        alt = {'mimeType': 'audio/mp4', 'audioTrack': {'displayName': 'French'}}
+        unknown = {'mimeType': 'audio/mp4', 'audioTrack': {'displayName': 'Arabic'}}
+        self.assertEqual(track([video, alt, original, selected]), [video, original, selected])
+        self.assertEqual(track([video, alt, unknown]), [video, alt, unknown])
+        self.assertEqual(track([video, {'mimeType': 'audio/webm'}, {}]), [video])
+
+    def test_warm_is_limited_to_the_public_player_asset(self):
+        pattern = launcher['PUBLIC_SCRIPT']
+        self.assertTrue(pattern.fullmatch('https://www.youtube.com/s/player/123abc/js/en_US/base.js'))
+        for url in ('https://www.youtube.com.example.net/s/player/id/base.js',
+                    'https://www.youtube.com/s/player/id/base.js?secret=x',
+                    'https://www.youtube.com/watch?v=oneVID00001'):
+            self.assertIsNone(pattern.fullmatch(url))
+
     def test_layout_matches_track_length_and_rejects_ambiguous_data(self):
         def track(size, end):
             return {'itag': 140, 'contentLength': str(size),
