@@ -47,7 +47,7 @@ function specializedRatePolicy(requestPath: string) {
   return null;
 }
 
-const serviceWorkerBootstrapPaths = new Set([
+const installAndBootstrapPaths = new Set([
   '/sw.js',
   '/sw-register.js',
   '/offline',
@@ -59,6 +59,11 @@ const serviceWorkerBootstrapPaths = new Set([
   '/icon-192.png',
   '/icon-512.png',
   '/icon-maskable-512.png',
+  '/install/tinted/',
+  '/install/tinted/manifest.json',
+  '/install/tinted/apple-touch-icon.png',
+  '/install/tinted/icon-192.png',
+  '/install/tinted/icon-512.png',
 ]);
 
 function mountRequestMiddleware(app: Express, fixtureMode: boolean) {
@@ -76,7 +81,7 @@ function mountRequestMiddleware(app: Express, fixtureMode: boolean) {
     if (isStreamDataPlanePath(req.path)) return next();
     if (req.path === '/health' || req.path.startsWith('/health/')) return next();
     // Keep the worker installable when watch and API requests exhaust the control bucket.
-    if ((req.method === 'GET' || req.method === 'HEAD') && serviceWorkerBootstrapPaths.has(req.path)) return next();
+    if ((req.method === 'GET' || req.method === 'HEAD') && installAndBootstrapPaths.has(req.path)) return next();
     if (fixtureMode && (
       req.path.startsWith('/__player-benchmark')
       || req.path === '/player-abr-controller.js'
