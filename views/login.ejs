@@ -4,6 +4,16 @@
     code: 'Save your recovery code', account: guest ? 'Guest session' : 'Your account', logout: 'Sign out',
   };
   const suffix = '?returnTo=' + encodeURIComponent(returnTo);
+  function secretField(id, name, label, autocomplete) { %>
+    <label for="<%= id %>"><%= label %></label>
+    <div class="secret-field">
+      <input id="<%= id %>" name="<%= name %>" type="password" required autocomplete="<%= autocomplete %>"
+        autocapitalize="none" autocorrect="off" spellcheck="false"
+        <% if (name !== 'code') { %>maxlength="256"<% } %>
+        <% if (autocomplete === 'new-password') { %>minlength="15"<% } %>>
+      <button type="button" hidden aria-controls="<%= id %>" data-field="<%= label.toLowerCase() %>">Show</button>
+    </div>
+  <% }
 %>
 <!DOCTYPE html>
 <html lang="en">
@@ -26,6 +36,12 @@
     input, code { display:block; width:100%; color:inherit; background:#101010; border:1px solid #505050;
       border-radius:7px; padding:12px; font-size:1rem; margin:6px 0; overflow-wrap:anywhere; }
     code { margin:20px 0; user-select:all; }
+    .secret-field { display:flex; margin:6px 0; border:1px solid #505050; border-radius:7px; background:#101010; }
+    .secret-field input { flex:1; min-width:0; margin:0; border:none; }
+    .secret-field button { min-width:4.25rem; min-height:44px; border:0; border-left:1px solid #383838;
+      border-radius:0 6px 6px 0; background:transparent; color:#75caff; font:inherit; font-weight:500; cursor:pointer; }
+    .secret-field button:hover { background:#24303a; }
+    .secret-field input::-ms-reveal { display:none; }
     :focus-visible { outline:2px solid #75caff; outline-offset:3px; }
     .login-btn { font-size:.96rem; border-radius:22px; padding:12px 16px; margin:18px 0 0; }
     .primary { background:#f1f1f1; color:#111; }
@@ -69,9 +85,9 @@
                 <% } else if (action === 'recovery') { %>
                   <p>This invalidates your previous recovery code.</p>
                 <% } %>
-                <label>Current password<input type="password" name="current" required maxlength="256" autocomplete="current-password"></label>
+                <% secretField(action + '-current', 'current', 'Current password', 'current-password'); %>
                 <% if (action === 'password') { %>
-                  <label>New password<input name="password" type="password" required minlength="15" maxlength="256" autocomplete="new-password"></label>
+                  <% secretField('new-password', 'password', 'New password', 'new-password'); %>
                   <small>Use at least 15 characters.</small>
                 <% } %>
                 <% if (action !== 'delete') { %><p>Other sessions will be signed out.</p><% } %>
@@ -96,12 +112,12 @@
         <form method="post" action="/auth/<%= view %><%= suffix %>">
           <label>Username<input name="username" value="<%= username %>" required minlength="3" maxlength="32" autocomplete="username" autocapitalize="none" spellcheck="false"></label>
           <% if (view === 'recover') { %>
-            <label>Recovery code<input name="code" type="password" required autocomplete="off"></label>
+            <% secretField('code', 'code', 'Recovery code', 'off'); %>
           <% } %>
           <% if (view === 'login') { %>
-            <label>Password<input name="password" type="password" required maxlength="256" autocomplete="current-password"></label>
+            <% secretField('password', 'password', 'Password', 'current-password'); %>
           <% } else { %>
-            <label>New password<input name="password" type="password" required minlength="15" maxlength="256" autocomplete="new-password"></label>
+            <% secretField('new-password', 'password', 'New password', 'new-password'); %>
             <small>Use at least 15 characters.</small>
           <% } %>
           <button type="submit" class="login-btn primary"><%= titles[view] %></button>
@@ -120,5 +136,22 @@
       <% } %>
     </section>
   </main>
+  <script nonce="<%= cspNonce %>">
+    for (const button of document.querySelectorAll('.secret-field button')) {
+      const input = document.getElementById(button.getAttribute('aria-controls'));
+      function reveal(visible) {
+        input.type = visible ? 'text' : 'password';
+        button.textContent = visible ? 'Hide' : 'Show';
+        button.setAttribute('aria-label', button.textContent + ' ' + button.dataset.field);
+      }
+      reveal(false);
+      button.hidden = false;
+      button.addEventListener('click', () => reveal(input.type === 'password'));
+      const section = button.closest('details');
+      if (section) section.addEventListener('toggle', () => { if (!section.open) reveal(false); });
+      document.addEventListener('visibilitychange', () => { if (document.hidden) reveal(false); });
+      window.addEventListener('pagehide', () => reveal(false));
+    }
+  </script>
 </body>
 </html>
