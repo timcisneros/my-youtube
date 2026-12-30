@@ -143,6 +143,24 @@ def capture_ranges(streams):
     return ranges
 
 
+PUBLIC_SCRIPT = re.compile(r'https://www[.]youtube[.]com/s/player/[a-zA-Z0-9_-]+/[a-zA-Z0-9_./-]+[.]js')
+
+
+def startup_tracks(adaptive):
+    # Match the audio preference in selectStartupProbeFormats. YouTube can
+    # return dozens of alternate dubbed soundtracks for one short clip.
+    # Keep original/default audio when explicitly tagged. If the choice is
+    # ambiguous, pass all MP4 tracks through to the usual language selector.
+    tracks = [stream for stream in adaptive if '/mp4' in stream.get('mimeType', '')]
+    audio = [s for s in tracks if s['mimeType'].startswith('audio/')]
+    preferred = [s for s in audio if (s.get('audioTrack') or {}).get('audioIsDefault')
+                 or 'original' in (s.get('audioTrack') or {}).get('displayName', '').lower()]
+    if preferred:
+        tracks = [s for s in tracks if not s['mimeType'].startswith('audio/')
+                  or not s.get('audioTrack') or s in preferred]
+    return tracks
+
+
 class PlaybackRuntime:
     """Keep one compiled JS program in a separate permission-limited process."""
 
@@ -257,6 +275,13 @@ class PlaybackRuntime:
             if provider and player:
                 self.call(provider, provider._construct_stdin, player, [])
                 self.cache_entry = (key, stamp.st_ino, stamp.st_mtime_ns, stamp.st_size)
+                # Warm the matching public asset before the first watch
+                # request. No account cookies or video IDs are needed.
+                url = key.removeprefix('player:')
+                if PUBLIC_SCRIPT.fullmatch(url) and '..' not in url:
+                    code = ie._load_player(None, url, fatal=False)
+                    if code and len(code) <= 8 * 1024 * 1024:
+                        self.scripts = {url: code}
 
 
 def node_provider(ie):
@@ -275,8 +300,7 @@ class StartupIE(PlaybackIE):
         if player_url in runtime.scripts:
             return runtime.scripts[player_url]
         code = super()._load_player(video_id, player_url, fatal=fatal)
-        if code and len(code) <= 8 * 1024 * 1024 and re.match(
-                r'https://www[.]youtube[.]com/s/player/[a-zA-Z0-9_-]+/[^?#]+[.]js$', player_url):
+        if code and len(code) <= 8 * 1024 * 1024 and PUBLIC_SCRIPT.fullmatch(player_url):
             runtime.scripts = {player_url: code}
         return code
 
@@ -294,7 +318,7 @@ class StartupIE(PlaybackIE):
             adaptive = media.get('adaptiveFormats') or []
             # The DASH startup ladder selects MP4 audio and video only.
             if adaptive:
-                media['adaptiveFormats'] = [s for s in adaptive if '/mp4' in s.get('mimeType', '')]
+                media['adaptiveFormats'] = startup_tracks(adaptive)
                 streams.extend(media['adaptiveFormats'])
             captions = (response.get('captions') or {}).get('playerCaptionsTracklistRenderer') or {}
             # The compact response retains three automatic languages. Avoid
