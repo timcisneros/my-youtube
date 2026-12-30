@@ -154,7 +154,10 @@ async function extractFormats(videoId, options: {
     ? null
     : options.preferCaptions ? getCachedCaptions(videoId) : getCached(videoId);
   if (extractionSatisfies(cached, options)) return cached;
-  const localRequest = extractionInflight.get(flightKey);
+  // A refresh has already invalidated the old URLs. New readers can share
+  // its result, but a forced refresh must never join the older generation.
+  const localRequest = extractionInflight.get(flightKey)
+    || (!options.forceRefresh && extractionInflight.get(`refresh:${capabilityKey}`));
   if (localRequest) {
     logger.debug('playback attempt joined local extraction', {
       videoId,
@@ -169,8 +172,9 @@ async function extractFormats(videoId, options: {
   // false deduplication and duplicate yt-dlp processes on a cold watch page.
   if (!options.forceRefresh) {
     if (refreshKind === 'any') {
-      const richerRequest = extractionInflight.get(`captions:${videoId}`)
-        || extractionInflight.get(`rich:${videoId}`);
+      const richerRequest = extractionInflight.get(`refresh:rich:${videoId}`)
+        || extractionInflight.get(`rich:${videoId}`)
+        || extractionInflight.get(`captions:${videoId}`);
       if (richerRequest) return richerRequest;
     } else {
       const broaderRequest = extractionInflight.get(videoId);

@@ -5760,12 +5760,26 @@
         delete prefetchedPlaybackVideoIds[nextVideoId];
       });
     }
+    var deferQueuePreload = !!bootstrap.deferQueuePreload;
+    function checkQueuePreload() {
+      if (!(video.duration > 0) || video.currentTime < 15 || video.duration - video.currentTime > 45) return;
+      deferQueuePreload = false;
+      video.removeEventListener("timeupdate", checkQueuePreload);
+      prepareCurrentQueueHead();
+    }
+    if (deferQueuePreload) {
+      video.addEventListener("timeupdate", checkQueuePreload);
+      addPlayerCleanup(function() {
+        video.removeEventListener("timeupdate", checkQueuePreload);
+      });
+    }
     function prepareCurrentQueueHead() {
       var items = futureQueueItems();
       if (!items.length) {
         abandonPlaybackHandoff();
         return;
       }
+      if (deferQueuePreload) return;
       if (currentPlaybackStarted && !isLivePlayback()) prefetchPlaybackVideo(items[0]);
       var targetUrl = playbackQueueItemUrl(items[0]);
       preparePlaybackHandoff(items[0], targetUrl);

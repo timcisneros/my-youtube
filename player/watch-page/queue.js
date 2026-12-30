@@ -189,12 +189,28 @@ export function createWatchQueue({
     });
   }
 
+  // On a single-extractor host, immediate autoplay preloading can occupy the
+  // only slot for a video the viewer skips. Give the current video a runway
+  // and prepare the successor only when an automatic transition is near.
+  var deferQueuePreload = !!bootstrap.deferQueuePreload;
+  function checkQueuePreload() {
+    if (!(video.duration > 0) || video.currentTime < 15 || video.duration - video.currentTime > 45) return;
+    deferQueuePreload = false;
+    video.removeEventListener('timeupdate', checkQueuePreload);
+    prepareCurrentQueueHead();
+  }
+  if (deferQueuePreload) {
+    video.addEventListener('timeupdate', checkQueuePreload);
+    addPlayerCleanup(function () { video.removeEventListener('timeupdate', checkQueuePreload); });
+  }
+
   function prepareCurrentQueueHead() {
     var items = futureQueueItems();
     if (!items.length) {
       abandonPlaybackHandoff();
       return;
     }
+    if (deferQueuePreload) return;
     // Give the current video the extraction slots until it starts. A live
     // stream has no known transition to prepare for while it is playing.
     if (currentPlaybackStarted && !isLivePlayback()) prefetchPlaybackVideo(items[0]);

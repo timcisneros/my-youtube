@@ -33,6 +33,14 @@ function mountDashRoutes(router) {
     return res.status(410).json({ error: message });
   };
 
+  // The player probes connectivity with HEAD while a request is stalled.
+  // The stream router already checked the token. Never run the GET handler
+  // for a probe: even a cancelled probe could evict or rebuild the manifest.
+  router.head('/:videoId/dash.mpd', (_req, res) => {
+    res.set('Cache-Control', 'no-store');
+    return res.status(204).end();
+  });
+
   // GET /api/stream/:videoId/dash.mpd
   router.get('/:videoId/dash.mpd', async (req, res) => {
     try {

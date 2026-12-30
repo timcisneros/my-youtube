@@ -1,4 +1,4 @@
-import { operationalEnvironment } from '../lib/runtime-config.js';
+import { operationalEnvironment, runtimeConfig } from '../lib/runtime-config.js';
 import { Router, Request, Response } from 'express';
 import { randomBytes } from 'node:crypto';
 import { ensureAuth, createStreamToken } from '../auth.js';
@@ -432,6 +432,7 @@ router.get('/', ensureAuth, async (req, res) => {
       cookieOperator: canManageYouTubeCookies(req),
       playbackAttemptId,
       manifestRequestTimeoutMs: PLAYER_MANIFEST_REQUEST_TIMEOUT_MS,
+      deferQueuePreload: runtimeConfig.streaming.extractionConcurrency === 1,
       exploreSessionId: normalizeExploreSessionId(req.query.exploreSession),
       currentRating: safeBootstrap.rating,
       savedPosition,

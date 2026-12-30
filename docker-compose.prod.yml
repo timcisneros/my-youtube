@@ -31,7 +31,8 @@ x-web-service: &web_service
     TRUST_PROXY_HOPS: 1
     PUBLIC_BASE_URL: ${PUBLIC_BASE_URL:-}
     NODE_OPTIONS: --max-old-space-size=384
-    MAX_CONCURRENT_YTDLP: 2
+    # A second extractor and its JavaScript runtime can exhaust a 1 GiB host.
+    MAX_CONCURRENT_YTDLP: ${MAX_CONCURRENT_YTDLP:-1}
     YTDLP_MAX_QUEUE: 16
     YTDLP_QUEUE_TIMEOUT_MS: 75000
     EXTRACTION_DEADLINE_MS: ${EXTRACTION_DEADLINE_MS:-75000}

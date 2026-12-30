@@ -3,6 +3,7 @@
 <template id="player-bootstrap"><%- JSON.stringify({
   videoId: video.videoId,
   streamToken,
+  deferQueuePreload: typeof deferQueuePreload !== 'undefined' && deferQueuePreload,
   cookieOperator: typeof cookieOperator !== 'undefined' && cookieOperator,
   playbackAttemptId: typeof playbackAttemptId !== 'undefined' ? playbackAttemptId : '',
   manifestRequestTimeoutMs: typeof manifestRequestTimeoutMs !== 'undefined' ? manifestRequestTimeoutMs : 0,
