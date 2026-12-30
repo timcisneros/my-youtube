@@ -9,6 +9,7 @@ import {
   scheduleDownloadStorageReconciliation,
   stopDownloadStorageMaintenance,
 } from '../download-storage.js';
+import { playbackWorker } from '../playback-worker.js';
 import { closeQueue, initQueue } from '../extraction-queue.js';
 import { closeLiveChatBrokers } from '../live-chat-broker.js';
 import logger from '../logger.js';
@@ -36,6 +37,7 @@ async function prepareServerDatabase(fixtureMode: boolean) {
 }
 
 async function startServerQueues() {
+  playbackWorker?.start();
   await Promise.all([
     initQueue(),
     initRssRefreshQueue(),
@@ -69,6 +71,7 @@ function registerServerShutdown(server: Server, closeSessionStore: () => Promise
         closeWorkerHeartbeatClient(),
         serverClosed,
       ]);
+      playbackWorker?.stop();
       const { closeStreamInfrastructure } = await import('../../routes/stream/shared.js');
       await Promise.allSettled([
         closeQueue(),

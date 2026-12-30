@@ -29,6 +29,7 @@ import { extractFormats, BASIC_EXTRACTION_TTL_MS } from './extraction.js';
 import { mediaExtractionRichness, RICH_EXTRACTION } from '../../lib/extraction-richness.js';
 import { notifyExtractionStep, notifyExtractionDone } from './status.js';
 import { incrementMetric, observeMetric, setMetricGauge } from '../../lib/performance-metrics.js';
+import { captureStartupBytes, PREFIX_BYTES } from './startup-bytes.js';
 import { readBodyBounded } from '../../lib/bounded-fetch.js';
 
 function recordManifestBuild(
@@ -168,22 +169,22 @@ function sourceMP4Ranges(format) {
   return initRange && indexRange ? { initRange, indexRange } : null;
 }
 
-async function validateDirectMP4Source(format) {
+async function validateDirectMP4Source(format, warm = false) {
   try {
     const response = await fetchWithConnTimeout(format.url, {
       headers: {
         ...sanitizeHeaders(format.http_headers),
         // A metadata-provided box range proves only the MP4 layout. Validate
         // the signed media generation before publishing it into a manifest.
-        // A single byte is enough to catch post-live URLs that have already
-        // rolled over without downloading the initialization segment twice.
-        Range: 'bytes=0-0',
+        // Retain the opening bytes only for the initial VOD audio/video pair.
+        ...(warm ? { Range: `bytes=0-${PREFIX_BYTES - 1}` } : { Range: 'bytes=0-0' }),
       },
       bodyIdleMs: 5_000,
       outboundPriority: 'interactive',
     }, 5_000);
     const available = response.ok || response.status === 206;
-    await response.body?.cancel().catch(() => {});
+    if (warm && available) captureStartupBytes(format.url, response);
+    else await response.body?.cancel().catch(() => {});
     return available;
   } catch {
     return false;
@@ -896,16 +897,11 @@ async function buildMPD(videoId, options: {
       const probeStartedAt = Date.now();
       const probeFormats = async (formats) => mapWithConcurrency(formats, 4, async (f) => {
         const probeKey = `${videoId}:${f.format_id}`;
-        const cached = mp4ProbeCache.get(probeKey);
-        if (cached) {
-          probedFormatsCount++;
-          if (await validateDirectMP4Source(f)) rangeMap[f.format_id] = cached;
-          return;
-        }
-        const sourceRanges = sourceMP4Ranges(f);
+        const sourceRanges = sourceMP4Ranges(f) || mp4ProbeCache.get(probeKey);
         if (sourceRanges) {
           probedFormatsCount++;
-          if (await validateDirectMP4Source(f)) {
+          const warm = !isLive && priority === 'playback' && (f === selected.videos[0] || f === selected.audios[0]);
+          if (await validateDirectMP4Source(f, warm)) {
             rangeMap[f.format_id] = sourceRanges;
             mp4ProbeCache.set(probeKey, sourceRanges);
           }

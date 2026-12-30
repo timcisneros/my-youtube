@@ -11,6 +11,7 @@ import {
   CACHE_TTL,
   streamRequestSignal,
 } from './shared.js';
+import { startupRange } from './startup-bytes.js';
 import { buildMPD, hasCachedPlayback } from './mpd.js';
 import { extractFormats } from './extraction.js';
 import { extractionRichness, RICH_EXTRACTION } from '../../lib/extraction-richness.js';
@@ -255,9 +256,17 @@ function mountDashRoutes(router) {
         await urlLookup.setAsync(lookupKey, resource);
         return resource;
       };
+      let usedPrefix = false;
       const resolvedUpstream = await fetchExpiringHttpResource<DashResource>({
         resolve: ({ forceRefresh }) => resolveDashResource(forceRefresh),
-        use: resource => {
+        use: async resource => {
+          if (!sequence && req.headers.range) {
+            const prefix = await startupRange(resource.url, req.headers.range);
+            if (prefix) {
+              usedPrefix = true;
+              return prefix;
+            }
+          }
           const headers: Record<string, string> = { ...resource.headers };
           if (req.headers.range) headers.Range = req.headers.range as string;
           const upstreamUrl = new URL(resource.url);
@@ -308,7 +317,7 @@ function mountDashRoutes(router) {
         if (upstream.headers.get(h)) res.set(h, upstream.headers.get(h));
       }
       res.set('Access-Control-Allow-Origin', '*');
-      res.set('X-Segment-Cache', 'miss');
+      res.set('X-Segment-Cache', usedPrefix ? 'startup' : 'miss');
 
       const nodeStream = Readable.fromWeb(upstream.body, { highWaterMark: 256 * 1024 });
       const cl = parseInt(upstream.headers.get('content-length') || '0', 10);

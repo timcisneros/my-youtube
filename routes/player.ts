@@ -17,7 +17,7 @@ import {
 } from '../youtube/index.js';
 import { buildMPD } from './stream/index.js';
 import { EXTRACTION_WAIT_MS } from './stream/extraction.js';
-import { mpdCache } from './stream/shared.js';
+import { extractionInflight, mpdCache } from './stream/shared.js';
 import { playbackDatabase as db } from '../lib/database-repositories.js';
 import { normalizeExploreSessionId } from '../lib/explore-session.js';
 import { listDownloadedFormats } from '../lib/download-files.js';
@@ -632,6 +632,12 @@ router.get('/details', ensureAuth, async (req, res) => {
     if (typeof videoId !== 'string' || !/^[A-Za-z0-9_-]{11}$/.test(videoId)) {
       return res.status(400).json({ error: 'Invalid video ID' });
     }
+
+    // On small hosts parsing recommendations competes with the in-flight
+    // player request. Wait only for work already running for this video.
+    const startup = runtimeConfig.streaming.extractionConcurrency === 1 && extractionInflight.get(videoId);
+    if (startup) await resolveWithin(startup, 5_000);
+    if (res.destroyed) return;
 
     // Recommendation and details share the same bounded Watch Next snapshot.
     // Start them together so autoplay-next adds no serial upstream wait.

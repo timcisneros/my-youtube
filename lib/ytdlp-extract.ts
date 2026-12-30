@@ -1,3 +1,4 @@
+import { playbackWorker } from './playback-worker.js';
 import { runtimeConfig } from './runtime-config.js';
 /**
  * Core yt-dlp extraction functions — shared between the web server
@@ -116,6 +117,13 @@ async function extractViaYtdlp(
     const deferAutomaticCaptions = initialUsedCookieFile && options.priority === 'playback' && !options.preferCaptions;
     const captionArgs = deferAutomaticCaptions ? [] : ['--write-auto-subs'];
     try {
+      if (playbackWorker && deferAutomaticCaptions && !options.bypassCircuitBreaker) {
+        const fast = await withYtdlpCookieSnapshot(initialArgs, args => playbackWorker.extract(
+          videoId, args[args.indexOf('--cookies') + 1], initialTimeout, options.signal,
+        ));
+        if (fast) return fast;
+        if (!canAttempt(options)) return null;
+      }
       const result = await withYtdlpCookieSnapshot(initialArgs, args => execFileAsync(YTDLP_BIN, [
         ...args, ...requestArgs, ...YOUTUBE_INCOMPLETE_LIVE_FORMAT_ARGS, ...captionArgs, '-j', '--', videoId
       ], {
@@ -123,7 +131,7 @@ async function extractViaYtdlp(
         // same subtitle tracks as the parser before transferring large JSON.
         // External yt-dlp installations keep their ordinary CLI behavior.
         env: { ...process.env, MY_YOUTUBE_PLAYBACK_JSON: '1' },
-        timeout: initialTimeout, signal: options.signal, maxBuffer: 50 * 1024 * 1024, encoding: 'buffer',
+        timeout: remainingTimeout(options, initialTimeout), signal: options.signal, maxBuffer: 50 * 1024 * 1024, encoding: 'buffer',
       }));
       if (result.stderr.length) console.warn(`[${logTag} ${videoId}]`, result.stderr.toString().trim());
       stdout = result.stdout;

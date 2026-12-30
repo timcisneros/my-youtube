@@ -43,6 +43,7 @@ RUN apk add --no-cache python3 ffmpeg tini curl
 COPY --from=app-builder /opt/yt-dlp /opt/yt-dlp
 COPY --from=app-builder /usr/local/bin/yt-dlp /usr/local/bin/yt-dlp
 COPY scripts/yt-dlp-launcher.py /opt/yt-dlp/__main__.py
+COPY scripts/playback-runtime.cjs /opt/yt-dlp/
 WORKDIR /app
 COPY --from=app-builder /app/package.json /app/pnpm-lock.yaml /app/pnpm-workspace.yaml ./
 COPY --from=app-builder /app/node_modules ./node_modules

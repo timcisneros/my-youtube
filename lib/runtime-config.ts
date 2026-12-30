@@ -19,6 +19,7 @@ const operationalTextKeys = new Set([
 ]);
 const operationalBooleanKeys = new Set([
   'EXTRACTION_PARSE_WORKER',
+  'YTDLP_PLAYBACK_WORKER',
   'METRICS_ALLOW_PUBLIC',
   'METRICS_CLUSTER_AGGREGATION',
   'SKIP_DATABASE_MIGRATIONS',

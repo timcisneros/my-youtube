@@ -1,6 +1,12 @@
 """Production entry point for the pinned yt-dlp package."""
 
+import contextlib
+import json
 import os
+import re
+import shutil
+import subprocess
+import urllib.parse
 from pathlib import Path
 import sys
 import time
@@ -118,8 +124,259 @@ class CompactCaptions(yt_dlp.postprocessor.PostProcessor):
         return [], info
 
 
+def media_key(itag, length):
+    if not str(itag).isdecimal() or not str(length).isdecimal():
+        return None
+    return str(itag), str(length)
+
+
+def capture_ranges(streams):
+    """Do not confuse dubbed/DRC tracks that share an itag."""
+    ranges = {}
+    for stream in streams:
+        key = media_key(stream.get('itag'), stream.get('contentLength'))
+        init, index = stream.get('initRange') or {}, stream.get('indexRange') or {}
+        if not key or not init or not index:
+            continue
+        layout = (f"{init.get('start')}-{init.get('end')}", f"{index.get('start')}-{index.get('end')}")
+        ranges[key] = layout if ranges.get(key, layout) == layout else None
+    return ranges
+
+
+class PlaybackRuntime:
+    """Keep one compiled JS program in a separate permission-limited process."""
+
+    def __init__(self):
+        self.process = self.player = self.cache_entry = None
+        self.scripts = {}
+
+    def reuse_player(self, ydl, cache):
+        # Avoid re-reading several MB of JSON on a small host. Observe expiry,
+        # eviction and atomic replacements, and leave all other cache keys alone.
+        if not cache:
+            return
+        directory, section = cache
+        load = ydl.cache.load
+
+        def read(group, key, *args, **kwargs):
+            if group != section or not key.startswith('player:') or args or kwargs:
+                return load(group, key, *args, **kwargs)
+            name = urllib.parse.quote(key, safe='').replace('%', ',') + '.json'
+            try:
+                stamp = (directory / section / name).stat()
+            except OSError:
+                return load(group, key)
+            identity = (key, stamp.st_ino, stamp.st_mtime_ns, stamp.st_size)
+            if self.player and self.cache_entry == identity:
+                return self.player
+            value = load(group, key)
+            if value and value == self.player:
+                self.cache_entry = identity
+            return value
+
+        ydl.cache.load = read
+
+    def close(self):
+        if self.process:
+            self.process.kill()
+            self.process.wait()
+            self.process.stdin.close()
+            self.process.stdout.close()
+        self.process = self.player = self.cache_entry = None
+        self.scripts.clear()
+
+    def call(self, provider, construct, player, requests):
+        # The pinned package emits a self-contained script with one request
+        # array. Keep its library, program and input serialization intact.
+        # Pass per-video JSON as data in a new context on each invocation.
+        empty = construct('', True, [])
+        marker = '"requests": []'
+        if empty.count(marker) != 1:
+            raise ValueError('unsupported runtime template')
+        prefix, suffix = empty.split(marker)
+        prefix += '"requests": '
+        message = construct('', True, requests)
+        if not message.startswith(prefix) or not message.endswith(suffix) or not suffix:
+            raise ValueError('unsupported runtime input')
+        payload = message[len(prefix):-len(suffix)]
+        source = None
+        if self.player != player or not self.process or self.process.poll() is not None:
+            self.close()
+            script = construct(player, True, [])
+            if script.count(marker) != 1:
+                raise ValueError('unsupported player template')
+            source = script.replace(marker, '"requests": JSON.parse(__input)')
+            driver = Path(__file__).with_name('playback-runtime.cjs').read_text()
+            self.process = subprocess.Popen(
+                [shutil.which(provider.runtime_info.path), '--experimental-permission', '--no-warnings=ExperimentalWarning',
+                 '--max-old-space-size=96', '-e', driver],
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, env={})
+            self.player = player
+        print(json.dumps({'source': source, 'input': payload}), file=self.process.stdin, flush=True)
+        result = json.loads(self.process.stdout.readline(2 * 1024 * 1024))
+        if not isinstance(result, str):
+            raise ValueError('unavailable runtime')
+        return result
+
+    def attach(self, provider):
+        construct, run = provider._construct_stdin, provider._run_js_runtime
+
+        def prepare(player, preprocessed, requests):
+            if not preprocessed:
+                return construct(player, preprocessed, requests)
+            return player, requests
+
+        def execute(data):
+            if isinstance(data, str):
+                return run(data)
+            try:
+                return self.call(provider, construct, *data)
+            except Exception:
+                self.close()
+                return run(construct(data[0], True, data[1]))
+
+        provider._construct_stdin = prepare
+        provider._run_js_runtime = execute
+
+    def warm(self, opts):
+        cache = configure_player_cache()
+        if not cache:
+            return
+        directory, section = cache
+        latest = max((directory / section).glob('player,3A*.json'), key=lambda p: p.stat().st_mtime, default=None)
+        if not latest:
+            return
+        with yt_dlp.YoutubeDL(dict(opts), auto_init=False) as ydl:
+            ie = PlaybackIE()
+            ydl.add_info_extractor(ie)
+            ie.initialize()
+            provider = node_provider(ie)
+            key = urllib.parse.unquote(latest.stem.replace(',', '%'))
+            stamp = latest.stat()
+            player = ydl.cache.load(section, key)
+            if provider and player:
+                self.call(provider, provider._construct_stdin, player, [])
+                self.cache_entry = (key, stamp.st_ino, stamp.st_mtime_ns, stamp.st_size)
+
+
+def node_provider(ie):
+    from yt_dlp.extractor.youtube.jsc._builtin.node import NodeJCP
+    return next((p for p in ie._jsc_director.providers.values()
+                 if isinstance(p, NodeJCP) and p.is_available() and p.runtime_info.version_tuple[0] == 22), None)
+
+
+runtime = PlaybackRuntime()
+
+
+class StartupIE(PlaybackIE):
+    def _load_player(self, video_id, player_url, fatal=True):
+        # Share only public, versioned player scripts. Each extractor keeps
+        # its own request data and independent cookie jar.
+        if player_url in runtime.scripts:
+            return runtime.scripts[player_url]
+        code = super()._load_player(video_id, player_url, fatal=fatal)
+        if code and len(code) <= 8 * 1024 * 1024 and re.match(
+                r'https://www[.]youtube[.]com/s/player/[a-zA-Z0-9_-]+/[^?#]+[.]js$', player_url):
+            runtime.scripts = {player_url: code}
+        return code
+
+    def _real_initialize(self):
+        super()._real_initialize()
+        provider = node_provider(self)
+        if provider:
+            runtime.attach(provider)
+
+    def _extract_player_responses(self, *args, **kwargs):
+        result = super()._extract_player_responses(*args, **kwargs)
+        streams = []
+        for response in result[0]:
+            media = response.get('streamingData') or {}
+            adaptive = media.get('adaptiveFormats') or []
+            # The DASH startup ladder selects MP4 audio and video only.
+            if adaptive:
+                media['adaptiveFormats'] = [s for s in adaptive if '/mp4' in s.get('mimeType', '')]
+                streams.extend(media['adaptiveFormats'])
+            captions = (response.get('captions') or {}).get('playerCaptionsTracklistRenderer') or {}
+            # The compact response retains three automatic languages. Avoid
+            # building every translation of every dubbed audio track.
+            tracks = captions.get('captionTracks') or []
+            manual = [track for track in tracks if track.get('kind') != 'asr']
+            automatic = [track for track in tracks if track.get('kind') == 'asr']
+            if len(automatic) > 3:
+                automatic.sort(key=lambda track: track.get('languageCode') != 'en')
+                captions['captionTracks'] = manual + automatic[:3]
+            if 'translationLanguages' in captions:
+                captions['translationLanguages'] = [
+                    item for item in captions['translationLanguages'] if item.get('languageCode') == 'en']
+        self.ranges = capture_ranges(streams)
+        return result
+
+
+def startup_info(ydl, video_id):
+    ie = StartupIE()
+    ydl.add_info_extractor(ie)
+    info = ydl.extract_info(video_id, download=False, ie_key=ie.ie_key())
+    if (not info or info.get('id') != video_id or not info.get('duration')
+            or info.get('live_status') not in ('not_live', 'was_live')):
+        return None
+    video = audio = False
+    for fmt in info.get('formats') or []:
+        if fmt.get('protocol') != 'https' or fmt.get('has_drm') or not fmt.get('url'):
+            continue
+        audio |= fmt.get('ext') == 'm4a' and fmt.get('vcodec') == 'none'
+        video |= fmt.get('ext') == 'mp4' and fmt.get('acodec') == 'none'
+        key = media_key(fmt['format_id'].split('-')[0], fmt.get('filesize'))
+        layout = ie.ranges.get(key)
+        if layout:
+            fmt['init_range'], fmt['index_range'] = layout
+    if not (audio and video):
+        return None
+    CompactCaptions().run(info)
+    return ydl.sanitize_info(info, remove_private_keys=True)
+
+
+def worker_options(args):
+    opts = yt_dlp.parse_options([
+        *args, '--socket-timeout', '4', '--retries', '0', '--extractor-retries', '0',
+        '--extractor-args', 'youtube:formats=incomplete;player_client=tv_downgraded;player_skip=webpage,initial_data',
+        '--format', 'bestvideo+bestaudio/best', '--quiet', '--simulate',
+    ]).ydl_opts
+    return opts
+
+
+def serve(args):
+    # The web process owns the pipe. Requests share the compiled public
+    # program but get a fresh extractor, cookie snapshot and jar.
+    opts = worker_options(args)
+    try:
+        runtime.warm(opts)
+    except Exception:
+        runtime.close()
+    for line in sys.stdin:
+        info = None
+        try:
+            video_id, cookie_file = json.loads(line)
+            if not re.fullmatch(r'[a-zA-Z0-9_-]{11}', video_id):
+                raise ValueError('invalid video id')
+            cache = configure_player_cache()
+            with contextlib.redirect_stdout(sys.stderr):
+                with yt_dlp.YoutubeDL({**opts, 'cookiefile': cookie_file}, auto_init=False) as ydl:
+                    runtime.reuse_player(ydl, cache)
+                    info = startup_info(ydl, video_id)
+            if cache:
+                prune_players(*cache)
+            encoded = json.dumps(info, separators=(',', ':'))
+        except Exception:
+            # Use the ordinary CLI for diagnostics, alternate clients and live streams.
+            encoded = 'null'
+        print(encoded, flush=True)
+    runtime.close()
+
+
 if __name__ == '__main__':
-    if os.getenv('MY_YOUTUBE_PLAYBACK_JSON') != '1':
+    if os.getenv('MY_YOUTUBE_PLAYBACK_WORKER') == '1':
+        serve(sys.argv[1:])
+    elif os.getenv('MY_YOUTUBE_PLAYBACK_JSON') != '1':
         yt_dlp.main()
     else:
         sys.exit(playback())

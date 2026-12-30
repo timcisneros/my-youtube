@@ -7,6 +7,7 @@
     "public/player-runtime.js",
     "public/player-recovery-coordinator.js",
     "scripts/backup-data.ts",
+    "scripts/playback-runtime.cjs",
     "scripts/provision-owner.ts"
   ],
   "ignore": [
