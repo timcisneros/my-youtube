@@ -698,7 +698,10 @@ it('accepts native browser account forms without supplying an Origin header in t
   });
   await ready;
   const baseURL = 'http://127.0.0.1:' + port;
-  const page = await browser.newPage({ baseURL });
+  const page = await browser.newPage({ baseURL, viewport: { width: 375, height: 844 } });
+  const newPassword = page.getByLabel('New password', { exact: true });
+  const recoveryCode = page.getByLabel('Recovery code', { exact: true });
+  const toggle = name => page.getByRole('button', { name, exact: true });
   const submit = async (name, status) => {
     const [response] = await Promise.all([
       page.waitForResponse(r => r.request().method() === 'POST'),
@@ -710,7 +713,7 @@ it('accepts native browser account forms without supplying an Origin header in t
 
   await page.goto('/auth/register');
   await page.getByLabel('Username').fill('form-user');
-  await page.getByLabel('New password').fill('first browser test password');
+  await newPassword.fill('first browser test password');
   await submit('Create an account', 200);
   const code = await page.locator('#recovery-code').innerText();
   await page.goto('/auth/logout');
@@ -718,10 +721,27 @@ it('accepts native browser account forms without supplying an Origin header in t
 
   await page.goto('/auth/recover?returnTo=%2Fauth%2Faccount');
   await page.getByLabel('Username').fill('form-user');
-  await page.getByLabel('Recovery code').fill(code);
-  await page.getByLabel('New password').fill('second browser test password');
+  await recoveryCode.fill(code);
+  await newPassword.fill('second browser test password');
+  assert.equal(await newPassword.getAttribute('type'), 'password');
+  await toggle('Show new password').click();
+  assert.equal(await newPassword.getAttribute('type'), 'text');
+  assert.equal(await newPassword.inputValue(), 'second browser test password');
+  assert.equal(await recoveryCode.getAttribute('type'), 'password');
+  await toggle('Show recovery code').press('Enter');
+  await toggle('Hide new password').click();
+  assert.equal(await newPassword.getAttribute('type'), 'password');
+  assert.equal(await recoveryCode.getAttribute('type'), 'text');
+  await toggle('Hide recovery code').click();
+  assert.equal(await recoveryCode.getAttribute('type'), 'password');
   await submit('Set a new password', 200);
   assert.notEqual(await page.locator('#recovery-code').innerText(), code);
   await page.getByRole('link', { name: 'I’ve saved the code' }).click();
   assert.equal(await page.locator('strong').innerText(), 'form-user');
+  await page.getByText('Change password', { exact: true }).first().click();
+  const current = page.locator('details[open]').getByLabel('Current password', { exact: true });
+  await toggle('Show current password').click();
+  assert.equal(await current.getAttribute('type'), 'text');
+  assert.equal(await newPassword.getAttribute('type'), 'password');
+  assert.ok(await page.evaluate(() => document.body.scrollWidth <= window.innerWidth));
 });
