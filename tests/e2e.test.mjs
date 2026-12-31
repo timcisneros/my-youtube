@@ -104,9 +104,8 @@ function startServer(port, appRoot, playerFixtures, fixtureEnvironment = {}, nod
 }
 
 function checkInstallLinks(html) {
-  assert.ok(html.includes('rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png?v=5"'));
-  assert.ok(html.includes('rel="manifest" href="/manifest.json?v=5"'));
-  assert.ok(html.includes('href="/favicon-192.png"'));
+  assert.doesNotMatch(html, /apple-touch-icon|<link[^>]+rel="icon"/i);
+  assert.ok(html.includes('rel="manifest" href="/manifest.json?v=6"'));
 }
 
 it('serves the service-worker bootstrap while control requests are rate limited', async t => {
@@ -131,7 +130,9 @@ it('serves the service-worker bootstrap while control requests are rate limited'
     assert.strictEqual(page.headers['set-cookie'], undefined);
     checkInstallLinks(page.body);
   }
-  const manifest = await request('/manifest.json?v=5');
+  const legacy = await request('/install/tinted/manifest.json');
+  assert.strictEqual(legacy.headers.location, '/manifest.json?v=6');
+  const manifest = await request('/manifest.json?v=6');
   assert.strictEqual(manifest.status, 200);
   const { icons, id, start_url, display } = JSON.parse(manifest.body);
   assert.strictEqual(id, '/');
@@ -140,9 +141,8 @@ it('serves the service-worker bootstrap while control requests are rate limited'
   for (const [size, purpose] of [[192, 'any'], [512, 'any'], [512, 'maskable'], [512, 'monochrome']]) {
     assert.ok(icons.some(icon => icon.sizes === `${size}x${size}` && (icon.purpose || 'any') === purpose));
   }
-  const appleIcon = '/apple-touch-icon.png?v=5';
   const image = url => httpReq(OFFLINE_BOOTSTRAP_PORT, 'GET', url, { binary: true });
-  for (const icon of [...icons, { src: appleIcon, sizes: '180x180' }, { src: '/favicon-192.png', sizes: '192x192' }]) {
+  for (const icon of icons) {
     const response = await image(icon.src);
     assert.strictEqual(response.status, 200, icon.src);
     assert.strictEqual(response.headers['content-type'], 'image/png');
@@ -151,13 +151,10 @@ it('serves the service-worker bootstrap while control requests are rate limited'
     const height = response.body.readUInt32BE(20);
     assert.strictEqual(`${width}x${height}`, icon.sizes, icon.src);
   }
-  const standard = await image(appleIcon);
-  assert.deepStrictEqual((await image('/apple-touch-icon-precomposed.png')).body, standard.body);
-  for (const style of ['tinted', 'red']) {
-    const old = await request('/install/' + style + '/apple-touch-icon.png?v=3');
-    assert.strictEqual(old.headers.location, appleIcon);
-  }
-  const assets = ['/offline', '/sw.js', '/sw-register.js', '/favicon.svg',
+  const offline = await request('/offline');
+  assert.strictEqual(offline.status, 200);
+  checkInstallLinks(offline.body);
+  const assets = ['/sw.js', '/sw-register.js', '/favicon.svg', '/favicon-192.png',
     '/fonts/roboto.css', '/fonts/roboto-latin.woff2'];
   for (const asset of assets) {
     assert.strictEqual((await request(asset)).status, 200, asset);
@@ -165,7 +162,7 @@ it('serves the service-worker bootstrap while control requests are rate limited'
   assert.strictEqual((await request('/auth/login')).status, 429);
 });
 
-it('uses the same Apple artwork for a fresh install and a legacy tinted launch', async t => {
+it('uses only the manifest for new and legacy iPhone installs', async t => {
   const appRoot = await mkdtemp(path.join(tmpdir(), 'my-youtube-install-icon-'));
   const port = 13599;
   const { serverProcess, ready } = startServer(port, appRoot, false);
@@ -174,6 +171,12 @@ it('uses the same Apple artwork for a fresh install and a legacy tinted launch',
     await rm(appRoot, { recursive: true, force: true });
   });
   await ready;
+  // Safari also probes conventional paths when no touch icon is linked.
+  for (const path of ['/apple-touch-icon.png', '/apple-touch-icon-precomposed.png',
+    '/install/red/apple-touch-icon.png?v=3', '/install/tinted/apple-touch-icon.png?v=3']) {
+    const response = await httpReq(port, 'GET', path);
+    assert.strictEqual(response.status, 404, path);
+  }
   for (const previous of ['', 'tinted', 'red']) {
     const headers = { 'User-Agent': 'Mozilla/5.0 (iPhone; CPU iPhone OS 26_0 like Mac OS X)' };
     if (previous) headers.Cookie = 'appIcon=' + previous;

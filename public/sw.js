@@ -74,9 +74,7 @@ function getOfflineFormatMeta(formatKey) {
 }
 
 var INSTALL_ASSETS = [
-  '/favicon-192.png',
-  '/manifest.json?v=5',
-  '/apple-touch-icon.png?v=5',
+  '/manifest.json?v=6',
   '/icon-192.png?v=5',
   '/icon-512.png?v=5',
   '/icon-maskable-512.png?v=5',
@@ -594,9 +592,7 @@ function buildOfflineWatchPage(bundle) {
     + '  <meta name="viewport" content="width=device-width, initial-scale=1">\n'
     + '  <title>' + title + '</title>\n'
     + '  <link rel="stylesheet" href="' + RUNTIME_ASSET_URLS.style + '">\n'
-    + '  <link rel="icon" type="image/png" sizes="192x192" href="/favicon-192.png">\n'
-    + '  <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png?v=5">\n'
-    + '  <link rel="manifest" href="/manifest.json?v=5">\n'
+    + '  <link rel="manifest" href="/manifest.json?v=6">\n'
     + '</head>\n'
     + '<body>\n'
     + '<nav class="main-nav">\n'

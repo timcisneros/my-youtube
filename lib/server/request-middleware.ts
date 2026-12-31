@@ -57,9 +57,6 @@ const installAndBootstrapPaths = new Set([
   '/favicon.svg',
   '/favicon-192.png',
   '/install/',
-  '/apple-touch-icon.png',
-  '/apple-touch-icon-precomposed.png',
-  '/install/red/apple-touch-icon.png',
   '/icon-192.png',
   '/icon-512.png',
   '/icon-maskable-512.png',
@@ -67,7 +64,6 @@ const installAndBootstrapPaths = new Set([
   '/install/red/',
   '/install/tinted/',
   '/install/tinted/manifest.json',
-  '/install/tinted/apple-touch-icon.png',
   '/install/tinted/icon-192.png',
   '/install/tinted/icon-512.png',
 ]);

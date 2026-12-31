@@ -22,11 +22,9 @@ fetch_icon() {
   fi
 }
 
-fetch_icon apple-touch-icon.png "$apple/180x180bb.png" ce5458e2a67a93e8c703e73f5f328759471b32bc3e203ea78d9f7c14c7d08177
 fetch_icon icon-192.png "$apple/192x192bb.png" 809ffded3747fc0df082b31e9b2981640d39575a769ec8e592ebe3bcca341cf4
 fetch_icon icon-512.png "$apple/512x512bb.png" 9d1503ddcd4f7b92ff01dc27c53454e473cd4a9395acc7613ca9e15d868a6037
 fetch_icon favicon-192.png "$google/branding/favicon/favicon_192x192_v2.png" 305ef2aa059ca8f5575f4368c3d995959768fb162fbd0e7059bf765b087a4e1e
 fetch_icon icon-maskable-512.png "$google/web/maskable/logo_512x512.png" f22537966b3b22db0ea872df12e5df3f54e994cf9821d21219dcc541def03549
 fetch_icon icon-monochrome-512.png "$google/web/monochrome/logo_512x512.png" 77886538ed83f66a7f78d8c5e01d1f92b1935b7093d2f7a79f7b50b97a1a811f
-cp "$tmp/apple-touch-icon.png" "$tmp/apple-touch-icon-precomposed.png"
 cp "$tmp"/*.png .
