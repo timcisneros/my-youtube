@@ -55,6 +55,8 @@ const installAndBootstrapPaths = new Set([
   '/fonts/roboto-latin.woff2',
   '/manifest.json',
   '/favicon.svg',
+  '/favicon-192.png',
+  '/install/',
   '/apple-touch-icon.png',
   '/apple-touch-icon-precomposed.png',
   '/install/red/apple-touch-icon.png',
