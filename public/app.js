@@ -614,7 +614,8 @@ function cacheOfflineBundleInWorker(bundle) {
         if (event.data && event.data.ok) resolve();
         else reject(new Error(event.data && event.data.error || 'Offline bundle cache failed'));
       };
-      worker.postMessage({ type: 'cache-offline-bundle', bundle: bundle }, [channel.port2]);
+      var tintedIcon = !!document.querySelector('link[rel="manifest"][href^="/install/tinted/"]');
+      worker.postMessage({ type: 'cache-offline-bundle', bundle: bundle, tintedIcon: tintedIcon }, [channel.port2]);
     });
   });
 }

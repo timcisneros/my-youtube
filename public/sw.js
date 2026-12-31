@@ -1,5 +1,5 @@
 // RUNTIME_ASSET_URLS_START
-var RUNTIME_ASSET_URLS = {"idbHelpers":"/assets/4524b91f47e936e5/idb-helpers.js","playerRuntimeRegistry":"/assets/7200e6123198364c/player-runtime-registry.js","playbackSession":"/assets/4811ccb7debeb782/playback-session.js","playerRuntime":"/assets/244c9d9b46f2db84/player-runtime.js","playerRecoveryCoordinator":"/assets/936eae34f5fe464f/player-recovery-coordinator.js","playerAbrController":"/assets/83e6e309a640c8be/player-abr-controller.js","app":"/assets/914d26730e1bf984/app.js","liveChatWorker":"/assets/881c552c0c0b91b5/live-chat-worker.js","style":"/assets/f2867b507d3f5cd2/style.css","serviceWorkerMediaPolicy":"/assets/aeac1a8e2465273d/sw-media-policy.js","nativePlayer":"/assets/1213a7fdb5ce7838/native-player-engine.min.js","playerTelemetry":"/assets/c2f56a4c0c72b551/player-telemetry.min.js","playerPage":"/assets/4fb63dd1066cb757/player-page.min.js","revision":"3b1937d4d70f0c0c"};
+var RUNTIME_ASSET_URLS = {"idbHelpers":"/assets/4524b91f47e936e5/idb-helpers.js","playerRuntimeRegistry":"/assets/7200e6123198364c/player-runtime-registry.js","playbackSession":"/assets/4811ccb7debeb782/playback-session.js","playerRuntime":"/assets/244c9d9b46f2db84/player-runtime.js","playerRecoveryCoordinator":"/assets/936eae34f5fe464f/player-recovery-coordinator.js","playerAbrController":"/assets/83e6e309a640c8be/player-abr-controller.js","app":"/assets/f853520228417d37/app.js","liveChatWorker":"/assets/881c552c0c0b91b5/live-chat-worker.js","style":"/assets/f2867b507d3f5cd2/style.css","serviceWorkerMediaPolicy":"/assets/aeac1a8e2465273d/sw-media-policy.js","nativePlayer":"/assets/1213a7fdb5ce7838/native-player-engine.min.js","playerTelemetry":"/assets/c2f56a4c0c72b551/player-telemetry.min.js","playerPage":"/assets/4fb63dd1066cb757/player-page.min.js","revision":"1439a47371b42cec"};
 // RUNTIME_ASSET_URLS_END
 importScripts(RUNTIME_ASSET_URLS.idbHelpers);
 importScripts(RUNTIME_ASSET_URLS.serviceWorkerMediaPolicy);
@@ -73,12 +73,18 @@ function getOfflineFormatMeta(formatKey) {
   return lookup;
 }
 
-var APP_ICONS = [
+var INSTALL_ASSETS = [
   '/favicon.svg',
-  '/apple-touch-icon.png',
+  '/manifest.json?v=3',
+  '/install/red/apple-touch-icon.png?v=3',
   '/icon-192.png',
   '/icon-512.png',
-  '/icon-maskable-512.png'
+  '/icon-maskable-512.png',
+  '/icon-monochrome-512.png',
+  '/install/tinted/manifest.json?v=3',
+  '/install/tinted/apple-touch-icon.png?v=3',
+  '/install/tinted/icon-192.png',
+  '/install/tinted/icon-512.png'
 ];
 var STATIC_ASSETS = [
   RUNTIME_ASSET_URLS.idbHelpers,
@@ -91,9 +97,8 @@ var STATIC_ASSETS = [
   RUNTIME_ASSET_URLS.app,
   RUNTIME_ASSET_URLS.style,
   '/fonts/roboto.css',
-  '/fonts/roboto-latin.woff2',
-  '/manifest.json?v=2'
-].concat(APP_ICONS);
+  '/fonts/roboto-latin.woff2'
+].concat(INSTALL_ASSETS);
 var VERSIONED_RUNTIME_ASSETS = [
   RUNTIME_ASSET_URLS.idbHelpers,
   RUNTIME_ASSET_URLS.serviceWorkerMediaPolicy,
@@ -126,9 +131,8 @@ var STATIC_PATHS = [
   '/player-page.min.js',
   '/style.css',
   '/fonts/roboto.css',
-  '/fonts/roboto-latin.woff2',
-  '/manifest.json'
-].concat(APP_ICONS);
+  '/fonts/roboto-latin.woff2'
+].concat(INSTALL_ASSETS.map(function (url) { return url.split('?')[0]; }));
 
 function runtimeAssetName(pathname) {
   var match = String(pathname || '').match(/^\/assets\/[a-f0-9]{16}\/([A-Za-z0-9][A-Za-z0-9._-]*)$/);
@@ -512,7 +516,7 @@ self.addEventListener('message', function (event) {
       throw new Error('Offline bundle manifest is incomplete');
     }
 
-    var watchPageHtml = buildOfflineWatchPage(bundle);
+    var watchPageHtml = buildOfflineWatchPage(bundle, event.data.tintedIcon === true);
     var watchUrl = self.location.origin + '/watch?v=' + bundle.videoId;
     var mpdUrl = self.location.origin + '/api/stream/' + bundle.videoId + '/dash.mpd';
     var posterUrl = self.location.origin + '/api/stream/' + bundle.videoId + '/poster';
@@ -573,7 +577,8 @@ function normalizeOfflineVideoMetadata(bundle) {
   };
 }
 
-function buildOfflineWatchPage(bundle) {
+function buildOfflineWatchPage(bundle, tintedIcon) {
+  var iconBase = tintedIcon ? '/install/tinted/' : '/';
   var metadata = normalizeOfflineVideoMetadata(bundle);
   var title = escapeOfflineHtml(metadata.title);
   var channelTitle = escapeOfflineHtml(metadata.channelTitle);
@@ -594,9 +599,9 @@ function buildOfflineWatchPage(bundle) {
     + '  <meta name="viewport" content="width=device-width, initial-scale=1">\n'
     + '  <title>' + title + '</title>\n'
     + '  <link rel="stylesheet" href="' + RUNTIME_ASSET_URLS.style + '">\n'
-    + '  <link rel="manifest" href="/manifest.json?v=2">\n'
-    + '  <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png">\n'
-    + '  <link rel="icon" href="/favicon.svg" type="image/svg+xml">\n'
+    + '  <link rel="manifest" href="' + iconBase + 'manifest.json?v=3">\n'
+    + '  <link rel="apple-touch-icon" sizes="180x180" href="' + (tintedIcon ? '/install/tinted/' : '/install/red/') + 'apple-touch-icon.png?v=3">\n'
+    + '  <link rel="icon" href="' + (tintedIcon ? '/install/tinted/icon-192.png' : '/favicon.svg') + '">\n'
     + '</head>\n'
     + '<body>\n'
     + '<nav class="main-nav">\n'

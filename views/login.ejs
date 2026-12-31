@@ -98,7 +98,7 @@
           <% } %>
         <% } %>
         <% if (view === 'account') { %>
-          <div class="links"><a href="/install/tinted/">Install a high-contrast icon for iPhone tint</a></div>
+          <div class="links"><a href="/install/<%= tintedIcon ? 'tinted' : 'red' %>/?v=3">Choose a Home Screen icon</a></div>
         <% } %>
         <form class="divider" action="/auth/logout" method="post">
           <p>Signing out clears offline storage on this device.</p>

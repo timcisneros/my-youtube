@@ -104,7 +104,8 @@ function startServer(port, appRoot, playerFixtures, fixtureEnvironment = {}, nod
 }
 
 function checkInstallLinks(html, base = '/') {
-  assert.ok(html.includes(`rel="apple-touch-icon" sizes="180x180" href="${base}apple-touch-icon.png"`));
+  const iconDir = base === '/' ? '/install/red/' : '/install/tinted/';
+  assert.ok(html.includes(`rel="apple-touch-icon" sizes="180x180" href="${iconDir}apple-touch-icon.png?v=3"`));
   const manifest = html.match(/rel="manifest" href="([^"]+)"/);
   assert.ok(manifest, 'Page should advertise the install manifest');
   assert.strictEqual(manifest[1].split('?')[0], base + 'manifest.json');
@@ -130,20 +131,27 @@ it('serves the service-worker bootstrap while control requests are rate limited'
   assert.strictEqual(tinted.status, 200);
   assert.strictEqual(tinted.headers['set-cookie'], undefined);
 
+  const red = await request('/install/red/');
+  assert.strictEqual(red.status, 200);
+  checkInstallLinks(red.body);
+
   for (const [page, base] of [[login, '/'], [tinted, '/install/tinted/']]) {
     const manifestUrl = checkInstallLinks(page.body, base);
     const manifest = await request(manifestUrl);
     assert.strictEqual(manifest.status, 200);
-    const { icons, start_url, display } = JSON.parse(manifest.body);
-    assert.strictEqual(start_url, '/');
+    const { icons, id, start_url, display } = JSON.parse(manifest.body);
+    assert.strictEqual(id, base);
+    assert.strictEqual(start_url, base === '/' ? '/?appIcon=red' : '/?appIcon=tinted');
+    assert.ok(icons.some(icon => icon.purpose === 'monochrome' && icon.src === '/icon-monochrome-512.png'));
     assert.strictEqual(display, 'standalone');
     for (const size of [192, 512]) {
       assert.ok(icons.some(icon => icon.sizes === `${size}x${size}` && (icon.purpose || 'any') === 'any'));
     }
     if (base === '/') assert.ok(icons.some(icon => icon.sizes === '512x512' && icon.purpose === 'maskable'));
-    for (const icon of [...icons, { src: base + 'apple-touch-icon.png', sizes: '180x180' }]) {
+    const appleSrc = page.body.match(/rel="apple-touch-icon"[^>]+href="([^"]+)"/)[1];
+    for (const icon of [...icons, { src: appleSrc, sizes: '180x180' }]) {
       const src = new URL(icon.src, 'http://localhost' + manifestUrl).pathname;
-      assert.ok(src.startsWith(base), src);
+      if (icon.purpose !== 'monochrome') assert.ok(src.startsWith(base), src);
       const response = await httpReq(OFFLINE_BOOTSTRAP_PORT, 'GET', src, { binary: true });
       assert.strictEqual(response.status, 200, src);
       assert.strictEqual(response.headers['content-type'], 'image/png');
@@ -153,12 +161,58 @@ it('serves the service-worker bootstrap while control requests are rate limited'
       assert.strictEqual(`${width}x${height}`, icon.sizes, src);
     }
   }
+  const appleIcon = url => httpReq(OFFLINE_BOOTSTRAP_PORT, 'GET', url, { binary: true });
+  const bright = await appleIcon('/install/tinted/apple-touch-icon.png');
+  for (const url of ['/apple-touch-icon.png', '/apple-touch-icon-precomposed.png']) {
+    assert.deepStrictEqual((await appleIcon(url)).body, bright.body, url);
+  }
+  assert.notDeepStrictEqual((await appleIcon('/install/red/apple-touch-icon.png')).body, bright.body);
   const assets = ['/offline', '/sw.js', '/sw-register.js', '/favicon.svg',
     '/fonts/roboto.css', '/fonts/roboto-latin.woff2'];
   for (const asset of assets) {
     assert.strictEqual((await request(asset)).status, 200, asset);
   }
   assert.strictEqual((await request('/auth/login')).status, 429);
+});
+
+it('keeps each icon choice through launch, sign-in and ordinary navigation', async t => {
+  const appRoot = await mkdtemp(path.join(tmpdir(), 'my-youtube-install-icon-'));
+  const port = 13599;
+  const { serverProcess, ready } = startServer(port, appRoot, false);
+  t.after(async () => {
+    await stopChild(serverProcess);
+    await rm(appRoot, { recursive: true, force: true });
+  });
+  await ready;
+  const origin = 'http://localhost:' + port;
+  const iphone = 'Mozilla/5.0 (iPhone; CPU iPhone OS 26_0 like Mac OS X)';
+  for (const [style, base, agent] of [['tinted', '/install/tinted/', 'Desktop'], ['red', '/', iphone]]) {
+    const cookies = new Map();
+    async function visit(url, method = 'GET') {
+      const response = await fetch(origin + url, {
+        method, redirect: 'manual',
+        headers: { 'User-Agent': agent, Cookie: Array.from(cookies.values()).join('; ') },
+      });
+      for (const cookie of response.headers.getSetCookie()) {
+        cookies.set(cookie.split('=')[0], cookie.split(';')[0]);
+      }
+      return { status: response.status, location: response.headers.get('location'), html: await response.text() };
+    }
+    checkInstallLinks((await visit('/auth/login')).html, agent === iphone ? '/install/tinted/' : '/');
+    const selected = await visit('/install/' + style + '/');
+    const manifest = JSON.parse((await visit(checkInstallLinks(selected.html, base))).html);
+    const start = await visit(manifest.start_url);
+    assert.equal(start.status, 302);
+    checkInstallLinks((await visit(start.location)).html, base);
+    const signedIn = await visit('/auth/free?returnTo=' + encodeURIComponent(manifest.start_url), 'POST');
+    assert.equal(signedIn.status, 303);
+    assert.equal(signedIn.location, manifest.start_url);
+    for (const url of [signedIn.location, '/subscriptions', '/auth/account', '/offline']) {
+      const page = await visit(url);
+      assert.equal(page.status, 200, url);
+      checkInstallLinks(page.html, base);
+    }
+  }
 });
 
 // ---------------------------------------------------------------------------
@@ -653,7 +707,7 @@ it('isolates guest and persistent libraries, protects the old library and revoke
   assert.equal((await other('/auth/account', { action: 'username', current: password, username: 'renamed' })).status, 303);
   const accountPage = await other('/auth/account');
   assert.match(accountPage.body, /renamed/);
-  assert.ok(accountPage.body.includes('href="/install/tinted/"'));
+  assert.ok(accountPage.body.includes('href="/install/red/?v=3"'));
   assert.equal((await other('/auth/account', { action: 'delete', current: password, confirm: 'wrong' })).status, 400);
   assert.equal((await other('/auth/account', { action: 'delete', current: password, confirm: 'renamed' })).status, 303);
   assert.equal((await other('/subscriptions')).status, 302);

@@ -12,6 +12,7 @@ import { mountFixtureRoutes } from './lib/server/fixture-routes.js';
 import { prepareServerDatabase, registerServerShutdown, startServerQueues } from './lib/server/lifecycle.js';
 import { mountProductionRoutes } from './lib/server/production-routes.js';
 import { mountStaticPublicAssets, mountVersionedPublicAssets } from './lib/server/public-assets.js';
+import { mountInstallIcons } from './lib/server/install-icons.js';
 import { mountRequestMiddleware } from './lib/server/request-middleware.js';
 import { mountSessions } from './lib/server/sessions.js';
 import { formatStatCount } from './lib/stat-count.js';
@@ -60,6 +61,7 @@ app.use(compression({
 app.use(express.json());
 app.post('/api/player-events', receivePlayerTelemetry);
 mountStaticPublicAssets(app);
+mountInstallIcons(app);
 
 const sessions = await mountSessions(app, fixtureMode, cloudflareTunnelProfile);
 app.use('/api/stream', (req, res, next) => {
