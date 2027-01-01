@@ -19,6 +19,7 @@ import { compactExtractionResult, EXTRACTION_RETRY_DELAY_MS, mergeCaptionMetadat
 import { incrementMetric, observeMetric } from '../../lib/performance-metrics.js';
 import { SingleFlightCapacityError } from '../../lib/bounded-singleflight.js';
 import type { ExtractionInfo } from '../../lib/ytdlp-extract.js';
+import type { TrackListener } from '../../lib/playback-worker.js';
 import { runtimeConfig } from '../../lib/runtime-config.js';
 import { currentPlaybackAttemptId } from '../../lib/playback-trace.js';
 import { verificationDeadline } from '../../lib/playback-availability.js';
@@ -93,7 +94,13 @@ async function setCache(videoId, data, options: { captionOnly?: boolean; ttlMs?:
   if (expires <= Date.now()) return;
   await formatCache.setAsync(videoId, { data, expires });
   if (hasCaptionTracks(data)) {
-    await captionInfoCache.setAsync(videoId, { data, expires: Date.now() + CACHE_TTL });
+    // The caption cache outlives some media generations. Avoid serializing
+    // and retaining the complete signed format ladder a second time.
+    const { id, is_live, live_status, subtitles, automatic_captions } = data;
+    await captionInfoCache.setAsync(videoId, {
+      data: { id, is_live, live_status, subtitles, automatic_captions },
+      expires: Date.now() + CACHE_TTL,
+    });
   }
 }
 
@@ -176,6 +183,7 @@ function scheduleBasicExtractionEnrichment(videoId: string, info, priority: stri
 }
 
 async function extractFormats(videoId, options: {
+  onTracks?: TrackListener;
   signal?: AbortSignal;
   priority?: 'playback' | 'background' | 'prefetch';
   forceRefresh?: boolean;
@@ -364,6 +372,7 @@ async function extractFormats(videoId, options: {
       }
 
       const extractedInfo = await extractWithStrategy(videoId, withYtdlpSlot, {
+        onTracks: options.onTracks,
         signal: options.signal,
         priority,
         renewVod: options.renewVod === true,
@@ -375,7 +384,8 @@ async function extractFormats(videoId, options: {
       });
       // A superseded feed prediction is not evidence of playback failure.
       options.signal?.throwIfAborted();
-      const info = compactExtractionResult(extractedInfo);
+      // parseExtractionJsonBuffer has already bounded worker output.
+      const info = extractedInfo?._playbackMode ? extractedInfo : compactExtractionResult(extractedInfo);
 
       if (!info) {
         metricResult = 'unavailable';

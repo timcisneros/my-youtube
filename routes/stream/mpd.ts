@@ -35,6 +35,7 @@ import { captureStartupBytes, startupSegmentEnd, PREFIX_BYTES } from './startup-
 import { isExpiredResourceStatus } from '../../lib/expiring-resource.js';
 import { recordMediaRejection, verificationDeadline } from '../../lib/playback-availability.js';
 import { readBodyBounded } from '../../lib/bounded-fetch.js';
+import type { TrackListener } from '../../lib/playback-worker.js';
 
 function recordManifestBuild(
   priority: string,
@@ -201,7 +202,16 @@ async function validateDirectMP4Source(format, warm = false, timeoutMs = 5000, s
     const available = (response.status === 200 || response.status === 206) && response.body !== null
       && (!type || /^(?:(?:video|audio)\/mp4|application\/octet-stream)\b/i.test(type));
     if (warm && available) captureStartupBytes(format.url, response);
-    else await response.body?.cancel().catch(() => {});
+    else {
+      // Cancelling a one-byte probe aborts the underlying connection. Drain
+      // small, bounded replies in the background so the pool can reuse it.
+      const length = response.headers.get('content-length');
+      if (length !== null && /^\d+$/.test(length) && Number(length) <= 4096) {
+        void readBodyBounded(response, 4096).catch(() => {});
+      } else {
+        await response.body?.cancel().catch(() => {});
+      }
+    }
     if (isExpiredResourceStatus(response.status)) {
       recordMediaRejection(response.status);
       return 'expired';
@@ -549,6 +559,43 @@ function selectStartupProbeFormats(videoFormats, audioFormats, language) {
   return { videos, audios };
 }
 
+// Begin validation while the worker is still formatting metadata. No hint
+// publishes a URL or trains a source preference. Only the same exact signed
+// URL in this extraction's final selection can consume a probe.
+function earlyMediaProbes(signal?: AbortSignal) {
+  const pending = new Map<string, {
+    controller: AbortController;
+    result: ReturnType<typeof validateDirectMP4Source>;
+  }>();
+  let startedAt = 0;
+  const start: TrackListener = tracks => {
+    if (signal?.aborted || verificationDeadline() || startedAt) return;
+    const { videos, audios } = selectStartupProbeFormats(
+      tracks.filter(f => f.ext === 'mp4'), tracks.filter(f => f.ext === 'm4a'), null,
+    );
+    if (!videos.length || !audios.length) return;
+    startedAt = performance.now();
+    const first = startupVideoFormat(videos);
+    for (const f of [first, ...audios, ...videos]) {
+      if (pending.has(f.url)) continue;
+      const controller = new AbortController();
+      const requestSignal = signal ? AbortSignal.any([signal, controller.signal]) : controller.signal;
+      const result = validateDirectMP4Source(f, f === first || f === audios[0], 5000, requestSignal);
+      pending.set(f.url, { controller, result });
+    }
+  };
+  function retain(formats = []) {
+    if (!pending.size) return;
+    for (const [url, probe] of pending) {
+      if (formats.some(f => f.url === url && sourceMP4Ranges(f))) continue;
+      probe.controller.abort();
+      pending.delete(url);
+    }
+    if (pending.size) observeMetric('playback_media_head_start_ms', performance.now() - startedAt);
+  }
+  return { start, retain, get: (url: string) => pending.get(url)?.result };
+}
+
 async function mapWithConcurrency(items, concurrency, fn) {
   let cursor = 0;
   const workers = Array.from({ length: Math.min(concurrency, items.length) }, async () => {
@@ -855,14 +902,20 @@ async function buildMPD(videoId, options: {
   // Keep the original single-flight and distributed lock across one renewal.
   async function buildRemoteManifest(renew = false) {
     signal?.throwIfAborted();
+    const early = !avoidDash && priority !== 'background' ? earlyMediaProbes(signal) : null;
     const info = await extractFormats(videoId, {
+      onTracks: early?.start,
       signal,
       priority,
       forceRefresh: forceRefresh || renew,
       renewVod: renew,
       preferRich: !avoidDash && (avoidHls || renew),
+    }).catch(error => {
+      early?.retain();
+      throw error;
     });
     signal?.throwIfAborted();
+    if (!info._playbackMode || info._unavailable) early?.retain();
     if (info._unavailable) {
       recordManifestBuild(priority, 'none', buildStartedAt, {
         result: info._overloaded ? 'overloaded' : info._pending ? 'pending' : 'unavailable',
@@ -892,6 +945,7 @@ async function buildMPD(videoId, options: {
     const audioFmts = allFmts.filter(f => f.acodec && f.acodec !== 'none' && (!f.vcodec || f.vcodec === 'none'));
     const mp4Video = videoFmts.filter(f => f.ext === 'mp4');
     const mp4Audio = audioFmts.filter(f => f.ext === 'm4a');
+    if (!mp4Video.length || !mp4Audio.length) early?.retain();
     let dashProbeMs = 0;
     let probedFormatsCount = 0;
 
@@ -987,6 +1041,7 @@ async function buildMPD(videoId, options: {
       // requests and made the slowest optional rendition gate first playback.
       const selected = selectStartupProbeFormats(mp4Video, mp4Audio, info.language);
       const manifestFormats = [...selected.videos, ...selected.audios];
+      early?.retain(manifestFormats);
       const rangeMap = {};
       const probeStartedAt = Date.now();
       const warmTracks = new Set([startupVideoFormat(selected.videos), selected.audios[0]]);
@@ -1006,7 +1061,7 @@ async function buildMPD(videoId, options: {
         probedFormatsCount++;
         if (sourceRanges) {
           const warm = !isLive && priority !== 'background' && warmTracks.has(f);
-          const status = await validateDirectMP4Source(f, warm, 5000, signal);
+          const status = await (early?.get(f.url) ?? validateDirectMP4Source(f, warm, 5000, signal));
           if (status === 'expired') expired.add(f);
           if (status !== 'ready') return;
           rangeMap[f.format_id] = sourceRanges;

@@ -39,7 +39,8 @@ COPY --from=builder /app/public /srv/my-youtube/public
 
 # Production stage
 FROM node:22-alpine AS app
-RUN apk add --no-cache python3 ffmpeg tini curl
+# yt-dlp's requests handler pools HTTPS connections within each lookup.
+RUN apk add --no-cache python3 py3-requests ffmpeg tini curl
 COPY --from=app-builder /opt/yt-dlp /opt/yt-dlp
 COPY --from=app-builder /usr/local/bin/yt-dlp /usr/local/bin/yt-dlp
 COPY scripts/yt-dlp-launcher.py /opt/yt-dlp/__main__.py

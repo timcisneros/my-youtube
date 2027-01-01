@@ -135,6 +135,24 @@ the ordinary command line. Each production web slot requests a soft memory
 reservation of 208 MiB to reduce paging under pressure. The existing 640 MiB
 limit still applies.
 
+The helper lists formats without planning a download. HTTP connections are
+pooled within each lookup. When the helper finds a compatible on-demand
+audio and video pair, the web process can begin its usual bounded range
+requests while extraction finishes. It publishes only tracks whose exact
+URLs match the final result and pass validation. Live playback and explicit
+caption requests continue through their usual paths.
+
+When every initial track expires and a standard lookup succeeds, the next
+lookup within one minute starts with that method. Recoveries on two different
+videos within five minutes extend this to four lookups. A successful quick
+lookup or a rejected standard generation clears the preference.
+
+Use `playback_media_head_start_ms` to see how early validation began and
+`playback_preferred_standard_total` to count learned choices. The server's
+`manifest_build_duration_seconds` measures manifest creation. Use
+`player_tap_to_first_frame_ms` with `preparation="unprepared"` to measure
+startup on the viewing device.
+
 For regular on-demand MP4 streams, the server can include the end offset of
 the first segment in the DASH manifest. Compatible clients request that
 segment together with its initialization and index. Missing hints, seeks and

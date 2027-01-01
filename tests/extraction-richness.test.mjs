@@ -30,11 +30,14 @@ function format(overrides = {}) {
 }
 
 describe('extraction richness tiers', () => {
-  test('learns only repeated validated rescues across different videos and returns to quick attempts', t => {
+  test('one validated rescue changes one lookup and distinct rescues extend the preference', t => {
     let now = 1000;
     t.mock.method(Date, 'now', () => now);
     const history = new PlaybackModeHistory();
+    history.record('one', 'standard', false);
+    assert.equal(history.preferStandard(), false);
     history.record('one', 'standard', true);
+    assert.equal(history.preferStandard(), true);
     history.record('one', 'standard', true);
     history.record('second', 'standard', false);
     assert.equal(history.preferStandard(), false);
@@ -42,8 +45,11 @@ describe('extraction richness tiers', () => {
     for (let i = 0; i < 4; i++) assert.equal(history.preferStandard(), true);
     assert.equal(history.preferStandard(), false);
     history.record('a', 'standard', true);
+    now += 60001;
+    assert.equal(history.preferStandard(), false);
     now += 300001;
     history.record('b', 'standard', true);
+    assert.equal(history.preferStandard(), true);
     assert.equal(history.preferStandard(), false);
     history.record('c', 'standard', true);
     now += 300001;
@@ -52,6 +58,36 @@ describe('extraction richness tiers', () => {
     history.record('e', 'standard', true);
     history.record('f', 'quick', false);
     assert.equal(history.preferStandard(), false);
+  });
+
+  test('accepts one bounded track hint for the requested video even across split or combined frames', async () => {
+    const worker = new PlaybackWorker(process.execPath, ['-e', `
+      require('node:readline').createInterface({input: process.stdin}).on('line', input => {
+        const [id, , mode, opt] = JSON.parse(input);
+        const url = id === 'badOrigin' ? 'https://media.googlevideo.com.fake.test/movie' : 'https://a.googlevideo.com/v';
+        const video = id === 'wrong' ? 'other' : id;
+        const hint = JSON.stringify(['tracks', video, [{url, format_id:'137', ext:'mp4', vcodec:'avc1', acodec:'none'}]]) + '\\n';
+        const result = JSON.stringify({id, mode, opt}) + '\\n';
+        if (id === 'split') {
+          process.stdout.write(hint.slice(0,10));
+          setTimeout(() => process.stdout.write(hint.slice(10) + result), 10);
+        } else if (id === 'duplicate') process.stdout.write(hint + hint + result);
+        else process.stdout.write(hint + result);
+      });
+    `]);
+    try {
+      for (const id of ['combined', 'split', 'duplicate', 'wrong', 'badOrigin']) {
+        const calls = [];
+        const response = await worker.extract(id, '', 3000, undefined, true, tracks => calls.push(tracks));
+        if (id === 'duplicate') assert.equal(response, null);
+        else assert.deepEqual(JSON.parse(response), { id, mode: 'renew', opt: 'tracks' });
+        if (id === 'wrong' || id === 'badOrigin') assert.equal(calls.length, 0);
+        else {
+          assert.equal(calls.length, 1);
+          assert.equal(calls[0][0].format_id, '137');
+        }
+      }
+    } finally { worker.stop(); }
   });
 
   test('unusable results score zero', () => {

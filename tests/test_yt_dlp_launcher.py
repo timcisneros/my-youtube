@@ -1,5 +1,6 @@
-"""Run inside the production image with PYTHONPATH=/opt/yt-dlp. No network required."""
+"""Run inside the production image with PYTHONPATH=/opt/yt-dlp. Loopback only."""
 
+import json
 import os
 import runpy
 from tempfile import TemporaryDirectory
@@ -13,6 +14,126 @@ launcher = runpy.run_path('/opt/yt-dlp/__main__.py')
 
 
 class LauncherTests(unittest.TestCase):
+    def test_connection_pool_is_local_to_one_lookup(self):
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        from threading import Thread
+        clients = []
+
+        class Echo(BaseHTTPRequestHandler):
+            protocol_version = 'HTTP/1.1'
+
+            def do_GET(self):
+                clients.append(self.client_address)
+                self.send_response(200)
+                self.send_header('Content-Length', '2')
+                self.end_headers()
+                self.wfile.write(b'ok')
+
+            def log_message(self, *args):
+                pass
+
+        with ThreadingHTTPServer(('127.0.0.1', 0), Echo) as server:
+            thread = Thread(target=server.serve_forever, args=(0.02,), daemon=True)
+            thread.start()
+            try:
+                for renew in (False, True):
+                    opts = launcher['worker_options'](['--proxy', '', '--js-runtimes', 'node'], renew)
+                    with launcher['PlaybackDL'](opts, auto_init=False) as ydl:
+                        for _ in range(2):
+                            with ydl.urlopen(f'http://127.0.0.1:{server.server_port}/') as response:
+                                self.assertEqual(response.read(), b'ok')
+            finally:
+                server.shutdown()
+                thread.join()
+        self.assertEqual(clients[0], clients[1])
+        self.assertEqual(clients[2], clients[3])
+        self.assertNotEqual(clients[0], clients[2])
+
+    def test_listing_emits_only_eligible_tracks_before_processing_metadata(self):
+        # Exercise the pinned extractor's VOD parsing and normalization with
+        # local inputs. Nothing in this fixture should ever open a socket.
+        video_id = 'oneVID00001'
+        def initial(ie, *args):
+            ie.ranges = {('137', '200'): ('0-1', '2-3'), ('140', '100'): ('0-1', '2-4')}
+            return None, {}, {'contents': {}}, False, [{'videoDetails': {
+                'videoId': video_id, 'title': 'Fixture', 'lengthSeconds': '30', 'isLiveContent': False,
+                'shortDescription': '0:00 Start\n0:15 Finish',
+            }}], {}
+
+        def formats(*args):
+            yield {'format_id': '137', 'url': 'https://a.googlevideo.com/video', 'height': 1080,
+                   'filesize': 200, 'ext': 'mp4', 'vcodec': 'avc1', 'acodec': 'none'}
+            yield {'format_id': '140', 'url': 'https://a.googlevideo.com/audio', 'language': 'fr',
+                   'filesize': 100, 'ext': 'm4a', 'acodec': 'mp4a', 'vcodec': 'none'}
+            yield {'format_id': '42', 'url': 'https://a.googlevideo.com/blocked',
+                   'ext': 'mp4', 'vcodec': 'avc1', 'acodec': 'none', 'has_drm': True}
+            yield {'fr-orig': [{'url': 'https://example.org/fr.vtt', 'ext': 'vtt'}]}
+
+        cls = launcher['WorkerIE']
+        for renew in (False, True):
+            opts = launcher['worker_options'](['--js-runtimes', 'node'], renew)
+            events = []
+            with launcher['PlaybackDL'](opts, auto_init=False) as ydl, \
+                    patch.object(ydl, 'urlopen', side_effect=AssertionError('unexpected network')), \
+                    patch.object(ydl, '_select_formats', side_effect=AssertionError('download selection')), \
+                    patch.object(cls, '_initial_extract', initial), \
+                    patch.object(launcher['YoutubeIE'], '_extract_formats_and_subtitles', formats), \
+                    patch.object(cls, '_extract_chapters_from_json', side_effect=lambda *_:
+                                 events.append('chapters') or [{'start_time': 0, 'title': 'Start'}]):
+                ydl.send_tracks = lambda data: events.append(json.loads(data))
+                info = launcher['startup_info'](ydl, video_id, renew)
+            self.assertEqual(events[0][:2], ['tracks', video_id])
+            self.assertEqual(events[1:], ['chapters'])
+            self.assertEqual([t['format_id'] for t in events[0][2]], ['137', '140'])
+            self.assertEqual(info['language'], 'fr')
+            self.assertEqual(info['chapters'][0]['end_time'], 30)
+            self.assertIn('fr-orig', info['automatic_captions'])
+            self.assertEqual({f['format_id'] for f in info['formats']}, {'137', '140'})
+            self.assertEqual({f['index_range'] for f in info['formats']}, {'2-3', '2-4'})
+            self.assertNotIn('cookies', json.dumps(info))
+            self.assertNotIn('http_headers', json.dumps(info))
+
+    def test_hint_precedes_optional_manifest_io_and_skips_live(self):
+        from types import SimpleNamespace
+        def formats(ie, *args):
+            yield dict(ext='mp4', format_id='137', vcodec='avc1', acodec='none', filesize=99,
+                       url='https://a.googlevideo.com/video')
+            yield dict(ext='m4a', format_id='140', acodec='mp4a', vcodec='none', filesize=50,
+                       url='https://a.googlevideo.com/audio')
+            ie._downloader.urlopen()
+            yield dict(protocol='m3u8_native', url='https://example.org/fallback')
+            yield {}
+
+        for status in ('not_live', 'is_live'):
+            events = []
+            ydl = SimpleNamespace(send_tracks=lambda data: events.append('hint'),
+                                  urlopen=lambda: events.append('open'))
+            ie = launcher['RenewalIE']()
+            ie.set_downloader(ydl)
+            ie.ranges = {('137', '99'): ('0-1', '2-3'), ('140', '50'): ('0-1', '2-4')}
+            def fake(_, video_id, renew):
+                return {'formats': list(ie._extract_formats_and_subtitles(video_id, [], {}, status, 60))}
+            with patch.object(launcher['YoutubeIE'], '_extract_formats_and_subtitles', formats), \
+                    patch.dict(launcher['timed_startup'].__globals__, startup_info=fake):
+                result = launcher['timed_startup'](ydl, 'oneVID00001', True)
+            self.assertEqual(events, ['hint', 'open'] if status == 'not_live' else ['open'])
+            self.assertEqual(result['formats'][2]['protocol'], 'm3u8_native')
+            self.assertIsNone(getattr(ydl, 'before_open', None))
+
+    def test_hint_limits_do_not_change_the_final_result(self):
+        v = dict(ext='mp4', format_id='137', vcodec='avc1', acodec='none', filesize=99,
+                 url='https://a.googlevideo.com/video')
+        a = dict(ext='m4a', format_id='140', acodec='mp4a', vcodec='none', filesize=50,
+                 url='https://a.googlevideo.com/audio')
+        ranges = {('137', '99'): ('0-1', '2-3'), ('140', '50'): ('0-1', '2-4')}
+        hint = launcher['track_hint']
+        for invalid in [dict(v, available_at=time.time() + 100), dict(v, has_drm=True),
+                        dict(v, filesize=100), dict(v, url='http://example.com'),
+                        dict(v, url='https://example.com/' + 'x' * 100000)]:
+            self.assertIsNone(hint('v', [invalid, a], ranges))
+        self.assertIsNone(hint('v', [v] * 32 + [a], ranges))
+        self.assertIsNotNone(hint('v', [v, a], ranges))
+
     def test_cache_rotation(self):
         with TemporaryDirectory() as root, patch.dict(os.environ, XDG_CACHE_HOME=root):
             directory, section = launcher['configure_player_cache']()

@@ -258,6 +258,81 @@ describe('Playback availability', () => {
 });
 
 describe('Prepared playback', () => {
+  it('starts media before metadata, reuses matching probes and discards replaced URLs', {
+    skip: process.platform !== 'linux',
+  }, () => {
+    const directory = mkdtempSync(path.join(os.tmpdir(), 'worker-overlap-'));
+    try {
+      const cookiePath = path.join(directory, 'cookies.txt');
+      writeFileSync(cookiePath, '# Netscape HTTP Cookie File\n');
+      const scenario = spawnSync(process.execPath, ['--import', 'tsx', '--eval', `
+        import assert from 'node:assert/strict';
+        const { playbackWorker } = await import('./lib/playback-worker.ts');
+        const { buildMPD } = await import('./routes/stream/mpd.ts');
+        const { formatCache, mpdCache, urlLookup, captionInfoCache } = await import('./routes/stream/shared.ts');
+        const { startupRange } = await import('./routes/stream/startup-bytes.ts');
+        const { renderPerformanceMetrics } = await import('./lib/performance-metrics.ts');
+        const calls = [], modes = [];
+        let cancelled = false;
+        globalThis.fetch = async (url, options) => {
+          calls.push(url);
+          if (url.includes('/expired/')) return new Response(null, { status: 403 });
+          if (url.endsWith('/old')) return new Promise((_, reject) => {
+            options.signal.addEventListener('abort', () => { cancelled = true; reject(options.signal.reason); });
+          });
+          return new Response('data', { status: 206, headers: {
+            'content-type': url.endsWith('/audio') ? 'audio/mp4' : 'video/mp4',
+            'content-range': 'bytes 0-3/40',
+          } });
+        };
+        playbackWorker.extract = async (id, file, timeout, signal, renew, onTracks) => {
+          const mode = renew ? 'standard' : 'quick';
+          modes.push(mode);
+          const base = 'https://a.googlevideo.com/' + id + (renew ? '/valid/' : '/expired/');
+          const formats = [
+            {url: base + 'audio', format_id: '140', ext: 'm4a', vcodec: 'none', acodec: 'mp4a'},
+            {url: base + 'video', format_id: '137', ext: 'mp4', vcodec: 'avc1', acodec: 'none', height: 1080},
+          ].map(f => ({...f, protocol:'https', init_range:'0-1', index_range:'2-3'}));
+          const before = calls.length;
+          const hints = structuredClone(formats);
+          if (id === 'OVERLAP0002') hints[1].url = base + 'old';
+          onTracks(hints);
+          await new Promise(resolve => setImmediate(resolve));
+          assert.equal(calls.length, before + 2);
+          assert.equal(mpdCache.has(id), false);
+          assert.equal(urlLookup.has(id + ':137'), false);
+          return Buffer.from(JSON.stringify({id, duration: 20, live_status: 'not_live', formats,
+            chapters: [{start_time:0, end_time:20, title:'Chapter'}],
+            subtitles:{en:[{ext:'vtt', url:'https://example.org/caption'}]}}));
+        };
+        for (const id of ['OVERLAP0001', 'OVERLAP0002']) {
+          const mpd = await buildMPD(id);
+          assert.match(mpd, /height="1080"/);
+          const url = urlLookup.get(id + ':137').url;
+          assert.ok(url.endsWith('/valid/video'));
+          assert.equal(await (await startupRange(url, 'bytes=0-1')).text(), 'da');
+          assert.equal(formatCache.get(id).data.chapters[0].title, 'Chapter');
+          assert.equal(captionInfoCache.get(id).data.subtitles.en[0].ext, 'vtt');
+          assert.equal(captionInfoCache.get(id).data.formats, undefined);
+        }
+        assert.deepEqual(modes, ['quick', 'standard', 'standard']);
+        assert.equal(calls.length, 7);
+        assert.equal(new Set(calls).size, 7);
+        assert.ok(cancelled);
+        assert.match(renderPerformanceMetrics(), /playback_media_head_start_ms_count 3/);
+      `], {
+        cwd: new URL('..', import.meta.url),
+        env: { ...process.env, APP_ROOT: directory, REDIS_URL: '', QUEUE_REDIS_URL: '', CACHE_REDIS_URL: '',
+          MAX_CONCURRENT_YTDLP: '1', YTDLP_PLAYBACK_WORKER: '1', YTDLP_BIN: 'yt-dlp',
+          COOKIES_FILE_PATH: cookiePath, YT_COOKIES_FROM_BROWSER: '' },
+        encoding: 'utf8', timeout: 12000,
+      });
+      assert.equal(scenario.status, 0, scenario.stderr || scenario.error?.message);
+    } finally {
+      rmSync(directory, { recursive: true, force: true });
+    }
+  });
+
   function vod(mode, origin, heights = [144, 240, 360, 480, 720, 1080]) {
     const formats = [...heights, 0].map(height => ({
       format_id: String(height), height, tbr: height || 128,

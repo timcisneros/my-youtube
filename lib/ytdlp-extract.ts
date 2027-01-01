@@ -1,5 +1,5 @@
 import { observeMetric } from './performance-metrics.js';
-import { playbackWorker } from './playback-worker.js';
+import { playbackWorker, type TrackListener } from './playback-worker.js';
 import { runtimeConfig } from './runtime-config.js';
 /**
  * Core yt-dlp extraction functions — shared between the web server
@@ -35,6 +35,7 @@ const YOUTUBE_INCOMPLETE_LIVE_FORMAT_ARGS = ['--extractor-args', 'youtube:format
 const AUTHENTICATED_REQUEST_ARGS = ['--socket-timeout', '8', '--retries', '0', '--extractor-retries', '0'];
 
 interface ExtractionAttemptOptions {
+  onTracks?: TrackListener;
   signal?: AbortSignal;
   deadlineAt?: number;
   priority?: 'playback' | 'background' | 'prefetch';
@@ -133,7 +134,7 @@ async function extractViaYtdlp(
         const mode = options.renewVod ? 'standard' : 'quick';
         const fast = await withYtdlpCookieSnapshot(initialArgs, args => playbackWorker.extract(
           videoId, args[args.indexOf('--cookies') + 1], Math.min(initialTimeout, options.renewVod ? 25_000 : 12_000),
-          options.signal, options.renewVod,
+          options.signal, options.renewVod, options.onTracks,
         ));
         observeMetric('playback_worker_duration_ms', performance.now() - started, { mode, result: fast ? 'success' : 'miss' });
         if (fast) {

@@ -68,6 +68,9 @@ tr -d '\r' < "$temp_dir/readiness.headers" | grep -Fixq 'Cache-Control: no-store
 
 docker exec "$app_container" yt-dlp --ignore-config --version |
   grep -Eq '^[[:digit:]]{4}\.[[:digit:]]{2}\.[[:digit:]]{2}'
+# Verify the pinned extractor and its HTTP transport in the packaged image
+# with fixture responses and loopback only, before releasing the new slot.
+docker exec -i -e PYTHONPATH=/opt/yt-dlp "$app_container" python3 - < "$(dirname "$0")/../tests/test_yt_dlp_launcher.py"
 docker exec -i "$app_container" node --input-type=module <<'NODE'
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';

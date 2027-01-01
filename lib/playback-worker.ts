@@ -6,12 +6,24 @@ import { pauseForVerification } from './playback-availability.js';
 
 type Worker = ChildProcessByStdio<Writable, Readable, null>;
 const MAX_BYTES = 4 * 1024 * 1024;
+const MAX_HINT_BYTES = 96 * 1024;
+export type TrackListener = (tracks: Array<{ url: string; ext: string; format_id: string }>) => void;
+
+function validHint(track) {
+  if (typeof track?.url !== 'string' || typeof track.format_id !== 'string') return false;
+  const url = URL.parse(track.url);
+  if (!url || url.protocol !== 'https:' || url.username || url.password || url.port
+    || !url.hostname.endsWith('.googlevideo.com')) return false;
+  return (track.ext === 'mp4' && track.acodec === 'none' && /^avc1/.test(track.vcodec))
+    || (track.ext === 'm4a' && track.vcodec === 'none' && /^mp4a/.test(track.acodec));
+}
 
 // The existing extraction semaphore owns admission. There is intentionally no
 // second queue here. If this helper is unavailable the CLI remains authoritative.
 class PlaybackWorker {
   private child: Worker | null = null;
   private pending: ((data: Buffer | null) => void) | null = null;
+  private hint: ((data: Buffer) => void) | null = null;
 
   constructor(private command: string, private args: string[]) {}
 
@@ -36,16 +48,29 @@ class PlaybackWorker {
     let size = 0;
     child.stdout.on('data', (chunk: Buffer) => {
       if (this.child !== child) return;
-      size += chunk.length;
-      const end = chunk.indexOf(10);
-      if (!this.pending || size > MAX_BYTES || (end !== -1 && end !== chunk.length - 1)) return failed();
-      chunks.push(chunk);
-      if (end === -1) return;
-      const data = Buffer.concat(chunks, size);
-      if (data.equals(Buffer.from('"verification"\n'))) pauseForVerification('configured');
-      chunks = [];
-      size = 0;
-      this.pending(data[0] === 123 ? data : null);
+      // A single optional array arrives before the authoritative object.
+      // A pipe read can split a frame or combine both frames.
+      while (chunk.length) {
+        const end = chunk.indexOf(10);
+        const part = end < 0 ? chunk : chunk.subarray(0, end + 1);
+        size += part.length;
+        if (!this.pending || size > MAX_BYTES) return failed();
+        chunks.push(part);
+        if (end < 0) return;
+        const data = chunks.length === 1 ? part : Buffer.concat(chunks, size);
+        chunks = [];
+        size = 0;
+        chunk = chunk.subarray(end + 1);
+        if (data[0] === 91) {
+          if (!this.hint || data.length > MAX_HINT_BYTES) return failed();
+          try { this.hint(data); } catch { return failed(); }
+          this.hint = null;
+          continue;
+        }
+        if (chunk.length) return failed();
+        if (data.equals(Buffer.from('"verification"\n'))) pauseForVerification('configured');
+        this.pending(data[0] === 123 ? data : null);
+      }
     });
   }
 
@@ -68,7 +93,8 @@ class PlaybackWorker {
     this.pending?.(null);
   }
 
-  extract(id: string, cookies: string, timeoutMs: number, signal?: AbortSignal, renew = false): Promise<Buffer | null> {
+  extract(id: string, cookies: string, timeoutMs: number, signal?: AbortSignal, renew = false,
+    onTracks?: TrackListener): Promise<Buffer | null> {
     if (this.pending || signal?.aborted || timeoutMs <= 0) return Promise.resolve(null);
     this.start();
     return new Promise(resolve => {
@@ -77,11 +103,21 @@ class PlaybackWorker {
       signal?.addEventListener('abort', abort, { once: true });
       this.pending = data => {
         this.pending = null;
+        this.hint = null;
         clearTimeout(timer);
         signal?.removeEventListener('abort', abort);
         resolve(data);
       };
-      this.child!.stdin.write(JSON.stringify(renew ? [id, cookies, 'renew'] : [id, cookies]) + '\n');
+      const request = renew ? [id, cookies, 'renew'] : [id, cookies];
+      if (onTracks) {
+        request.push('tracks');
+        this.hint = data => {
+          const [kind, video, tracks] = JSON.parse(data.toString('utf8'));
+          if (kind === 'tracks' && video === id && Array.isArray(tracks)
+              && tracks.length <= 32 && tracks.every(validHint)) onTracks(tracks);
+        };
+      }
+      this.child!.stdin.write(JSON.stringify(request) + '\n');
     });
   }
 }

@@ -10,6 +10,8 @@ import { operationalEnvironment, runtimeConfig } from './runtime-config.js';
 import { extractViaInnertube } from '../extractors.js';
 import { ytdlpArgs } from '../ytdlp.js';
 import { verificationDeadline } from './playback-availability.js';
+import { incrementMetric } from './performance-metrics.js';
+import type { TrackListener } from './playback-worker.js';
 import { extractViaYtdlp, extractViaYtdlpAlt } from './ytdlp-extract.js';
 import LRUMap from './lru-map.js';
 import type { ExtractionInfo, SlotRunner } from './ytdlp-extract.js';
@@ -52,8 +54,8 @@ type ExtractionSource = 'yt-dlp' | 'yt-dlp-alt' | 'innertube';
 const sourcePreferenceCache = new LRUMap<string, { source: ExtractionSource; expires: number }>(512);
 
 // The configured worker has two VOD paths within the same session. A
-// standard lookup is more expensive. Prefer it only after it rescued two
-// distinct videos recently, then periodically sample the quick path again.
+// single confirmed rescue earns one short trial on the next lookup. Only
+// repeated rescues justify keeping the more expensive path for longer.
 export class PlaybackModeHistory {
   private rescued = new Map<string, number>();
   private remaining = 0;
@@ -64,7 +66,10 @@ export class PlaybackModeHistory {
       this.reset();
     } else if (mode === 'standard' && rescued) {
       this.prune();
+      if (this.rescued.has(videoId)) return;
       this.rescued.set(videoId, Date.now() + 5 * 60_000);
+      this.remaining = 1;
+      this.until = Date.now() + 60_000;
       if (this.rescued.size >= 2) {
         this.remaining = 4;
         this.until = Date.now() + 5 * 60_000;
@@ -92,6 +97,7 @@ export class PlaybackModeHistory {
 const playbackModes = new PlaybackModeHistory();
 
 interface ExtractionStrategyOptions {
+  onTracks?: TrackListener;
   deadlineMs?: number;
   priority?: 'playback' | 'background' | 'prefetch';
   signal?: AbortSignal;
@@ -371,8 +377,9 @@ async function extractWithStrategy(
         run: (signal: AbortSignal) => {
           options.onStep?.('yt-dlp');
           const standard = configuredSessionFirst && playbackModes.preferStandard();
+          if (standard) incrementMetric('playback_preferred_standard_total');
           return extractViaYtdlp(videoId, withSlot, logTag, {
-            ...attemptOptions, signal, renewVod: standard || attemptOptions.renewVod,
+            ...attemptOptions, signal, renewVod: standard || attemptOptions.renewVod, onTracks: options.onTracks,
           });
         },
       },
