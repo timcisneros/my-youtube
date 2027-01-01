@@ -1383,11 +1383,17 @@
       });
       _seekRectsStale = false;
     }
+    function eventClientX(e) {
+      if (e && e.touches && e.touches.length) return e.touches[0].clientX;
+      if (e && e.changedTouches && e.changedTouches.length) return e.changedTouches[0].clientX;
+      return e ? e.clientX : 0;
+    }
     function seekPctFromMouseRaw(e) {
       _refreshSeekRects();
-      return Math.max(0, Math.min(1, (e.clientX - _cachedRowRect.left) / _cachedRowRect.width));
+      return Math.max(0, Math.min(1, (eventClientX(e) - _cachedRowRect.left) / _cachedRowRect.width));
     }
     function seekTimeFromMouse(e) {
+      var clientX = eventClientX(e);
       if (isLive) {
         var lr = getLiveRange();
         var end = lr.end;
@@ -1401,16 +1407,16 @@
       for (var i = 0; i < seekSegments.length; i++) {
         var s = seekSegments[i];
         var rect = _cachedSegRects[i] || s.el.getBoundingClientRect();
-        if (e.clientX >= rect.left && e.clientX <= rect.right) {
-          var localPct = (e.clientX - rect.left) / rect.width;
+        if (clientX >= rect.left && clientX <= rect.right) {
+          var localPct = (clientX - rect.left) / rect.width;
           return s.start + localPct * (s.end - s.start);
         }
         var nextRect = _cachedSegRects[i + 1];
-        if (nextRect && e.clientX > rect.right && e.clientX < nextRect.left) {
+        if (nextRect && clientX > rect.right && clientX < nextRect.left) {
           return s.end;
         }
       }
-      if (_cachedSegRects.length && e.clientX < _cachedSegRects[0].left) {
+      if (_cachedSegRects.length && clientX < _cachedSegRects[0].left) {
         return seekSegments[0].start;
       }
       return seekSegments[seekSegments.length - 1].end;
@@ -1537,6 +1543,7 @@
     seekBarContainer.addEventListener("mousedown", function(e) {
       if (e.button !== 0) return;
       isDragging = true;
+      if (controls.setScrubbing) controls.setScrubbing(true);
       seekTo(seekPctFromMouse(e));
       e.preventDefault();
     });
@@ -1547,6 +1554,51 @@
     function onPlayerSeekMouseUp() {
       if (!isDragging) return;
       isDragging = false;
+      if (controls.setScrubbing) controls.setScrubbing(false);
+      if (seekDebounce) {
+        clearPlayerTimeout(seekDebounce);
+        seekDebounce = 0;
+      }
+      if (window._playerEngine !== engine) return;
+      commitPlayerSeek(seekTargetFromValue(seekValue));
+      if (video.ended) video.play().catch(function() {
+      });
+      isSeeking = false;
+    }
+    var activeTouchId = null;
+    function findActiveTouch(touchList) {
+      if (!touchList) return null;
+      for (var i = 0; i < touchList.length; i++) {
+        if (activeTouchId === null || touchList[i].identifier === activeTouchId) return touchList[i];
+      }
+      return null;
+    }
+    function onPlayerSeekTouchStart(e) {
+      if (!e.touches || !e.touches.length) return;
+      var touch = e.touches[0];
+      activeTouchId = touch.identifier;
+      isDragging = true;
+      if (controls.setScrubbing) controls.setScrubbing(true);
+      seekBarContainer.classList.add("expanded");
+      _seekRectsStale = true;
+      seekTo(seekPctFromMouse(touch));
+      if (e.cancelable) e.preventDefault();
+    }
+    function onPlayerSeekTouchMove(e) {
+      if (!isDragging || activeTouchId === null) return;
+      var touch = findActiveTouch(e.touches);
+      if (!touch) return;
+      seekTo(seekPctFromMouse(touch));
+      if (e.cancelable) e.preventDefault();
+    }
+    function onPlayerSeekTouchEnd(e) {
+      if (!isDragging || activeTouchId === null) return;
+      var touch = findActiveTouch(e.changedTouches);
+      if (!touch) return;
+      activeTouchId = null;
+      isDragging = false;
+      seekBarContainer.classList.remove("expanded");
+      if (controls.setScrubbing) controls.setScrubbing(false);
       if (seekDebounce) {
         clearPlayerTimeout(seekDebounce);
         seekDebounce = 0;
@@ -1559,9 +1611,18 @@
     }
     document.addEventListener("mousemove", onPlayerSeekMouseMove);
     document.addEventListener("mouseup", onPlayerSeekMouseUp);
+    seekBarContainer.addEventListener("touchstart", onPlayerSeekTouchStart, { passive: false });
+    document.addEventListener("touchmove", onPlayerSeekTouchMove, { passive: false });
+    document.addEventListener("touchend", onPlayerSeekTouchEnd);
+    document.addEventListener("touchcancel", onPlayerSeekTouchEnd);
     addPlayerCleanup(function() {
       document.removeEventListener("mousemove", onPlayerSeekMouseMove);
       document.removeEventListener("mouseup", onPlayerSeekMouseUp);
+      seekBarContainer.removeEventListener("touchstart", onPlayerSeekTouchStart);
+      document.removeEventListener("touchmove", onPlayerSeekTouchMove);
+      document.removeEventListener("touchend", onPlayerSeekTouchEnd);
+      document.removeEventListener("touchcancel", onPlayerSeekTouchEnd);
+      activeTouchId = null;
       isDragging = false;
       isSeeking = false;
       if (seekDebounce) {
@@ -2792,8 +2853,21 @@
       _replaceSvgContent(svg, paths);
     }
     fullscreenBtn.addEventListener("click", function() {
-      if (document.fullscreenElement) document.exitFullscreen();
-      else container.requestFullscreen();
+      if (document.fullscreenElement) {
+        var exitPromise = document.exitFullscreen();
+        if (exitPromise && exitPromise.catch) exitPromise.catch(function() {
+        });
+      } else if (document.webkitFullscreenElement && document.webkitExitFullscreen) {
+        document.webkitExitFullscreen();
+      } else if (container.requestFullscreen) {
+        var reqPromise = container.requestFullscreen();
+        if (reqPromise && reqPromise.catch) reqPromise.catch(function() {
+        });
+      } else if (container.webkitRequestFullscreen) {
+        container.webkitRequestFullscreen();
+      } else if (video.webkitEnterFullscreen) {
+        video.webkitEnterFullscreen();
+      }
     });
     document.addEventListener("fullscreenchange", updateFsIcon);
     document.addEventListener("webkitfullscreenchange", updateFsIcon);
@@ -2802,12 +2876,19 @@
       document.removeEventListener("webkitfullscreenchange", updateFsIcon);
     });
     var hideTimer = 0;
+    var controlsPinnedByScrub = false;
+    var touchStartedOnVideo = false;
+    var touchControlsWereHidden = false;
+    var lastTouchTimestamp = 0;
+    function isControlSurfaceTarget(target) {
+      return !!(target && target.closest && (target.closest("button") || target.closest(".player-controls-bar") || target.closest(".player-seek-bar-container") || target.closest(".player-overflow-menu") || target.closest(".player-quality-menu") || target.closest(".player-rate-menu") || target.closest(".player-handoff-menu") || target.closest(".custom-caption-menu") || target.closest(".player-chapter-menu") || target.closest(".sponsorblock-panel") || target.closest(".sponsorblock-notice")));
+    }
     function showControls() {
       controlsContainer.setAttribute("shown", "");
       container.classList.add("controls-visible");
       videoContainer.classList.remove("no-cursor");
       if (hideTimer) clearPlayerTimeout(hideTimer);
-      if (!video.paused && !isAnyMenuOpen()) {
+      if (!video.paused && !isAnyMenuOpen() && !controlsPinnedByScrub) {
         hideTimer = setPlayerTimeout(function() {
           hideTimer = 0;
           hideControls();
@@ -2815,14 +2896,47 @@
       }
     }
     function hideControls() {
-      if (video.paused || isAnyMenuOpen()) return;
+      if (video.paused || isAnyMenuOpen() || controlsPinnedByScrub) return;
       controlsContainer.removeAttribute("shown");
       container.classList.remove("controls-visible");
       videoContainer.classList.add("no-cursor");
     }
-    listen(container, "mousemove", showControls);
-    listen(container, "mouseenter", showControls);
-    listen(container, "touchstart", showControls);
+    function setScrubbing(active) {
+      controlsPinnedByScrub = !!active;
+      if (controlsPinnedByScrub) {
+        if (hideTimer) {
+          clearPlayerTimeout(hideTimer);
+          hideTimer = 0;
+        }
+        showControls();
+      } else {
+        showControls();
+      }
+    }
+    function showControlsFromPointer() {
+      if (Date.now() - lastTouchTimestamp < 700) return;
+      showControls();
+    }
+    listen(container, "mousemove", showControlsFromPointer);
+    listen(container, "mouseenter", showControlsFromPointer);
+    listen(container, "touchstart", function(e) {
+      lastTouchTimestamp = Date.now();
+      if (isControlSurfaceTarget(e.target)) {
+        touchStartedOnVideo = false;
+        showControls();
+        return;
+      }
+      if (isAnyMenuOpen()) {
+        touchStartedOnVideo = false;
+        return;
+      }
+      touchStartedOnVideo = true;
+      touchControlsWereHidden = !controlsContainer.hasAttribute("shown");
+      if (touchControlsWereHidden) showControls();
+    }, { passive: true });
+    listen(container, "touchmove", function() {
+      touchStartedOnVideo = false;
+    }, { passive: true });
     listen(container, "mouseleave", function() {
       if (!video.paused) {
         if (hideTimer) {
@@ -2854,7 +2968,23 @@
     }
     videoContainer.addEventListener("click", function(e) {
       if (!container.classList.contains("player-ready")) return;
-      if (e.target.closest("button") || e.target.closest(".player-controls-bar") || e.target.closest(".player-seek-bar-container") || e.target.closest(".player-overflow-menu") || e.target.closest(".player-quality-menu") || e.target.closest(".player-rate-menu") || e.target.closest(".custom-caption-menu")) return;
+      if (isControlSurfaceTarget(e.target)) return;
+      var isTouchTap = touchStartedOnVideo && Date.now() - lastTouchTimestamp < 700;
+      touchStartedOnVideo = false;
+      if (isTouchTap) {
+        if (touchControlsWereHidden) return;
+        if (!video.paused) {
+          if (hideTimer) {
+            clearPlayerTimeout(hideTimer);
+            hideTimer = 0;
+          }
+          hideControls();
+          return;
+        }
+        video.play();
+        showFlash(playSvg);
+        return;
+      }
       if (video.paused) {
         video.play();
         showFlash(playSvg);
@@ -3001,6 +3131,8 @@
       },
       showPlayerMenu,
       closeAllMenus,
+      showControls,
+      setScrubbing,
       addBeforeCaptions(node) {
         rightPill.insertBefore(node, ccBtn);
       },
@@ -5348,13 +5480,24 @@
         preloadSheet(sheetIdx + 1);
       }
     }
-    listen(seekBarContainer, "mousemove", function(e) {
+    function updatePreviewFromEvent(e, immediate) {
       if (!video.duration && !timeline.isLive()) return;
-      pendingTime = timeline.seekTimeFromMouse(e);
+      var point = e.touches && e.touches.length ? e.touches[0] : e;
+      pendingTime = timeline.seekTimeFromMouse(point);
       var containerRect = container.getBoundingClientRect();
-      pendingX = e.clientX - containerRect.left;
+      pendingX = point.clientX - containerRect.left;
       pendingX = Math.max(halfW, Math.min(containerRect.width - halfW, pendingX));
       if (!visible) {
+        if (immediate) {
+          if (showTimer) {
+            clearPlayerTimeout(showTimer);
+            showTimer = 0;
+          }
+          tooltip.style.visibility = "visible";
+          visible = true;
+          if (!rafId) rafId = requestAnimationFrame(renderFrame);
+          return;
+        }
         if (!showTimer) {
           showTimer = setPlayerTimeout(function() {
             tooltip.style.visibility = "visible";
@@ -5366,7 +5509,27 @@
         return;
       }
       if (!rafId) rafId = requestAnimationFrame(renderFrame);
+    }
+    listen(seekBarContainer, "mousemove", function(e) {
+      updatePreviewFromEvent(e, false);
     });
+    var touchPreviewActive = false;
+    listen(seekBarContainer, "touchstart", function(e) {
+      touchPreviewActive = true;
+      updatePreviewFromEvent(e, true);
+    }, { passive: true });
+    function onTouchPreviewMove(e) {
+      if (!touchPreviewActive) return;
+      updatePreviewFromEvent(e, true);
+    }
+    function onTouchPreviewEnd() {
+      if (!touchPreviewActive) return;
+      touchPreviewActive = false;
+      hidePreview();
+    }
+    document.addEventListener("touchmove", onTouchPreviewMove, { passive: true });
+    document.addEventListener("touchend", onTouchPreviewEnd);
+    document.addEventListener("touchcancel", onTouchPreviewEnd);
     function hidePreview() {
       if (showTimer) {
         clearPlayerTimeout(showTimer);
@@ -5382,7 +5545,13 @@
       }
     }
     listen(seekBarContainer, "mouseleave", hidePreview);
-    addPlayerCleanup(hidePreview);
+    addPlayerCleanup(function() {
+      document.removeEventListener("touchmove", onTouchPreviewMove);
+      document.removeEventListener("touchend", onTouchPreviewEnd);
+      document.removeEventListener("touchcancel", onTouchPreviewEnd);
+      touchPreviewActive = false;
+      hidePreview();
+    });
     function loadStoryboard() {
       if (signal.aborted) return Promise.resolve(null);
       if (storyboardLoadPromise) return storyboardLoadPromise;
@@ -5404,7 +5573,9 @@
         } : function(idx) {
           return idx < data.sheets.length ? data.sheets[idx] + "?token=" + getStreamToken() : "";
         };
-        var scale = Math.min(192 / sbData.thumbW, 108 / sbData.thumbH);
+        var maxThumbW = container.clientWidth > 0 && container.clientWidth < 480 ? 144 : 192;
+        var maxThumbH = Math.round(maxThumbW * 9 / 16);
+        var scale = Math.min(maxThumbW / sbData.thumbW, maxThumbH / sbData.thumbH);
         dw = Math.round(sbData.thumbW * scale);
         dh = Math.round(sbData.thumbH * scale);
         bgSize = sbData.cols * dw + "px " + sbData.rows * dh + "px";

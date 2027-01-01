@@ -202,11 +202,17 @@ export function installWatchTimeline({
     _cachedSegRects = seekSegments.map(function (s) { return s.el.getBoundingClientRect(); });
     _seekRectsStale = false;
   }
+  function eventClientX(e) {
+    if (e && e.touches && e.touches.length) return e.touches[0].clientX;
+    if (e && e.changedTouches && e.changedTouches.length) return e.changedTouches[0].clientX;
+    return e ? e.clientX : 0;
+  }
   function seekPctFromMouseRaw(e) {
     _refreshSeekRects();
-    return Math.max(0, Math.min(1, (e.clientX - _cachedRowRect.left) / _cachedRowRect.width));
+    return Math.max(0, Math.min(1, (eventClientX(e) - _cachedRowRect.left) / _cachedRowRect.width));
   }
   function seekTimeFromMouse(e) {
+    var clientX = eventClientX(e);
     if (isLive) {
       var lr = getLiveRange();
       var end = lr.end;
@@ -221,18 +227,18 @@ export function installWatchTimeline({
     for (var i = 0; i < seekSegments.length; i++) {
       var s = seekSegments[i];
       var rect = _cachedSegRects[i] || s.el.getBoundingClientRect();
-      if (e.clientX >= rect.left && e.clientX <= rect.right) {
-        var localPct = (e.clientX - rect.left) / rect.width;
+      if (clientX >= rect.left && clientX <= rect.right) {
+        var localPct = (clientX - rect.left) / rect.width;
         return s.start + localPct * (s.end - s.start);
       }
       // A chapter separator has no duration. Both sides represent the
       // same boundary time, so do not reinterpret its pixels as content.
       var nextRect = _cachedSegRects[i + 1];
-      if (nextRect && e.clientX > rect.right && e.clientX < nextRect.left) {
+      if (nextRect && clientX > rect.right && clientX < nextRect.left) {
         return s.end;
       }
     }
-    if (_cachedSegRects.length && e.clientX < _cachedSegRects[0].left) {
+    if (_cachedSegRects.length && clientX < _cachedSegRects[0].left) {
       return seekSegments[0].start;
     }
     return seekSegments[seekSegments.length - 1].end;
@@ -367,6 +373,7 @@ export function installWatchTimeline({
   seekBarContainer.addEventListener('mousedown', function (e) {
     if (e.button !== 0) return;
     isDragging = true;
+    if (controls.setScrubbing) controls.setScrubbing(true);
     seekTo(seekPctFromMouse(e));
     e.preventDefault();
   });
@@ -377,6 +384,50 @@ export function installWatchTimeline({
   function onPlayerSeekMouseUp() {
     if (!isDragging) return;
     isDragging = false;
+    if (controls.setScrubbing) controls.setScrubbing(false);
+    if (seekDebounce) {
+      clearPlayerTimeout(seekDebounce);
+      seekDebounce = 0;
+    }
+    if (window._playerEngine !== engine) return;
+    commitPlayerSeek(seekTargetFromValue(seekValue));
+    if (video.ended) video.play().catch(function () {});
+    isSeeking = false;
+  }
+  var activeTouchId = null;
+  function findActiveTouch(touchList) {
+    if (!touchList) return null;
+    for (var i = 0; i < touchList.length; i++) {
+      if (activeTouchId === null || touchList[i].identifier === activeTouchId) return touchList[i];
+    }
+    return null;
+  }
+  function onPlayerSeekTouchStart(e) {
+    if (!e.touches || !e.touches.length) return;
+    var touch = e.touches[0];
+    activeTouchId = touch.identifier;
+    isDragging = true;
+    if (controls.setScrubbing) controls.setScrubbing(true);
+    seekBarContainer.classList.add('expanded');
+    _seekRectsStale = true;
+    seekTo(seekPctFromMouse(touch));
+    if (e.cancelable) e.preventDefault();
+  }
+  function onPlayerSeekTouchMove(e) {
+    if (!isDragging || activeTouchId === null) return;
+    var touch = findActiveTouch(e.touches);
+    if (!touch) return;
+    seekTo(seekPctFromMouse(touch));
+    if (e.cancelable) e.preventDefault();
+  }
+  function onPlayerSeekTouchEnd(e) {
+    if (!isDragging || activeTouchId === null) return;
+    var touch = findActiveTouch(e.changedTouches);
+    if (!touch) return;
+    activeTouchId = null;
+    isDragging = false;
+    seekBarContainer.classList.remove('expanded');
+    if (controls.setScrubbing) controls.setScrubbing(false);
     if (seekDebounce) {
       clearPlayerTimeout(seekDebounce);
       seekDebounce = 0;
@@ -388,9 +439,18 @@ export function installWatchTimeline({
   }
   document.addEventListener('mousemove', onPlayerSeekMouseMove);
   document.addEventListener('mouseup', onPlayerSeekMouseUp);
+  seekBarContainer.addEventListener('touchstart', onPlayerSeekTouchStart, { passive: false });
+  document.addEventListener('touchmove', onPlayerSeekTouchMove, { passive: false });
+  document.addEventListener('touchend', onPlayerSeekTouchEnd);
+  document.addEventListener('touchcancel', onPlayerSeekTouchEnd);
   addPlayerCleanup(function () {
     document.removeEventListener('mousemove', onPlayerSeekMouseMove);
     document.removeEventListener('mouseup', onPlayerSeekMouseUp);
+    seekBarContainer.removeEventListener('touchstart', onPlayerSeekTouchStart);
+    document.removeEventListener('touchmove', onPlayerSeekTouchMove);
+    document.removeEventListener('touchend', onPlayerSeekTouchEnd);
+    document.removeEventListener('touchcancel', onPlayerSeekTouchEnd);
+    activeTouchId = null;
     isDragging = false;
     isSeeking = false;
     if (seekDebounce) {

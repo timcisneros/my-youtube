@@ -1,11 +1,17 @@
 *, *::before, *::after { box-sizing: border-box; }
 *:where(:not(.player-embed, .player-embed *)) { margin: 0; padding: 0; }
 
+html {
+  -webkit-text-size-adjust: 100%;
+}
+
 body {
   font-family: 'Roboto', Arial, sans-serif;
   background: #0f0f0f;
   color: #f1f1f1;
   line-height: 1.5;
+  overflow-x: clip;
+  -webkit-tap-highlight-color: rgba(255, 255, 255, 0.12);
 }
 
 a { color: #3ea6ff; text-decoration: none; }
@@ -25,16 +31,22 @@ a { color: #3ea6ff; text-decoration: none; }
   top: 0;
   z-index: 9998;
 }
-.nav-brand { display: flex; align-items: center; }
+.nav-brand { display: flex; align-items: center; flex-shrink: 0; }
 .nav-brand:hover { text-decoration: none; opacity: 1; }
-.nav-links { display: flex; gap: 1.5rem; flex: 1; align-items: center; }
-.nav-links a { color: #fff; font-weight: 500; font-size: 0.85rem; text-decoration: none; }
+.nav-links { display: flex; gap: 1.5rem; flex: 1; align-items: center; min-width: 0; }
+.nav-links a { color: #fff; font-weight: 500; font-size: 0.85rem; text-decoration: none; white-space: nowrap; }
 .nav-links a.active { color: #fff; }
-.nav-logout { color: #fff !important; font-size: 0.9rem; }
+.nav-meta {
+  margin-left: auto;
+  display: flex;
+  align-items: center;
+  gap: 1.5rem;
+  flex-shrink: 0;
+}
+.nav-logout { color: #fff !important; font-size: 0.9rem; white-space: nowrap; }
 
 /* Load timer */
 .nav-status {
-  margin-left: auto;
   display: flex;
   align-items: center;
   gap: 6px;
@@ -54,7 +66,7 @@ a { color: #3ea6ff; text-decoration: none; }
 /* Video grid */
 .video-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(300px, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(min(300px, 100%), 1fr));
   gap: 1.5rem;
   margin-top: 1rem;
 }
@@ -286,7 +298,7 @@ a { color: #3ea6ff; text-decoration: none; }
 .video-title { font-weight: 600; font-size: 0.95rem; margin-bottom: 0.25rem; }
 .video-channel { color: #aaa; font-size: 0.85rem; }
 .video-time, .video-views { color: #888; font-size: 0.8rem; }
-.video-views:empty { display: none; }
+.video-time:empty, .video-views:empty { display: none; }
 
 /* Playlists */
 .playlist-library-card-system {
@@ -407,7 +419,7 @@ a { color: #3ea6ff; text-decoration: none; }
 }
 .playlist-library {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(300px, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(min(300px, 100%), 1fr));
   gap: 1.5rem;
   margin-top: 1rem;
 }
@@ -452,7 +464,7 @@ a { color: #3ea6ff; text-decoration: none; }
 /* Subscription activity */
 .activity-list {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(280px, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(min(280px, 100%), 1fr));
   gap: 1rem;
 }
 .activity-video-wrap {
@@ -518,7 +530,8 @@ a { color: #3ea6ff; text-decoration: none; }
   padding: 0.75rem 0;
   border-bottom: 1px solid #222;
 }
-.sub-thumb { width: 48px; height: 48px; border-radius: 50%; }
+.sub-thumb { width: 48px; height: 48px; border-radius: 50%; flex-shrink: 0; object-fit: cover; }
+.sub-info { min-width: 0; flex: 1; }
 /* Subscription search */
 .sub-search-form { margin: 0.75rem 0; }
 .sub-search {
@@ -1894,7 +1907,8 @@ a { color: #3ea6ff; text-decoration: none; }
 .player-stats {
   display: flex;
   align-items: center;
-  gap: 1rem;
+  flex-wrap: wrap;
+  gap: 0.35rem 1rem;
 }
 .stat-item {
   display: flex;
@@ -2129,13 +2143,13 @@ a { color: #3ea6ff; text-decoration: none; }
 
 .player-title { font-size: 1.3rem; margin-bottom: 0.5rem; }
 .player-title:empty { display: none; }
-.player-channel, a.player-channel, a.player-channel:hover, a.player-channel:visited, a.player-channel:active { display: inline-flex; align-items: center; color: #fff; font-weight: 700; text-decoration: none; }
+.player-channel, a.player-channel, a.player-channel:hover, a.player-channel:visited, a.player-channel:active { display: inline-flex; align-items: center; max-width: 100%; overflow: hidden; text-overflow: ellipsis; color: #fff; font-weight: 700; text-decoration: none; }
 .player-channel-avatar { width: 36px; height: 36px; border-radius: 50%; object-fit: cover; flex-shrink: 0; aspect-ratio: 1; }
-.player-channel-info { display: flex; flex-direction: column; gap: 0.1rem; }
+.player-channel-info { display: flex; flex-direction: column; gap: 0.1rem; min-width: 0; flex: 1; }
 .player-subs { color: #888; font-size: 0.75rem; line-height: 1; }
 .player-description { margin-bottom: 0.75rem; }
 .player-description summary { cursor: pointer; color: #aaa; }
-.player-description pre { white-space: pre-wrap; color: #ccc; font-family: inherit; font-size: 0.9rem; margin-top: 0.5rem; }
+.player-description pre { white-space: pre-wrap; overflow-wrap: anywhere; word-break: break-word; color: #ccc; font-family: inherit; font-size: 0.9rem; margin-top: 0.5rem; }
 .player-transcript summary { cursor: pointer; color: #aaa; }
 .player-transcript-controls {
   display: flex;
@@ -2245,36 +2259,6 @@ a { color: #3ea6ff; text-decoration: none; }
   font-weight: 600;
 }
 
-@media (max-width: 640px) {
-  .playlist-header {
-    align-items: flex-start;
-    flex-direction: column;
-  }
-  .playlist-actions,
-  .playlist-url-form,
-  .playlist-save-form {
-    width: 100%;
-    align-items: stretch;
-  }
-  .playlist-url-form,
-  .playlist-save-form {
-    flex-direction: column;
-  }
-  .playlist-row {
-    grid-template-columns: 1.75rem minmax(112px, 34vw) 1fr;
-    gap: 0.5rem;
-  }
-  .playlist-row-local {
-    grid-template-columns: 1.75rem minmax(112px, 34vw) 1fr;
-  }
-  .playlist-row-controls {
-    grid-column: 3;
-  }
-  .playlist-row-thumb {
-    width: 100%;
-  }
-}
-
 /* Comments */
 .comments-section h3 { margin-bottom: 0.75rem; }
 .comment {
@@ -2285,10 +2269,11 @@ a { color: #3ea6ff; text-decoration: none; }
 }
 .comment-avatar { width: 36px; height: 36px; border-radius: 50%; flex-shrink: 0; background: #333; object-fit: cover; }
 .comment-avatar.avatar-broken { visibility: hidden; }
-.comment-author { font-weight: 600; font-size: 0.85rem; }
+.comment-body { min-width: 0; flex: 1; }
+.comment-author { font-weight: 600; font-size: 0.85rem; overflow-wrap: anywhere; }
 .comment-author a { color: inherit; text-decoration: none; }
 .comment-author a:hover { text-decoration: none; }
-.comment-text { font-size: 0.9rem; margin: 0.2rem 0; }
+.comment-text { font-size: 0.9rem; margin: 0.2rem 0; overflow-wrap: anywhere; word-break: break-word; }
 .comment-text a { color: #3ea6ff; }
 .comment-text a:hover { text-decoration: none; }
 .comment-timestamp { cursor: pointer; }
@@ -2430,6 +2415,8 @@ a { color: #3ea6ff; text-decoration: none; }
   width: 72px;
   height: 72px;
   border-radius: 50%;
+  flex-shrink: 0;
+  object-fit: cover;
 }
 .channel-tabs {
   display: flex;
@@ -2470,7 +2457,7 @@ a { color: #3ea6ff; text-decoration: none; }
   margin-top: 1rem;
 }
 .channel-playlist-list {
-  grid-template-columns: repeat(auto-fill, minmax(240px, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(min(240px, 100%), 1fr));
 }
 .channel-playlist-card,
 .channel-playlist-card:hover {
@@ -2697,6 +2684,12 @@ h1 { margin-bottom: 0.5rem; font-size: 1.25rem; }
   opacity: 0.7;
 }
 .topic-pill-remove:hover { opacity: 1; }
+.topic-filter-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  align-items: center;
+}
 .topic-filter-add-btn {
   background: none;
   border: 1px solid #444;
@@ -2705,6 +2698,9 @@ h1 { margin-bottom: 0.5rem; font-size: 1.25rem; }
   border-radius: 12px;
   font-size: 0.85rem;
   cursor: pointer;
+}
+.topic-filter-reset-btn {
+  color: #d9534f;
 }
 .topic-filter-add-btn:hover { border-color: #666; color: #fff; }
 .topic-filter-form {
@@ -2767,3 +2763,760 @@ h1 { margin-bottom: 0.5rem; font-size: 1.25rem; }
 }
 .offline-message h2 { color: #fff; margin-bottom: 1rem; }
 .offline-message a { color: #3ea6ff; }
+
+/* ===== Touch & Phone Layout Optimizations ===== */
+
+/* Reveal hover-gated Explore card controls cleanly on touch devices without
+   covering the duration/live badge in the bottom-right corner. */
+@media (hover: none), (pointer: coarse) {
+  .dismiss-btn,
+  .boost-btn,
+  .watch-later-btn,
+  .rate-up-btn,
+  .rate-down-btn {
+    display: flex;
+    width: 34px;
+    height: 34px;
+    font-size: 15px;
+    background: rgba(0, 0, 0, 0.72);
+    border: 1px solid rgba(255, 255, 255, 0.14);
+  }
+  .dismiss-btn { top: 6px; right: 6px; font-size: 1.15rem; }
+  .boost-btn { top: 6px; left: 6px; }
+  .watch-later-btn { bottom: 6px; left: 6px; }
+  .rate-up-btn { bottom: 6px; left: 46px; right: auto; }
+  .rate-down-btn { bottom: 6px; left: 86px; right: auto; }
+  .mute-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-width: 30px;
+    min-height: 30px;
+    padding: 0 4px;
+    margin-left: 2px;
+    color: #999;
+    font-size: 0.9rem;
+  }
+  .volume-pill:hover > .player-volume-bar-container,
+  .player-volume-bar-container:focus-within {
+    width: 0;
+    margin: 0;
+    overflow: hidden;
+  }
+}
+
+/* Compact two-row sticky header with scrollable tab strip for phones & narrow viewports */
+@media (max-width: 768px) {
+  .nav {
+    flex-wrap: wrap;
+    row-gap: 0.35rem;
+    column-gap: 0.75rem;
+    padding: max(0.5rem, env(safe-area-inset-top)) max(0.75rem, env(safe-area-inset-right)) 0 max(0.75rem, env(safe-area-inset-left));
+  }
+  .nav-brand {
+    order: 1;
+    min-height: 36px;
+  }
+  .nav-meta {
+    order: 2;
+    gap: 0.75rem;
+    min-width: 0;
+  }
+  .nav-status {
+    min-width: 0;
+    overflow: hidden;
+  }
+  .nav-logout {
+    display: inline-flex;
+    align-items: center;
+    min-height: 36px;
+    padding: 0 0.35rem;
+    font-size: 0.85rem;
+    color: #ccc !important;
+  }
+  .nav-links {
+    order: 3;
+    flex: 1 0 100%;
+    gap: 0.15rem;
+    margin-left: calc(max(0.75rem, env(safe-area-inset-left)) * -1);
+    margin-right: calc(max(0.75rem, env(safe-area-inset-right)) * -1);
+    padding: 0 max(0.75rem, env(safe-area-inset-right)) 0 max(0.75rem, env(safe-area-inset-left));
+    border-top: 1px solid #1f1f1f;
+    overflow-x: auto;
+    overflow-y: hidden;
+    scrollbar-width: none;
+    -webkit-overflow-scrolling: touch;
+  }
+  .nav-links::-webkit-scrollbar { display: none; }
+  .nav-links a {
+    flex: 0 0 auto;
+    display: inline-flex;
+    align-items: center;
+    min-height: 40px;
+    padding: 0 0.65rem;
+    font-size: 0.86rem;
+    color: #aaa;
+    border-bottom: 2px solid transparent;
+  }
+  .nav-links a.active {
+    color: #fff;
+    border-bottom-color: #fff;
+  }
+}
+
+/* Full phone layout optimization */
+@media (max-width: 640px) {
+  :root {
+    --page-gutter-left: max(0.75rem, env(safe-area-inset-left));
+    --page-gutter-right: max(0.75rem, env(safe-area-inset-right));
+  }
+
+  .container {
+    padding: 0.75rem var(--page-gutter-right) max(1.5rem, env(safe-area-inset-bottom)) var(--page-gutter-left);
+  }
+  .container.player-page {
+    padding-top: 0;
+    padding-bottom: calc(4.75rem + env(safe-area-inset-bottom));
+  }
+
+  h1 { font-size: 1.15rem; margin-bottom: 0.5rem; }
+
+  /* Video grids & cards */
+  .video-grid,
+  .playlist-library,
+  .channel-playlist-list,
+  .activity-list {
+    grid-template-columns: 1fr;
+    gap: 0.9rem;
+    margin-top: 0.75rem;
+  }
+  .video-card { border-radius: 10px; }
+  .video-info { padding: 0.65rem 0.75rem; }
+  .video-title {
+    font-size: 0.95rem;
+    line-height: 1.35;
+    overflow-wrap: anywhere;
+    display: -webkit-box;
+    -webkit-line-clamp: 2;
+    -webkit-box-orient: vertical;
+    overflow: hidden;
+  }
+  .video-channel { font-size: 0.84rem; margin-bottom: 0.15rem; }
+  .video-info .video-time,
+  .video-info .video-views {
+    display: inline-block;
+    font-size: 0.78rem;
+  }
+  .video-info .video-time:not(:empty) + .video-views:not(:empty)::before {
+    content: ' · ';
+    color: #666;
+  }
+
+  /* Explore chips & topic filters */
+  .category-nav {
+    gap: 0.5rem;
+    margin: 0 calc(var(--page-gutter-right) * -1) 0.75rem calc(var(--page-gutter-left) * -1);
+    padding: 0.25rem var(--page-gutter-right) 0.35rem var(--page-gutter-left);
+    scrollbar-width: none;
+    -webkit-overflow-scrolling: touch;
+  }
+  .category-nav::-webkit-scrollbar { display: none; }
+  .category-chip {
+    display: inline-flex;
+    align-items: center;
+    min-height: 36px;
+    padding: 0.45rem 0.85rem;
+    font-size: 0.85rem;
+  }
+  .topic-filters-section { margin-bottom: 0.75rem; }
+  .topic-filter-add-btn {
+    min-height: 36px;
+    padding: 0.4rem 0.8rem;
+  }
+  .topic-filter-form {
+    flex-wrap: wrap;
+  }
+  .topic-filter-form input {
+    flex: 1 1 100%;
+    width: 100%;
+    min-height: 40px;
+    font-size: 16px;
+  }
+  .topic-filter-form select {
+    flex: 1 1 120px;
+    min-height: 40px;
+    font-size: 16px;
+  }
+  .topic-filter-save-btn,
+  .topic-filter-cancel-btn {
+    min-height: 40px;
+    padding: 0.45rem 0.95rem;
+  }
+
+  /* Watch page & edge-to-edge player */
+  .player-media-row {
+    margin: 0 calc(var(--page-gutter-right) * -1) 0.75rem calc(var(--page-gutter-left) * -1);
+  }
+  .player-page > .player-embed:not(:fullscreen) {
+    margin-left: calc(var(--page-gutter-left) * -1);
+    margin-right: calc(var(--page-gutter-right) * -1);
+    margin-bottom: 0.75rem;
+  }
+  .player-embed:not(:fullscreen) {
+    border-radius: 0;
+    margin-bottom: 0;
+    container-type: normal;
+    overflow: visible;
+  }
+  .player-embed:not(:fullscreen) .player-video-container {
+    overflow: hidden;
+  }
+  .player-embed.player-menu-open:not(:fullscreen)::before {
+    content: '';
+    position: fixed;
+    inset: 0;
+    background: rgba(0, 0, 0, 0.45);
+    z-index: 9998;
+  }
+  .player-live-chat {
+    border-radius: 0;
+    border-left: 0;
+    border-right: 0;
+    height: min(360px, 46dvh);
+  }
+
+  /* Touch-friendly seek bar & phone controls bar */
+  .player-seek-bar-container {
+    height: 28px;
+    padding: 0 10px;
+    touch-action: none;
+  }
+  .seek-track-row {
+    left: 10px;
+    right: 10px;
+  }
+  .seek-thumb {
+    width: 14px;
+    height: 14px;
+    left: 10px;
+  }
+  .player-controls-bar {
+    padding: 4px 6px 6px;
+    gap: 4px;
+  }
+  .player-play-btn,
+  .player-next-btn,
+  .volume-pill,
+  .player-time-display,
+  .right-pill {
+    height: 36px;
+    border-radius: 18px;
+  }
+  .player-controls-bar button,
+  .yt-cc-toggle {
+    width: 36px;
+    min-width: 36px;
+    height: 36px;
+  }
+  .player-controls-bar button svg,
+  .yt-cc-toggle svg {
+    width: 20px;
+    height: 20px;
+  }
+  .yt-hd-badge::after {
+    top: 2px;
+    right: 1px;
+  }
+  .player-time-display {
+    line-height: 36px;
+    padding: 0 8px;
+    font-size: 12px;
+    font-variant-numeric: tabular-nums;
+    min-width: 0;
+    flex-shrink: 1;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .player-time-display.player-live {
+    font-size: 11.5px;
+    gap: 4px;
+    flex-shrink: 0;
+  }
+  .volume-pill:hover > .player-volume-bar-container,
+  .player-volume-bar-container:focus-within {
+    width: 0;
+    margin: 0;
+    overflow: hidden;
+  }
+
+  /* Float chapter indicator and SponsorBlock manual skip above the seek bar so
+     the primary controls bar never clips Settings or Fullscreen on phones. */
+  .current-chapter {
+    position: absolute;
+    bottom: calc(100% + 26px);
+    left: 8px;
+    height: 28px;
+    max-width: calc(100% - 16px);
+    padding: 0 6px 0 10px;
+    border-radius: 14px;
+  }
+  .current-chapter-text {
+    font-size: 12px;
+  }
+  .player-controls-bar .sponsorblock-manual-skip {
+    position: absolute;
+    bottom: calc(100% + 26px);
+    right: 8px;
+    height: 32px;
+    max-width: calc(100% - 16px);
+    padding: 0 10px;
+  }
+  .sponsorblock-manual-skip span { font-size: 12px; }
+  .seek-thumbnail { bottom: 68px; }
+  .sponsorblock-notice {
+    left: 8px;
+    right: 8px;
+    bottom: 68px;
+    max-width: none;
+    font-size: 12.5px;
+  }
+
+  /* Readable captions scaled for portrait phone video */
+  .custom-caption-container { padding: 0 5%; }
+  .player-embed.controls-visible .custom-caption-container { bottom: 58px; }
+  .custom-caption-container span {
+    font-size: clamp(12px, 3.5vw, 15px);
+    line-height: 1.4;
+    padding: 2px 6px;
+  }
+
+  /* Bottom-sheet player menus on portrait phone (never trapped in 210px video height) */
+  .player-embed:not(:fullscreen) .player-overflow-menu,
+  .player-embed:not(:fullscreen) .player-quality-menu,
+  .player-embed:not(:fullscreen) .player-rate-menu,
+  .player-embed:not(:fullscreen) .player-handoff-menu,
+  .player-embed:not(:fullscreen) .custom-caption-menu,
+  .player-embed:not(:fullscreen) .player-chapter-menu,
+  .player-embed:not(:fullscreen) .sponsorblock-panel {
+    --player-menu-edge: 8px;
+    --player-menu-padding: 6px;
+    --player-menu-row-height: 46px;
+    --player-menu-row-block-padding: 10px;
+    --player-menu-row-inline-padding: 16px;
+    --player-menu-gap: 14px;
+    --player-menu-icon-size: 22px;
+    --player-menu-font-size: 15px;
+    position: fixed;
+    left: max(8px, env(safe-area-inset-left));
+    right: max(8px, env(safe-area-inset-right));
+    bottom: max(8px, env(safe-area-inset-bottom));
+    top: auto;
+    width: auto;
+    max-width: none;
+    max-height: min(65dvh, 440px);
+    border-radius: 14px;
+    background: rgba(24, 24, 24, 0.98);
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    box-shadow: 0 12px 40px rgba(0, 0, 0, 0.75);
+    z-index: 9999;
+  }
+  .player-embed:not(:fullscreen) .player-overflow-menu button {
+    grid-template-columns: 22px minmax(0, 1fr) auto 18px;
+    gap: 12px;
+  }
+  .player-embed:not(:fullscreen) .player-overflow-state {
+    font-size: 13px;
+  }
+  .player-embed:not(:fullscreen) .player-overflow-chevron {
+    width: 18px;
+    height: 18px;
+  }
+  .player-embed:not(:fullscreen) .chapter-menu-item {
+    min-height: 46px;
+    padding: 10px 16px;
+    gap: 12px;
+    font-size: 14px;
+  }
+  .player-embed:not(:fullscreen) .sponsorblock-category-row select {
+    font-size: 14px;
+    min-height: 36px;
+    max-width: 165px;
+  }
+
+  /* Watch metadata, tags, description, transcript & comments */
+  .player-primary,
+  .player-supplemental {
+    padding-bottom: 0.85rem;
+    margin-bottom: 0.85rem;
+  }
+  .player-title {
+    font-size: 1.1rem;
+    line-height: 1.35;
+    overflow-wrap: anywhere;
+  }
+  .player-toolbar {
+    gap: 0.65rem;
+    font-size: 0.85rem;
+  }
+  .player-rate-btn {
+    min-height: 38px;
+    min-width: 48px;
+    padding: 0 14px;
+    justify-content: center;
+  }
+  .tag-badge {
+    padding: 0.35rem 0.65rem;
+    font-size: 0.85rem;
+  }
+  .tag-remove {
+    min-width: 24px;
+    min-height: 24px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+  }
+  .tag-form input {
+    flex: 1;
+    min-width: 0;
+    min-height: 40px;
+    font-size: 16px;
+  }
+  .tag-form button {
+    min-height: 40px;
+    padding: 0.4rem 1rem;
+  }
+  .player-description summary,
+  .player-transcript summary {
+    padding: 0.65rem 0.8rem;
+    background: #181818;
+    border-radius: 8px;
+    color: #e5e5e5;
+    font-weight: 500;
+  }
+  .player-description[open] summary,
+  .player-transcript[open] summary {
+    border-radius: 8px 8px 0 0;
+  }
+  .player-description pre {
+    margin-top: 0;
+    padding: 0.65rem 0.8rem;
+    background: #141414;
+    border-radius: 0 0 8px 8px;
+    font-size: 0.88rem;
+  }
+  .player-transcript-controls {
+    gap: 0.5rem;
+  }
+  .player-transcript-controls select {
+    flex: 1;
+    min-width: 0;
+    min-height: 40px;
+    font-size: 16px;
+  }
+  .player-transcript-copy {
+    min-height: 40px;
+    margin-left: 0;
+  }
+  .player-transcript-cue {
+    grid-template-columns: 3.6rem minmax(0, 1fr);
+    gap: 0.5rem;
+    padding: 0.65rem 0.6rem;
+    font-size: 0.88rem;
+  }
+  .comment-avatar {
+    width: 32px;
+    height: 32px;
+  }
+  .comment-reply {
+    margin-left: 1.15rem;
+    padding-left: 0.65rem;
+    border-left: 2px solid #262626;
+  }
+  .show-replies-btn {
+    min-height: 36px;
+    padding: 0.4rem 0;
+  }
+  .load-more-btn {
+    width: 100%;
+    min-height: 44px;
+    border-radius: 8px;
+  }
+
+  /* Up next queue drawer */
+  .player-queue {
+    left: max(8px, env(safe-area-inset-left));
+    right: max(8px, env(safe-area-inset-right));
+    bottom: max(8px, env(safe-area-inset-bottom));
+    width: auto;
+    max-height: min(60dvh, 460px);
+    border-radius: 12px;
+  }
+  .player-queue.is-collapsed {
+    max-height: none;
+  }
+  .player-queue-header {
+    padding: 0.45rem 0.55rem 0.45rem 0.8rem;
+  }
+  .player-queue-actions button {
+    min-width: 36px;
+    min-height: 36px;
+    padding: 0.35rem 0.55rem;
+    font-size: 0.9rem;
+  }
+  .player-queue-add input {
+    min-height: 40px;
+    font-size: 16px;
+  }
+  .player-queue-add button {
+    min-height: 40px;
+    padding: 0 0.85rem;
+  }
+  .player-queue-list {
+    max-height: calc(min(60dvh, 460px) - 116px);
+  }
+  .player-queue-drag {
+    display: none;
+  }
+  .player-queue-item {
+    grid-template-columns: minmax(0, 1fr) auto;
+  }
+  .player-queue-link {
+    grid-template-columns: 72px minmax(0, 1fr);
+    gap: 0.55rem;
+    padding: 0.5rem 0.55rem;
+  }
+  .player-queue-link img {
+    width: 72px;
+    height: 40px;
+  }
+  .player-queue-item-actions {
+    grid-template-columns: repeat(3, 32px);
+    padding-right: 0.25rem;
+  }
+  .player-queue-move,
+  .player-queue-remove {
+    width: 32px;
+    height: 36px;
+  }
+
+  /* Playlists & playlist rows */
+  .playlist-header {
+    align-items: flex-start;
+    flex-direction: column;
+    gap: 0.65rem;
+  }
+  .playlist-actions,
+  .playlist-url-form,
+  .playlist-save-form {
+    width: 100%;
+    align-items: stretch;
+  }
+  .playlist-actions {
+    gap: 0.5rem;
+  }
+  .playlist-play-all,
+  .playlist-save-toggle {
+    flex: 1;
+    min-height: 42px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    text-align: center;
+  }
+  .playlist-url-form,
+  .playlist-save-form {
+    flex-direction: column;
+  }
+  .playlist-save-form {
+    margin-bottom: 0.75rem;
+  }
+  .playlist-row,
+  .playlist-row-local {
+    grid-template-columns: 1.5rem minmax(112px, 38vw) minmax(0, 1fr);
+    gap: 0.5rem;
+    padding: 0.5rem 0.25rem;
+  }
+  .playlist-row-controls {
+    grid-column: 3;
+    gap: 0.4rem;
+    margin-top: 0.35rem;
+  }
+  .playlist-row-controls button {
+    width: 36px;
+    height: 36px;
+  }
+  .playlist-row-thumb {
+    width: 100%;
+  }
+  .playlist-remove,
+  .download-delete {
+    width: 36px;
+    height: 36px;
+  }
+
+  /* Downloads */
+  .offline-prepare {
+    display: block;
+    width: calc(100% - 1.5rem);
+    margin: 0 0.75rem 0.75rem;
+    min-height: 42px;
+    border-radius: 6px;
+    font-size: 0.9rem;
+  }
+
+  /* Subscriptions & account import */
+  .sub-search {
+    min-height: 44px;
+    font-size: 16px;
+    padding: 0.65rem 0.85rem;
+  }
+  .sub-item {
+    gap: 0.75rem;
+    padding: 0.65rem 0;
+  }
+  .sub-thumb {
+    width: 44px;
+    height: 44px;
+  }
+  .sub-desc {
+    display: -webkit-box;
+    -webkit-line-clamp: 2;
+    -webkit-box-orient: vertical;
+    overflow: hidden;
+  }
+  .unsub-btn {
+    min-width: 44px;
+    min-height: 44px;
+    flex-shrink: 0;
+  }
+  .import-toggle {
+    min-height: 40px;
+    display: inline-flex;
+    align-items: center;
+  }
+  .import-btn {
+    min-height: 42px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+  }
+  .import-status {
+    margin-left: 0;
+  }
+
+  /* Channel page */
+  .channel-banner {
+    width: auto;
+    margin: 0 calc(var(--page-gutter-right) * -1) 0.75rem calc(var(--page-gutter-left) * -1);
+    border-radius: 0;
+    aspect-ratio: 4 / 1;
+  }
+  .channel-header {
+    gap: 0.75rem;
+  }
+  .channel-avatar {
+    width: 56px;
+    height: 56px;
+  }
+  .channel-heading h1 {
+    font-size: 1.15rem;
+    overflow-wrap: anywhere;
+  }
+  .channel-tabs {
+    margin-left: calc(var(--page-gutter-left) * -1);
+    margin-right: calc(var(--page-gutter-right) * -1);
+    padding-left: var(--page-gutter-left);
+    padding-right: var(--page-gutter-right);
+    scrollbar-width: none;
+    -webkit-overflow-scrolling: touch;
+  }
+  .channel-tabs::-webkit-scrollbar { display: none; }
+  .channel-tab {
+    padding: 0.65rem 0.95rem;
+    font-size: 0.9rem;
+  }
+
+  /* Activity cards, pagination & login */
+  .activity-card {
+    padding: 0.85rem;
+    min-height: 0;
+  }
+  .pagination {
+    gap: 0.75rem;
+    flex-wrap: wrap;
+  }
+  .pagination a {
+    flex: 1;
+    max-width: 180px;
+    min-height: 42px;
+    padding: 0.5rem 1rem;
+    border-radius: 8px;
+    background: #1f1f1f;
+    border: 1px solid #333;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+  }
+  .login-page {
+    padding: 1rem;
+    min-height: 100dvh;
+  }
+  .login-card {
+    padding: 2rem 1.25rem;
+  }
+  .login-btn {
+    min-height: 44px;
+  }
+}
+
+@media (max-width: 480px) {
+  .channel-about-facts div {
+    grid-template-columns: 1fr;
+    gap: 0.1rem;
+  }
+}
+
+/* Extra-narrow phone player controls (320px-400px) so all controls remain reachable */
+@media (max-width: 400px) {
+  .player-controls-bar {
+    gap: 3px;
+    padding: 4px 5px 6px;
+  }
+  .player-play-btn,
+  .player-next-btn,
+  .volume-pill,
+  .player-time-display,
+  .right-pill {
+    height: 34px;
+    border-radius: 17px;
+  }
+  .player-controls-bar button,
+  .yt-cc-toggle {
+    width: 32px;
+    min-width: 32px;
+    height: 34px;
+  }
+  .player-controls-bar button svg,
+  .yt-cc-toggle svg {
+    width: 18px;
+    height: 18px;
+  }
+  .player-time-display {
+    line-height: 34px;
+    padding: 0 6px;
+    font-size: 11px;
+  }
+}
+
+/* Landscape phone: avoid sticky header consuming limited vertical height and
+   preserve safe-area insets in fullscreen playback. */
+@media (max-height: 500px) and (max-width: 960px) {
+  .nav {
+    position: static;
+  }
+}
+.player-embed:fullscreen .player-controls-bar {
+  padding-bottom: max(8px, env(safe-area-inset-bottom));
+  padding-left: max(12px, env(safe-area-inset-left));
+  padding-right: max(12px, env(safe-area-inset-right));
+}

@@ -167,13 +167,21 @@ export function installWatchPreviews({
     }
   }
 
-  listen(seekBarContainer, 'mousemove', function (e) {
+  function updatePreviewFromEvent(e, immediate) {
     if (!video.duration && !timeline.isLive()) return;
-    pendingTime = timeline.seekTimeFromMouse(e);
+    var point = e.touches && e.touches.length ? e.touches[0] : e;
+    pendingTime = timeline.seekTimeFromMouse(point);
     var containerRect = container.getBoundingClientRect();
-    pendingX = e.clientX - containerRect.left;
+    pendingX = point.clientX - containerRect.left;
     pendingX = Math.max(halfW, Math.min(containerRect.width - halfW, pendingX));
     if (!visible) {
+      if (immediate) {
+        if (showTimer) { clearPlayerTimeout(showTimer); showTimer = 0; }
+        tooltip.style.visibility = 'visible';
+        visible = true;
+        if (!rafId) rafId = requestAnimationFrame(renderFrame);
+        return;
+      }
       if (!showTimer) {
         showTimer = setPlayerTimeout(function () {
           tooltip.style.visibility = 'visible';
@@ -185,7 +193,29 @@ export function installWatchPreviews({
       return;
     }
     if (!rafId) rafId = requestAnimationFrame(renderFrame);
+  }
+
+  listen(seekBarContainer, 'mousemove', function (e) {
+    updatePreviewFromEvent(e, false);
   });
+
+  var touchPreviewActive = false;
+  listen(seekBarContainer, 'touchstart', function (e) {
+    touchPreviewActive = true;
+    updatePreviewFromEvent(e, true);
+  }, { passive: true });
+  function onTouchPreviewMove(e) {
+    if (!touchPreviewActive) return;
+    updatePreviewFromEvent(e, true);
+  }
+  function onTouchPreviewEnd() {
+    if (!touchPreviewActive) return;
+    touchPreviewActive = false;
+    hidePreview();
+  }
+  document.addEventListener('touchmove', onTouchPreviewMove, { passive: true });
+  document.addEventListener('touchend', onTouchPreviewEnd);
+  document.addEventListener('touchcancel', onTouchPreviewEnd);
 
   function hidePreview() {
     if (showTimer) { clearPlayerTimeout(showTimer); showTimer = 0; }
@@ -196,7 +226,13 @@ export function installWatchPreviews({
     if (rafId) { cancelAnimationFrame(rafId); rafId = 0; }
   }
   listen(seekBarContainer, 'mouseleave', hidePreview);
-  addPlayerCleanup(hidePreview);
+  addPlayerCleanup(function () {
+    document.removeEventListener('touchmove', onTouchPreviewMove);
+    document.removeEventListener('touchend', onTouchPreviewEnd);
+    document.removeEventListener('touchcancel', onTouchPreviewEnd);
+    touchPreviewActive = false;
+    hidePreview();
+  });
 
   function loadStoryboard() {
     if (signal.aborted) return Promise.resolve(null);
@@ -217,8 +253,10 @@ export function installWatchPreviews({
         sheetUrl = data.live
           ? function (idx) { return data.urlTemplate + idx + '?token=' + getStreamToken(); }
           : function (idx) { return idx < data.sheets.length ? data.sheets[idx] + '?token=' + getStreamToken() : ''; };
-        // Target ~192px wide regardless of source thumbnail size
-        var scale = Math.min(192 / sbData.thumbW, 108 / sbData.thumbH);
+        // Target ~192px wide on desktop, ~144px wide on narrow phone viewports
+        var maxThumbW = container.clientWidth > 0 && container.clientWidth < 480 ? 144 : 192;
+        var maxThumbH = Math.round(maxThumbW * 9 / 16);
+        var scale = Math.min(maxThumbW / sbData.thumbW, maxThumbH / sbData.thumbH);
         dw = Math.round(sbData.thumbW * scale);
         dh = Math.round(sbData.thumbH * scale);
         bgSize = (sbData.cols * dw) + 'px ' + (sbData.rows * dh) + 'px';

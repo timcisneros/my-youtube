@@ -1,5 +1,5 @@
 // RUNTIME_ASSET_URLS_START
-var RUNTIME_ASSET_URLS = {"idbHelpers":"/assets/4524b91f47e936e5/idb-helpers.js","playerRuntimeRegistry":"/assets/7200e6123198364c/player-runtime-registry.js","playbackSession":"/assets/4811ccb7debeb782/playback-session.js","playerRuntime":"/assets/244c9d9b46f2db84/player-runtime.js","playerRecoveryCoordinator":"/assets/936eae34f5fe464f/player-recovery-coordinator.js","playerAbrController":"/assets/83e6e309a640c8be/player-abr-controller.js","app":"/assets/914d26730e1bf984/app.js","liveChatWorker":"/assets/881c552c0c0b91b5/live-chat-worker.js","style":"/assets/f2867b507d3f5cd2/style.css","serviceWorkerMediaPolicy":"/assets/aeac1a8e2465273d/sw-media-policy.js","nativePlayer":"/assets/1213a7fdb5ce7838/native-player-engine.min.js","playerTelemetry":"/assets/c2f56a4c0c72b551/player-telemetry.min.js","playerPage":"/assets/4fb63dd1066cb757/player-page.min.js","revision":"3b1937d4d70f0c0c"};
+var RUNTIME_ASSET_URLS = {"idbHelpers":"/assets/4524b91f47e936e5/idb-helpers.js","playerRuntimeRegistry":"/assets/7200e6123198364c/player-runtime-registry.js","playbackSession":"/assets/4811ccb7debeb782/playback-session.js","playerRuntime":"/assets/244c9d9b46f2db84/player-runtime.js","playerRecoveryCoordinator":"/assets/936eae34f5fe464f/player-recovery-coordinator.js","playerAbrController":"/assets/83e6e309a640c8be/player-abr-controller.js","app":"/assets/d10e75bb4640dbea/app.js","liveChatWorker":"/assets/881c552c0c0b91b5/live-chat-worker.js","style":"/assets/5b1205b4df2d3c67/style.css","serviceWorkerMediaPolicy":"/assets/aeac1a8e2465273d/sw-media-policy.js","nativePlayer":"/assets/1213a7fdb5ce7838/native-player-engine.min.js","playerTelemetry":"/assets/c2f56a4c0c72b551/player-telemetry.min.js","playerPage":"/assets/7bb7f93f00e6b7b7/player-page.min.js","revision":"cc74863f70b92c1b"};
 // RUNTIME_ASSET_URLS_END
 importScripts(RUNTIME_ASSET_URLS.idbHelpers);
 importScripts(RUNTIME_ASSET_URLS.serviceWorkerMediaPolicy);
@@ -589,7 +589,8 @@ function buildOfflineWatchPage(bundle) {
     + '<html lang="en">\n'
     + '<head>\n'
     + '  <meta charset="utf-8">\n'
-    + '  <meta name="viewport" content="width=device-width, initial-scale=1">\n'
+    + '  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">\n'
+    + '  <meta name="theme-color" content="#0f0f0f">\n'
     + '  <title>' + title + '</title>\n'
     + '  <link rel="stylesheet" href="' + RUNTIME_ASSET_URLS.style + '">\n'
     + '  <link rel="manifest" href="/manifest.json?v=6">\n'
@@ -608,7 +609,7 @@ function buildOfflineWatchPage(bundle) {
     + '</nav>\n'
     + '<main class="player-page">\n'
     + '  <div id="player-container" class="player-container">\n'
-    + '    <video id="player" class="player-video" poster="/api/stream/' + bundle.videoId + '/poster" data-duration-seconds="' + metadata.durationSeconds + '" data-live-status="' + escapeOfflineHtml(metadata.liveStatus) + '"></video>\n'
+    + '    <video id="player" class="player-video" playsinline poster="/api/stream/' + bundle.videoId + '/poster" data-duration-seconds="' + metadata.durationSeconds + '" data-live-status="' + escapeOfflineHtml(metadata.liveStatus) + '"></video>\n'
     + '  </div>\n'
     + '  <div class="player-primary">\n'
     + '    <h1 class="player-title">' + title + '</h1>\n'

@@ -688,8 +688,19 @@ export function createWatchControls({
     _replaceSvgContent(svg, paths);
   }
   fullscreenBtn.addEventListener('click', function () {
-    if (document.fullscreenElement) document.exitFullscreen();
-    else container.requestFullscreen();
+    if (document.fullscreenElement) {
+      var exitPromise = document.exitFullscreen();
+      if (exitPromise && exitPromise.catch) exitPromise.catch(function () {});
+    } else if (document.webkitFullscreenElement && document.webkitExitFullscreen) {
+      document.webkitExitFullscreen();
+    } else if (container.requestFullscreen) {
+      var reqPromise = container.requestFullscreen();
+      if (reqPromise && reqPromise.catch) reqPromise.catch(function () {});
+    } else if (container.webkitRequestFullscreen) {
+      container.webkitRequestFullscreen();
+    } else if (video.webkitEnterFullscreen) {
+      video.webkitEnterFullscreen();
+    }
   });
   document.addEventListener('fullscreenchange', updateFsIcon);
   document.addEventListener('webkitfullscreenchange', updateFsIcon);
@@ -700,12 +711,31 @@ export function createWatchControls({
 
   // --- Controls auto-hide ---
   var hideTimer = 0;
+  var controlsPinnedByScrub = false;
+  var touchStartedOnVideo = false;
+  var touchControlsWereHidden = false;
+  var lastTouchTimestamp = 0;
+  function isControlSurfaceTarget(target) {
+    return !!(target && target.closest && (
+      target.closest('button')
+      || target.closest('.player-controls-bar')
+      || target.closest('.player-seek-bar-container')
+      || target.closest('.player-overflow-menu')
+      || target.closest('.player-quality-menu')
+      || target.closest('.player-rate-menu')
+      || target.closest('.player-handoff-menu')
+      || target.closest('.custom-caption-menu')
+      || target.closest('.player-chapter-menu')
+      || target.closest('.sponsorblock-panel')
+      || target.closest('.sponsorblock-notice')
+    ));
+  }
   function showControls() {
     controlsContainer.setAttribute('shown', '');
     container.classList.add('controls-visible');
     videoContainer.classList.remove('no-cursor');
     if (hideTimer) clearPlayerTimeout(hideTimer);
-    if (!video.paused && !isAnyMenuOpen()) {
+    if (!video.paused && !isAnyMenuOpen() && !controlsPinnedByScrub) {
       hideTimer = setPlayerTimeout(function () {
         hideTimer = 0;
         hideControls();
@@ -713,15 +743,48 @@ export function createWatchControls({
     }
   }
   function hideControls() {
-    if (video.paused || isAnyMenuOpen()) return;
+    if (video.paused || isAnyMenuOpen() || controlsPinnedByScrub) return;
     controlsContainer.removeAttribute('shown');
     container.classList.remove('controls-visible');
     videoContainer.classList.add('no-cursor');
   }
+  function setScrubbing(active) {
+    controlsPinnedByScrub = !!active;
+    if (controlsPinnedByScrub) {
+      if (hideTimer) {
+        clearPlayerTimeout(hideTimer);
+        hideTimer = 0;
+      }
+      showControls();
+    } else {
+      showControls();
+    }
+  }
 
-  listen(container, 'mousemove', showControls);
-  listen(container, 'mouseenter', showControls);
-  listen(container, 'touchstart', showControls);
+  function showControlsFromPointer() {
+    if (Date.now() - lastTouchTimestamp < 700) return;
+    showControls();
+  }
+  listen(container, 'mousemove', showControlsFromPointer);
+  listen(container, 'mouseenter', showControlsFromPointer);
+  listen(container, 'touchstart', function (e) {
+    lastTouchTimestamp = Date.now();
+    if (isControlSurfaceTarget(e.target)) {
+      touchStartedOnVideo = false;
+      showControls();
+      return;
+    }
+    if (isAnyMenuOpen()) {
+      touchStartedOnVideo = false;
+      return;
+    }
+    touchStartedOnVideo = true;
+    touchControlsWereHidden = !controlsContainer.hasAttribute('shown');
+    if (touchControlsWereHidden) showControls();
+  }, { passive: true });
+  listen(container, 'touchmove', function () {
+    touchStartedOnVideo = false;
+  }, { passive: true });
   listen(container, 'mouseleave', function () {
     if (!video.paused) {
       if (hideTimer) {
@@ -757,7 +820,23 @@ export function createWatchControls({
   }
   videoContainer.addEventListener('click', function (e) {
     if (!container.classList.contains('player-ready')) return;
-    if (e.target.closest('button') || e.target.closest('.player-controls-bar') || e.target.closest('.player-seek-bar-container') || e.target.closest('.player-overflow-menu') || e.target.closest('.player-quality-menu') || e.target.closest('.player-rate-menu') || e.target.closest('.custom-caption-menu')) return;
+    if (isControlSurfaceTarget(e.target)) return;
+    var isTouchTap = touchStartedOnVideo && (Date.now() - lastTouchTimestamp) < 700;
+    touchStartedOnVideo = false;
+    if (isTouchTap) {
+      if (touchControlsWereHidden) return;
+      if (!video.paused) {
+        if (hideTimer) {
+          clearPlayerTimeout(hideTimer);
+          hideTimer = 0;
+        }
+        hideControls();
+        return;
+      }
+      video.play();
+      showFlash(playSvg);
+      return;
+    }
     if (video.paused) {
       video.play();
       showFlash(playSvg);
@@ -886,6 +965,8 @@ export function createWatchControls({
     },
     showPlayerMenu,
     closeAllMenus,
+    showControls,
+    setScrubbing,
     addBeforeCaptions(node) { rightPill.insertBefore(node, ccBtn); },
     addBeforeSpacer(node) { controlsBar.insertBefore(node, spacer); },
     addChapterIndicator(node) { controlsBar.insertBefore(node, timeDisplay.nextSibling); },

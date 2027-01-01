@@ -18,6 +18,5 @@
     "public/player-telemetry.js",
     "public/player-telemetry.min.js"
   ],
-  "ignoreDependencies": ["ejs"],
   "ignoreBinaries": ["ffmpeg", "ffprobe"]
 }

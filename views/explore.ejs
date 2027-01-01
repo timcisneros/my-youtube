@@ -30,8 +30,10 @@
           <% } %>
         </div>
       <% } %>
-      <button class="topic-filter-add-btn" id="topic-filter-toggle">+ Topic filter</button>
-      <button class="topic-filter-add-btn" id="reset-recommendations-btn" style="margin-left:8px;color:#c44;">Reset recommendations</button>
+      <div class="topic-filter-actions">
+        <button class="topic-filter-add-btn" id="topic-filter-toggle">+ Topic filter</button>
+        <button class="topic-filter-add-btn topic-filter-reset-btn" id="reset-recommendations-btn">Reset recommendations</button>
+      </div>
       <div class="topic-filter-form" id="topic-filter-form" style="display:none;">
         <input type="text" id="topic-filter-input" placeholder="Topic keyword" minlength="2" maxlength="30">
         <select id="topic-filter-type">

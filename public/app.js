@@ -277,7 +277,7 @@ function renderOfflineWatch(main, videoId, input) {
   setNavStreamVia('offline...');
   main.innerHTML = '<div class="player-embed" id="player-container">'
     + '<div class="player-loading"><div class="player-spinner"></div></div>'
-    + '<video id="player" class="player-video" poster="/api/stream/' + videoId + '/poster"'
+    + '<video id="player" class="player-video" playsinline poster="/api/stream/' + videoId + '/poster"'
     + ' data-duration-seconds="' + metadata.duration_seconds + '" data-live-status="'
     + escapeHtml(metadata.live_status) + '"></video>'
     + '</div>'
@@ -1352,6 +1352,14 @@ function initPageRefresh() {
     window._finishLoadingBar = finishBar;
   };
 
+  function scrollActiveNavIntoView() {
+    var navLinks = document.querySelector('.nav-links');
+    var activeLink = navLinks && navLinks.querySelector('a.active');
+    if (!navLinks || !activeLink || navLinks.scrollWidth <= navLinks.clientWidth) return;
+    var targetLeft = activeLink.offsetLeft - (navLinks.clientWidth - activeLink.offsetWidth) / 2;
+    navLinks.scrollLeft = Math.max(0, Math.min(targetLeft, navLinks.scrollWidth - navLinks.clientWidth));
+  }
+
   function updateActiveNav() {
     var path = window.location.pathname;
     document.querySelectorAll('.nav-links a:not(.nav-logout)').forEach(function (a) {
@@ -1364,7 +1372,9 @@ function initPageRefresh() {
         a.classList.remove('active');
       }
     });
+    scrollActiveNavIntoView();
   }
+  window._scrollActiveNavIntoView = scrollActiveNavIntoView;
 
   // Destroy active player before navigating away to stop buffering
   function destroyPlayer() {
@@ -3775,6 +3785,7 @@ function tryOfflineWatchRecovery() {
 if (document.readyState === 'loading') {
   document.addEventListener('DOMContentLoaded', function () {
     if (_isOffline) showOfflineBadge();
+    if (window._scrollActiveNavIntoView) window._scrollActiveNavIntoView();
     tryOfflineWatchRecovery();
     armVisiblePlayerDeadline();
     initComments();
@@ -3797,6 +3808,7 @@ if (document.readyState === 'loading') {
   });
 } else {
   if (_isOffline) showOfflineBadge();
+  if (window._scrollActiveNavIntoView) window._scrollActiveNavIntoView();
   tryOfflineWatchRecovery();
   armVisiblePlayerDeadline();
   initComments();
