@@ -258,6 +258,31 @@ describe('Playback availability', () => {
 });
 
 describe('Prepared playback', () => {
+  it('decodes split and batched worker frames without promoting partial metadata', async t => {
+    const { PlaybackWorker } = await import('../lib/playback-worker.ts');
+    const worker = new PlaybackWorker(process.execPath, ['-e', `
+      process.stdin.once('data', () => {
+        const video = {format_id:'137', url:'https://a.googlevideo.com/v', protocol:'https',
+          ext:'mp4', vcodec:'avc1', acodec:'none', height:1080, tbr:2000};
+        const audio = {format_id:'140', url:'https://a.googlevideo.com/a', protocol:'https',
+          ext:'m4a', vcodec:'none', acodec:'mp4a', tbr:128};
+        const id = 'PROTOCOL001', meta = {duration:60, live_status:'not_live'};
+        const text = [['partial', id, [audio], meta], ['partial', id, [video]],
+          ['tracks', id, [video, audio], meta], {id, chapters:[{title:'End'}]}]
+          .map(value => JSON.stringify(value) + String.fromCharCode(10)).join('');
+        process.stdout.write(text.slice(0, 18));
+        setImmediate(() => process.stdout.write(text.slice(18)));
+      });
+    `]);
+    t.after(() => worker.stop());
+    const frames = [];
+    const result = await worker.extract('PROTOCOL001', '', 5000, undefined, false, (tracks, media) => {
+      frames.push([tracks.map(f => f.format_id), media?.duration]);
+    });
+    assert.deepEqual(frames, [[['140'], undefined], [['137'], undefined], [['137', '140'], 60]]);
+    assert.equal(JSON.parse(result).chapters[0].title, 'End');
+  });
+
   it('publishes validated media while captions, chapters, storyboards and fallback formats finish in one lookup', {
     skip: process.platform !== 'linux',
   }, () => {
@@ -387,6 +412,14 @@ describe('Prepared playback', () => {
           if (url.endsWith('/old')) return new Promise((_, reject) => {
             options.signal.addEventListener('abort', () => { cancelled = true; reject(options.signal.reason); });
           });
+          if (url.includes('OVERLAP0003') && url.endsWith('/video')) {
+            const boxes = Buffer.alloc(16);
+            boxes.writeUInt32BE(8); boxes.write('moov', 4);
+            boxes.writeUInt32BE(8, 8); boxes.write('sidx', 12);
+            return new Response(boxes, { status:206, headers:{
+              'content-type':'video/mp4', 'content-range':'bytes 0-15/40',
+            }});
+          }
           return new Response('data', { status: 206, headers: {
             'content-type': url.endsWith('/audio') ? 'audio/mp4' : 'video/mp4',
             'content-range': 'bytes 0-3/40',
@@ -401,8 +434,15 @@ describe('Prepared playback', () => {
             {url: base + 'video', format_id: '137', ext: 'mp4', vcodec: 'avc1', acodec: 'none', height: 1080},
           ].map(f => ({...f, protocol:'https', init_range:'0-1', index_range:'2-3'}));
           const before = calls.length;
+          if (id === 'OVERLAP0003') delete formats[1].index_range;
           const hints = structuredClone(formats);
           if (id === 'OVERLAP0002') hints[1].url = base + 'old';
+          onTracks([hints[1]]);
+          await new Promise(resolve => setImmediate(resolve));
+          assert.deepEqual(calls.slice(before), [hints[1].url]);
+          onTracks([hints[0]]);
+          await new Promise(resolve => setImmediate(resolve));
+          assert.equal(calls.length, before + 2);
           onTracks(hints);
           await new Promise(resolve => setImmediate(resolve));
           assert.equal(calls.length, before + 2);
@@ -412,21 +452,24 @@ describe('Prepared playback', () => {
             chapters: [{start_time:0, end_time:20, title:'Chapter'}],
             subtitles:{en:[{ext:'vtt', url:'https://example.org/caption'}]}}));
         };
-        for (const id of ['OVERLAP0001', 'OVERLAP0002']) {
+        for (const id of ['OVERLAP0001', 'OVERLAP0002', 'OVERLAP0003']) {
           const mpd = await buildMPD(id);
           assert.match(mpd, /height="1080"/);
           const url = urlLookup.get(id + ':137').url;
           assert.ok(url.endsWith('/valid/video'));
-          assert.equal(await (await startupRange(url, 'bytes=0-1')).text(), 'da');
+          if (id === 'OVERLAP0003') {
+            assert.match(mpd, /indexRange="8-15"/);
+            assert.equal(await (await startupRange(url, 'bytes=4-7')).text(), 'moov');
+          } else assert.equal(await (await startupRange(url, 'bytes=0-1')).text(), 'da');
           assert.equal(formatCache.get(id).data.chapters[0].title, 'Chapter');
           assert.equal(captionInfoCache.get(id).data.subtitles.en[0].ext, 'vtt');
           assert.equal(captionInfoCache.get(id).data.formats, undefined);
         }
-        assert.deepEqual(modes, ['quick', 'standard', 'standard']);
-        assert.equal(calls.length, 7);
-        assert.equal(new Set(calls).size, 7);
+        assert.deepEqual(modes, ['quick', 'standard', 'standard', 'quick', 'standard']);
+        assert.equal(calls.length, 11);
+        assert.equal(new Set(calls).size, 11);
         assert.ok(cancelled);
-        assert.match(renderPerformanceMetrics(), /playback_media_head_start_ms_count 3/);
+        assert.match(renderPerformanceMetrics(), /playback_media_head_start_ms_count 5/);
       `], {
         cwd: new URL('..', import.meta.url),
         env: { ...process.env, APP_ROOT: directory, REDIS_URL: '', QUEUE_REDIS_URL: '', CACHE_REDIS_URL: '',
@@ -468,6 +511,53 @@ describe('Prepared playback', () => {
       for (const f of data.formats) urlLookup.delete(id + ':' + f.format_id);
     });
   }
+
+  for (const audio of [true, false]) {
+    it('starts with one equivalent delayed backup and retains the original ' + (audio ? 'audio' : 'video'), async t => {
+      const id = audio ? 'BACKUPAUD01' : 'BACKUPVID01';
+      const data = vod('quick', id, [1080]);
+      const original = data.formats[audio ? 1 : 0];
+      original.language = 'en';
+      for (const [key, fields] of Object.entries({
+        wrong: audio ? { language:'de' } : { fps:60 },
+        lower: { tbr:32 }, future: {available_at:Date.now() / 1000 + 60},
+        drm: {has_drm:true}, matching: {}, unused: {},
+      })) {
+        data.formats.push({ ...original, ...fields, format_id:key, url:original.url + '/' + key });
+      }
+      seedVod(t, id, data);
+      const release = Promise.withResolvers();
+      t.after(() => release.resolve());
+      const request = t.mock.method(globalThis, 'fetch', async url => {
+        if (url === original.url) await release.promise;
+        return acceptedMedia(url);
+      });
+      const first = await buildMPD(id);
+      assert.match(first, /id="matching"/);
+      assert.equal(request.mock.callCount(), 3);
+      assert.equal(request.mock.calls[2].arguments[0], original.url + '/matching');
+      const generation = mpdCache.get(id).meta.generation;
+      release.resolve();
+      const final = await completedQualities(id, generation);
+      assert.ok(final.includes('id="' + original.format_id + '"'));
+      assert.match(final, /height="1080"/);
+      assert.equal(request.mock.callCount(), 3);
+    });
+  }
+
+  it('never spends a backup request on a slow optional quality', async t => {
+    const id = 'OPTIONAL001';
+    const data = vod('quick', id, [144, 1080]);
+    data.formats.push({ ...data.formats[1], format_id:'extra', url:'https://example.test/extra' });
+    seedVod(t, id, data);
+    const request = t.mock.method(globalThis, 'fetch', async url => {
+      if (url.endsWith('/1080')) await new Promise(resolve => setTimeout(resolve, 500));
+      return acceptedMedia(url);
+    });
+    assert.match(await buildMPD(id), /height="144"/);
+    await completedQualities(id, mpdCache.get(id).meta.generation);
+    assert.equal(request.mock.callCount(), 3);
+  });
 
   it('retains bounded alternate video indexes without downloading alternate media segments', async t => {
     const id = 'INDEXTEST01';

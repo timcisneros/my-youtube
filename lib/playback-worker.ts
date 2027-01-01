@@ -60,8 +60,8 @@ class PlaybackWorker {
     let size = 0;
     child.stdout.on('data', (chunk: Buffer) => {
       if (this.child !== child) return;
-      // A single optional array arrives before the authoritative object.
-      // A pipe read can split a frame or combine both frames.
+      // Up to one partial per track kind and one selection can precede
+      // the authoritative object. A pipe read can split or combine frames.
       while (chunk.length) {
         const end = chunk.indexOf(10);
         const part = end < 0 ? chunk : chunk.subarray(0, end + 1);
@@ -76,7 +76,6 @@ class PlaybackWorker {
         if (data[0] === 91) {
           if (!this.hint || data.length > MAX_HINT_BYTES) return failed();
           try { this.hint(data); } catch { return failed(); }
-          this.hint = null;
           continue;
         }
         if (chunk.length) return failed();
@@ -123,13 +122,21 @@ class PlaybackWorker {
       const request = renew ? [id, cookies, 'renew'] : [id, cookies];
       if (onTracks) {
         request.push('tracks');
+        const partials = new Set<string>();
         this.hint = data => {
           const [kind, video, tracks, media] = JSON.parse(data.toString('utf8'));
-          if (kind === 'tracks' && video === id && Array.isArray(tracks)
+          const partial = kind === 'partial';
+          if (!partial) this.hint = null;
+          if (partial && (partials.size >= 2 || !Array.isArray(tracks) || tracks.length !== 1
+            || partials.has(tracks[0]?.ext))) {
+            throw new Error('Unexpected partial track');
+          }
+          if (partial) partials.add(tracks[0]?.ext);
+          if ((partial || kind === 'tracks') && video === id && Array.isArray(tracks)
               && tracks.length <= 32 && tracks.every(validHint)) {
             // Three-element messages are speculative, including all messages
             // from older workers. Only the complete VOD list carries duration.
-            void Promise.resolve(onTracks(tracks, validMedia(media, tracks)
+            void Promise.resolve(onTracks(tracks, !partial && validMedia(media, tracks)
               ? { duration: media.duration, live_status: media.live_status } : undefined)).catch(() => {});
           }
         };

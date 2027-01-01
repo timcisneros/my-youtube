@@ -253,7 +253,7 @@ async function extractViaYtdlp(
       if (workerMode && result) {
         result._playbackMode = workerMode;
         const profile = result._workerProfile as Record<string, number> | undefined;
-        for (const stage of ['extract', 'open', 'cpu', 'initialize', 'initial', 'read', 'embedded', 'formats', 'runtime', 'tracks', 'compact']) {
+        for (const stage of ['extract', 'open', 'cpu', 'initialize', 'initial', 'player', 'read', 'embedded', 'formats', 'runtime', 'tracks', 'compact']) {
           if (Number.isFinite(profile?.[stage])) observeMetric('playback_worker_stage_ms', profile[stage], { mode: workerMode, stage });
         }
         delete result._workerProfile;

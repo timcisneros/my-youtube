@@ -14,6 +14,7 @@ import time
 import yt_dlp
 from yt_dlp.version import __version__
 from yt_dlp.extractor.youtube import YoutubeIE
+from yt_dlp.utils import NO_DEFAULT
 
 
 # Only the public player program is reusable. yt-dlp still gets a new cookie
@@ -153,11 +154,11 @@ def startup_tracks(adaptive):
     # ambiguous, pass all MP4 tracks through to the usual language selector.
     tracks = [stream for stream in adaptive if '/mp4' in stream.get('mimeType', '')]
     audio = [s for s in tracks if s['mimeType'].startswith('audio/')]
-    preferred = [s for s in audio if (s.get('audioTrack') or {}).get('audioIsDefault')
-                 or 'original' in (s.get('audioTrack') or {}).get('displayName', '').lower()]
+    preferred = {id(s) for s in audio if (s.get('audioTrack') or {}).get('audioIsDefault')
+                 or 'original' in (s.get('audioTrack') or {}).get('displayName', '').lower()}
     if preferred:
         tracks = [s for s in tracks if not s['mimeType'].startswith('audio/')
-                  or not s.get('audioTrack') or s in preferred]
+                  or not s.get('audioTrack') or id(s) in preferred]
     return tracks
 
 
@@ -216,13 +217,16 @@ class PlaybackRuntime:
 
         ydl.cache.load = read
 
-    def close(self):
+    def stop_process(self):
         if self.process:
             self.process.kill()
             self.process.wait()
             self.process.stdin.close()
             self.process.stdout.close()
         self.process = self.player = self.cache_entry = None
+
+    def close(self):
+        self.stop_process()
         self.scripts.clear()
         self.script_hint = None
 
@@ -242,7 +246,9 @@ class PlaybackRuntime:
         payload = message[len(prefix):-len(suffix)]
         source = None
         if self.player != player or not self.process or self.process.poll() is not None:
-            self.close()
+            # Starting a new runtime used to discard the public script and
+            # config URL just loaded for it, forcing another network lookup.
+            self.stop_process()
             script = construct(player, True, [])
             if script.count(marker) != 1:
                 raise ValueError('unsupported player template')
@@ -338,9 +344,10 @@ class PlaybackDL(yt_dlp.YoutubeDL):
         return {}
 
 
-def track_hint(video_id, formats, ranges, media=None):
+def track_hint(video_id, formats, ranges, media=None, *, partial=False):
     # The web process applies its normal ladder and language selection. Give
-    # it only usable, time-eligible direct MP4s with known box boundaries.
+    # it only time-eligible direct MP4s. A partial hint can also start an
+    # index scan, but can never supply authoritative metadata.
     tracks = []
     ids = set()
     now = time.time()
@@ -366,16 +373,22 @@ def track_hint(video_id, formats, ranges, media=None):
         key = media_key(str(fmt.get('format_id')).split('-')[0], fmt.get('filesize'))
         if not ranges.get(key):
             media = None
-            continue
+            if not partial:
+                continue
         video |= is_video
         audio |= is_audio
         track = {k: fmt[k] for k in ('url', 'format_id', 'ext', 'width', 'height', 'tbr', 'asr', 'vcodec',
-                                      'acodec', 'format_note', 'language') if k in fmt}
+                                      'acodec', 'format_note', 'language', 'audio_channels', 'fps',
+                                      'dynamic_range', 'language_preference') if k in fmt}
         track['protocol'] = 'https'
-        track['init_range'], track['index_range'] = ranges[key]
+        if ranges.get(key):
+            track['init_range'], track['index_range'] = ranges[key]
         tracks.append(track)
         if len(tracks) > 32:
             return None
+    if partial and len(tracks) == 1:
+        line = json.dumps(['partial', video_id, tracks], separators=(',', ':'))
+        return line if len(line) < 96 * 1024 else None
     if video and audio:
         frame = ['tracks', video_id, tracks]
         # A later subtitle can supply the audio language. Only commit a
@@ -396,6 +409,25 @@ class WorkerIE(PlaybackIE):
     # The app only keeps signed WebVTT URLs. Skip building five other
     # representations of each track during the time-critical request.
     _SUBTITLE_FORMATS = ('vtt',)
+
+    def _configuration_arg(self, key, default=NO_DEFAULT, *, ie_key=None, casesense=False):
+        # The pinned extractor reads the same plain CLI dictionary throughout
+        # initial player lookup and once per format. Avoid generic recursive
+        # traversal for this shape. Keep fresh lists and caller defaults.
+        args = getattr(self._downloader, 'params', {}).get('extractor_args')
+        if isinstance(args, dict) and (ie_key is None or isinstance(ie_key, str)):
+            values = args.get((ie_key or self.ie_key()).lower(), {})
+            if isinstance(values, dict):
+                value = values.get(key)
+                if value is None:
+                    return [] if default is NO_DEFAULT else default
+                if isinstance(value, (list, tuple)):
+                    return list(value) if casesense else [x.lower() for x in value]
+        return super()._configuration_arg(key, default, ie_key=ie_key, casesense=casesense)
+
+    def _extract_player_response(self, *args, **kwargs):
+        with stage(self._downloader, 'player'):
+            return super()._extract_player_response(*args, **kwargs)
 
     def _extract_heatmap(self, data):
         # The player consumes chapters and storyboards, never a heatmap.
@@ -433,9 +465,11 @@ class WorkerIE(PlaybackIE):
             return
 
         # The pinned extractor yields a batch of direct formats, then may
-        # open optional manifests. Send at most one hint before that I/O or
-        # at the end of the batch. Keep iterating for the full result.
+        # open optional manifests. Start one eligible track of each kind as
+        # it appears, then send the usual selection and finish all metadata.
         direct = []
+        offered = set()
+        partial = getattr(ydl, 'send_partial', None)
 
         def offer(complete=False):
             if not direct or not ydl.send_tracks:
@@ -458,6 +492,12 @@ class WorkerIE(PlaybackIE):
             for item in source:
                 if ydl.send_tracks and item.get('url'):
                     direct.append(item)
+                    kind = item.get('ext')
+                    if partial and kind in ('mp4', 'm4a') and kind not in offered:
+                        hint = track_hint(video_id, [item], self.ranges, partial=True)
+                        if hint:
+                            offered.add(kind)
+                            partial(hint)
                 yield item
             offer(complete=True)
         finally:
@@ -564,7 +604,7 @@ FORMAT_FIELDS = frozenset('''
     format_id itag url manifest_url protocol ext container format format_note
     resolution width height fps aspect_ratio vcodec acodec abr vbr tbr asr
     audio_channels target_duration init_range index_range filesize filesize_approx
-    language language_preference quality source_preference preference dynamic_range
+    language language_preference quality source_preference preference dynamic_range available_at has_drm
 '''.split())
 
 
@@ -655,7 +695,7 @@ def timed_startup(ydl, video_id, renew):
     send = getattr(ydl, 'send_tracks', None)
     if send:
         def timed_tracks(data):
-            times['tracks'] = time.monotonic() - started
+            times.setdefault('tracks', time.monotonic() - started)
             send(data)
         ydl.send_tracks = timed_tracks
 
@@ -714,6 +754,7 @@ def serve(args):
                 with PlaybackDL({**request_opts, 'cookiefile': cookie_file}, auto_init=False) as ydl:
                     if hints:
                         ydl.send_tracks = lambda data: print(data, file=output, flush=True)
+                        ydl.send_partial = lambda data: ydl.send_tracks(data)
                     runtime.reuse_player(ydl, cache)
                     info = timed_startup(ydl, video_id, bool(mode))
             if cache:

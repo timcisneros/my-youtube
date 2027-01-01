@@ -12,7 +12,7 @@ const FORMAT_FIELDS = [
   'vcodec', 'acodec', 'abr', 'vbr', 'tbr', 'asr', 'audio_channels',
   'target_duration', 'init_range', 'index_range',
   'filesize', 'filesize_approx', 'language', 'language_preference',
-  'quality', 'source_preference', 'preference', 'dynamic_range',
+  'quality', 'source_preference', 'preference', 'dynamic_range', 'available_at', 'has_drm',
 ] as const;
 
 const TOP_LEVEL_FIELDS = [

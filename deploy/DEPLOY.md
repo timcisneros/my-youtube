@@ -136,15 +136,29 @@ reservation of 208 MiB to reduce paging under pressure. The existing 640 MiB
 limit still applies.
 
 The helper lists formats without planning a download. HTTP connections are
-pooled within each lookup. When the helper finds a compatible on-demand
-audio and video pair, the web process can begin its usual bounded range
-requests while extraction finishes. A provisional probe can be reused only
-for the exact signed URL in the selected formats. On a single web process
+pooled within each lookup. The helper can send one eligible audio and one
+video track independently before the full selection. The web process can
+start bounded range checks or read a missing MP4 index while extraction
+finishes. A provisional probe can be reused only for the exact signed URL
+and matching layout in the selected formats. On a single web process
 with local caches, a complete, unambiguous on-demand track list can start
 playback as soon as both audio and video pass validation. The same worker
 retains its slot and finishes all metadata. Only its full result goes into
 the extraction cache. Chapters and captions can join that pending lookup.
 Live playback, ambiguous audio and shared caches keep the full response path.
+
+If a required track still has no successful response after 400 ms and an
+outbound slot is free, the server can check one equivalent alternative.
+The original continues. This applies to on-demand playback with local
+quality updates. Optional qualities alone never trigger a backup.
+
+The relay shares simultaneous lookups of a hostname, then discards the
+DNS result. The application pools verified tunnels. Use
+`upstream_relay_stage_ms` to separate DNS and TCP setup on the relay,
+TLS negotiation in the app and the wait for response headers. Reused
+tunnels incur only the last stage. Use `playback_partial_probes_total`,
+`playback_track_check_ms` and `playback_backup_checks_total` to see which
+audio and video checks started early, took time or needed an alternative.
 
 When every initial track expires and a standard lookup succeeds, the next
 lookup within one minute starts with that method. Recoveries on two different

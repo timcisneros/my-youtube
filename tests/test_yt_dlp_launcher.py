@@ -14,6 +14,53 @@ launcher = runpy.run_path('/opt/yt-dlp/__main__.py')
 
 
 class LauncherTests(unittest.TestCase):
+    def test_worker_arguments_match_pinned_extractor_and_keep_fresh_lists(self):
+        opts = launcher['worker_options'](['--js-runtimes', 'node'])
+        with launcher['PlaybackDL'](opts, auto_init=False) as ydl:
+            worker = launcher['StartupIE'](ydl)
+            stock = launcher['YoutubeIE'](ydl)
+            for key in ['formats', 'player_client', 'player_skip', 'absent']:
+                for params in [{}, {'casesense': True}, {'ie_key': 'Youtube'}, {'ie_key': 'other'}]:
+                    result = worker._configuration_arg(key, **params)
+                    self.assertEqual(result, stock._configuration_arg(key, **params))
+                    result.append('changed')
+                    self.assertEqual(worker._configuration_arg(key, **params), stock._configuration_arg(key, **params))
+            default = ['NoChange']
+            self.assertIs(worker._configuration_arg('absent', default), default)
+
+    def test_partial_hints_are_independent_bounded_and_never_authoritative(self):
+        from types import SimpleNamespace
+        events = []
+        def send(line):
+            events.append(json.loads(line))
+
+        video = dict(format_id='137', url='https://a.googlevideo.com/v', height=1080,
+                     filesize=99, ext='mp4', vcodec='avc1', acodec='none', tbr=2500)
+        audio = dict(format_id='140', url='https://a.googlevideo.com/a', language='es',
+                     filesize=50, ext='m4a', acodec='mp4a', vcodec='none', tbr=128)
+
+        def formats(*args):
+            yield dict(audio, available_at=time.time() + 60)
+            yield dict(video, has_drm=True)
+            self.assertFalse(events)
+            yield audio
+            self.assertEqual([event[2][0]['format_id'] for event in events], ['140'])
+            yield dict(audio, format_id='139')
+            yield video
+            self.assertEqual([event[2][0]['format_id'] for event in events], ['140', '137'])
+            yield {}
+
+        ydl = SimpleNamespace(send_partial=send, send_tracks=send)
+        ie = launcher['StartupIE'](ydl)
+        ie.ranges = {('137', '99'): ('0-1', '2-3')}
+        with patch.object(launcher['YoutubeIE'], '_extract_formats_and_subtitles', formats):
+            result = list(ie._extract_formats_and_subtitles('oneVID00001', [], {}, 'not_live', 55))
+        self.assertEqual(len(result), 6)
+        self.assertEqual([e[0] for e in events], ['partial', 'partial'])
+        self.assertTrue(all(len(e) == 3 for e in events))
+        self.assertNotIn('index_range', events[0][2][0])
+        self.assertEqual(events[1][2][0]['index_range'], '2-3')
+
     def test_standard_decodes_each_watch_object_in_place_and_retains_fallback(self):
         with launcher['PlaybackDL']({'quiet': True}, auto_init=False) as ydl:
             ordinary = launcher['YoutubeIE'](ydl)
@@ -426,7 +473,11 @@ class LauncherTests(unittest.TestCase):
         runtime = launcher['PlaybackRuntime']()
         try:
             import json
+            runtime.scripts = {'public': 'program'}
+            runtime.script_hint = ('public', 100)
             first = runtime.call(provider, construct, 'fixture', ['one'])
+            self.assertEqual(runtime.scripts, {'public': 'program'})
+            self.assertEqual(runtime.script_hint, ('public', 100))
             pid = runtime.process.pid
             second = runtime.call(provider, construct, 'fixture', ['two'])
             self.assertEqual(runtime.process.pid, pid)

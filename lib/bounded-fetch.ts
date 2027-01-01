@@ -3,7 +3,8 @@
  * deadlines. Native fetch resolves as soon as headers arrive, which otherwise
  * lets a stalled JSON/image body pin a request indefinitely.
  */
-import { fetch as undiciFetch, ProxyAgent, type RequestInit as UndiciRequestInit } from 'undici';
+import { AsyncLocalStorage } from 'node:async_hooks';
+import { Client, Pool, fetch as undiciFetch, ProxyAgent, type buildConnector, type RequestInit as UndiciRequestInit } from 'undici';
 import { incrementMetric, observeMetric } from './performance-metrics.js';
 import { runtimeConfig } from './runtime-config.js';
 import { parseJsonBuffer } from './upstream-parser.js';
@@ -20,15 +21,71 @@ interface TransientRetryOptions {
   signal?: AbortSignal;
 }
 
+// Each CONNECT is independent, even when four formats use the same origin.
+// Only the private relay sees DNS/TCP. The web process negotiates TLS and
+// may send many requests over the resulting connection.
+const dialing = new AsyncLocalStorage<{ host: string; established?: number }>();
+function relayTime(host: string, stage: string, elapsed: number) {
+  observeMetric('upstream_relay_stage_ms', elapsed, { host, stage });
+}
+
 const youtubeProxy = runtimeConfig.streaming.youtubeProxyUrl
   ? new ProxyAgent({
       uri: runtimeConfig.streaming.youtubeProxyUrl,
       connections: runtimeConfig.streaming.originConnections,
+      // Keep tunnels through the gap between preparation and playback,
+      // retiring idle connections before the relay's 60 second limit.
+      keepAliveTimeout: 30_000,
+      keepAliveMaxTimeout: 50_000,
+      clientFactory(origin, options) {
+        return new Pool(origin, options).compose(dispatch => (params, handler) => {
+          const attempt = dialing.getStore();
+          const upgrade = handler.onRequestUpgrade;
+          if (attempt && upgrade) handler.onRequestUpgrade = function (controller, status, headers, socket) {
+            if (status === 200) {
+              attempt.established = performance.now();
+              const timing = headers?.['server-timing'];
+              const match = typeof timing === 'string' && /^dns;dur=(\d+\.\d+), tcp;dur=(\d+\.\d+)$/.exec(timing);
+              if (match) {
+                relayTime(attempt.host, 'dns', Number(match[1]));
+                relayTime(attempt.host, 'tcp', Number(match[2]));
+              }
+            }
+            upgrade.call(this, controller, status, headers, socket);
+          };
+          return dispatch(params, handler);
+        });
+      },
+      factory(origin, options) {
+        const opts = options as Pool.Options;
+        const connect = opts.connect as buildConnector.connector;
+        const host = upstreamHostLabel(new URL(origin).hostname);
+        const timed: buildConnector.connector = (params, done) => {
+          const attempt = { host, established: 0 };
+          dialing.run(attempt, () => connect(params, (...args) => {
+            if (!args[0] && attempt.established) relayTime(host, 'tls', performance.now() - attempt.established);
+            done(...args);
+          }));
+        };
+        return opts.connections === 1 ? new Client(origin, { ...opts, connect: timed })
+          : new Pool(origin, { ...opts, connect: timed });
+      },
     }).compose(dispatch => (options, handler) => {
       // Check each origin, including redirects, before opening a tunnel.
       if (!options.origin || !isYouTubeUpstream(new URL(options.origin))) {
         throw new Error('Redirect outside YouTube upstream origins');
       }
+      const host = upstreamHostLabel(new URL(options.origin).hostname);
+      const start = handler.onRequestStart, headers = handler.onResponseStart;
+      let sent = 0;
+      handler.onRequestStart = function (...args) {
+        sent = performance.now();
+        start?.apply(this, args);
+      };
+      handler.onResponseStart = function (...args) {
+        if (sent && args[1] >= 200) relayTime(host, 'response', performance.now() - sent);
+        headers?.apply(this, args);
+      };
       return dispatch(options, handler);
     })
   : null;

@@ -23,6 +23,7 @@ import {
   hlsCache,
   dedup,
   fetchWithConnTimeout,
+  getOutboundMediaState,
   CACHE_TTL,
   selectBestHlsFormat,
   playbackIdle,
@@ -120,7 +121,11 @@ async function probeMP4Ranges(url, headers, signal?: AbortSignal, onExpired?: ()
         await resp.body?.cancel().catch(() => {});
         return null;
       }
-      return await readBodyBounded(resp, Math.max(64 * 1024, size), 'mp4-probe-response-too-large');
+      const data = await readBodyBounded(resp, Math.max(64 * 1024, size), 'mp4-probe-response-too-large');
+      if (!start && resp.status === 206 && data.length <= size) {
+        captureStartupBytes(url, new Response(new Uint8Array(data), { status: 206, headers: resp.headers }), size);
+      }
+      return data;
     } finally {
       clearTimeout(timeout);
     }
@@ -569,48 +574,95 @@ function selectStartupProbeFormats(videoFormats, audioFormats, language) {
   return { videos, audios };
 }
 
+// A reserve used before the original finishes must be interchangeable.
+// Never switch to a dub, descriptive audio, DRC or a smaller video.
+function equivalentTrack(primary, candidate) {
+  if (!candidate.url?.startsWith('https://') || candidate.url === primary.url
+    || [primary, candidate].some(f => f.has_drm || Number(f.available_at || 0) > Date.now() / 1000)
+    || candidate.ext !== primary.ext || candidate.vcodec !== primary.vcodec || candidate.acodec !== primary.acodec
+    || !(Number(candidate.tbr) >= Number(primary.tbr) && Number(primary.tbr) > 0)
+    || /damaged|missing pot/i.test(candidate.format_note || '')) return false;
+  if (primary.ext === 'mp4') {
+    return /^avc1/i.test(primary.vcodec) && primary.height > 0 && primary.height === candidate.height
+      && primary.width === candidate.width && primary.fps === candidate.fps
+      && primary.dynamic_range === candidate.dynamic_range;
+  }
+  return /^mp4a/i.test(primary.acodec) && candidate.language === primary.language
+    && candidate.language_preference === primary.language_preference
+    && candidate.audio_channels === primary.audio_channels && candidate.asr === primary.asr
+    && candidate.format_note === primary.format_note;
+}
+
+async function checkTrack(f, layout, warm: boolean | undefined, signal?: AbortSignal) {
+  const started = performance.now();
+  const kind = f.ext === 'mp4' ? 'video' : 'audio';
+  try {
+    if (layout) {
+      const status = await validateDirectMP4Source(f, warm === undefined ? 0 : validationPrefix(f, warm), 5000, signal);
+      return { status, ranges: status === 'ready' ? layout : null };
+    }
+    let expired = false;
+    const ranges = await probeMP4Ranges(f.url, sanitizeHeaders(f.http_headers), signal, () => { expired = true; });
+    return { status: ranges ? 'ready' : expired ? 'expired' : 'unknown', ranges };
+  } catch (error) {
+    if (!signal?.aborted && error?.name !== 'AbortError') incrementMetric('playback_track_errors_total', { kind });
+    return { status: 'unknown', ranges: null };
+  } finally {
+    observeMetric('playback_track_check_ms', performance.now() - started, { kind, mode: layout ? 'direct' : 'index' });
+  }
+}
+
 // A provisional hint can only warm matching URLs. After the worker finishes
 // enumerating an unambiguous VOD selection it can also supply its duration
 // and live status. Only a validated pair from that list may start playback.
 function earlyMediaProbes(signal?: AbortSignal) {
   const pending = new Map<string, {
     controller: AbortController;
-    result: ReturnType<typeof validateDirectMP4Source>;
+    layout: ReturnType<typeof sourceMP4Ranges>;
+    result: ReturnType<typeof checkTrack>;
   }>();
   let startedAt = 0;
   const start: TrackListener = (tracks, media) => {
-    if (signal?.aborted || verificationDeadline() || startedAt) return;
+    if (signal?.aborted || verificationDeadline()) return;
     const { videos, audios } = selectStartupProbeFormats(
       tracks.filter(f => f.ext === 'mp4'), tracks.filter(f => f.ext === 'm4a'), null,
     );
-    if (!videos.length || !audios.length) return;
-    startedAt = performance.now();
+    if (!videos.length && !audios.length) return;
+    startedAt ||= performance.now();
     const first = startupVideoFormat(videos);
     for (const f of [first, ...audios, ...videos]) {
-      if (pending.has(f.url)) continue;
+      if (!f || pending.has(f.url)) continue;
       const controller = new AbortController();
       const requestSignal = signal ? AbortSignal.any([signal, controller.signal]) : controller.signal;
-      const bytes = validationPrefix(f, f === first || f === audios[0]);
-      const result = validateDirectMP4Source(f, bytes, 5000, requestSignal);
-      pending.set(f.url, { controller, result });
+      const layout = sourceMP4Ranges(f);
+      const result = checkTrack(f, layout, f === first || f === audios[0], requestSignal);
+      pending.set(f.url, { controller, result, layout });
+      if (tracks.length === 1) incrementMetric('playback_partial_probes_total', { kind: f.ext === 'mp4' ? 'video' : 'audio' });
     }
-    if (!media || hasRedis() || hasCacheRedis() || runtimeConfig.cluster.workerCount !== 1
+    if (!media || !videos.length || !audios.length || hasRedis() || hasCacheRedis() || runtimeConfig.cluster.workerCount !== 1
       || !tracks.every(sourceMP4Ranges)) return;
     const accepted = (formats: typeof tracks) => Promise.any(formats.map(async f => {
-      if (await pending.get(f.url)?.result !== 'ready') throw new Error('track-unavailable');
+      if ((await get(f))?.status !== 'ready') throw new Error('track-unavailable');
     }));
     return Promise.all([accepted(audios), accepted(videos)]).then(() => !signal?.aborted, () => false);
   };
+  function get(f) {
+    const entry = pending.get(f.url);
+    const layout = sourceMP4Ranges(f);
+    if (entry && entry.layout?.initRange === layout?.initRange && entry.layout?.indexRange === layout?.indexRange) {
+      return entry.result;
+    }
+  }
   function retain(formats = []) {
     if (!pending.size) return;
     for (const [url, probe] of pending) {
-      if (formats.some(f => f.url === url && sourceMP4Ranges(f))) continue;
+      if (formats.some(f => f.url === url && get(f) !== undefined)) continue;
       probe.controller.abort();
       pending.delete(url);
     }
     if (pending.size) observeMetric('playback_media_head_start_ms', performance.now() - startedAt);
   }
-  return { start, retain, get: (url: string) => pending.get(url)?.result };
+  return { start, retain, get };
 }
 
 async function mapWithConcurrency(items, concurrency, fn) {
@@ -1076,24 +1128,12 @@ async function buildMPD(videoId, options: {
         const probeKey = videoId + ':' + f.format_id;
         const sourceRanges = sourceMP4Ranges(f) || mp4ProbeCache.get(probeKey);
         probedFormatsCount++;
-        if (sourceRanges) {
-          const bytes = !isLive && priority !== 'background' ? validationPrefix(f, warmTracks.has(f)) : 0;
-          const status = await (early?.get(f.url) ?? validateDirectMP4Source(f, bytes, 5000, signal));
-          if (status === 'expired') expired.add(f);
-          if (status !== 'ready') return;
-          rangeMap[f.format_id] = sourceRanges;
-          mp4ProbeCache.set(probeKey, sourceRanges);
-        } else {
-          try {
-            const ranges = await probeMP4Ranges(f.url, sanitizeHeaders(f.http_headers), signal, () => expired.add(f));
-            if (!ranges) return;
-            rangeMap[f.format_id] = ranges;
-            mp4ProbeCache.set(probeKey, ranges);
-          } catch (e) {
-            if (e.name !== 'AbortError') console.warn('[stream %s] probe failed for %s:', videoId, f.format_id, e.message);
-            return;
-          }
-        }
+        const warm = !isLive && priority !== 'background' ? warmTracks.has(f) : undefined;
+        const { status, ranges } = await (early?.get(f) ?? checkTrack(f, sourceRanges, warm, signal));
+        if (status === 'expired') expired.add(f);
+        if (!ranges) return;
+        rangeMap[f.format_id] = ranges;
+        mp4ProbeCache.set(probeKey, ranges);
         if (f.ext === 'mp4') wakeVideo();
         if (canExtend && manifestFormats.some(f => valid(f) && /^avc1/i.test(f.vcodec))
           && manifestFormats.some(f => valid(f) && /^mp4a/i.test(f.acodec))) wakePair();
@@ -1103,14 +1143,41 @@ async function buildMPD(videoId, options: {
       const probeFormats = formats => mapWithConcurrency(formats, 4, probe);
       const initialVideos = probeFormats(selected.videos);
       const initialAudio = probeFormats(selected.audios);
+      // One extra request at most per stalled VOD selection. The original
+      // continues, so it can still win or join the completed quality list.
+      let backup: { audio: boolean; format: typeof manifestFormats[number]; done: Promise<void> };
+      const finished = new Set<boolean>();
+      const timer = canExtend && setTimeout(() => {
+        const { active, waiting, limit } = getOutboundMediaState();
+        if (signal?.aborted || verificationDeadline() || expired.size || waiting || active >= limit) return;
+        for (const audio of [true, false]) {
+          const first = audio ? selected.audios : selected.videos;
+          if (finished.has(audio) || first.some(valid)) continue;
+          const format = (audio ? mp4Audio : mp4Video).find(f => !initial.has(f.format_id)
+            && !manifestFormats.some(other => other.url === f.url)
+            && first.some(primary => equivalentTrack(primary, f)));
+          if (!format) continue;
+          initial.add(format.format_id);
+          manifestFormats.push(format);
+          warmTracks.add(format);
+          incrementMetric('playback_backup_checks_total', { kind: audio ? 'audio' : 'video' });
+          backup = { audio, format, done: probe(format) };
+          break;
+        }
+      }, 400);
       const allExpired = () => selected.videos.every(f => expired.has(f))
-        && selected.audios.every(f => expired.has(f));
+        && selected.audios.every(f => expired.has(f)) && (!backup || expired.has(backup.format));
       const earlyRenew = () => !renew && !forceRefresh && !isLive && priority !== 'background'
         && !verificationDeadline() && allExpired()
         && (info._playbackMode === 'quick' || (!info._playbackMode && !selectProgressiveFormats(allFmts).length))
         && !selectBestHlsFormat(info.formats || [], info.language);
       const probeTrack = async (first, pool, audio: boolean) => {
         await (audio ? initialAudio : initialVideos);
+        finished.add(audio);
+        if (backup?.audio === audio) {
+          await backup.done;
+          if (valid(backup.format)) return;
+        }
         if (first.some(valid)) return;
         if (first.every(f => expired.has(f))) {
           // A single good video is enough to start audio recovery, even
@@ -1132,7 +1199,7 @@ async function buildMPD(videoId, options: {
       const allProbes = Promise.all([
         probeTrack(selected.audios, mp4Audio, true),
         probeTrack(selected.videos, mp4Video, false),
-      ]).then(() => { complete = true; });
+      ]).finally(() => { if (timer) clearTimeout(timer); }).then(() => { complete = true; });
       if (canExtend) {
         // Coalesce responses already in the same event-loop turn.
         await Promise.race([allProbes, pairReady.then(() => new Promise<void>(resolve => setImmediate(resolve)))]);

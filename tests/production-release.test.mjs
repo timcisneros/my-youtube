@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
-import { execFileSync, spawnSync } from 'node:child_process';
+import { execFileSync, execFile, spawnSync } from 'node:child_process';
+import { promisify } from 'node:util';
+import { createServer as httpsServer } from 'node:https';
 import { chmodSync, copyFileSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { once } from 'node:events';
 import { request } from 'node:http';
@@ -211,7 +213,60 @@ test('the private relay forwards only YouTube HTTPS tunnels over IPv6', async t 
   const packet = once(tunnel.socket, 'data');
   tunnel.socket.write('media');
   assert.equal((await packet)[0].toString(), 'media');
-  assert.deepEqual(destinations, [{ port: 443, host: 'r1.googlevideo.com', family: 6 }]);
+  assert.deepEqual(destinations.map(({ host, port, family }) => ({ host, port, family })),
+    [{ port: 443, host: 'r1.googlevideo.com', family: 6 }]);
+});
+
+test('relay shares concurrent lookups only and retries after DNS failure', {timeout:5000}, async t => {
+  let calls = 0, settle, connections = 0;
+  const port = await listenLocally(t, createYouTubeIpv6Relay(options => {
+    const upstream = new Socket();
+    options.lookup(options.host, {family:6}, error => upstream.destroy(error || new Error('fixture')));
+    if (++connections >= 2) settle(new Error('dns'));
+    return upstream;
+  }, () => new Promise((_, reject) => { calls++; settle = reject; })));
+  const pending = [openTunnel(port, 'r1.googlevideo.com:443'), openTunnel(port, 'r1.googlevideo.com:443')];
+  for (const result of await Promise.all(pending)) {
+    result.socket.destroy();
+    assert.equal(result.status, 502);
+  }
+  assert.equal(calls, 1);
+  (await openTunnel(port, 'r1.googlevideo.com:443')).socket.destroy();
+  assert.equal(calls, 2);
+});
+
+test('two HTTPS media requests reuse a verified tunnel and measure each phase', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'relay-tls-'));
+  t.after(() => rmSync(dir, { recursive:true, force:true }));
+  const key = join(dir, 'key.pem'), cert = join(dir, 'cert.pem');
+  execFileSync('openssl', ['req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-keyout', key, '-out', cert,
+    '-days', '1', '-subj', '/CN=fixture.googlevideo.com', '-addext', 'subjectAltName=DNS:fixture.googlevideo.com'],
+  { stdio:'ignore' });
+  const origin = await listenLocally(t, httpsServer({ key:readFileSync(key), cert:readFileSync(cert) },
+    (_, response) => response.end('media')));
+  let tunnels = 0;
+  const port = await listenLocally(t, createYouTubeIpv6Relay(options => {
+    assert.equal(options.host, 'fixture.googlevideo.com');
+    tunnels++;
+    return connect({ port:origin, host:'127.0.0.1' });
+  }));
+  const { stdout } = await promisify(execFile)(process.execPath, ['--import', 'tsx', '--eval', `
+    const {fetchUpstream, closeYouTubeUpstream} = await import('./lib/bounded-fetch.ts');
+    const {renderPerformanceMetrics} = await import('./lib/performance-metrics.ts');
+    for (let i = 0; i < 2; i++) {
+      const response = await fetchUpstream('https://fixture.googlevideo.com/v?private-test');
+      if (await response.text() !== 'media') throw Error('empty');
+    }
+    await closeYouTubeUpstream();
+    console.log(renderPerformanceMetrics());
+  `], {cwd:repositoryRoot, timeout:15000, env:{ ...process.env, NODE_EXTRA_CA_CERTS:cert,
+    YOUTUBE_UPSTREAM_PROXY_URL:'http://127.0.0.1:' + port, UNDICI_CONNECTIONS:'1' }});
+  assert.equal(tunnels, 1);
+  for (const stage of ['dns', 'tcp', 'tls', 'response']) {
+    assert.ok(stdout.includes('upstream_relay_stage_ms_count{host="youtube_media",stage="' + stage + '"} '
+      + (stage === 'response' ? 2 : 1)), stage);
+  }
+  assert.doesNotMatch(stdout, /private-test|fixture\.googlevideo/);
 });
 
 test('the private relay reports an IPv6 connection failure without direct fallback', async t => {
