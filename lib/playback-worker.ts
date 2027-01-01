@@ -66,7 +66,7 @@ class PlaybackWorker {
     this.pending?.(null);
   }
 
-  extract(id: string, cookies: string, timeoutMs: number, signal?: AbortSignal): Promise<Buffer | null> {
+  extract(id: string, cookies: string, timeoutMs: number, signal?: AbortSignal, renew = false): Promise<Buffer | null> {
     if (this.pending || signal?.aborted || timeoutMs <= 0) return Promise.resolve(null);
     this.start();
     return new Promise(resolve => {
@@ -79,7 +79,7 @@ class PlaybackWorker {
         signal?.removeEventListener('abort', abort);
         resolve(data);
       };
-      this.child!.stdin.write(JSON.stringify([id, cookies]) + '\n');
+      this.child!.stdin.write(JSON.stringify(renew ? [id, cookies, 'renew'] : [id, cookies]) + '\n');
     });
   }
 }

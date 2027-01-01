@@ -372,6 +372,52 @@ test('watch ratings show the selected thumb and switch back to outlines when cle
   }
 });
 
+test('phone watch details keep ratings by the channel and make room for tags on demand', async ({ browser }) => {
+  const html = await renderAppPage('player/video-container', null, {
+    video: {
+      videoId: 'MOBILETEST1', title: 'A long video title that wraps onto a second line',
+      channelId: 'UC123', channelTitle: 'AnUnusuallyLongChannelNameThatMustTruncate',
+      subscriberCount: '590K', viewCount: 4109, likeCount: 585, publishedAt: '2026-12-28',
+      categoryId: '24', categoryTitle: 'Entertainment', description: 'Test description',
+    },
+    currentRating: 0, tags: [],
+  }, { mainClass: 'player-page' });
+  const context = await browser.newContext(PHONE_CONTEXT);
+  const page = await context.newPage();
+  try {
+    await page.route('**/api/**', route => route.fulfill({ json: {} }));
+    await page.route('**/api/tags', route => route.fulfill({ json: { ok: true, tag: 'example' } }));
+    await mountHtmlWithStyles(page, html);
+    await page.addScriptTag({ path: 'public/app.js' });
+    await page.evaluate(() => { document.querySelector('#player-transcript').hidden = false; });
+    const input = page.locator('.tag-form input');
+    for (const width of [320, 390, 430]) {
+      await page.setViewportSize({ width, height: 844 });
+      const channel = await page.locator('.player-channel-row').boundingBox();
+      const rating = await page.locator('.player-rating').boundingBox();
+      expect(Math.abs(channel.y + channel.height / 2 - rating.y - rating.height / 2)).toBeLessThan(1);
+      expect(channel.x + channel.width).toBeLessThan(rating.x);
+      expect(rating.x + rating.width).toBeLessThanOrEqual(width);
+      const transcript = await page.locator('#player-transcript').boundingBox();
+      expect(transcript.y + transcript.height).toBeLessThan((await page.locator('#player-queue').boundingBox()).y);
+      await expect(input).toBeHidden();
+    }
+    await page.getByRole('button', { name: '+ Tag' }).tap();
+    await expect(input).toBeFocused();
+    await input.fill('example');
+    await page.locator('.tag-form button').tap();
+    await expect(page.locator('.tag-badge')).toContainText('example');
+    await page.getByRole('button', { name: 'Cancel' }).tap();
+    await expect(input).toBeHidden();
+    await expect(page.locator('.tag-badge')).toBeVisible();
+    await page.locator('#player-description summary').tap();
+    await expect(page.locator('#player-category')).toHaveAttribute('href', '/explore?uploadCategory=24');
+    await expect(page.locator('#player-category')).toBeVisible();
+  } finally {
+    await context.close();
+  }
+});
+
 test('watch page player fits all controls at 360px, opens bottom-sheet menus, and supports touch tap & scrubbing', async ({ browser }) => {
   const videoContainerTemplate = readFileSync('views/player/video-container.ejs', 'utf8');
   expect(videoContainerTemplate).toContain('playsinline');
@@ -589,21 +635,13 @@ test('watch page player fits all controls at 360px, opens bottom-sheet menus, an
 
     // Touch tap on playing video hides visible controls WITHOUT pausing, and next touch tap reveals WITHOUT pausing
     await expect(page.locator('.player-controls-container')).toHaveAttribute('shown', '');
-    await page.locator('#player').evaluate((video) => {
-      const touch = new Touch({ identifier: 1, target: video, clientX: 180, clientY: 100 });
-      video.dispatchEvent(new TouchEvent('touchstart', { bubbles: true, cancelable: true, touches: [touch], targetTouches: [touch], changedTouches: [touch] }));
-      video.dispatchEvent(new TouchEvent('touchend', { bubbles: true, cancelable: true, touches: [], targetTouches: [], changedTouches: [touch] }));
-      video.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, clientX: 180, clientY: 100 }));
-    });
+    const player = await page.locator('#player-container').boundingBox();
+    const tapVideo = () => page.touchscreen.tap(player.x + player.width / 2, player.y + player.height / 3);
+    await tapVideo();
     await expect(page.locator('.player-controls-container')).not.toHaveAttribute('shown', '');
     expect(await page.evaluate(() => window.__mobileTest.pauseCalls)).toBe(0);
 
-    await page.locator('#player').evaluate((video) => {
-      const touch = new Touch({ identifier: 2, target: video, clientX: 180, clientY: 100 });
-      video.dispatchEvent(new TouchEvent('touchstart', { bubbles: true, cancelable: true, touches: [touch], targetTouches: [touch], changedTouches: [touch] }));
-      video.dispatchEvent(new TouchEvent('touchend', { bubbles: true, cancelable: true, touches: [], targetTouches: [], changedTouches: [touch] }));
-      video.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, clientX: 180, clientY: 100 }));
-    });
+    await tapVideo();
     await expect(page.locator('.player-controls-container')).toHaveAttribute('shown', '');
     expect(await page.evaluate(() => window.__mobileTest.pauseCalls)).toBe(0);
 
@@ -612,11 +650,16 @@ test('watch page player fits all controls at 360px, opens bottom-sheet menus, an
       const track = bar.querySelector('.seek-track-row').getBoundingClientRect();
       const startX = track.left + track.width * 0.25;
       const endX = track.left + track.width * 0.5;
-      const t1 = new Touch({ identifier: 3, target: bar, clientX: startX, clientY: track.top + 2 });
-      const t2 = new Touch({ identifier: 3, target: bar, clientX: endX, clientY: track.top + 2 });
-      bar.dispatchEvent(new TouchEvent('touchstart', { bubbles: true, cancelable: true, touches: [t1], targetTouches: [t1], changedTouches: [t1] }));
-      document.dispatchEvent(new TouchEvent('touchmove', { bubbles: true, cancelable: true, touches: [t2], targetTouches: [t2], changedTouches: [t2] }));
-      document.dispatchEvent(new TouchEvent('touchend', { bubbles: true, cancelable: true, touches: [], targetTouches: [], changedTouches: [t2] }));
+      // WebKit does not expose a constructible Touch for synthetic drags.
+      function drag(target, type, clientX) {
+        const point = { identifier: 3, target: bar, clientX, clientY: track.top + 2 };
+        const touches = type === 'touchend' ? [] : [point];
+        const event = new Event(type, { bubbles: true, cancelable: true });
+        target.dispatchEvent(Object.assign(event, { touches, targetTouches: touches, changedTouches: [point] }));
+      }
+      drag(bar, 'touchstart', startX);
+      drag(document, 'touchmove', endX);
+      drag(document, 'touchend', endX);
       return window.__mobileTest.committedSeeks.at(-1);
     });
     expect(scrubbedTime).toBeGreaterThan(2100);

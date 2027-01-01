@@ -140,6 +140,14 @@ class LauncherTests(unittest.TestCase):
                 next((directory / section).glob('player*.json')).unlink()
                 self.assertIsNone(ydl.cache.load(section, key))
 
+    def test_renewal_uses_standard_metadata_and_client_selection(self):
+        options = launcher['worker_options']
+        args = ['--js-runtimes', 'node']
+        self.assertIn('player_skip', options(args)['extractor_args']['youtube'])
+        renewal = options(args, renew=True)['extractor_args']['youtube']
+        self.assertNotIn('player_skip', renewal)
+        self.assertNotIn('player_client', renewal)
+
     def test_worker_uses_fresh_jars_and_recovers_from_invalid_requests(self):
         import io
         import json
@@ -148,19 +156,19 @@ class LauncherTests(unittest.TestCase):
         with TemporaryDirectory() as root, patch.dict(os.environ, XDG_CACHE_HOME=root):
             first, second = root + '/one', root + '/two'
             ids = ['oneVID00001', 'twoVID00002']
-            body = '\n'.join(['bad request', json.dumps([ids[0], first]), json.dumps([ids[1], second])])
+            body = '\n'.join(['bad request', json.dumps([ids[0], first]), json.dumps([ids[1], second, 'renew'])])
             results = io.StringIO()
             jars = []
 
-            def fake(ydl, video):
+            def fake(ydl, video, renew=False):
                 jars.append(ydl.cookiejar)
-                return {'id': video}
+                return {'id': video, 'renew': renew}
 
             with patch.object(sys, 'stdin', io.StringIO(body)), patch.object(sys, 'stdout', results), \
                     patch.dict(launcher['serve'].__globals__, startup_info=fake):
                 launcher['serve'](['--js-runtimes', 'node'])
             self.assertEqual(list(map(json.loads, results.getvalue().splitlines())),
-                             [None, {'id': ids[0]}, {'id': ids[1]}])
+                             [None, {'id': ids[0], 'renew': False}, {'id': ids[1], 'renew': True}])
             self.assertIsNot(jars[0], jars[1])
 
     def test_sandbox_reuses_program_without_retaining_globals(self):

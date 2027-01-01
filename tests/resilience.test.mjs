@@ -18,6 +18,7 @@ import {
   dedup,
   fetchWithConnTimeout,
   getOutboundMediaState,
+  extractionInflight, formatCache, mpdCache, urlLookup,
   hlsCache,
   runYtdlpTaskWithAdmission,
 } from '../routes/stream/shared.js';
@@ -27,7 +28,9 @@ import { listAvailableSubtitleTracks } from '../routes/stream/subtitles.js';
 import { mountHlsRoutes } from '../routes/stream/hls.js';
 import { channelHandleFromEndpoint, channelHandleFromUrl, normalizeChannelHandle } from '../lib/channel-handle.js';
 import { normalizeInnertubePlayerResponse } from '../lib/innertube-player.js';
-import { isCurrentManifestShape, selectProgressiveFormats, sourceMP4Ranges } from '../routes/stream/mpd.js';
+import { buildMPD, isCurrentManifestShape, selectProgressiveFormats, sourceMP4Ranges } from '../routes/stream/mpd.js';
+import { startupRange } from '../routes/stream/startup-bytes.js';
+import { getWatchChapters } from '../youtube/chapters.js';
 import { mapExploreCandidateSignalRows } from '../lib/explore-candidate-signals.js';
 import { mapExploreUserSignalRows } from '../lib/explore-user-signals.js';
 import { acquireRedisSemaphore } from '../lib/distributed-semaphore.js';
@@ -212,6 +215,46 @@ describe('Progressive rendition discovery', () => {
     ]);
   });
 
+  it('renews rejected progressive URLs once before publication and serves the WebKit probe locally', async (t) => {
+    const videoId = 'WEBKITTEST1';
+    const source = name => ({
+      duration: 600,
+      formats: [{ format_id: '18', height: 360, ext: 'mp4', vcodec: 'avc1', acodec: 'mp4a',
+        url: 'https://example.test/' + name }],
+    });
+    const calls = [];
+    t.mock.method(globalThis, 'fetch', async (url, init) => {
+      calls.push([url, init.headers.Range]);
+      if (url.endsWith('/stale')) return new Response(null, { status: 403 });
+      return new Response('test', { status: 206,
+        headers: { 'content-type': 'video/mp4', 'content-range': 'bytes 0-3/4' } });
+    });
+    const key = 'refresh:rich:' + videoId;
+    try {
+      formatCache.set(videoId, { data: source('stale'), expires: Date.now() + 10000 });
+      extractionInflight.set(key, Promise.resolve(source('fresh')));
+      const [first, second] = await Promise.all([buildMPD(videoId), buildMPD(videoId)]);
+      assert.deepStrictEqual(first, second);
+      assert.equal(first.source.type, 'progressive');
+      const url = urlLookup.get(videoId + ':18').url;
+      assert.equal(url, 'https://example.test/fresh');
+      assert.equal(await (await startupRange(url, 'bytes=0-1')).text(), 'te');
+      assert.deepStrictEqual(calls.map(([u]) => u), ['https://example.test/stale', url]);
+      assert.match(calls[1][1], /^bytes=0-\d+$/);
+      mpdCache.delete(videoId);
+      formatCache.set(videoId, { data: source('stale'), expires: Date.now() + 10000 });
+      extractionInflight.set(key, Promise.resolve(source('stale')));
+      assert.equal(await buildMPD(videoId), null);
+      assert.equal(mpdCache.has(videoId), false);
+      assert.equal(calls.length, 4);
+    } finally {
+      extractionInflight.delete(key);
+      formatCache.delete(videoId);
+      mpdCache.delete(videoId);
+      urlLookup.delete(videoId + ':18');
+    }
+  });
+
   it('invalidates cached progressive manifests that predate the rendition ladder', () => {
     assert.strictEqual(isCurrentManifestShape({ progressive: '/api/stream/video/progressive' }), false);
     assert.strictEqual(isCurrentManifestShape({
@@ -229,6 +272,35 @@ describe('Progressive rendition discovery', () => {
       source: { type: 'progressive', url: '/api/stream/video/fmt/18', variants: [] },
     }), false);
     assert.strictEqual(isCurrentManifestShape({ hls: '/api/stream/video/hls.m3u8' }), true);
+  });
+});
+
+describe('Watch chapters', () => {
+  it('reads automatic watch-page chapters independently of playback and shares the lookup', async (t) => {
+    const videoId = 'CHAPTERTEST';
+    const marker = (timeRangeStartMillis, title) => ({ chapterRenderer: { timeRangeStartMillis, title } });
+    const markersMap = [
+      { key: 'HEATSEEKER', value: {} },
+      { key: 'AUTO_CHAPTERS', value: { chapters: [
+        marker(0, { simpleText: 'Intro' }), marker(642240, { runs: [{ text: 'Second' }] }),
+        marker(642240, { simpleText: 'Duplicate' }), marker(-1, { simpleText: 'Invalid' }),
+      ] } },
+    ];
+    const data = { currentVideoEndpoint: { watchEndpoint: { videoId } },
+      playerOverlays: { playerOverlayRenderer: { decoratedPlayerBarRenderer: {
+        decoratedPlayerBarRenderer: { playerBar: { multiMarkersPlayerBarRenderer: { markersMap } } },
+      } } } };
+    const request = t.mock.method(globalThis, 'fetch', async () =>
+      new Response('<script>var ytInitialData = ' + JSON.stringify(data) + ';</script>'));
+    const [a, b] = await Promise.all([getWatchChapters(videoId, 3027), getWatchChapters(videoId, 3027)]);
+    assert.deepStrictEqual(a, [
+      { title: 'Intro', start_time: 0, end_time: 642.24 },
+      { title: 'Second', start_time: 642.24, end_time: 3027 },
+    ]);
+    assert.deepStrictEqual(a, b);
+    assert.deepStrictEqual(await getWatchChapters(videoId, 3027), a);
+    assert.equal(request.mock.callCount(), 1);
+    assert.deepStrictEqual(await getWatchChapters('OTHERTEST01', 3027), []);
   });
 });
 

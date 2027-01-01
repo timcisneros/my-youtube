@@ -4893,9 +4893,11 @@ test('watch timeline keeps the played edge centered under the thumb across chapt
     { title: 'Three', start_time: 70 },
   ];
   let releaseChapters;
+  let chapterRequests = 0;
   const chapterResponse = new Promise(resolve => { releaseChapters = resolve; });
   await page.route('**/api/stream/PLAYERTEST1/chapters*', async route => {
     await chapterResponse;
+    if (++chapterRequests === 1) return route.fulfill({ status: 503, json: [] });
     await route.fulfill({ json: chapters });
   });
   await page.goto('/auth/login');
@@ -4935,6 +4937,7 @@ test('watch timeline keeps the played edge centered under the thumb across chapt
   releaseChapters();
   await page.evaluate(() => window._loadChapters());
   await expect(page.locator('.seek-segment')).toHaveCount(3);
+  expect(chapterRequests).toBe(2);
 
   const alignment = await page.evaluate(() => {
     const video = document.getElementById('player');

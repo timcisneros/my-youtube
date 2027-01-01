@@ -1748,12 +1748,14 @@
     getStreamToken,
     signal,
     listen,
-    setPlayerGlobal
+    setPlayerGlobal,
+    setPlayerTimeout,
+    clearPlayerTimeout,
+    withPlayerRequestDeadline
   }) {
     var chapters = [];
     var currentIdx = null;
     var chapterIndicator = null;
-    var chaptersList = null;
     function findChapter(time) {
       var lo = 0, hi = chapters.length - 1, result = -1;
       while (lo <= hi) {
@@ -1873,12 +1875,17 @@
       }
     }
     var chaptersPromise;
-    function loadChapters() {
+    var retryTimer;
+    function loadChapters(retry = false) {
       if (chaptersPromise) return chaptersPromise;
-      chaptersPromise = fetch("/api/stream/" + videoId + "/chapters?token=" + getStreamToken(), { signal }).then(function(r) {
-        return r.ok ? r.json() : [];
-      }).then(function(data) {
-        if (signal.aborted || !data || !data.length) return;
+      if (signal.aborted) return;
+      if (retryTimer) clearPlayerTimeout(retryTimer);
+      chaptersPromise = withPlayerRequestDeadline(async function(requestSignal) {
+        const response = await fetch("/api/stream/" + videoId + "/chapters?token=" + getStreamToken(), { signal: requestSignal });
+        if (response.status >= 500) throw new Error("Chapter lookup temporarily unavailable");
+        return response.ok ? response.json() : [];
+      }, 12e3, "Chapter lookup timed out").then(function(data) {
+        if (signal.aborted || !Array.isArray(data) || !data.length) return;
         chapters = data;
         currentIdx = null;
         setPlayerGlobal("_chapterList", data);
@@ -1891,6 +1898,9 @@
         linkifyDescriptionTimestamps();
         updateCurrent();
       }).catch(function() {
+        if (!signal.aborted && !retry && !chapters.length) {
+          retryTimer = setPlayerTimeout(() => loadChapters(true), 2e3);
+        }
       }).finally(function() {
         chaptersPromise = null;
       });
@@ -5232,7 +5242,7 @@
             if (window.requestIdleCallback) {
               var chapterTask = window.requestIdleCallback(function() {
                 if (!signal.aborted) loadChapters();
-              });
+              }, { timeout: 1e3 });
               addPlayerCleanup(function() {
                 if (window.cancelIdleCallback) window.cancelIdleCallback(chapterTask);
               });

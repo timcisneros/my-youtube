@@ -3,7 +3,8 @@ import { Readable } from 'stream';
 import { pipeline } from 'stream/promises';
 import express from 'express';
 import type { Request, Response } from 'express';
-import { getCachedDuration } from '../../youtube/index.js';
+import { getCachedDuration, getCachedVideoDetails } from '../../youtube/index.js';
+import { getWatchChapters } from '../../youtube/chapters.js';
 import { withYtSlot } from '../../youtube/shared.js';
 import { resolveVideoMetadata } from '../../lib/duration-metadata.js';
 import { acquireStatusConnection } from '../../lib/status-connection-limiter.js';
@@ -13,6 +14,7 @@ import {
   PROXY_HEADERS,
   isClientGone,
   fetchWithConnTimeout,
+  formatCache,
   storyboardUrlCache,
   liveStoryboardCache,
   streamRequestSignal,
@@ -308,27 +310,28 @@ function mountAssetRoutes(router) {
   });
 
   // GET /api/stream/:videoId/chapters
-  // Returns chapter markers from yt-dlp metadata or parsed from description
+  // Reading chapters must never start another media extraction. Fast playback
+  // can intentionally skip the watch page that holds the automatic markers.
   router.get('/:videoId/chapters', async (req, res) => {
+    const { videoId } = req.params;
+    if (isPlayerFixtureVideo(videoId)) return res.json([]);
+    res.set('Cache-Control', 'private, no-store');
     try {
-      const { videoId } = req.params;
-      const info = getCached(videoId, { staleOk: true }) || await extractFormats(videoId);
-
-      // Priority 1: yt-dlp structured chapters
-      if (info.chapters && info.chapters.length > 0) {
-        return res.json(info.chapters);
-      }
-
-      // Priority 2: parse timestamps from description
-      if (info.description) {
-        const chapters = parseDescriptionChapters(info.description, info.duration);
-        if (chapters.length > 0) return res.json(chapters);
-      }
-
-      res.json([]);
+      const info = (await formatCache.getAsync(videoId))?.data;
+      if (info?.chapters?.length) return res.json(info.chapters);
+      if (info?.is_live || info?.live_status === 'is_live') return res.json([]);
+      const details = await getCachedVideoDetails(videoId);
+      const duration = info?.duration || details?.duration;
+      const chapters = parseDescriptionChapters(info?.description || details?.description || '', duration);
+      if (chapters.length) return res.json(chapters);
+      const markers = await getWatchChapters(videoId, duration);
+      // A concurrent refresh may have supplied the structured list meanwhile.
+      const latest = formatCache.get(videoId)?.data?.chapters;
+      res.json(latest?.length ? latest : markers);
     } catch (err) {
-      console.error('Chapters error:', err.message);
-      res.json([]);
+      const latest = formatCache.get(videoId)?.data?.chapters;
+      if (latest?.length) return res.json(latest);
+      res.status(503).json([]);
     }
   });
 

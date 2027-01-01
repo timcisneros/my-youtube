@@ -62,7 +62,8 @@ async function fetchViaAPI(videoId, timeoutMs, signal) {
 // ---------------------------------------------------------------------------
 // Strategy 2: Watch page scrape
 // ---------------------------------------------------------------------------
-async function fetchViaScrape(videoId, timeoutMs, signal) {
+async function fetchWatchPageData(videoId: string, marker: 'ytInitialPlayerResponse' | 'ytInitialData',
+  timeoutMs: number, signal?: AbortSignal) {
   return withYtSlot(async () => {
     throwIfAborted(signal);
     const resp = await fetch(`https://www.youtube.com/watch?v=${videoId}&hl=en`, {
@@ -70,12 +71,19 @@ async function fetchViaScrape(videoId, timeoutMs, signal) {
       headers: { 'User-Agent': USER_AGENT, 'Accept-Language': 'en-US,en;q=0.9', 'Accept': 'text/html' },
       redirect: 'follow',
     });
-    if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+    if (!resp.ok) {
+      await resp.body?.cancel().catch(() => {});
+      throw new Error(`HTTP ${resp.status}`);
+    }
     const html = await readBodyBounded(resp, 4 * 1024 * 1024, 'watch-page-too-large');
-    const player = await parseEmbeddedJsonBuffer(html, 'ytInitialPlayerResponse');
-    if (!player.videoDetails) throw new Error('No videoDetails in scraped response');
-    return player;
+    return parseEmbeddedJsonBuffer(html, marker);
   }, 'background', signal);
+}
+
+async function fetchViaScrape(videoId, timeoutMs, signal) {
+  const player = await fetchWatchPageData(videoId, 'ytInitialPlayerResponse', timeoutMs, signal);
+  if (!player.videoDetails) throw new Error('No videoDetails in scraped response');
+  return player;
 }
 
 // ---------------------------------------------------------------------------
@@ -254,4 +262,4 @@ async function fetchVideoMeta(videoId, {
   return null;
 }
 
-export { fetchVideoMeta, parseVideoMetadataResponse };
+export { fetchVideoMeta, fetchWatchPageData, parseVideoMetadataResponse };

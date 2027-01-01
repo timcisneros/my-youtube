@@ -56,6 +56,7 @@ interface ExtractionStrategyOptions {
   signal?: AbortSignal;
   forceRefresh?: boolean;
   preferRich?: boolean;
+  renewVod?: boolean;
   preferCaptions?: boolean;
   onStep?: (step: string) => void;
   logTag?: string;
@@ -246,6 +247,7 @@ async function extractWithStrategy(
     signal: controller.signal,
     deadlineAt,
     priority: options.priority || 'playback',
+    renewVod: options.renewVod === true,
     preferCaptions: options.preferCaptions === true,
     bypassCircuitBreaker: options.forceRefresh === true,
   } as const;

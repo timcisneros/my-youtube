@@ -3520,6 +3520,15 @@ function initTags() {
   form.parentNode.replaceChild(newForm, form);
   form = newForm;
   input = form.querySelector('input[name="tag"]');
+  var toggle = section.querySelector('.tag-toggle');
+  if (toggle) {
+    toggle.onclick = function () {
+      var open = toggle.getAttribute('aria-expanded') !== 'true';
+      toggle.setAttribute('aria-expanded', String(open));
+      toggle.textContent = open ? 'Cancel' : '+ Tag';
+      if (open) input.focus();
+    };
+  }
 
   function addTagBadge(tag) {
     var span = document.createElement('span');

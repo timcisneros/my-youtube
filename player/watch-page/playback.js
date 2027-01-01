@@ -428,7 +428,9 @@ export function createWatchPlayback({
         onPlaybackReady();
         if (!isLivePlayback()) {
           if (window.requestIdleCallback) {
-            var chapterTask = window.requestIdleCallback(function () { if (!signal.aborted) loadChapters(); });
+            var chapterTask = window.requestIdleCallback(function () {
+              if (!signal.aborted) loadChapters();
+            }, { timeout: 1000 });
             addPlayerCleanup(function () {
               if (window.cancelIdleCallback) window.cancelIdleCallback(chapterTask);
             });

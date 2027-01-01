@@ -2269,6 +2269,7 @@ a { color: #3ea6ff; text-decoration: none; }
 
 /* Tags */
 .tags-section { margin-bottom: 0; }
+.tag-toggle { display: none; }
 .tags-list { display: flex; flex-wrap: wrap; gap: 0.5rem; margin-bottom: 0.75rem; }
 .tag-badge {
   display: inline-flex;
@@ -2709,6 +2710,8 @@ h1 { margin-bottom: 0.5rem; font-size: 1.25rem; }
 .category-chip:hover { background: #3f3f3f; }
 .category-chip.active { background: #f1f1f1; color: #0f0f0f; }
 .player-category { color: #aaa; text-decoration: none; }
+.player-category[hidden] { display: none; }
+.player-description .player-category { margin-top: 0.5rem; font-size: 0.85rem; }
 .player-category:hover { color: #fff; text-decoration: underline; }
 .topic-filters-section { margin-bottom: 1rem; }
 .topic-filter-pills { display: flex; flex-wrap: wrap; gap: 0.5rem; margin-bottom: 0.5rem; }
@@ -3197,25 +3200,92 @@ h1 { margin-bottom: 0.5rem; font-size: 1.25rem; }
   /* Watch metadata, tags, description, transcript & comments */
   .player-primary,
   .player-supplemental {
-    padding-bottom: 0.85rem;
-    margin-bottom: 0.85rem;
+    padding-bottom: 0.65rem;
+    margin-bottom: 0.65rem;
+  }
+  .player-primary {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto auto;
+    grid-template-areas:
+      "title title title"
+      "channel rating rating"
+      "stats stats tag";
+    align-items: center;
+    gap: 0.5rem;
   }
   .player-title {
+    grid-area: title;
+    margin: 0;
     font-size: 1.1rem;
     line-height: 1.35;
     overflow-wrap: anywhere;
   }
-  .player-toolbar {
-    gap: 0.65rem;
-    font-size: 0.85rem;
+  .player-channel-row {
+    grid-area: channel;
+    margin: 0;
+    gap: 0.55rem;
+    min-width: 0;
+  }
+  .player-primary .player-channel,
+  .player-primary .player-subs {
+    display: block;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    line-height: 1.3;
+  }
+  .player-primary .player-toolbar,
+  .player-primary .tags-section {
+    display: contents;
+  }
+  .player-stats {
+    grid-area: stats;
+    gap: 0.25rem 0.75rem;
+    font-size: 0.83rem;
+    min-width: 0;
+    overflow-wrap: anywhere;
+  }
+  .player-date:empty { display: none; }
+  .player-rating {
+    grid-area: rating;
+    gap: 0;
+    background: #272727;
+    border-radius: 22px;
   }
   .player-rate-btn {
-    min-height: 38px;
+    min-height: 42px;
     min-width: 48px;
-    padding: 0 14px;
+    padding: 0 12px;
+    border: none;
     justify-content: center;
   }
+  .player-rating::before {
+    content: "";
+    align-self: center;
+    width: 1px;
+    height: 20px;
+    background: #555;
+    order: 1;
+  }
+  .player-rate-btn:last-child { order: 2; }
+  .tag-toggle {
+    grid-area: tag;
+    display: block;
+    min-height: 34px;
+    padding: 0 0.75rem;
+    border-radius: 18px;
+    border: 1px solid #444;
+    color: #eee;
+    background: transparent;
+    font: inherit;
+    font-size: 0.85rem;
+    cursor: pointer;
+  }
+  .tag-toggle[aria-expanded="false"] ~ .tag-form,
+  .tags-list:not(:has(.tag-badge)) { display: none; }
+  .tags-list, .tag-form { grid-column: 1 / -1; margin: 0; }
   .tag-badge {
+    max-width: 100%;
+    overflow-wrap: anywhere;
     padding: 0.35rem 0.65rem;
     font-size: 0.85rem;
   }
@@ -3236,6 +3306,9 @@ h1 { margin-bottom: 0.5rem; font-size: 1.25rem; }
     min-height: 40px;
     padding: 0.4rem 1rem;
   }
+  .player-description { margin-bottom: 0; }
+  .player-transcript:not([hidden]) { margin-top: 0.5rem; }
+  .player-description .player-category { margin: 0; padding: 0.65rem 0.8rem 0; background: #141414; }
   .player-description summary,
   .player-transcript summary {
     padding: 0.65rem 0.8rem;

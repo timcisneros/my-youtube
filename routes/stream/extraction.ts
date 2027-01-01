@@ -141,6 +141,7 @@ function scheduleBasicExtractionEnrichment(videoId: string, info, priority: stri
 async function extractFormats(videoId, options: {
   priority?: 'playback' | 'background' | 'prefetch';
   forceRefresh?: boolean;
+  renewVod?: boolean;
   preferRich?: boolean;
   preferCaptions?: boolean;
 } = {}) {
@@ -321,6 +322,7 @@ async function extractFormats(videoId, options: {
 
       const extractedInfo = await extractWithStrategy(videoId, withYtdlpSlot, {
         priority,
+        renewVod: options.renewVod === true,
         forceRefresh: options.forceRefresh === true,
         preferRich: options.preferRich === true,
         preferCaptions: options.preferCaptions === true,

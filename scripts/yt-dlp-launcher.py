@@ -360,8 +360,18 @@ class StartupIE(PlaybackIE):
         return result
 
 
-def startup_info(ydl, video_id):
-    ie = StartupIE()
+class RenewalIE(PlaybackIE):
+    """Keep the standard extractor's full VOD result and its MP4 box ranges."""
+    def _extract_player_responses(self, *args, **kwargs):
+        result = super()._extract_player_responses(*args, **kwargs)
+        self.ranges = capture_ranges(
+            stream for response in result[0] if isinstance(response, dict)
+            for stream in (response.get('streamingData') or {}).get('adaptiveFormats') or [])
+        return result
+
+
+def startup_info(ydl, video_id, renew=False):
+    ie = RenewalIE() if renew else StartupIE()
     ydl.add_info_extractor(ie)
     info = ydl.extract_info(video_id, download=False, ie_key=ie.ie_key())
     if (not info or info.get('id') != video_id or not info.get('duration')
@@ -383,10 +393,15 @@ def startup_info(ydl, video_id):
     return ydl.sanitize_info(info, remove_private_keys=True)
 
 
-def worker_options(args):
+def worker_options(args, renew=False):
+    # A rejected VOD needs the same metadata and default client selection as
+    # the CLI, without starting another Python process on a one-slot server.
+    extractor = 'youtube:formats=incomplete'
+    if not renew:
+        extractor += ';player_client=tv_downgraded;player_skip=webpage,initial_data'
     opts = yt_dlp.parse_options([
         *args, '--socket-timeout', '4', '--retries', '0', '--extractor-retries', '0',
-        '--extractor-args', 'youtube:formats=incomplete;player_client=tv_downgraded;player_skip=webpage,initial_data',
+        '--extractor-args', extractor,
         '--format', 'bestvideo+bestaudio/best', '--quiet', '--simulate',
     ]).ydl_opts
     return opts
@@ -403,14 +418,20 @@ def serve(args):
     for line in sys.stdin:
         info = None
         try:
-            video_id, cookie_file = json.loads(line)
+            video_id, cookie_file, *mode = json.loads(line)
+            if mode and mode != ['renew']:
+                raise ValueError('invalid playback mode')
             if not re.fullmatch(r'[a-zA-Z0-9_-]{11}', video_id):
                 raise ValueError('invalid video id')
             cache = configure_player_cache()
             with contextlib.redirect_stdout(sys.stderr):
-                with yt_dlp.YoutubeDL({**opts, 'cookiefile': cookie_file}, auto_init=False) as ydl:
-                    runtime.reuse_player(ydl, cache)
-                    info = startup_info(ydl, video_id)
+                request_opts = worker_options(args, renew=True) if mode else opts
+                with yt_dlp.YoutubeDL({**request_opts, 'cookiefile': cookie_file}, auto_init=False) as ydl:
+                    if mode:
+                        info = startup_info(ydl, video_id, renew=True)
+                    else:
+                        runtime.reuse_player(ydl, cache)
+                        info = startup_info(ydl, video_id)
             if cache:
                 prune_players(*cache)
             encoded = json.dumps(info, separators=(',', ':'))

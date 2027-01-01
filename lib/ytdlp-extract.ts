@@ -37,6 +37,7 @@ interface ExtractionAttemptOptions {
   deadlineAt?: number;
   priority?: 'playback' | 'background' | 'prefetch';
   preferCaptions?: boolean;
+  renewVod?: boolean;
   bypassCircuitBreaker?: boolean;
 }
 
@@ -121,9 +122,10 @@ async function extractViaYtdlp(
       // VOD path. Keep full captions in the CLI fallback for prefetch.
       const useWorker = initialUsedCookieFile && !options.preferCaptions
         && (options.priority === 'playback' || options.priority === 'prefetch');
-      if (playbackWorker && useWorker && !options.bypassCircuitBreaker) {
+      if (playbackWorker && useWorker && (!options.bypassCircuitBreaker || options.renewVod)) {
         const fast = await withYtdlpCookieSnapshot(initialArgs, args => playbackWorker.extract(
-          videoId, args[args.indexOf('--cookies') + 1], Math.min(initialTimeout, 12_000), options.signal,
+          videoId, args[args.indexOf('--cookies') + 1], Math.min(initialTimeout, options.renewVod ? 25_000 : 12_000),
+          options.signal, options.renewVod,
         ));
         if (fast) return fast;
         if (!canAttempt(options)) return null;

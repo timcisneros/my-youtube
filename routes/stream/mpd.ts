@@ -30,6 +30,7 @@ import { mediaExtractionRichness, RICH_EXTRACTION } from '../../lib/extraction-r
 import { notifyExtractionStep, notifyExtractionDone } from './status.js';
 import { incrementMetric, observeMetric, setMetricGauge } from '../../lib/performance-metrics.js';
 import { captureStartupBytes, startupSegmentEnd, PREFIX_BYTES } from './startup-bytes.js';
+import { isExpiredResourceStatus } from '../../lib/expiring-resource.js';
 import { readBodyBounded } from '../../lib/bounded-fetch.js';
 
 function recordManifestBuild(
@@ -169,7 +170,7 @@ function sourceMP4Ranges(format) {
   return initRange && indexRange ? { initRange, indexRange } : null;
 }
 
-async function validateDirectMP4Source(format, warm = false) {
+async function validateDirectMP4Source(format, warm = false, timeoutMs = 5000) {
   try {
     const response = await fetchWithConnTimeout(format.url, {
       headers: {
@@ -179,15 +180,17 @@ async function validateDirectMP4Source(format, warm = false) {
         // Retain the opening bytes only for the initial VOD audio/video pair.
         ...(warm ? { Range: `bytes=0-${PREFIX_BYTES - 1}` } : { Range: 'bytes=0-0' }),
       },
-      bodyIdleMs: 5_000,
+      bodyIdleMs: timeoutMs,
       outboundPriority: 'interactive',
-    }, 5_000);
-    const available = response.ok || response.status === 206;
+      outboundQueueTimeoutMs: timeoutMs,
+    }, timeoutMs);
+    const available = response.ok;
     if (warm && available) captureStartupBytes(format.url, response);
     else await response.body?.cancel().catch(() => {});
-    return available;
+    if (isExpiredResourceStatus(response.status)) return 'expired';
+    return available ? 'ready' : 'unknown';
   } catch {
-    return false;
+    return 'unknown';
   }
 }
 
@@ -754,24 +757,26 @@ async function buildMPD(videoId, options: {
       }
     }
 
-    let info;
     try {
-      info = await extractFormats(videoId, {
-        priority,
-        forceRefresh,
-        // Avoiding HLS is a media-capability requirement, not merely a cache
-        // hint. Keep extraction looking for separate direct audio/video URLs
-        // instead of rebuilding the same HLS-only generation.
-        preferRich: avoidHls && !avoidDash,
-      });
-    } catch (err) {
-      // Always close WebSocket/SSE status listeners when extraction itself
-      // fails before manifest construction begins.
+      return await buildRemoteManifest();
+    } finally {
       notifyExtractionDone(videoId);
-      throw err;
     }
+    } finally {
+      if (manifestLockRenewTimer) clearInterval(manifestLockRenewTimer);
+      if (manifestLockToken) await releaseLock(manifestLockKey, manifestLockToken);
+    }
+  }, { name: 'stream_manifests', maxEntries: 256 });
+
+  // Keep the original single-flight and distributed lock across one renewal.
+  async function buildRemoteManifest(renew = false) {
+    const info = await extractFormats(videoId, {
+      priority,
+      forceRefresh: forceRefresh || renew,
+      renewVod: renew,
+      preferRich: !avoidDash && (avoidHls || renew),
+    });
     if (info._unavailable) {
-      notifyExtractionDone(videoId);
       recordManifestBuild(priority, 'none', buildStartedAt, {
         result: info._overloaded ? 'overloaded' : info._pending ? 'pending' : 'unavailable',
       });
@@ -791,7 +796,6 @@ async function buildMPD(videoId, options: {
     // quality, caption-less playback for the full cache lifetime.
     const publishTtlMs = mediaExtractionRichness(info) >= RICH_EXTRACTION ? CACHE_TTL : BASIC_EXTRACTION_TTL_MS;
 
-    try {
     const isDirect = f => f.url && (!f.protocol || f.protocol === 'https' || f.protocol === 'http');
     const allFmts = (info.formats || []).filter(f => isDirect(f));
 
@@ -903,7 +907,7 @@ async function buildMPD(videoId, options: {
         if (sourceRanges) {
           probedFormatsCount++;
           const warm = !isLive && priority !== 'background' && (f === selected.videos[0] || f === selected.audios[0]);
-          if (await validateDirectMP4Source(f, warm)) {
+          if (await validateDirectMP4Source(f, warm) === 'ready') {
             rangeMap[f.format_id] = sourceRanges;
             mp4ProbeCache.set(probeKey, sourceRanges);
           }
@@ -992,6 +996,18 @@ async function buildMPD(videoId, options: {
       || (Number(b.height) || 0) - (Number(a.height) || 0)
       || (Number(b.tbr) || 0) - (Number(a.tbr) || 0))[0];
     if (defaultProgressive && !avoidProgressive) {
+      // WebKit probes bytes 0-1 before requesting MP4 metadata. Warm those
+      // ranges and catch a rejected URL before sending it to the native player.
+      // A timeout is inconclusive, so keep the normal range proxy available.
+      if (!isLive && priority !== 'background') {
+        const status = await validateDirectMP4Source(defaultProgressive, true, 1500);
+        if (status === 'expired') {
+          await formatCache.deleteAsync(videoId);
+          if (!forceRefresh && !renew) return buildRemoteManifest(true);
+          recordManifestBuild(priority, 'none', buildStartedAt, { result: 'expired' });
+          return null;
+        }
+      }
       const via = info._extractedVia || 'yt-dlp';
       const expires = Date.now() + publishTtlMs;
       const publishedProgressiveFormats = progressiveFormats.map(format => ({
@@ -1047,14 +1063,7 @@ async function buildMPD(videoId, options: {
 
     recordManifestBuild(priority, 'none', buildStartedAt, { result: 'no_formats' });
     return null;
-    } finally {
-      notifyExtractionDone(videoId);
-    }
-    } finally {
-      if (manifestLockRenewTimer) clearInterval(manifestLockRenewTimer);
-      if (manifestLockToken) await releaseLock(manifestLockKey, manifestLockToken);
-    }
-  }, { name: 'stream_manifests', maxEntries: 256 });
+  }
 }
 
 export {
