@@ -86,6 +86,7 @@ class LauncherTests(unittest.TestCase):
             self.assertEqual(events[0][:2], ['tracks', video_id])
             self.assertEqual(events[1:], ['chapters'])
             self.assertEqual([t['format_id'] for t in events[0][2]], ['137', '140'])
+            self.assertEqual(events[0][2][0]['index_range'], '2-3')
             self.assertEqual(info['language'], 'fr')
             self.assertEqual(info['chapters'][0]['end_time'], 30)
             self.assertIn('fr-orig', info['automatic_captions'])

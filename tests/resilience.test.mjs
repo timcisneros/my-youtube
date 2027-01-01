@@ -362,6 +362,32 @@ describe('Prepared playback', () => {
     });
   }
 
+  it('retains bounded alternate video indexes without downloading alternate media segments', async t => {
+    const id = 'INDEXTEST01';
+    const data = vod('quick', 'indexes', [144, 360, 720]);
+    const [, middle, high] = data.formats;
+    Object.assign(middle, { init_range: '0-799', index_range: '800-959' });
+    Object.assign(high, { init_range: '0-799', index_range: '800-24000' });
+    seedVod(t, id, data);
+    const request = t.mock.method(globalThis, 'fetch', async (url, init) => {
+      if (url !== middle.url) return acceptedMedia(url);
+      const length = Number(init.headers.Range.split('-')[1]) + 1;
+      return new Response(Buffer.alloc(length, 7), { status: 206, headers: {
+        'content-type': 'video/mp4', 'content-range': 'bytes 0-' + (length - 1) + '/100000',
+      } });
+    });
+    const mpd = await buildMPD(id);
+    assert.match(mpd, /height="720"/);
+    assert.equal(request.mock.callCount(), 4);
+    const range = url => request.mock.calls.find(c => c.arguments[0] === url).arguments[1].headers.Range;
+    assert.equal(range(middle.url), 'bytes=0-959');
+    assert.equal(range(high.url), 'bytes=0-0');
+    assert.equal((await startupRange(middle.url, 'bytes=0-799')).status, 206);
+    assert.equal((await startupRange(middle.url, 'bytes=800-959')).headers.get('content-length'), '160');
+    assert.equal(await startupRange(middle.url, 'bytes=960-999'), null);
+    assert.equal(await startupRange(middle.url + '?new', 'bytes=0-799'), null);
+  });
+
   it('renews a completely rejected quick generation once without redundant reserves or muxed probes', async t => {
     const id = 'COLDTEST001';
     const stale = vod('quick', 'old');

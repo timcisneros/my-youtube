@@ -31,7 +31,7 @@ import { listDownloadedFormats, recordDownloadedFormatRanges } from '../../lib/d
 import { extractFormats, playbackCacheTtl } from './extraction.js';
 import { notifyExtractionStep, notifyExtractionDone } from './status.js';
 import { incrementMetric, observeMetric, setMetricGauge } from '../../lib/performance-metrics.js';
-import { captureStartupBytes, startupSegmentEnd, PREFIX_BYTES } from './startup-bytes.js';
+import { captureStartupBytes, startupSegmentEnd, PREFIX_BYTES, MAX_INDEX_BYTES } from './startup-bytes.js';
 import { isExpiredResourceStatus } from '../../lib/expiring-resource.js';
 import { recordMediaRejection, verificationDeadline } from '../../lib/playback-availability.js';
 import { readBodyBounded } from '../../lib/bounded-fetch.js';
@@ -181,7 +181,18 @@ function sourceMP4Ranges(format) {
   return initRange && indexRange ? { initRange, indexRange } : null;
 }
 
-async function validateDirectMP4Source(format, warm = false, timeoutMs = 5000, signal?: AbortSignal) {
+function validationPrefix(format, warm: boolean) {
+  if (warm) return PREFIX_BYTES;
+  // A browser with a bandwidth estimate can start above the default
+  // rendition. Include just its init and index in the existing range check.
+  const ranges = format.ext === 'mp4' && sourceMP4Ranges(format);
+  if (!ranges) return 0;
+  const [start, end] = ranges.indexRange.split('-').map(Number);
+  return ranges.initRange === '0-' + (start - 1) && end - start + 1 >= 44 && end < MAX_INDEX_BYTES
+    ? end + 1 : 0;
+}
+
+async function validateDirectMP4Source(format, prefixBytes = 0, timeoutMs = 5000, signal?: AbortSignal) {
   try {
     const response = await fetchWithConnTimeout(format.url, {
       signal,
@@ -189,8 +200,7 @@ async function validateDirectMP4Source(format, warm = false, timeoutMs = 5000, s
         ...sanitizeHeaders(format.http_headers),
         // A metadata-provided box range proves only the MP4 layout. Validate
         // the signed media generation before publishing it into a manifest.
-        // Retain the opening bytes only for the initial VOD audio/video pair.
-        ...(warm ? { Range: `bytes=0-${PREFIX_BYTES - 1}` } : { Range: 'bytes=0-0' }),
+        ...(prefixBytes ? { Range: `bytes=0-${prefixBytes - 1}` } : { Range: 'bytes=0-0' }),
       },
       bodyIdleMs: timeoutMs,
       outboundPriority: 'interactive',
@@ -201,7 +211,7 @@ async function validateDirectMP4Source(format, warm = false, timeoutMs = 5000, s
     const type = response.headers.get('content-type') || '';
     const available = (response.status === 200 || response.status === 206) && response.body !== null
       && (!type || /^(?:(?:video|audio)\/mp4|application\/octet-stream)\b/i.test(type));
-    if (warm && available) captureStartupBytes(format.url, response);
+    if (prefixBytes && available) captureStartupBytes(format.url, response, prefixBytes);
     else {
       // Cancelling a one-byte probe aborts the underlying connection. Drain
       // small, bounded replies in the background so the pool can reuse it.
@@ -580,7 +590,8 @@ function earlyMediaProbes(signal?: AbortSignal) {
       if (pending.has(f.url)) continue;
       const controller = new AbortController();
       const requestSignal = signal ? AbortSignal.any([signal, controller.signal]) : controller.signal;
-      const result = validateDirectMP4Source(f, f === first || f === audios[0], 5000, requestSignal);
+      const bytes = validationPrefix(f, f === first || f === audios[0]);
+      const result = validateDirectMP4Source(f, bytes, 5000, requestSignal);
       pending.set(f.url, { controller, result });
     }
   };
@@ -1060,8 +1071,8 @@ async function buildMPD(videoId, options: {
         const sourceRanges = sourceMP4Ranges(f) || mp4ProbeCache.get(probeKey);
         probedFormatsCount++;
         if (sourceRanges) {
-          const warm = !isLive && priority !== 'background' && warmTracks.has(f);
-          const status = await (early?.get(f.url) ?? validateDirectMP4Source(f, warm, 5000, signal));
+          const bytes = !isLive && priority !== 'background' ? validationPrefix(f, warmTracks.has(f)) : 0;
+          const status = await (early?.get(f.url) ?? validateDirectMP4Source(f, bytes, 5000, signal));
           if (status === 'expired') expired.add(f);
           if (status !== 'ready') return;
           rangeMap[f.format_id] = sourceRanges;
@@ -1211,7 +1222,7 @@ async function buildMPD(videoId, options: {
       // ranges and catch a rejected URL before sending it to the native player.
       // A timeout is inconclusive, so keep the normal range proxy available.
       if (!isLive && priority !== 'background') {
-        const status = await validateDirectMP4Source(defaultProgressive, true, 1500, signal);
+        const status = await validateDirectMP4Source(defaultProgressive, PREFIX_BYTES, 1500, signal);
         signal?.throwIfAborted();
         if (status === 'expired') {
           rejectPlaybackSource(videoId, info);

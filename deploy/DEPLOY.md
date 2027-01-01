@@ -157,6 +157,9 @@ For regular on-demand MP4 streams, the server can include the end offset of
 the first segment in the DASH manifest. Compatible clients request that
 segment together with its initialization and index. Missing hints, seeks and
 offline playback still use the original ranges.
+For browsers starting at a different resolution, validation also retains
+up to 16 KiB of initialization and index bytes per alternate video track.
+The separate index cache holds at most 16 entries per web process.
 
 To exercise the helper before traffic reaches a new web slot, set
 `YTDLP_WARMUP_VIDEO` to the 11-character ID of a public test video. This

@@ -331,8 +331,10 @@ def track_hint(video_id, formats, ranges):
             continue
         video |= is_video
         audio |= is_audio
-        tracks.append({k: fmt[k] for k in ('url', 'format_id', 'ext', 'height', 'tbr', 'vcodec',
-                                         'acodec', 'format_note', 'language') if k in fmt})
+        track = {k: fmt[k] for k in ('url', 'format_id', 'ext', 'height', 'tbr', 'vcodec',
+                                      'acodec', 'format_note', 'language') if k in fmt}
+        track['init_range'], track['index_range'] = ranges[key]
+        tracks.append(track)
         if len(tracks) > 32:
             return None
     if video and audio:

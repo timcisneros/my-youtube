@@ -4,18 +4,23 @@ import LRUMap from '../../lib/lru-map.js';
 // segment separately. Keep a small prefix from validation on the web worker.
 // Use the exact signed source as the key so refreshes cannot mix generations.
 const PREFIX_BYTES = 256 * 1024;
-const prefixes = new LRUMap<string, {
+const MAX_INDEX_BYTES = 16 * 1024;
+type Prefix = {
   expires: number; total: number; type: string; buffer: Buffer; received: number;
   complete: Promise<boolean>;
-}>(24);
+};
+const prefixes = new LRUMap<string, Prefix>(24);
+// Keep small alternate indexes separate so they never evict a prepared pair.
+const indexes = new LRUMap<string, Prefix>(16);
 
-function captureStartupBytes(url: string, response: Response) {
+function captureStartupBytes(url: string, response: Response, requested = PREFIX_BYTES) {
   const range = /^bytes 0-(\d+)\/(\d+)$/.exec(response.headers.get('content-range') || '');
   const type = response.headers.get('content-type') || '';
   const length = Number(range?.[1]) + 1;
   const total = Number(range?.[2]);
   if (response.status !== 206 || !response.body || !range || !Number.isSafeInteger(total) || length > total
-    || length > PREFIX_BYTES || !/^(video|audio)\/mp4\b/i.test(type) || response.headers.has('content-encoding')) {
+    || !Number.isSafeInteger(requested) || (requested !== PREFIX_BYTES && requested > MAX_INDEX_BYTES) || length > requested
+    || !/^(video|audio)\/mp4\b/i.test(type) || response.headers.has('content-encoding')) {
     void response.body?.cancel().catch(() => {});
     return;
   }
@@ -45,7 +50,10 @@ function captureStartupBytes(url: string, response: Response) {
     }
   }
   entry.complete = readPrefix().catch(() => false);
-  prefixes.set(url, entry);
+  if (requested === PREFIX_BYTES) {
+    indexes.delete(url);
+    prefixes.set(url, entry);
+  } else indexes.set(url, entry);
 }
 
 // A direct first SIDX reference tells the native player exactly how many
@@ -74,7 +82,8 @@ function startupSegmentEnd(url: string, indexRange: string): number | null {
 }
 
 async function startupRange(url: string, range: string) {
-  const entry = prefixes.get(url);
+  const full = prefixes.get(url);
+  const entry = full && full.expires > Date.now() ? full : indexes.get(url);
   if (!entry || entry.expires <= Date.now()) return null;
   const match = /^bytes=(\d+)-(\d+)$/.exec(range);
   if (!match) return null;
@@ -93,4 +102,4 @@ async function startupRange(url: string, range: string) {
   });
 }
 
-export { captureStartupBytes, startupSegmentEnd, startupRange, PREFIX_BYTES };
+export { captureStartupBytes, startupSegmentEnd, startupRange, PREFIX_BYTES, MAX_INDEX_BYTES };
