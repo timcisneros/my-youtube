@@ -90,6 +90,35 @@ describe('extraction richness tiers', () => {
     } finally { worker.stop(); }
   });
 
+  test('only unambiguous on-demand frames can request publication before metadata', async () => {
+    const worker = new PlaybackWorker(process.execPath, ['-e', `
+      require('node:readline').createInterface({ input: process.stdin }).on('line', input => {
+        const [id] = JSON.parse(input);
+        const base = { protocol:'https', tbr:128, init_range:'0-1', index_range:'2-3' };
+        const tracks = [
+          { ...base, url:'https://a.googlevideo.com/a', format_id:'140', ext:'m4a', acodec:'mp4a', vcodec:'none' },
+          { ...base, url:'https://a.googlevideo.com/v', format_id:'137', ext:'mp4', acodec:'none', vcodec:'avc1', height:1080 },
+        ];
+        if (id === 'duplicate') tracks[1].format_id = '140';
+        if (id === 'invalid') tracks[0].format_id = '../123';
+        if (id === 'drm') tracks[1].has_drm = true;
+        if (id === 'dimensions') tracks[1].width = 'invalid';
+        const media = { live_status: id === 'live' ? 'is_live' : 'not_live', duration: id === 'zero' ? 0 : 30 };
+        const line = JSON.stringify(['tracks', id, tracks, media]);
+        process.stdout.write(line.slice(0, 40));
+        setImmediate(() => process.stdout.write(line.slice(40) + '\\n' + JSON.stringify({id}) + '\\n'));
+      });
+    `]);
+    try {
+      for (const id of ['valid', 'duplicate', 'invalid', 'drm', 'dimensions', 'live', 'zero']) {
+        const frames = [];
+        const data = await worker.extract(id, '', 3000, undefined, true, (_, media) => frames.push(media));
+        assert.deepEqual(JSON.parse(data), { id });
+        assert.deepEqual(frames, [id === 'valid' ? { duration: 30, live_status: 'not_live' } : undefined]);
+      }
+    } finally { worker.stop(); }
+  });
+
   test('unusable results score zero', () => {
     assert.equal(extractionRichness(null), 0);
     assert.equal(extractionRichness(undefined), 0);

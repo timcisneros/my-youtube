@@ -14,6 +14,103 @@ launcher = runpy.run_path('/opt/yt-dlp/__main__.py')
 
 
 class LauncherTests(unittest.TestCase):
+    def test_standard_decodes_each_watch_object_in_place_and_retains_fallback(self):
+        with launcher['PlaybackDL']({'quiet': True}, auto_init=False) as ydl:
+            ordinary = launcher['YoutubeIE'](ydl)
+            worker = launcher['RenewalIE'](ydl)
+            data = {'contents': {'title': 'Nested {text} 🎬', 'items': [2, 5]}}
+            page = ('ytInitialPlayerResponse = {"id":123}; window["ytInitialData"] = '
+                    + json.dumps(data) + '; other = {"tail":true};')
+            for text in (page, '<script id="yt-initial-data">' + json.dumps(data) + '</script>'):
+                self.assertEqual(ordinary.extract_yt_initial_data('v', text), worker.extract_yt_initial_data('v', text))
+                self.assertEqual(worker.extract_yt_initial_data('v', text), data)
+            pattern = worker._YT_INITIAL_PLAYER_RESPONSE_RE
+            self.assertEqual(worker._search_json(pattern, page, 'player', 'v'), {'id': 123})
+            with patch.object(launcher['YoutubeIE'], '_search_json', return_value='fallback'):
+                self.assertEqual(worker._search_json(pattern, 'ytInitialPlayerResponse={bad}', 'x', 'v'), 'fallback')
+                self.assertEqual(worker._search_json(pattern, page, 'x', 'v', end_pattern=';'), 'fallback')
+
+    def test_reuses_node_description_only_until_the_executable_changes(self):
+        from yt_dlp.utils._jsruntime import NodeJsRuntime
+        from types import SimpleNamespace
+        runtime = launcher['PlaybackRuntime']()
+        version = SimpleNamespace(path='node')
+        with patch.object(NodeJsRuntime, '_info', return_value=version) as check:
+            for _ in range(2):
+                node = NodeJsRuntime()
+                runtime.reuse_node_version(SimpleNamespace(_js_runtimes={'node': node}))
+                self.assertIs(node.info, version)
+            self.assertEqual(check.call_count, 1)
+            runtime.node_version = ('replaced', version)
+            runtime.reuse_node_version(SimpleNamespace(_js_runtimes={'node': NodeJsRuntime()}))
+            self.assertEqual(check.call_count, 2)
+
+    def test_complete_selection_precedes_metadata_in_both_modes(self):
+        video_id = 'oneVID00001'
+        def initial(ie, *args):
+            ie.ranges = {('137', '200'): ('0-1', '2-3'), ('140', '100'): ('0-1', '2-4')}
+            return None, {}, {'contents': {}}, False, [{'playabilityStatus': {'status': 'OK'}, 'videoDetails': {
+                'videoId': video_id, 'title': 'Fixture', 'lengthSeconds': '30', 'isLiveContent': False,
+            }}], {}
+
+        def formats(ie, *args):
+            self.assertIs(ie._get_default_ytcfg(), ie._get_default_ytcfg())
+            yield dict(format_id='137', url='https://a.googlevideo.com/v', width=1920, height=1080,
+                       filesize=200, ext='mp4', vcodec='avc1.640028', acodec='none', tbr=2700)
+            yield dict(format_id='140', url='https://a.googlevideo.com/a', language='fr', asr=48000,
+                       filesize=100, ext='m4a', acodec='mp4a.40.2', vcodec='none', tbr=128)
+            yield dict(format_id='251', url='https://a.googlevideo.com/alternate', language='de',
+                       ext='webm', acodec='opus', vcodec='none', tbr=160)
+            yield {'fr-orig': [{'url': 'https://example.org/fr.vtt', 'ext': 'vtt'}]}
+
+        cls = launcher['WorkerIE']
+        for renew in (False, True):
+            opts = launcher['worker_options'](['--js-runtimes', 'node'], renew)
+            events = []
+            with launcher['PlaybackDL'](opts, auto_init=False) as ydl, \
+                    patch.object(ydl, 'urlopen', side_effect=AssertionError('unexpected network')), \
+                    patch.object(cls, '_initial_extract', initial), \
+                    patch.object(launcher['YoutubeIE'], '_extract_formats_and_subtitles', formats), \
+                    patch.object(cls, '_extract_chapters_from_json', side_effect=lambda *_:
+                                 events.append('chapters') or [{'start_time': 0, 'title': 'Start'}]):
+                ydl.send_tracks = lambda data: events.append(json.loads(data))
+                info = launcher['timed_startup'](ydl, video_id, renew)
+            frame, stage = events
+            self.assertEqual(stage, 'chapters')
+            self.assertEqual(frame[3], {'duration': 30, 'live_status': 'not_live'})
+            self.assertEqual(frame[2][0]['width'], 1920)
+            self.assertEqual(frame[2][1]['asr'], 48000)
+            final = {f['format_id']: f for f in info['formats']}
+            for track in frame[2]:
+                for key in ('url', 'protocol', 'init_range', 'index_range', 'tbr'):
+                    self.assertEqual(track[key], final[track['format_id']][key])
+            self.assertEqual(final['251']['language'], 'de')
+            self.assertIn('fr-orig', info['automatic_captions'])
+            self.assertEqual(info['chapters'][0]['title'], 'Start')
+            profile = info['_workerProfile']
+            self.assertTrue({'tracks', 'formats', 'initialize', 'compact'} <= profile.keys())
+            self.assertLessEqual(profile['tracks'], profile['extract'])
+
+    def test_ambiguous_audio_or_format_ids_only_offer_speculative_probes(self):
+        v = dict(ext='mp4', format_id='137', vcodec='avc1', acodec='none', height=1080,
+                 tbr=2000, filesize=99, url='https://a.googlevideo.com/video')
+        a = dict(ext='m4a', format_id='140', acodec='mp4a', vcodec='none', filesize=50,
+                 tbr=128, language='it', url='https://a.googlevideo.com/audio')
+        ranges = {('137', '99'): ('0-1', '2-3'), ('140', '50'): ('0-1', '2-4')}
+        for extra in [v, dict(v, has_drm=True), dict(v, filesize=200, format_id='138'),
+                      dict(a, language='de', format_id='140-alt', tbr=100),
+                      dict(a, available_at=time.time() + 60, format_id='140-new')]:
+            frame = launcher['track_hint']('v', [v, a, extra], ranges, {'duration': 45, 'live_status': 'not_live'})
+            self.assertEqual(len(json.loads(frame)), 3)
+
+    def test_media_projection_keeps_storyboards_and_fallbacks(self):
+        project = launcher['compact_format']
+        storyboard = dict(protocol='mhtml', rows=4, columns=6, fragments=[{'url': 'sheet', 'duration': 5}])
+        self.assertEqual(project(storyboard), storyboard)
+        hls = dict(protocol='m3u8_native', language='es', manifest_url='master', url='playlist',
+                   fps=60, dynamic_range='HDR', audio_channels=6)
+        self.assertEqual(project(dict(hls, http_headers={}, cookies='private', fragments=[{}])), hls)
+
     def test_connection_pool_is_local_to_one_lookup(self):
         from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
         from threading import Thread

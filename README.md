@@ -118,11 +118,21 @@ watch entry. An in-progress lookup counts as unprepared. The metric covers
 same-tab selections that reached a moving frame. Check startup timeouts and
 fatal errors in `player_events_total` alongside it.
 
-`playback_worker_duration_ms` measures the quick and standard worker calls.
-`playback_worker_stage_ms` reports extraction wall time, time opening upstream
-requests, Python CPU time and parsing. Request and CPU timings overlap the
-extraction interval. `playback_early_renewals_total` counts generations that
-skipped redundant media probes after every initial link was rejected.
+`playback_worker_duration_ms` measures the full quick and standard calls.
+`playback_worker_stage_ms` includes initialization (`initialize`), page and
+player lookup (`initial`), response reads (`read`), embedded JSON decoding
+(`embedded`), format enumeration (`formats`), JavaScript execution (`runtime`),
+and output preparation (`compact`). The `tracks` value measures elapsed time to
+the first track message. These timings overlap each other and the `extract`,
+`cpu` and `open` measurements. Use `parse` for the web process's result parsing.
+
+For an unambiguous on-demand selection, the server can deliver validated
+audio and video while the same worker finishes chapters, subtitles, preview
+sheets and the full format list. `playback_early_media_total` counts these
+early selections. `playback_details_after_media_ms` measures remaining worker
+time after selection. A speculative probe alone cannot publish any tracks.
+`playback_early_renewals_total` counts generations that skipped redundant
+media probes after every initial link was rejected.
 
 ## Verification
 

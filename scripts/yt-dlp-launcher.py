@@ -168,6 +168,27 @@ class PlaybackRuntime:
         self.process = self.player = self.cache_entry = None
         self.scripts = {}
         self.script_hint = None
+        self.node_version = None
+
+    def reuse_node_version(self, ydl):
+        # The pinned library probes node --version on every fresh downloader.
+        # Cache just the executable description. Keep the downloader, providers,
+        # cookie jar and all interpreter contexts local to the request.
+        node = getattr(ydl, '_js_runtimes', {}).get('node')
+        if not node:
+            return
+        path = shutil.which(getattr(node, '_path', None) or 'node')
+        if not path:
+            return
+        try:
+            stat = os.stat(path)
+        except OSError:
+            return
+        key = (path, stat.st_dev, stat.st_ino, stat.st_mtime_ns, stat.st_size)
+        if self.node_version and self.node_version[0] == key:
+            node.__dict__['info'] = self.node_version[1]
+        elif node.info and shutil.which(node.info.path) == path:
+            self.node_version = key, node.info
 
     def reuse_player(self, ydl, cache):
         # Avoid re-reading several MB of JSON on a small host. Observe expiry,
@@ -238,7 +259,7 @@ class PlaybackRuntime:
             raise ValueError('unavailable runtime')
         return result
 
-    def attach(self, provider):
+    def attach(self, provider, ydl):
         construct, run = provider._construct_stdin, provider._run_js_runtime
 
         def prepare(player, preprocessed, requests):
@@ -247,6 +268,10 @@ class PlaybackRuntime:
             return player, requests
 
         def execute(data):
+            with stage(ydl, 'runtime'):
+                return run_data(data)
+
+        def run_data(data):
             if isinstance(data, str):
                 return run(data)
             try:
@@ -259,6 +284,8 @@ class PlaybackRuntime:
         provider._run_js_runtime = execute
 
     def warm(self, opts):
+        with PlaybackDL(dict(opts), auto_init=False) as ydl:
+            self.reuse_node_version(ydl)
         cache = configure_player_cache()
         if not cache:
             return
@@ -267,6 +294,7 @@ class PlaybackRuntime:
         if not latest:
             return
         with yt_dlp.YoutubeDL(dict(opts), auto_init=False) as ydl:
+            self.reuse_node_version(ydl)
             ie = PlaybackIE()
             ydl.add_info_extractor(ie)
             ie.initialize()
@@ -310,15 +338,24 @@ class PlaybackDL(yt_dlp.YoutubeDL):
         return {}
 
 
-def track_hint(video_id, formats, ranges):
+def track_hint(video_id, formats, ranges, media=None):
     # The web process applies its normal ladder and language selection. Give
     # it only usable, time-eligible direct MP4s with known box boundaries.
     tracks = []
+    ids = set()
+    now = time.time()
     video = audio = False
     for fmt in formats:
+        # A provisional hint may omit ineligible tracks. An authoritative
+        # startup list must preserve the entire compatible selection.
+        ident = fmt.get('format_id')
+        if not isinstance(ident, str) or ident in ids or not re.fullmatch(r'[0-9]+(?:-[a-zA-Z0-9_-]+)?', ident):
+            media = None
+        ids.add(ident)
         if (fmt.get('has_drm') or fmt.get('protocol') not in (None, 'https')
                 or not (fmt.get('url') or '').startswith('https://')
-                or (fmt.get('available_at') or 0) > time.time()):
+                or (fmt.get('available_at') or 0) > now):
+            media = None
             continue
         is_video = (fmt.get('ext') == 'mp4' and fmt.get('acodec') == 'none'
                     and (fmt.get('vcodec') or '').startswith('avc1'))
@@ -328,17 +365,29 @@ def track_hint(video_id, formats, ranges):
             continue
         key = media_key(str(fmt.get('format_id')).split('-')[0], fmt.get('filesize'))
         if not ranges.get(key):
+            media = None
             continue
         video |= is_video
         audio |= is_audio
-        track = {k: fmt[k] for k in ('url', 'format_id', 'ext', 'height', 'tbr', 'vcodec',
+        track = {k: fmt[k] for k in ('url', 'format_id', 'ext', 'width', 'height', 'tbr', 'asr', 'vcodec',
                                       'acodec', 'format_note', 'language') if k in fmt}
+        track['protocol'] = 'https'
         track['init_range'], track['index_range'] = ranges[key]
         tracks.append(track)
         if len(tracks) > 32:
             return None
     if video and audio:
-        line = json.dumps(['tracks', video_id, tracks], separators=(',', ':'))
+        frame = ['tracks', video_id, tracks]
+        # A later subtitle can supply the audio language. Only commit a
+        # single-language selection with no bitrate or height ties.
+        heights = [f.get('height') for f in tracks if f['ext'] == 'mp4']
+        audio_tracks = [f for f in tracks if f['ext'] == 'm4a']
+        if (media and len({f.get('language') for f in audio_tracks}) == 1
+                and len({f.get('tbr') for f in audio_tracks}) == len(audio_tracks)
+                and len(set(heights)) == len(heights)
+                and all(heights) and all(f.get('tbr') for f in tracks)):
+            frame.append(media)
+        line = json.dumps(frame, separators=(',', ':'))
         if len(line) < 96 * 1024:
             return line
 
@@ -351,6 +400,29 @@ class WorkerIE(PlaybackIE):
     def _extract_heatmap(self, data):
         # The player consumes chapters and storyboards, never a heatmap.
         return None
+
+    def _initial_extract(self, *args, **kwargs):
+        with stage(self._downloader, 'initial'):
+            return super()._initial_extract(*args, **kwargs)
+
+    def _webpage_read_content(self, *args, **kwargs):
+        with stage(self._downloader, 'read'):
+            return super()._webpage_read_content(*args, **kwargs)
+
+    def _list_formats(self, *args, **kwargs):
+        with stage(self._downloader, 'formats'):
+            return super()._list_formats(*args, **kwargs)
+
+    def _get_default_ytcfg(self, client='web'):
+        # While enumerating direct formats the library repeatedly deep-copies
+        # the same client defaults for read-only lookups. Never share mutable
+        # defaults with request construction or even another extraction.
+        defaults = getattr(self, '_format_defaults', None)
+        if defaults is None:
+            return super()._get_default_ytcfg(client)
+        if client not in defaults:
+            defaults[client] = super()._get_default_ytcfg(client)
+        return defaults[client]
 
     def _extract_formats_and_subtitles(self, video_id, player_responses, player_url_map, live_status, duration):
         source = super()._extract_formats_and_subtitles(
@@ -365,24 +437,32 @@ class WorkerIE(PlaybackIE):
         # at the end of the batch. Keep iterating for the full result.
         direct = []
 
-        def offer():
+        def offer(complete=False):
             if not direct or not ydl.send_tracks:
                 return
-            hint = track_hint(video_id, direct, self.ranges)
+            media = None
+            if complete and any(
+                    (p.get('videoDetails') or {}).get('videoId') == video_id
+                    and (p.get('playabilityStatus') or {}).get('status') == 'OK'
+                    for p in player_responses):
+                media = {'duration': duration, 'live_status': live_status}
+            hint = track_hint(video_id, direct, self.ranges, media)
             if hint:
                 ydl.send_tracks(hint)
                 ydl.send_tracks = None
                 direct.clear()
 
         ydl.before_open = offer
+        self._format_defaults = {}
         try:
             for item in source:
-                if ydl.send_tracks and item.get('ext') in ('mp4', 'm4a') and item.get('url'):
+                if ydl.send_tracks and item.get('url'):
                     direct.append(item)
                 yield item
-            offer()
+            offer(complete=True)
         finally:
             ydl.before_open = None
+            self._format_defaults = None
 
     def _load_player(self, video_id, player_url, fatal=True):
         # Share only public, versioned player scripts. Each extractor keeps
@@ -395,10 +475,11 @@ class WorkerIE(PlaybackIE):
         return code
 
     def _real_initialize(self):
-        super()._real_initialize()
-        provider = node_provider(self)
-        if provider:
-            runtime.attach(provider)
+        with stage(self._downloader, 'initialize'):
+            super()._real_initialize()
+            provider = node_provider(self)
+            if provider:
+                runtime.attach(provider, self._downloader)
 
     def _download_ytcfg(self, client, video_id):
         # This client only reads the public script path before discarding
@@ -448,12 +529,52 @@ class StartupIE(WorkerIE):
 
 class RenewalIE(WorkerIE):
     """Keep the standard extractor's full VOD result and its MP4 box ranges."""
+    def _search_json(self, start_pattern, string, name, video_id, **kwargs):
+        # The standard lookup retains the whole watch page. Read its common
+        # embedded objects at their offsets rather than copying everything up
+        # to the last closing brace for each one. The pinned decoder also uses
+        # raw_decode(strict=False) with ignore_extra for these three lookups.
+        patterns = (self._YT_INITIAL_DATA_RE, self._YT_INITIAL_DATA_ALT_RE,
+                    self._YT_INITIAL_PLAYER_RESPONSE_RE)
+        if (isinstance(string, str) and start_pattern in patterns
+                and kwargs.keys() <= {'fatal', 'default'}):
+            with stage(self._downloader, 'embedded'):
+                match = re.search(rf'(?:{start_pattern})\s*(?={{)', string)
+                if match:
+                    try:
+                        return json.JSONDecoder(strict=False).raw_decode(string, match.end())[0]
+                    except ValueError:
+                        pass
+                elif 'default' in kwargs:
+                    return kwargs['default']
+        return super()._search_json(start_pattern, string, name, video_id, **kwargs)
+
     def _extract_player_responses(self, *args, **kwargs):
         result = super()._extract_player_responses(*args, **kwargs)
         self.ranges = capture_ranges(
             stream for response in result[0] if isinstance(response, dict)
             for stream in (response.get('streamingData') or {}).get('adaptiveFormats') or [])
         return result
+
+
+# Mirror the app's compactFormat projection before walking and encoding the
+# standard extractor's larger payload. Preserve every format, including the
+# HLS/progressive reserves, dubbed soundtracks and storyboard sheets.
+FORMAT_FIELDS = frozenset('''
+    format_id itag url manifest_url protocol ext container format format_note
+    resolution width height fps aspect_ratio vcodec acodec abr vbr tbr asr
+    audio_channels target_duration init_range index_range filesize filesize_approx
+    language language_preference quality source_preference preference dynamic_range
+'''.split())
+
+
+def compact_format(fmt):
+    item = {key: value for key, value in fmt.items() if key in FORMAT_FIELDS}
+    if fmt.get('protocol') == 'mhtml':
+        for key in ('rows', 'columns', 'fragments'):
+            if key in fmt:
+                item[key] = fmt[key]
+    return item
 
 
 def startup_info(ydl, video_id, renew=False):
@@ -490,13 +611,9 @@ def startup_info(ydl, video_id, renew=False):
               'channel_follower_count', 'category_id', 'category', 'categories', 'tags', 'keywords',
               'topic_categories', 'topic_ids', 'chapters', 'subtitles', 'automatic_captions', 'formats')
     info = {k: info[k] for k in fields if k in info}
-    for fmt in info.get('formats') or []:
-        fmt.pop('http_headers', None)
-        fmt.pop('cookies', None)
-        fmt.pop('downloader_options', None)
-        if fmt.get('protocol') != 'mhtml':
-            fmt.pop('fragments', None)
-    return ydl.sanitize_info(info, remove_private_keys=True)
+    with stage(ydl, 'compact'):
+        info['formats'] = [compact_format(fmt) for fmt in info['formats']]
+        return ydl.sanitize_info(info, remove_private_keys=True)
 
 
 def worker_options(args, renew=False):
@@ -516,11 +633,31 @@ def worker_options(args, renew=False):
     return opts
 
 
+@contextlib.contextmanager
+def stage(ydl, name):
+    times = getattr(ydl, 'playback_times', None)
+    if times is None:
+        yield
+        return
+    before = time.monotonic()
+    try:
+        yield
+    finally:
+        times[name] = times.get(name, 0) + time.monotonic() - before
+
+
 def timed_startup(ydl, video_id, renew):
     # Record only durations. Never return request URLs, headers or identities.
     started, cpu = time.monotonic(), time.process_time()
     opened = 0.0
     original = ydl.urlopen
+    times = ydl.playback_times = {}
+    send = getattr(ydl, 'send_tracks', None)
+    if send:
+        def timed_tracks(data):
+            times['tracks'] = time.monotonic() - started
+            send(data)
+        ydl.send_tracks = timed_tracks
 
     def timed_open(*args, **kwargs):
         nonlocal opened
@@ -534,11 +671,15 @@ def timed_startup(ydl, video_id, renew):
 
     ydl.urlopen = timed_open
     try:
+        if isinstance(ydl, PlaybackDL):
+            runtime.reuse_node_version(ydl)
         info = startup_info(ydl, video_id, renew)
     finally:
         ydl.urlopen = original
+        del ydl.playback_times
     if info and info.get('formats'):
         info['_workerProfile'] = {
+            **{key: round(value * 1000) for key, value in times.items()},
             'extract': round((time.monotonic() - started) * 1000),
             'open': round(opened * 1000),
             'cpu': round((time.process_time() - cpu) * 1000),

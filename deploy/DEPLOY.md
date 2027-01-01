@@ -138,9 +138,13 @@ limit still applies.
 The helper lists formats without planning a download. HTTP connections are
 pooled within each lookup. When the helper finds a compatible on-demand
 audio and video pair, the web process can begin its usual bounded range
-requests while extraction finishes. It publishes only tracks whose exact
-URLs match the final result and pass validation. Live playback and explicit
-caption requests continue through their usual paths.
+requests while extraction finishes. A provisional probe can be reused only
+for the exact signed URL in the selected formats. On a single web process
+with local caches, a complete, unambiguous on-demand track list can start
+playback as soon as both audio and video pass validation. The same worker
+retains its slot and finishes all metadata. Only its full result goes into
+the extraction cache. Chapters and captions can join that pending lookup.
+Live playback, ambiguous audio and shared caches keep the full response path.
 
 When every initial track expires and a standard lookup succeeds, the next
 lookup within one minute starts with that method. Recoveries on two different

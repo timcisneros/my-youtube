@@ -258,6 +258,113 @@ describe('Playback availability', () => {
 });
 
 describe('Prepared playback', () => {
+  it('publishes validated media while captions, chapters, storyboards and fallback formats finish in one lookup', {
+    skip: process.platform !== 'linux',
+  }, () => {
+    const directory = mkdtempSync(path.join(os.tmpdir(), 'worker-media-'));
+    try {
+      const cookiePath = path.join(directory, 'cookies.txt');
+      writeFileSync(cookiePath, '# Netscape HTTP Cookie File\n');
+      const scenario = spawnSync(process.execPath, ['--import', 'tsx', '--eval', `
+        import assert from 'node:assert/strict';
+        const { playbackWorker } = await import('./lib/playback-worker.ts');
+        const { buildMPD, completedQualities } = await import('./routes/stream/mpd.ts');
+        const { extractFormats } = await import('./routes/stream/extraction.ts');
+        const { formatCache, mpdCache, urlLookup, playbackIdle } = await import('./routes/stream/shared.ts');
+        const { mountSubtitleRoutes } = await import('./routes/stream/subtitles.ts');
+        const { mountAssetRoutes } = await import('./routes/stream/assets.ts');
+        const { renderPerformanceMetrics } = await import('./lib/performance-metrics.ts');
+        const videoId = 'EARLYTEST01';
+        const routes = new Map();
+        const router = {get: (name, handler) => routes.set(name, handler)};
+        mountSubtitleRoutes(router);
+        mountAssetRoutes(router);
+        const get = async name => {
+          let result;
+          await routes.get('/:videoId/' + name)({params:{videoId},query:{cacheOnly:'1'}}, {
+            set() {}, json(data) { result = data; }, status(code) { assert.fail(name + ' ' + code); }
+          });
+          return result;
+        };
+        const modes = [], calls = [];
+        let finishDetails, finishHd;
+        const details = new Promise(resolve => { finishDetails = resolve; });
+        const hd = new Promise(resolve => { finishHd = resolve; });
+        const next = () => new Promise(resolve => setImmediate(resolve));
+        globalThis.fetch = async url => {
+          calls.push(url);
+          if (url.includes('/expired/')) return new Response(null, {status:403});
+          if (url.endsWith('/137')) await hd;
+          return new Response('data', {status:206, headers:{
+            'content-type':url.endsWith('/140') ? 'audio/mp4' : 'video/mp4', 'content-range':'bytes 0-3/40'}});
+        };
+        playbackWorker.extract = async (id, file, timeout, signal, renew, onTracks) => {
+          modes.push(renew);
+          const base = 'https://a.googlevideo.com/' + (renew ? 'valid/' : 'expired/');
+          const formats = [[140,0], [134,360], [137,1080]].map(([n,h]) => ({
+            url:base+n, format_id:String(n), ext:h?'mp4':'m4a', tbr:h||128, height:h,
+            vcodec:h?'avc1':'none', acodec:h?'none':'mp4a', protocol:'https', init_range:'0-1', index_range:'2-3'
+          }));
+          const media = {duration: 45, live_status:'not_live'};
+          onTracks(formats, media);
+          if (renew) await details;
+          else {
+            await next();
+            assert.equal(mpdCache.has(id), false);
+            assert.equal(urlLookup.has(id + ':134'), false);
+          }
+          return Buffer.from(JSON.stringify({id, ...media, formats:renew ? formats.concat([
+            {protocol:'mhtml',format_id:'sb0',rows:2,columns:3,fragments:[{url:'https://i.ytimg.com/sb/x',duration:45}]},
+            {protocol:'m3u8_native',url:base+'fallback',vcodec:'avc1',format_id:'96'},
+            {protocol:'https',url:base+'dub',format_id:'251',language:'fr',acodec:'opus',vcodec:'none'}]) : formats,
+            chapters:[{start_time:0,end_time:45,title:'Start'}],
+            subtitles:{es:[{ext:'vtt',url:'https://example.org/es'}]},
+            automatic_captions:{'en-orig':[{ext:'vtt',url:'https://example.org/en'}]},
+            _workerProfile:{initial:65,tracks:95,runtime:4,other:99}}));
+        };
+        const [first, joined] = await Promise.all([buildMPD(videoId), buildMPD(videoId)]);
+        assert.equal(joined,first);
+        assert.match(first,/height="360"/);
+        assert.doesNotMatch(first,/height="1080"/);
+        assert.equal(formatCache.has(videoId), false);
+        assert.equal(playbackIdle(), false);
+        assert.ok(urlLookup.get(videoId+':134').url.endsWith('/valid/134'));
+        let premature = false;
+        const others = Promise.all([get('subtitles'), get('chapters'), get('storyboard'), extractFormats(videoId)])
+          .then(data => {premature=true; return data});
+        await next();
+        assert.equal(premature,false);
+        finishHd();
+        const complete = await completedQualities(videoId, mpdCache.get(videoId).meta.generation);
+        assert.match(complete,/height="1080"/);
+        finishDetails();
+        const [captions, chapters, storyboard, info] = await others;
+        assert.deepEqual(captions.map(c => c.lang),['es','en-orig']);
+        assert.equal(chapters[0].title,'Start');
+        assert.equal(storyboard.cols,3);
+        assert.equal(info.formats.length,6);
+        assert.equal(info.formats.at(-1).language,'fr');
+        assert.equal(info.formats.at(-2).protocol,'m3u8_native');
+        assert.equal(formatCache.get(videoId).data._completion,undefined);
+        assert.deepEqual(modes,[false,true]);
+        assert.equal(calls.length,6);
+        const metrics=renderPerformanceMetrics();
+        assert.ok(metrics.includes('playback_early_media_total{mode="standard"} 1'));
+        assert.ok(metrics.includes('stage="tracks"'));
+        assert.ok(!metrics.includes('stage="other"'));
+      `], {
+        cwd: new URL('..', import.meta.url),
+        env: { ...process.env, APP_ROOT: directory, REDIS_URL: '', QUEUE_REDIS_URL: '', CACHE_REDIS_URL: '',
+          MAX_CONCURRENT_YTDLP: '1', YTDLP_PLAYBACK_WORKER: '1', YTDLP_BIN: 'yt-dlp',
+          COOKIES_FILE_PATH: cookiePath, YT_COOKIES_FROM_BROWSER: '' },
+        encoding: 'utf8', timeout: 12000,
+      });
+      assert.equal(scenario.status, 0, scenario.stderr || scenario.error?.message);
+    } finally {
+      rmSync(directory, { recursive: true, force: true });
+    }
+  });
+
   it('starts media before metadata, reuses matching probes and discards replaced URLs', {
     skip: process.platform !== 'linux',
   }, () => {

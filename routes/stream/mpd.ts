@@ -569,16 +569,16 @@ function selectStartupProbeFormats(videoFormats, audioFormats, language) {
   return { videos, audios };
 }
 
-// Begin validation while the worker is still formatting metadata. No hint
-// publishes a URL or trains a source preference. Only the same exact signed
-// URL in this extraction's final selection can consume a probe.
+// A provisional hint can only warm matching URLs. After the worker finishes
+// enumerating an unambiguous VOD selection it can also supply its duration
+// and live status. Only a validated pair from that list may start playback.
 function earlyMediaProbes(signal?: AbortSignal) {
   const pending = new Map<string, {
     controller: AbortController;
     result: ReturnType<typeof validateDirectMP4Source>;
   }>();
   let startedAt = 0;
-  const start: TrackListener = tracks => {
+  const start: TrackListener = (tracks, media) => {
     if (signal?.aborted || verificationDeadline() || startedAt) return;
     const { videos, audios } = selectStartupProbeFormats(
       tracks.filter(f => f.ext === 'mp4'), tracks.filter(f => f.ext === 'm4a'), null,
@@ -594,6 +594,12 @@ function earlyMediaProbes(signal?: AbortSignal) {
       const result = validateDirectMP4Source(f, bytes, 5000, requestSignal);
       pending.set(f.url, { controller, result });
     }
+    if (!media || hasRedis() || hasCacheRedis() || runtimeConfig.cluster.workerCount !== 1
+      || !tracks.every(sourceMP4Ranges)) return;
+    const accepted = (formats: typeof tracks) => Promise.any(formats.map(async f => {
+      if (await pending.get(f.url)?.result !== 'ready') throw new Error('track-unavailable');
+    }));
+    return Promise.all([accepted(audios), accepted(videos)]).then(() => !signal?.aborted, () => false);
   };
   function retain(formats = []) {
     if (!pending.size) return;

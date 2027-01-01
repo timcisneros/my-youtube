@@ -378,9 +378,31 @@ async function extractWithStrategy(
           options.onStep?.('yt-dlp');
           const standard = configuredSessionFirst && playbackModes.preferStandard();
           if (standard) incrementMetric('playback_preferred_standard_total');
-          return extractViaYtdlp(videoId, withSlot, logTag, {
-            ...attemptOptions, signal, renewVod: standard || attemptOptions.renewVod, onTracks: options.onTracks,
+          const renewVod = standard || attemptOptions.renewVod;
+          const params = { ...attemptOptions, signal, renewVod };
+          const listen = options.onTracks;
+          if (!listen) return extractViaYtdlp(videoId, withSlot, logTag, params);
+
+          // A complete, validated pair can win the normal strategy race.
+          // The same worker retains its slot until it finishes the metadata.
+          // A failed probe or a provisional hint can never win that race.
+          let publish: (value: ExtractionInfo) => void;
+          const mediaReady = new Promise<ExtractionInfo>(resolve => { publish = resolve; });
+          const complete = extractViaYtdlp(videoId, withSlot, logTag, {
+            ...params,
+            onTracks(tracks, media) {
+              const validation = listen(tracks, media);
+              if (!media || !validation) return;
+              void validation.then(valid => {
+                if (!valid || signal.aborted || verificationDeadline()) return;
+                publish({
+                  ...media, id: videoId, formats: tracks, _extractedVia: 'yt-dlp',
+                  _playbackMode: renewVod ? 'standard' : 'quick', _completion: complete,
+                });
+              }).catch(() => {});
+            },
           });
+          return Promise.race([complete, mediaReady]);
         },
       },
       {

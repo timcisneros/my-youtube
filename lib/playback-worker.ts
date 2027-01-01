@@ -7,7 +7,19 @@ import { pauseForVerification } from './playback-availability.js';
 type Worker = ChildProcessByStdio<Writable, Readable, null>;
 const MAX_BYTES = 4 * 1024 * 1024;
 const MAX_HINT_BYTES = 96 * 1024;
-export type TrackListener = (tracks: Array<{ url: string; ext: string; format_id: string }>) => void;
+type Track = { url: string; ext: string; format_id: string; protocol?: string };
+type Media = { duration: number; live_status: 'not_live' | 'was_live' };
+export type TrackListener = (tracks: Track[], media?: Media) => void | Promise<boolean>;
+
+function validMedia(media, tracks) {
+  return media && (media.live_status === 'not_live' || media.live_status === 'was_live')
+    && Number.isSafeInteger(media.duration) && media.duration > 0
+    && new Set(tracks.map(t => t.format_id)).size === tracks.length
+    && tracks.every(t => /^\d+(?:-[a-zA-Z0-9_-]+)?$/.test(t.format_id)
+      && !t.has_drm && t.protocol === 'https' && Number.isFinite(t.tbr) && t.tbr > 0
+      && (t.ext === 'mp4' ? Number.isSafeInteger(t.height) && t.height > 0 : true)
+      && [t.width, t.asr].every(value => value == null || Number.isSafeInteger(value)));
+}
 
 function validHint(track) {
   if (typeof track?.url !== 'string' || typeof track.format_id !== 'string') return false;
@@ -112,9 +124,14 @@ class PlaybackWorker {
       if (onTracks) {
         request.push('tracks');
         this.hint = data => {
-          const [kind, video, tracks] = JSON.parse(data.toString('utf8'));
+          const [kind, video, tracks, media] = JSON.parse(data.toString('utf8'));
           if (kind === 'tracks' && video === id && Array.isArray(tracks)
-              && tracks.length <= 32 && tracks.every(validHint)) onTracks(tracks);
+              && tracks.length <= 32 && tracks.every(validHint)) {
+            // Three-element messages are speculative, including all messages
+            // from older workers. Only the complete VOD list carries duration.
+            void Promise.resolve(onTracks(tracks, validMedia(media, tracks)
+              ? { duration: media.duration, live_status: media.live_status } : undefined)).catch(() => {});
+          }
         };
       }
       this.child!.stdin.write(JSON.stringify(request) + '\n');

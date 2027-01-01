@@ -21,7 +21,7 @@ import {
   withYtdlpSlot,
   dedup,
 } from './shared.js';
-import { getCached, extractFormats } from './extraction.js';
+import { getCached, extractFormats, waitForPlaybackDetails } from './extraction.js';
 import { isPlayerFixtureVideo } from './player-fixture.js';
 import { fetchExpiringHttpResource } from '../../lib/expiring-resource.js';
 
@@ -317,6 +317,7 @@ function mountAssetRoutes(router) {
     if (isPlayerFixtureVideo(videoId)) return res.json([]);
     res.set('Cache-Control', 'private, no-store');
     try {
+      await waitForPlaybackDetails(videoId);
       const info = (await formatCache.getAsync(videoId))?.data;
       if (info?.chapters?.length) return res.json(info.chapters);
       if (info?.is_live || info?.live_status === 'is_live') return res.json([]);

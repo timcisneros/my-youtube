@@ -16,7 +16,7 @@ import {
   VTT_CACHE_TTL,
   dedup,
 } from './shared.js';
-import { getCachedCaptions, extractFormats } from './extraction.js';
+import { getCachedCaptions, extractFormats, waitForPlaybackDetails } from './extraction.js';
 import { hasCaptionTracks } from '../../lib/extraction-richness.js';
 import { runtimeConfig } from '../../lib/runtime-config.js';
 import { useExpiringResource } from '../../lib/expiring-resource.js';
@@ -220,6 +220,7 @@ function mountSubtitleRoutes(router) {
       // Check the completed-content cache first.
       // Prefer the compact extraction result's direct VTT URL; use yt-dlp only
       // when that URL is missing, invalid, or expired.
+      await waitForPlaybackDetails(videoId);
       const info = getCachedCaptions(videoId) || await extractFormats(videoId, {
         priority: 'playback',
         preferCaptions: true,
@@ -259,6 +260,7 @@ function mountSubtitleRoutes(router) {
         return res.status(400).json({ error: 'Invalid video ID' });
       }
       const forceRefresh = req.query.refresh === '1';
+      await waitForPlaybackDetails(videoId);
       const cachedInfo = getCachedCaptions(videoId);
       // The watch page refreshes this list after media extraction completes.
       // A passive lookup can reuse tracks without competing with playback for

@@ -27,6 +27,13 @@ import { verificationDeadline } from '../../lib/playback-availability.js';
 const EXTRACTION_LOCK_LEASE_MS = 30_000;
 const EXTRACTION_WAIT_MS = EXTRACTION_DEADLINE_MS + 10_000;
 const extractionEnrichmentInflight = new Map<string, Promise<unknown>>();
+const pendingDetails = new Map<string, Promise<unknown>>();
+
+// A metadata request made immediately after a fast start joins the original
+// lookup. It never starts another extraction or caches a provisional absence.
+export async function waitForPlaybackDetails(videoId: string) {
+  await pendingDetails.get(videoId)?.catch(() => {});
+}
 
 // Stale-while-revalidate: return expired data immediately, refresh in background
 function getCached(videoId, { staleOk = false } = {}) {
@@ -287,7 +294,10 @@ async function extractFormats(videoId, options: {
   }
 
   try {
-    return await dedup(extractionInflight, flightKey, async () => {
+    let publishMedia: (info: ExtractionInfo) => void;
+    const media = options.onTracks && new Promise<ExtractionInfo>(resolve => { publishMedia = resolve; });
+    const full = dedup(extractionInflight, flightKey, async () => {
+      if (options.forceRefresh && !options.preferCaptions) pendingDetails.delete(videoId);
       const startedAt = Date.now();
       let queueWaitMs = 0;
       let metricResult = 'error';
@@ -371,7 +381,7 @@ async function extractFormats(videoId, options: {
         };
       }
 
-      const extractedInfo = await extractWithStrategy(videoId, withYtdlpSlot, {
+      let extractedInfo = await extractWithStrategy(videoId, withYtdlpSlot, {
         onTracks: options.onTracks,
         signal: options.signal,
         priority,
@@ -384,6 +394,24 @@ async function extractFormats(videoId, options: {
       });
       // A superseded feed prediction is not evidence of playback failure.
       options.signal?.throwIfAborted();
+      if (extractedInfo?._completion !== undefined) {
+        const { _completion, ...selection } = extractedInfo;
+        const publishedAt = performance.now();
+        pendingDetails.set(videoId, full);
+        publishMedia(selection);
+        incrementMetric('playback_early_media_total', { mode: String(selection._playbackMode) });
+        extractedInfo = await _completion;
+        options.signal?.throwIfAborted();
+        observeMetric('playback_details_after_media_ms', performance.now() - publishedAt);
+        // A refresh can replace this generation while metadata is in flight.
+        // Never install a stale result or turn a late failure into a cached
+        // unavailability for the already-playing video.
+        if (pendingDetails.get(videoId) !== full || !extractedInfo?.formats?.length
+          || extractedInfo.id !== videoId) {
+          incrementMetric('playback_details_skipped_total');
+          return selection;
+        }
+      }
       // parseExtractionJsonBuffer has already bounded worker output.
       const info = extractedInfo?._playbackMode ? extractedInfo : compactExtractionResult(extractedInfo);
 
@@ -436,6 +464,7 @@ async function extractFormats(videoId, options: {
       });
       return info;
       } finally {
+        if (pendingDetails.get(videoId) === full) pendingDetails.delete(videoId);
         incrementMetric('extraction_requests_total', {
           priority,
           mode: metricMode,
@@ -453,6 +482,9 @@ async function extractFormats(videoId, options: {
         if (extractionLockToken) await releaseLock(extractionLockKey, extractionLockToken);
       }
     }, { name: 'stream_extraction', maxEntries: 256 });
+    // Only the manifest owner can take the fast response. Single-flight
+    // joiners, cache writers and metadata consumers still get the full result.
+    return await (media !== undefined ? Promise.race([media, full]) : full);
   } catch (error) {
     // Capacity can be reached after a distributed lease was acquired but before
     // the single-flight owner starts. Release that unused lease immediately.

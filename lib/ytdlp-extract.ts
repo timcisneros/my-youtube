@@ -53,6 +53,7 @@ interface ExtractionFormat {
 
 interface ExtractionInfo {
   formats?: ExtractionFormat[];
+  _completion?: Promise<ExtractionInfo | null>;
   _needsScheduledStart?: boolean;
   _extractedVia?: string;
   _extractionTimings?: unknown;
@@ -252,8 +253,8 @@ async function extractViaYtdlp(
       if (workerMode && result) {
         result._playbackMode = workerMode;
         const profile = result._workerProfile as Record<string, number> | undefined;
-        for (const stage of ['extract', 'open', 'cpu']) {
-          if (profile) observeMetric('playback_worker_stage_ms', profile[stage], { mode: workerMode, stage });
+        for (const stage of ['extract', 'open', 'cpu', 'initialize', 'initial', 'read', 'embedded', 'formats', 'runtime', 'tracks', 'compact']) {
+          if (Number.isFinite(profile?.[stage])) observeMetric('playback_worker_stage_ms', profile[stage], { mode: workerMode, stage });
         }
         delete result._workerProfile;
         observeMetric('playback_worker_stage_ms', performance.now() - started, { mode: workerMode, stage: 'parse' });
