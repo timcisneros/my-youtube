@@ -9013,7 +9013,8 @@ test('watch page renders centralized startup playback and event-driven autoplay-
   expect(dashRoutes).toContain("const avoidedSources = new Set(String(req.query.avoid || '')");
   expect(dashRoutes).toContain("const avoidDash = avoidedSources.has('dash');");
   expect(mpd).toContain('const hlsFmt = avoidHls ? null : selectBestHlsFormat');
-  expect(player).toContain('.catch(handlePlayerFailure);');
+  expect(playback).toContain('if (attempt === startupAttempt) activateSuccessfulLoad();');
+  expect(playback).toContain('if (attempt === startupAttempt) handlePlayerFailure(error);');
   expect(player).toContain("engine._state === 'error'");
   expect(player).toContain('handledPlayerFailureGeneration === successfulLoadGeneration');
   expect(player).toContain('function activateSuccessfulLoad(options)');
