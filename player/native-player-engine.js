@@ -1,4 +1,5 @@
 import { NativeDashProvider } from './dash-provider.js';
+import { manifestPlaybackError } from './manifest-retry.js';
 import { NativeHlsProvider } from './hls-provider.js';
 import { mediaSourceClass } from './media-source.js';
 import { abortError, clamp, clonePlain } from './media-utils.js';
@@ -819,12 +820,7 @@ import { merge } from './runtime-utils.js';
       if (manifest.json) {
         var resolvedSource = playbackSourceFromManifestJson(manifest.json);
         if (resolvedSource) return self._loadResolvedSource(resolvedSource);
-        var jsonErr = new Error(manifest.json.error || 'No suitable formats found');
-        jsonErr.serverError = true;
-        jsonErr.extractionRetryMs = manifest.extractionRetryMs;
-        jsonErr.permanent = /live event|Premieres in|not currently live/i.test(jsonErr.message);
-        if (manifest.json.scheduledStart) jsonErr.scheduledStart = manifest.json.scheduledStart;
-        throw jsonErr;
+        throw manifestPlaybackError(manifest.json, manifest.extractionRetryMs);
       }
       if (!mediaSourceClass()) {
         // A warm watch page embeds the same manifest as a data URL. Only

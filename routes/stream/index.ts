@@ -31,12 +31,14 @@ router.use('/:videoId', (req, res, next) => {
 import { getCached } from './extraction.js';
 import { buildMPD, hasCachedPlayback } from './mpd.js';
 import { cleanupVideoDownloads } from './downloads.js';
+import { verificationDeadline } from '../../lib/playback-availability.js';
 
 // Prefetch endpoint — called early by the page to warm caches
 // buildMPD deduplicates via mpdInflight, so no concurrency guard needed
 router.get('/:videoId/prefetch', async (req, res) => {
   const { videoId } = req.params;
   res.status(204).end();
+  if (verificationDeadline()) return;
   if (!getCached(videoId) && !await hasCachedPlayback(videoId)
     && req.app.extractionRateCheck && !await req.app.extractionRateCheck(req.ip, videoId)) return;
   buildMPD(videoId, { priority: 'prefetch' }).catch(err => console.warn(`[prefetch ${videoId}]`, err.message));

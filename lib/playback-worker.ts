@@ -2,6 +2,7 @@ import { spawn, type ChildProcessByStdio } from 'node:child_process';
 import type { Readable, Writable } from 'node:stream';
 import { operationalEnvironment, runtimeConfig } from './runtime-config.js';
 import { YTDLP_BIN, ytdlpArgs, ytdlpBaseArgs, withYtdlpCookieSnapshot } from '../ytdlp.js';
+import { pauseForVerification } from './playback-availability.js';
 
 type Worker = ChildProcessByStdio<Writable, Readable, null>;
 const MAX_BYTES = 4 * 1024 * 1024;
@@ -41,6 +42,7 @@ class PlaybackWorker {
       chunks.push(chunk);
       if (end === -1) return;
       const data = Buffer.concat(chunks, size);
+      if (data.equals(Buffer.from('"verification"\n'))) pauseForVerification('configured');
       chunks = [];
       size = 0;
       this.pending(data[0] === 123 ? data : null);

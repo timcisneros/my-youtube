@@ -177,6 +177,7 @@ export function createPlaybackHandoff({ video, container, player, isAudioOnly, c
         var nextManifestUrl = '/api/stream/' + encodeURIComponent(nextVideoId)
           + '/dash.mpd?token=' + encodeURIComponent(String(data.token));
         return nextPlayer.load(nextManifestUrl).catch(function (manifestError) {
+          if (manifestError.serverError || handoff.cancelled || controller.signal.aborted) throw manifestError;
           // The manifest endpoint may select HLS or progressive playback
           // for this video. Resolve the same typed fallback as the visible
           // player, still into the hidden successor element.

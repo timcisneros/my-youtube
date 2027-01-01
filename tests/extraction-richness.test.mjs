@@ -12,6 +12,7 @@ import {
   mediaExtractionRichness,
 } from '../lib/extraction-richness.ts';
 import { PlaybackWorker } from '../lib/playback-worker.ts';
+import { verificationDeadline } from '../lib/playback-availability.ts';
 import { captureStartupBytes, startupSegmentEnd, startupRange, PREFIX_BYTES } from '../routes/stream/startup-bytes.ts';
 import { firstUsable } from '../lib/extraction-strategy.ts';
 
@@ -223,6 +224,7 @@ describe('interactive playback helper', () => {
         if (id === 'hang') return;
         if (id === 'exit') process.exit(1);
         if (id === 'unsupported') return console.log('null');
+        if (id === 'challenge') return console.log(JSON.stringify('verification'));
         process.stdout.write('{');
         setImmediate(() => console.log(JSON.stringify({id, snapshot}).slice(1)));
       });
@@ -241,6 +243,9 @@ describe('interactive playback helper', () => {
       assert.equal(await call('exit'), null);
       assert.equal(await child.extract('hang', '', 30), null);
       assert.equal(JSON.parse(await call('last')).id, 'last');
+      assert.equal(await call('challenge'), null);
+      assert.ok(verificationDeadline('configured') > Date.now());
+      assert.equal(verificationDeadline('guest'), 0);
     } finally {
       child.stop();
     }

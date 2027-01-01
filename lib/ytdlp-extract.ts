@@ -22,6 +22,7 @@ import { fetchScheduledStart } from '../extractors.js';
 import { parseExtractionJsonBuffer } from './upstream-parser.js';
 import { isHlsVideoFormat } from './extraction-richness.js';
 import { classifyPermanentYouTubeUnavailable } from './extraction-errors.js';
+import { recordPlayerRejection, verificationDeadline } from './playback-availability.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -96,6 +97,7 @@ async function extractViaYtdlp(
   options: ExtractionAttemptOptions = {},
 ): Promise<ExtractionInfo | null> {
   if (!canAttempt(options)) return null;
+  if (verificationDeadline(hasCookieArgs(ytdlpArgs()) ? 'configured' : 'guest')) return null;
   let shouldRefreshCookies = false;
   let usedBrowserCookies = false;
   const rawResult = await withSlot(async () => {
@@ -108,6 +110,8 @@ async function extractViaYtdlp(
     }
     const initialUsedBrowserCookies = initialArgs.includes('--cookies-from-browser');
     const initialUsedCookieFile = initialArgs.includes('--cookies');
+    const session = hasCookieArgs(initialArgs) ? 'configured' : 'guest';
+    if (verificationDeadline(session)) return null;
     // Allow the shared deadline for signed-in extraction and a configured
     // proxy path. A guest extraction through an extra network hop can reach
     // viable formats after the usual direct-connection subprocess budget.
@@ -128,7 +132,7 @@ async function extractViaYtdlp(
           options.signal, options.renewVod,
         ));
         if (fast) return fast;
-        if (!canAttempt(options)) return null;
+        if (!canAttempt(options) || verificationDeadline(session)) return null;
       }
       const result = await withYtdlpCookieSnapshot(initialArgs, args => execFileAsync(YTDLP_BIN, [
         ...args, ...requestArgs, ...YOUTUBE_INCOMPLETE_LIVE_FORMAT_ARGS, ...captionArgs, '-j', '--', videoId
@@ -145,6 +149,7 @@ async function extractViaYtdlp(
     } catch (err: unknown) {
       const e = err as Error & { stderr?: string | Buffer };
       const msg = diagnosticText(e.stderr) || e.message || '';
+      if (options.signal?.aborted || recordPlayerRejection(session, msg)) return null;
       // Truly unavailable videos
       if (/live event will begin|Premieres in|is not currently live/i.test(msg)) {
         // Resolve Innertube metadata after releasing the subprocess slot below.
@@ -190,7 +195,9 @@ async function extractViaYtdlp(
             shouldRefreshCookies = initialUsedCookieFile;
           } catch (retryErr: unknown) {
             const re = retryErr as Error & { stderr?: string | Buffer };
-            console.warn(`[${logTag} ${videoId}] browser cookie retry failed: ${(diagnosticText(re.stderr) || re.message || '').slice(0, 200)}`);
+            const reason = diagnosticText(re.stderr) || re.message || '';
+            recordPlayerRejection('configured', reason);
+            console.warn(`[${logTag} ${videoId}] browser cookie retry failed: ${reason.slice(0, 200)}`);
             return null;
           }
         } else {
@@ -202,7 +209,7 @@ async function extractViaYtdlp(
         // Cookie extraction problem -> retry without cookies
         const hasCookieFlag = hasCookieArgs(initialArgs);
         const isCookieError = /could not extract cookies|cookie.*decrypt|keyring|secretstorage/i.test(msg);
-        if (hasCookieFlag && isCookieError && canAttempt(options)) {
+        if (hasCookieFlag && isCookieError && canAttempt(options) && !verificationDeadline('guest')) {
           console.warn(`[${logTag} ${videoId}] cookie extraction failed, retrying without cookies`);
           try {
             const retry = await execFileAsync(YTDLP_BIN, [
@@ -212,7 +219,9 @@ async function extractViaYtdlp(
             stdout = retry.stdout;
           } catch (retryErr: unknown) {
             const re = retryErr as Error & { stderr?: string | Buffer };
-            console.warn(`[${logTag} ${videoId}] no-cookie retry failed: ${(diagnosticText(re.stderr) || re.message || '').slice(0, 200)}`);
+            const reason = diagnosticText(re.stderr) || re.message || '';
+            recordPlayerRejection('guest', reason);
+            console.warn(`[${logTag} ${videoId}] no-cookie retry failed: ${reason.slice(0, 200)}`);
             return null;
           }
         } else {
@@ -262,9 +271,10 @@ async function extractViaYtdlpAlt(
   if (!canAttempt(options)) return null;
   // If the primary was already a guest request, repeating it under a manually
   // selected client only burns the shared extraction deadline.
-  if (!hasCookieArgs(ytdlpArgs())) return null;
+  if (!hasCookieArgs(ytdlpArgs()) || verificationDeadline('guest')) return null;
   try {
     const stdout = await withSlot(async () => {
+      if (verificationDeadline('guest')) return null;
       const result = await execFileAsync(YTDLP_BIN, [
         ...ytdlpBaseArgs(), ...YOUTUBE_INCOMPLETE_LIVE_FORMAT_ARGS, '--write-auto-subs', '-j', '--', videoId
       ], {
@@ -278,6 +288,7 @@ async function extractViaYtdlpAlt(
       if (result.stderr.length) console.warn(`[${logTag} ${videoId}]`, result.stderr.toString().trim());
       return result.stdout;
     }, { signal: options.signal, priority: options.priority });
+    if (!stdout) return null;
     const info = await parseExtractionJsonBuffer(stdout, 'yt-dlp-alt:guest') as ExtractionInfo;
     const playable = (info.formats || []).filter(f => f?.url && (
       !f.protocol || f.protocol === 'https' || f.protocol === 'http' || isHlsVideoFormat(f)
@@ -287,7 +298,9 @@ async function extractViaYtdlpAlt(
     return info;
   } catch (err: unknown) {
     const e = err as Error & { stderr?: string | Buffer };
-    const msg = (diagnosticText(e.stderr) || e.message || '').slice(0, 160);
+    const diagnostic = diagnosticText(e.stderr) || e.message || '';
+    if (!options.signal?.aborted) recordPlayerRejection('guest', diagnostic);
+    const msg = diagnostic.slice(0, 160);
     if (isYtdlpAuthenticationChallenge(msg)) {
       console.warn(`[${logTag} ${videoId}] guest session was bot-detected`);
       return null;

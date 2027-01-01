@@ -9,6 +9,7 @@ import { operationalEnvironment, runtimeConfig } from './runtime-config.js';
  */
 import { extractViaInnertube } from '../extractors.js';
 import { ytdlpArgs } from '../ytdlp.js';
+import { verificationDeadline } from './playback-availability.js';
 import { extractViaYtdlp, extractViaYtdlpAlt } from './ytdlp-extract.js';
 import LRUMap from './lru-map.js';
 import type { ExtractionInfo, SlotRunner } from './ytdlp-extract.js';
@@ -365,6 +366,13 @@ async function extractWithStrategy(
         primaryMs: finishedAt - primaryStartedAt,
         fallbackMs: 0,
         deadlineMs,
+      };
+    }
+    const retryAt = verificationDeadline();
+    if (!result && retryAt && !options.signal?.aborted) {
+      return {
+        formats: [], duration: 0, _retryAt: retryAt, _verificationRequired: true,
+        _unavailable: 'YouTube requested verification. Playback requests are paused briefly.',
       };
     }
     return rememberExtractionSource(videoId, options, result);

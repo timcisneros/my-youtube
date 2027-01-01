@@ -11,6 +11,7 @@ import { fetchUpstream, readJsonBounded, readTextBounded } from './lib/bounded-f
 import { parseEmbeddedJsonBuffer } from './lib/upstream-parser.js';
 import { normalizeInnertubePlayerResponse } from './lib/innertube-player.js';
 import { classifyPermanentYouTubeUnavailable } from './lib/extraction-errors.js';
+import { recordPlayerRejection, verificationDeadline } from './lib/playback-availability.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -236,6 +237,7 @@ function parseInnertubeUnavailable(videoId: string, data) {
 const innertubeBreaker = createCircuitBreaker('innertube');
 
 async function extractViaInnertube(videoId, options: ExtractorOptions = {}) {
+  if (verificationDeadline('guest')) return null;
   if (innertubeBreaker.isOpen && !options.bypassCircuitBreaker) return null;
   if (options.signal?.aborted || (options.deadlineAt && Date.now() >= options.deadlineAt)) return null;
 
@@ -245,6 +247,7 @@ async function extractViaInnertube(videoId, options: ExtractorOptions = {}) {
       await refreshClientVersion(options.signal);
     }
 
+    if (verificationDeadline('guest')) return null;
     const request = requestController(options.signal, remainingTimeout(options, 12000));
     try {
       const resp = await fetchUpstream(`https://www.youtube.com/youtubei/v1/player?key=${INNERTUBE_KEY}`, {
@@ -296,6 +299,7 @@ async function extractViaInnertube(videoId, options: ExtractorOptions = {}) {
     }
   } catch (err) {
     if (options.signal?.aborted && err?.name === 'AbortError') return null;
+    recordPlayerRejection('guest', err.message || '');
     innertubeBreaker.recordFailure();
     console.warn(`[extractors] Innertube failed for ${videoId}: ${err.message}`);
     return null;

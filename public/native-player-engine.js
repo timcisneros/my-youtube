@@ -1273,6 +1273,20 @@
     const seconds = Number(header("retry-after"));
     return Number.isSafeInteger(seconds) && seconds >= 1 && seconds <= 30 ? seconds * 1e3 : 0;
   }
+  function manifestPlaybackError(data, retryMs) {
+    const error = new Error(data.error || "No suitable formats found");
+    error.serverError = true;
+    const wait2 = Number(data.verificationRetrySeconds);
+    const verification = Number.isSafeInteger(wait2) && wait2 > 0;
+    if (verification || retryMs > 8e3) {
+      error.manualRetrySeconds = verification ? wait2 : Math.ceil(retryMs / 1e3);
+      return error;
+    }
+    error.extractionRetryMs = retryMs;
+    error.permanent = /live event|Premieres in|not currently live/i.test(error.message);
+    if (data.scheduledStart) error.scheduledStart = data.scheduledStart;
+    return error;
+  }
 
   // player/playback-config.js
   var AbrController = window.PlayerAbrController;
@@ -16259,12 +16273,7 @@
         if (manifest.json) {
           var resolvedSource = playbackSourceFromManifestJson(manifest.json);
           if (resolvedSource) return self._loadResolvedSource(resolvedSource);
-          var jsonErr = new Error(manifest.json.error || "No suitable formats found");
-          jsonErr.serverError = true;
-          jsonErr.extractionRetryMs = manifest.extractionRetryMs;
-          jsonErr.permanent = /live event|Premieres in|not currently live/i.test(jsonErr.message);
-          if (manifest.json.scheduledStart) jsonErr.scheduledStart = manifest.json.scheduledStart;
-          throw jsonErr;
+          throw manifestPlaybackError(manifest.json, manifest.extractionRetryMs);
         }
         if (!mediaSourceClass()) {
           var streamPath = "/api/stream/" + encodeURIComponent(self.videoId) + "/";

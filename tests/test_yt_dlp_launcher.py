@@ -156,11 +156,14 @@ class LauncherTests(unittest.TestCase):
         with TemporaryDirectory() as root, patch.dict(os.environ, XDG_CACHE_HOME=root):
             first, second = root + '/one', root + '/two'
             ids = ['oneVID00001', 'twoVID00002']
-            body = '\n'.join(['bad request', json.dumps([ids[0], first]), json.dumps([ids[1], second, 'renew'])])
+            body = '\n'.join(['bad request', json.dumps(['VERIFYTEST1', first]),
+                              json.dumps([ids[0], first]), json.dumps([ids[1], second, 'renew'])])
             results = io.StringIO()
             jars = []
 
             def fake(ydl, video, renew=False):
+                if video == 'VERIFYTEST1':
+                    raise ValueError('Sign in to confirm you’re not a bot')
                 jars.append(ydl.cookiejar)
                 return {'id': video, 'renew': renew}
 
@@ -168,7 +171,7 @@ class LauncherTests(unittest.TestCase):
                     patch.dict(launcher['serve'].__globals__, startup_info=fake):
                 launcher['serve'](['--js-runtimes', 'node'])
             self.assertEqual(list(map(json.loads, results.getvalue().splitlines())),
-                             [None, {'id': ids[0], 'renew': False}, {'id': ids[1], 'renew': True}])
+                             [None, 'verification', {'id': ids[0], 'renew': False}, {'id': ids[1], 'renew': True}])
             self.assertIsNot(jars[0], jars[1])
 
     def test_sandbox_reuses_program_without_retaining_globals(self):

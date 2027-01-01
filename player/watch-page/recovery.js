@@ -1,4 +1,5 @@
 import { loadPlaybackSource, playbackSourceFromResponse, playbackSourceVia } from './playback-source.js';
+import { manifestExtractionRetryMs, manifestPlaybackError } from '../manifest-retry.js';
 
 export function isStartupTimeoutError(error) {
   return !!(error && /^startup-(?:load|buffer)-timeout$/.test(String(error.code || error.message || '')));
@@ -92,9 +93,7 @@ export function createWatchRecovery({
         var data = result.data || {};
         var source = playbackSourceFromResponse(data);
         if (!source) {
-          var noFallback = new Error(data.error || 'No alternate playback source is available');
-          noFallback.serverError = true;
-          throw noFallback;
+          throw manifestPlaybackError(data, manifestExtractionRetryMs(response));
         }
         engine.selectSourceRecovery(recoveryTicket, source.type);
         setFinalVia(playbackSourceVia(source));
@@ -119,6 +118,7 @@ export function createWatchRecovery({
       }
       recoveryError = recoveryError || terminalError || new Error('Native playback recovery failed');
       if (recoveryError.loadGeneration == null) recoveryError.loadGeneration = engine._loadGeneration;
+      if (recoveryError.manualRetrySeconds) throw recoveryError;
       var nextRecovery = executeSourceRecovery(
         sourceRecoveryDetail(recoveryError, detail && detail.phase || 'runtime', recoveryTicket),
         recoveryError

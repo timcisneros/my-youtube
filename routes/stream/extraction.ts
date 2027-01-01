@@ -21,6 +21,7 @@ import { SingleFlightCapacityError } from '../../lib/bounded-singleflight.js';
 import type { ExtractionInfo } from '../../lib/ytdlp-extract.js';
 import { runtimeConfig } from '../../lib/runtime-config.js';
 import { currentPlaybackAttemptId } from '../../lib/playback-trace.js';
+import { verificationDeadline } from '../../lib/playback-availability.js';
 
 const EXTRACTION_LOCK_LEASE_MS = 30_000;
 const EXTRACTION_WAIT_MS = EXTRACTION_DEADLINE_MS + 10_000;
@@ -50,6 +51,25 @@ function getCached(videoId, { staleOk = false } = {}) {
 // rich result, while rich results earn the full cache lifetime.
 const BASIC_EXTRACTION_TTL_MS = Math.min(CACHE_TTL, runtimeConfig.streaming.basicExtractionTtlMs);
 
+// Reuse complete VOD ladders until shortly before the first direct URL
+// expires. Never extend a live, incomplete, or undated generation.
+export function playbackCacheTtl(info, now = Date.now()) {
+  const rich = mediaExtractionRichness(info) >= RICH_EXTRACTION;
+  const normal = rich ? CACHE_TTL : BASIC_EXTRACTION_TTL_MS;
+  if (info.is_live || !['not_live', 'was_live'].includes(info.live_status)) return normal;
+  let earliest = Infinity;
+  let allDated = true;
+  for (const format of info.formats || []) {
+    if (!format.url || (format.protocol && !/^https?$/.test(format.protocol))) continue;
+    const expiry = Number(/[?&]expire=(\d+)(?:&|$)/.exec(format.url)?.[1]) * 1000;
+    if (Number.isSafeInteger(expiry)) earliest = Math.min(earliest, expiry);
+    else allDated = false;
+  }
+  if (!Number.isFinite(earliest)) return normal;
+  const limit = rich && allDated ? 6 * 60 * 60_000 : normal;
+  return Math.max(0, Math.min(limit, earliest - now - 5 * 60_000));
+}
+
 async function setCache(videoId, data, options: { captionOnly?: boolean; ttlMs?: number } = {}) {
   if (options.captionOnly) {
     if (hasCaptionTracks(data)) {
@@ -68,8 +88,7 @@ async function setCache(videoId, data, options: { captionOnly?: boolean; ttlMs?:
     });
     return;
   }
-  const ttlMs = options.ttlMs
-    ?? (mediaExtractionRichness(data) >= RICH_EXTRACTION ? CACHE_TTL : BASIC_EXTRACTION_TTL_MS);
+  const ttlMs = options.ttlMs ?? playbackCacheTtl(data);
   const expires = typeof data._retryAt === 'number' ? data._retryAt : Date.now() + ttlMs;
   if (expires <= Date.now()) return;
   await formatCache.setAsync(videoId, { data, expires });
@@ -89,6 +108,7 @@ function getCachedCaptions(videoId: string) {
 
 function extractionSatisfies(info, options: { preferRich?: boolean; preferCaptions?: boolean }) {
   if (!info) return false;
+  if (info._verificationRequired) return true;
   if (options.preferCaptions) return hasCaptionTracks(info);
   if (options.preferRich) return hasAdaptiveMedia(info) || info._permanent === true;
   return true;
@@ -97,6 +117,7 @@ function extractionSatisfies(info, options: { preferRich?: boolean; preferCaptio
 function scheduleBasicExtractionEnrichment(videoId: string, info, priority: string) {
   if (
     priority !== 'playback'
+    || verificationDeadline()
     || hasAdaptiveMedia(info)
     || extractionEnrichmentInflight.has(videoId)
   ) return;
@@ -106,6 +127,7 @@ function scheduleBasicExtractionEnrichment(videoId: string, info, priority: stri
   // keeps looking for the adaptive ladder without holding the viewer behind
   // the extraction deadline that produced it.
   setImmediate(() => {
+    if (verificationDeadline()) return;
     void dedup(extractionEnrichmentInflight, videoId, async () => {
       const enrichedInfo: ExtractionInfo | null = await extractFormats(videoId, {
         priority: 'background',
@@ -151,6 +173,12 @@ async function extractFormats(videoId, options: {
   const flightKey = options.forceRefresh ? `refresh:${capabilityKey}` : capabilityKey;
   const lockPrefix = options.forceRefresh ? 'extract-refresh' : 'extract';
   const extractionLockKey = `${lockPrefix}${runtimeConfig.streaming.youtubeProxyCacheSuffix}:${capabilityKey}`;
+  // A manual refresh or an alternate rendition must respect the same pause
+  // as the original watch request, including in another web worker.
+  if (options.forceRefresh || options.preferRich || options.preferCaptions) {
+    const paused = (await formatCache.getAsync(videoId))?.data;
+    if (paused?._verificationRequired) return paused;
+  }
   const cached = options.forceRefresh
     ? null
     : options.preferCaptions ? getCachedCaptions(videoId) : getCached(videoId);
@@ -345,6 +373,11 @@ async function extractFormats(videoId, options: {
         return empty;
       }
 
+      if (info._verificationRequired) {
+        metricResult = 'unavailable';
+        if (priority === 'playback') await setCache(videoId, info, { captionOnly: options.preferCaptions === true });
+        return info;
+      }
       if (info._permanent) {
         metricResult = 'permanent';
         const { _permanent, ...result } = info;
@@ -408,6 +441,5 @@ export {
   getCached,
   getCachedCaptions,
   extractFormats,
-  BASIC_EXTRACTION_TTL_MS,
   EXTRACTION_WAIT_MS,
 };

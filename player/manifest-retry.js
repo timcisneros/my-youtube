@@ -9,3 +9,20 @@ export function manifestExtractionRetryMs(response) {
   const seconds = Number(header('retry-after'));
   return Number.isSafeInteger(seconds) && seconds >= 1 && seconds <= 30 ? seconds * 1000 : 0;
 }
+
+export function manifestPlaybackError(data, retryMs) {
+  const error = new Error(data.error || 'No suitable formats found');
+  error.serverError = true;
+  // Brief queue waits can resolve automatically. A verification challenge
+  // or a long backoff should leave the viewer in control of the next try.
+  const wait = Number(data.verificationRetrySeconds);
+  const verification = Number.isSafeInteger(wait) && wait > 0;
+  if (verification || retryMs > 8000) {
+    error.manualRetrySeconds = verification ? wait : Math.ceil(retryMs / 1000);
+    return error;
+  }
+  error.extractionRetryMs = retryMs;
+  error.permanent = /live event|Premieres in|not currently live/i.test(error.message);
+  if (data.scheduledStart) error.scheduledStart = data.scheduledStart;
+  return error;
+}

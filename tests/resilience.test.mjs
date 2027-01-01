@@ -26,6 +26,11 @@ import { compactExtractionResult, mergeCaptionMetadata } from '../lib/extraction
 import { hasCaptionTracks } from '../lib/extraction-richness.js';
 import { listAvailableSubtitleTracks } from '../routes/stream/subtitles.js';
 import { mountHlsRoutes } from '../routes/stream/hls.js';
+import { mountDashRoutes } from '../routes/stream/dash-routes.js';
+import { playbackCacheTtl } from '../routes/stream/extraction.js';
+import { extractWithStrategy } from '../lib/extraction-strategy.js';
+import { renderPerformanceMetrics } from '../lib/performance-metrics.js';
+import { recordPlayerRejection, verificationDeadline } from '../lib/playback-availability.js';
 import { channelHandleFromEndpoint, channelHandleFromUrl, normalizeChannelHandle } from '../lib/channel-handle.js';
 import { normalizeInnertubePlayerResponse } from '../lib/innertube-player.js';
 import { buildMPD, isCurrentManifestShape, selectProgressiveFormats, sourceMP4Ranges } from '../routes/stream/mpd.js';
@@ -197,6 +202,60 @@ describe('Central runtime configuration', () => {
   });
 });
 
+describe('Playback availability', () => {
+  it('extends only fully dated VOD until five minutes before the first signed expiry', () => {
+    const now = 1800000000000;
+    const hour = 3600000;
+    const url = hours => 'https://example.test/media?expire=' + (now + hour * hours) / 1000;
+    const video = { url: url(7), acodec: 'none', vcodec: 'avc1' };
+    const audio = { url: url(6), acodec: 'mp4a', vcodec: 'none' };
+    const info = { live_status: 'not_live', formats: [video, audio] };
+    assert.equal(playbackCacheTtl(info, now), 6 * hour - 300000);
+    assert.equal(playbackCacheTtl(info, now + hour * 6), 0);
+    assert.equal(playbackCacheTtl({ ...info, is_live: true }, now), 4 * hour);
+    assert.equal(playbackCacheTtl({ ...info, formats: [audio, { ...video, url: 'https://example.test/file' }] }, now), 4 * hour);
+    assert.ok(playbackCacheTtl({ ...info, formats: [video] }, now) < 4 * hour);
+  });
+
+  it('pauses only challenged sessions, respects verification on forced refresh and reports the remaining wait', async t => {
+    const videoId = 'VERIFYTEST1';
+    let now = Date.now() - 120000;
+    t.mock.method(Date, 'now', () => now);
+    const upstream = t.mock.method(globalThis, 'fetch', async () => { throw new Error('Unexpected request'); });
+    t.after(() => formatCache.delete(videoId));
+    assert.equal(recordPlayerRejection('guest', 'HTTP 403 Forbidden'), false);
+    assert.equal(recordPlayerRejection('configured', 'LOGIN_REQUIRED'), false);
+    assert.equal(verificationDeadline(), 0);
+    assert.equal(recordPlayerRejection('guest', 'Sign in to confirm you’re not a bot'), true);
+    assert.equal(verificationDeadline('guest'), now + 60000);
+    assert.equal(verificationDeadline('configured'), 0);
+    recordPlayerRejection('configured', "Sign in to confirm you're not a bot");
+    const result = await extractWithStrategy(videoId, async () => assert.fail('paused session used a slot'),
+      { forceRefresh: true, deadlineMs: 500 });
+    assert.equal(result._verificationRequired, true);
+    assert.equal(result._retryAt, now + 60000);
+    formatCache.set(videoId, { data: compactExtractionResult(result), expires: result._retryAt });
+    now += 51000;
+    const routes = new Map();
+    mountDashRoutes({ head() {}, get: (path, handler) => routes.set(path, handler) });
+    const headers = new Map();
+    const response = {
+      status(code) { this.code = code; return this; },
+      set(key, value) { headers.set(key, value); },
+      json(body) { this.body = body; },
+    };
+    await routes.get('/:videoId/dash.mpd')({ params: { videoId }, query: { refresh: '1' }, app: {} }, response);
+    assert.equal(response.code, 503);
+    assert.equal(response.body.verificationRetrySeconds, 9);
+    assert.equal(headers.get('Retry-After'), '9');
+    assert.equal(headers.get('X-Stream-Extraction-Retry'), '1');
+    assert.equal(upstream.mock.callCount(), 0);
+    assert.match(renderPerformanceMetrics(), /playback_verification_pauses_total.*guest/);
+    now += 9000;
+    assert.equal(verificationDeadline(), 0);
+  });
+});
+
 describe('Progressive rendition discovery', () => {
   it('preserves one playable muxed format per height and prefers compatible codecs', () => {
     const formats = selectProgressiveFormats([
@@ -240,6 +299,8 @@ describe('Progressive rendition discovery', () => {
       assert.equal(url, 'https://example.test/fresh');
       assert.equal(await (await startupRange(url, 'bytes=0-1')).text(), 'te');
       assert.deepStrictEqual(calls.map(([u]) => u), ['https://example.test/stale', url]);
+      assert.match(renderPerformanceMetrics(), /playback_media_rejections_total.*403/);
+      assert.equal(verificationDeadline(), 0);
       assert.match(calls[1][1], /^bytes=0-\d+$/);
       mpdCache.delete(videoId);
       formatCache.set(videoId, { data: source('stale'), expires: Date.now() + 10000 });
@@ -525,7 +586,7 @@ describe('YouTube extraction reliability', () => {
   for (const { name, signedInStalls, guestHlsOnly } of [
     { name: 'uses a viable fallback when signed-in extraction stalls', signedInStalls: true },
     { name: 'accepts guest HLS when signed-in extraction stalls', signedInStalls: true, guestHlsOnly: true },
-    { name: 'tries each extraction backend only once after a sign-in challenge', signedInStalls: false },
+    { name: 'pauses challenged sessions without browser reauthentication or repeat work on refresh', signedInStalls: false },
   ]) {
     it(name, () => {
       const directory = mkdtempSync(path.join(os.tmpdir(), 'extraction-fallback-'));
@@ -580,10 +641,15 @@ if (signedIn) {
                 assert.equal(result.formats[1].protocol, 'm3u8_native');
               }
             } else {
-              assert.equal(result, null);
+              assert.equal(result._verificationRequired, true);
+              assert.ok(result._retryAt > Date.now());
+              const next = await extractWithStrategy('LOFIPROBE01', work => work(), {
+                priority: 'playback', forceRefresh: true, deadlineMs: 1000,
+              });
+              assert.equal(next._retryAt, result._retryAt);
             }
             const calls = readFileSync(process.env.FIXTURE_EXTRACTION_CALLS, 'utf8').trim().split('\\n');
-            assert.deepEqual(calls, signedInStalls ? ['signed-in', 'guest'] : ['signed-in', 'browser', 'guest']);
+            assert.deepEqual(calls, ['signed-in', 'guest']);
             assert.equal(steps[0], 'yt-dlp');
             assert.equal(steps.filter(step => step === 'yt-dlp-alt').length, 1);
             assert.equal(steps.filter(step => step === 'innertube').length, 1);

@@ -435,10 +435,12 @@ def serve(args):
             if cache:
                 prune_players(*cache)
             encoded = json.dumps(info, separators=(',', ':'))
-        except Exception:
-            # Use the ordinary CLI for diagnostics, alternate clients and live streams.
-            encoded = 'null'
-        if encoded == 'null':
+        except Exception as error:
+            # Tell the owner to pause this session before it can repeat a
+            # verification challenge in the CLI. Never send the diagnostic.
+            challenge = re.search(r"confirm (?:you(?:['’]re| are) )?not a bot|verify (?:that )?you are human", str(error), re.I)
+            encoded = '"verification"' if challenge else 'null'
+        if encoded in ('null', '"verification"'):
             runtime.script_hint = None
         print(encoded, flush=True)
     runtime.close()

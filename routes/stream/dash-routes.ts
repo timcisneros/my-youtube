@@ -17,6 +17,7 @@ import { extractFormats } from './extraction.js';
 import { extractionRichness, RICH_EXTRACTION } from '../../lib/extraction-richness.js';
 import * as segmentCache from '../../lib/segment-cache.js';
 import { incrementMetric } from '../../lib/performance-metrics.js';
+import { recordMediaRejection } from '../../lib/playback-availability.js';
 import { getDownloadedFormat, listDownloadedFormats } from '../../lib/download-files.js';
 import { buildFixtureMPD, isPlayerFixtureVideo, serveFixtureFormat, serveFixtureProgressive, serveFixtureTemplatePart } from './player-fixture.js';
 import { fetchExpiringHttpResource, isExpiredResourceStatus } from '../../lib/expiring-resource.js';
@@ -70,7 +71,7 @@ function mountDashRoutes(router) {
       const avoidDash = avoidedSources.has('dash');
       const avoidProgressive = avoidedSources.has('progressive');
       const forceRefresh = Boolean(req.query.refresh) || avoidedSources.size > 0;
-      if (forceRefresh) {
+      if (forceRefresh && !(await formatCache.getAsync(videoId))?.data?._verificationRequired) {
         // Evict the generated result and extraction data. Existing URL entries
         // remain available to in-flight segments until the rebuilt manifest
         // publishes replacements or their short TTL expires.
@@ -92,7 +93,10 @@ function mountDashRoutes(router) {
           res.set('Retry-After', String(result.retryAfterSeconds));
           res.set('X-Stream-Extraction-Retry', '1');
           res.set('Cache-Control', 'no-store');
-          return res.status(503).json({ error: result.unavailable });
+          return res.status(503).json({
+            error: result.unavailable,
+            ...(result.verificationRequired ? { verificationRetrySeconds: result.retryAfterSeconds } : {}),
+          });
         }
         return res.status(404).json({ error: result.unavailable, scheduledStart: result.scheduledStart });
       }
@@ -273,12 +277,16 @@ function mountDashRoutes(router) {
           if (sequence) upstreamUrl.searchParams.set('sq', sequence);
           return fetchWithConnTimeout(upstreamUrl.href, { headers, signal: requestSignal });
         },
-        shouldRefreshResponse: response => isExpiredResourceStatus(response.status, {
+        shouldRefreshResponse: response => {
           // A sequence-addressed live 404/416 means that the fragment is not
           // published (or has rolled out), not that its signed base expired.
-          includeNotFound: !sequence,
-          includeRangeNotSatisfiable: !sequence,
-        }),
+          const expired = isExpiredResourceStatus(response.status, {
+            includeNotFound: !sequence,
+            includeRangeNotSatisfiable: !sequence,
+          });
+          if (expired) recordMediaRejection(response.status);
+          return expired;
+        },
         invalidate: async () => {
           await Promise.all([
             formatCache.deleteAsync(videoId),

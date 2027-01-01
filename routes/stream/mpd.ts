@@ -25,12 +25,12 @@ import {
   selectBestHlsFormat,
 } from './shared.js';
 import { listDownloadedFormats, recordDownloadedFormatRanges } from '../../lib/download-files.js';
-import { extractFormats, BASIC_EXTRACTION_TTL_MS } from './extraction.js';
-import { mediaExtractionRichness, RICH_EXTRACTION } from '../../lib/extraction-richness.js';
+import { extractFormats, playbackCacheTtl } from './extraction.js';
 import { notifyExtractionStep, notifyExtractionDone } from './status.js';
 import { incrementMetric, observeMetric, setMetricGauge } from '../../lib/performance-metrics.js';
 import { captureStartupBytes, startupSegmentEnd, PREFIX_BYTES } from './startup-bytes.js';
 import { isExpiredResourceStatus } from '../../lib/expiring-resource.js';
+import { recordMediaRejection } from '../../lib/playback-availability.js';
 import { readBodyBounded } from '../../lib/bounded-fetch.js';
 
 function recordManifestBuild(
@@ -187,7 +187,10 @@ async function validateDirectMP4Source(format, warm = false, timeoutMs = 5000) {
     const available = response.ok;
     if (warm && available) captureStartupBytes(format.url, response);
     else await response.body?.cancel().catch(() => {});
-    if (isExpiredResourceStatus(response.status)) return 'expired';
+    if (isExpiredResourceStatus(response.status)) {
+      recordMediaRejection(response.status);
+      return 'expired';
+    }
     return available ? 'ready' : 'unknown';
   } catch {
     return 'unknown';
@@ -782,6 +785,7 @@ async function buildMPD(videoId, options: {
       });
       return {
         unavailable: info._unavailable,
+        verificationRequired: info._verificationRequired === true,
         retryAfterSeconds: typeof info._retryAt === 'number'
           ? Math.max(1, Math.ceil((info._retryAt - Date.now()) / 1000))
           : info._overloaded || info._pending ? 2 : undefined,
@@ -794,7 +798,7 @@ async function buildMPD(videoId, options: {
     // payloads with the short basic-extraction TTL lets the next playback
     // attempt rebuild from a fresher extraction instead of pinning single-
     // quality, caption-less playback for the full cache lifetime.
-    const publishTtlMs = mediaExtractionRichness(info) >= RICH_EXTRACTION ? CACHE_TTL : BASIC_EXTRACTION_TTL_MS;
+    const publishTtlMs = playbackCacheTtl(info);
 
     const isDirect = f => f.url && (!f.protocol || f.protocol === 'https' || f.protocol === 'http');
     const allFmts = (info.formats || []).filter(f => isDirect(f));

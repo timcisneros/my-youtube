@@ -4184,6 +4184,7 @@
         return nextEngine.init().then(function() {
           var nextManifestUrl = "/api/stream/" + encodeURIComponent(nextVideoId) + "/dash.mpd?token=" + encodeURIComponent(String(data.token));
           return nextPlayer.load(nextManifestUrl).catch(function(manifestError) {
+            if (manifestError.serverError || handoff.cancelled || controller.signal.aborted) throw manifestError;
             return fetch(nextManifestUrl, {
               headers: { Accept: "application/dash+xml, application/json" },
               signal: controller.signal
@@ -4367,6 +4368,20 @@
     const seconds = Number(header("retry-after"));
     return Number.isSafeInteger(seconds) && seconds >= 1 && seconds <= 30 ? seconds * 1e3 : 0;
   }
+  function manifestPlaybackError(data, retryMs) {
+    const error = new Error(data.error || "No suitable formats found");
+    error.serverError = true;
+    const wait = Number(data.verificationRetrySeconds);
+    const verification = Number.isSafeInteger(wait) && wait > 0;
+    if (verification || retryMs > 8e3) {
+      error.manualRetrySeconds = verification ? wait : Math.ceil(retryMs / 1e3);
+      return error;
+    }
+    error.extractionRetryMs = retryMs;
+    error.permanent = /live event|Premieres in|not currently live/i.test(error.message);
+    if (data.scheduledStart) error.scheduledStart = data.scheduledStart;
+    return error;
+  }
 
   // player/watch-page/recovery.js
   function isStartupTimeoutError(error) {
@@ -4470,9 +4485,7 @@
           var data = result.data || {};
           var source = playbackSourceFromResponse(data);
           if (!source) {
-            var noFallback = new Error(data.error || "No alternate playback source is available");
-            noFallback.serverError = true;
-            throw noFallback;
+            throw manifestPlaybackError(data, manifestExtractionRetryMs(response));
           }
           engine.selectSourceRecovery(recoveryTicket, source.type);
           setFinalVia(playbackSourceVia(source));
@@ -4496,6 +4509,7 @@
         }
         recoveryError = recoveryError || terminalError || new Error("Native playback recovery failed");
         if (recoveryError.loadGeneration == null) recoveryError.loadGeneration = engine._loadGeneration;
+        if (recoveryError.manualRetrySeconds) throw recoveryError;
         var nextRecovery = executeSourceRecovery(
           sourceRecoveryDetail(recoveryError, detail && detail.phase || "runtime", recoveryTicket),
           recoveryError
@@ -4643,6 +4657,7 @@
       var timer = 0;
       var deadline = new Promise(function(_resolve, reject) {
         timer = setPlayerTimeout(function() {
+          if (!isCurrentPlayerLoadTransaction(transaction)) return reject(playerLoadAbortError());
           var err = new Error("startup-load-timeout");
           err.name = "TimeoutError";
           err.exhaustedSource = activePlaybackSourceType(player) || "dash";
@@ -5126,12 +5141,7 @@
                   });
                 }
                 stopStatusEvents();
-                var err = new Error(data.error || "No suitable formats found");
-                err.serverError = true;
-                err.extractionRetryMs = manifestExtractionRetryMs(resp);
-                err.permanent = /live event|Premieres in|not currently live/i.test(data.error);
-                if (data.scheduledStart) err.scheduledStart = data.scheduledStart;
-                throw err;
+                throw manifestPlaybackError(data, manifestExtractionRetryMs(resp));
               });
             }
             throw dashErr;
@@ -5224,6 +5234,7 @@
         function reveal() {
           if (revealed || signal.aborted || activatedLoadGeneration === successfulLoadGeneration || engine._state === "error" || engine._loadGeneration !== successfulLoadGeneration || handledPlayerFailureGeneration === successfulLoadGeneration || !video.isConnected || !container.contains(video)) return;
           revealed = true;
+          clearSlowStart();
           activatedLoadGeneration = successfulLoadGeneration;
           if (playbackSession) playbackSession.markReady({
             loadGeneration: successfulLoadGeneration,
@@ -5262,14 +5273,54 @@
         }
         reveal();
       }
-      attachPromise.then(function() {
-        if (signal.aborted) return;
-        return adoptedPlaybackHandoff ? void 0 : loadVideo();
-      }).catch(function(error) {
-        return recovery.recoverStartupSource(error);
-      }).then(function() {
-        activateSuccessfulLoad();
-      }).catch(handlePlayerFailure);
+      var startupAttempt = 0;
+      var slowTimer = 0;
+      var slowPrompt = null;
+      function clearSlowStart() {
+        if (slowTimer) clearPlayerTimeout(slowTimer);
+        slowTimer = 0;
+        if (slowPrompt) slowPrompt.remove();
+        slowPrompt = null;
+      }
+      addPlayerCleanup(clearSlowStart);
+      function showSlowStart() {
+        slowTimer = 0;
+        if (_playerReady || signal.aborted || !container.contains(video) || playbackSession?.terminal) return;
+        slowPrompt = document.createElement("div");
+        slowPrompt.className = "player-slow-start";
+        var label = document.createElement("span");
+        label.setAttribute("role", "status");
+        label.textContent = "Still loading\u2026";
+        var retry = document.createElement("button");
+        retry.type = "button";
+        retry.textContent = "Retry";
+        retry.addEventListener("click", function(event) {
+          event.stopPropagation();
+          if (_playerReady || signal.aborted || !retry.isConnected || playbackSession?.terminal) return;
+          clearSlowStart();
+          manifestUrl = manifestBaseUrl;
+          abortCurrentLoad();
+          startPlaybackAttempt();
+        });
+        slowPrompt.append(label, retry);
+        container.appendChild(slowPrompt);
+      }
+      function startPlaybackAttempt() {
+        var attempt = ++startupAttempt;
+        slowTimer = setPlayerTimeout(showSlowStart, 8e3);
+        attachPromise.then(function() {
+          if (signal.aborted || attempt !== startupAttempt) throw playerLoadAbortError();
+          return adoptedPlaybackHandoff ? void 0 : loadVideo();
+        }).catch(function(error) {
+          if (signal.aborted || attempt !== startupAttempt) throw playerLoadAbortError();
+          return recovery.recoverStartupSource(error);
+        }).then(function() {
+          if (attempt === startupAttempt) activateSuccessfulLoad();
+        }).catch(function(error) {
+          if (attempt === startupAttempt) handlePlayerFailure(error);
+        });
+      }
+      startPlaybackAttempt();
       function replacePlayerWithError(message) {
         var errorDiv = document.createElement("div");
         errorDiv.className = "player-error";
@@ -5284,6 +5335,7 @@
         var failureGeneration = err.loadGeneration == null ? engine._loadGeneration : err.loadGeneration;
         if (failureGeneration !== engine._loadGeneration) return;
         if (handledPlayerFailureGeneration === failureGeneration) return;
+        clearSlowStart();
         handledPlayerFailureGeneration = failureGeneration;
         if (engine._telemetry && isStartupTimeoutError(err)) {
           engine._telemetry.record("startup-load-timeout", {
@@ -5353,8 +5405,9 @@
                   if (recoverySurface.parentElement) recoverySurface.parentElement.removeChild(recoverySurface);
                 }
               });
-            }).catch(function() {
+            }).catch(function(error) {
               if (signal.aborted) return;
+              if (error?.manualRetrySeconds) return handlePlayerFailure(error);
               stopStatusEvents();
               if (window._stopLoadTimer) window._stopLoadTimer();
               if (window._finishLoadingBar) window._finishLoadingBar();
@@ -5416,33 +5469,32 @@
           tickCountdown();
         } else if (err.permanent) {
           replacePlayerWithError("Failed to load video: " + (err.message || err));
-        } else if (retryCount === 0) {
-          var retryDiv = replacePlayerWithError("Failed to load video: " + (err.message || err));
+        } else {
+          var retryDiv = replacePlayerWithError(err.manualRetrySeconds ? err.message : "Failed to load video: " + (err.message || err));
           var retryBtn = document.createElement("button");
+          retryBtn.type = "button";
+          retryBtn.className = "player-recovery-retry";
           retryBtn.textContent = "Retry";
-          retryBtn.style.cssText = "margin-top:12px;padding:6px 18px;background:#333;color:#fff;border:1px solid #555;border-radius:4px;cursor:pointer";
+          if (err.manualRetrySeconds) {
+            let updateRetry = function() {
+              var seconds = Math.ceil((retryAt - Date.now()) / 1e3);
+              retryBtn.disabled = seconds > 0;
+              retryBtn.textContent = seconds > 0 ? "Retry in " + seconds + "s" : "Retry";
+              if (seconds > 0) setPlayerTimeout(updateRetry, 1e3);
+            };
+            var retryAt = Date.now() + err.manualRetrySeconds * 1e3;
+            updateRetry();
+          }
           retryBtn.addEventListener("click", function() {
             retryBtn.disabled = true;
             retryBtn.textContent = "Retrying...";
             var url = new URL(window.location);
+            var position = engine.lastGoodTime || video.currentTime || playerLoadStartTime;
+            if (!isLivePlayback() && position > 0) url.searchParams.set("t", Math.floor(position));
             url.searchParams.set("retry", "1");
             window.location.href = url.toString();
           });
           retryDiv.appendChild(retryBtn);
-        } else if (retryCount === 1) {
-          replacePlayerWithError(bootstrap.cookieOperator ? "Refreshing cookies and retrying..." : "Retrying playback...");
-          var refreshCookies = bootstrap.cookieOperator ? withPlayerRequestDeadline(function(signal2) {
-            return fetch("/api/cookies/refresh-auto", { method: "POST", signal: signal2 });
-          }, 15e3, "Cookie refresh timed out") : Promise.resolve();
-          refreshCookies.catch(function() {
-          }).then(function() {
-            if (signal.aborted) return;
-            var url = new URL(window.location);
-            url.searchParams.set("retry", "2");
-            window.location.href = url.toString();
-          });
-        } else {
-          replacePlayerWithError("Failed to load video: " + (err.message || err));
         }
       }
     }
@@ -6096,7 +6148,7 @@
     }
     function prepareCurrentQueueHead() {
       var items = futureQueueItems();
-      if (!items.length) {
+      if (!items.length || preferences.autoplayNextEnabled === false) {
         abandonPlaybackHandoff();
         return;
       }

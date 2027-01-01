@@ -49,6 +49,9 @@ export function createWatchLoadTransactions({
     var timer = 0;
     var deadline = new Promise(function (_resolve, reject) {
       timer = setPlayerTimeout(function () {
+        // A superseded attempt may still be waiting on a provider. Its
+        // timeout must never unload the replacement started by Retry.
+        if (!isCurrentPlayerLoadTransaction(transaction)) return reject(playerLoadAbortError());
         var err = new Error('startup-load-timeout');
         err.name = 'TimeoutError';
         err.exhaustedSource = activePlaybackSourceType(player) || 'dash';

@@ -22,7 +22,7 @@ const TOP_LEVEL_FIELDS = [
   'view_count', 'concurrent_view_count', 'like_count', 'channel_follower_count',
   'category_id', 'category',
   'topic_categories', 'topic_ids',
-  '_unavailable', '_pending', '_overloaded', '_permanent', '_scheduledStart', '_retryAt', '_extractedVia', '_extractionTimings',
+  '_unavailable', '_pending', '_overloaded', '_permanent', '_scheduledStart', '_retryAt', '_verificationRequired', '_extractedVia', '_extractionTimings',
 ] as const;
 
 function copyDefined(source, keys: readonly string[]) {

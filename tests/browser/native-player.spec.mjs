@@ -1408,6 +1408,7 @@ test('watch startup waits for the configured extraction budget before buffering'
     // without waiting two minutes of wall time for a fixture manifest.
     await page.clock.fastForward(125_000);
     expect(await page.evaluate(() => window._playbackSession.terminal)).toBe(false);
+    await expect(page.locator('.player-slow-start button')).toBeVisible();
   } finally {
     releaseManifest.resolve();
   }
@@ -1415,6 +1416,104 @@ test('watch startup waits for the configured extraction budget before buffering'
   await expect(page.locator('#player-container')).toHaveClass(/player-ready/);
   await page.waitForFunction(() => document.getElementById('player').currentTime > 0);
   await expectNativePlayback(page, { provider: 'native-url' });
+  await expect(page.locator('.player-slow-start')).toHaveCount(0);
+});
+
+test('watch startup offers an in-place retry after eight seconds and keeps position, queue and chapters', async ({ page }) => {
+  const pending = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  const manifests = [];
+  await page.route('**/api/stream/PLAYERTEST1/dash.mpd**', async route => {
+    manifests.push(route.request().url());
+    if (manifests.length === 1) {
+      pending.resolve();
+      await release.promise;
+      return route.fulfill({ status: 404, json: { error: 'Superseded attempt' } });
+    }
+    return route.fulfill({ json: { source: {
+      type: 'progressive', url: '/api/stream/PLAYERTEST1/progressive.mp4', mimeType: 'video/mp4',
+    } } });
+  });
+  await page.route('**/watch/details?v=PLAYERTEST1', route => route.fulfill({ json: {} }));
+  await page.route('**/api/stream/PLAYERTEST1/chapters*', route => route.fulfill({ json: [
+    { title: 'One', start_time: 0 }, { title: 'Two', start_time: 2 },
+  ] }));
+  await page.goto('/auth/login');
+  await page.setViewportSize({ width: 320, height: 640 });
+  await page.clock.install();
+  await page.setContent([
+    '<nav><span id="stream-via"></span><span id="load-timer"></span></nav>',
+    '<main class="player-page"><div class="player-embed" id="player-container">',
+    '<div class="player-loading"><div class="player-spinner"></div></div>',
+    '<video id="player" class="player-video" muted playsinline></video></div></main>',
+    '<aside id="player-queue" class="player-queue is-collapsed">',
+    '<button id="player-queue-collapse"></button><button id="player-queue-clear"></button>',
+    '<form id="player-queue-add"><input id="player-queue-input"></form>',
+    '<span id="player-queue-count"></span><div id="player-queue-list"></div></aside>',
+    '<template id="player-bootstrap">', JSON.stringify({
+      videoId: 'PLAYERTEST1', title: 'Retry test', savedPosition: 2, duration: 6,
+      playbackQueue: { currentIndex: 0, items: [
+        { videoId: 'PLAYERTEST1' }, { videoId: 'QUEUEITEM02', title: 'Next video' },
+      ] },
+    }), '</template>',
+  ].join(''));
+  await page.addStyleTag({ path: 'public/style.css' });
+  await page.evaluate(() => {
+    localStorage.setItem('autoplay-next', '0');
+    window.originalVideo = document.querySelector('video');
+  });
+  try {
+    await loadWatchPlayerRuntime(page);
+    await pending.promise;
+    await page.clock.fastForward(6000);
+    const retry = page.locator('.player-slow-start button');
+    await expect(retry).toHaveCount(0);
+    await page.clock.fastForward(2100);
+    await expect(retry).toBeVisible();
+    await expect(page.locator('.player-next-btn')).toHaveAttribute('aria-label', 'Next: Next video');
+    expect((await retry.boundingBox()).height).toBeGreaterThanOrEqual(44);
+    await retry.click();
+    await expect(page.locator('#player-container')).toHaveClass(/player-ready/);
+  } finally {
+    release.resolve();
+  }
+  await page.waitForFunction(() => window._chapterList?.length === 2);
+  expect(await page.evaluate(() => window.originalVideo === document.querySelector('#player'))).toBe(true);
+  expect(await page.evaluate(() => window.originalVideo.currentTime)).toBeGreaterThanOrEqual(1.9);
+  await expect(page.locator('.player-next-btn')).toHaveAttribute('aria-label', 'Next: Next video');
+  await expect(page.locator('.player-slow-start, .player-error, iframe')).toHaveCount(0);
+  expect(manifests).toHaveLength(2);
+  expect(manifests[1]).toBe(manifests[0]);
+});
+
+test('watch startup waits out verification without auto-retries, session changes or embeds', async ({ page }) => {
+  const requests = [];
+  await page.route('**/api/stream/PLAYERTEST1/dash.mpd**', route => {
+    requests.push('manifest');
+    return route.fulfill({ status: 503,
+      headers: { 'Retry-After': '12', 'X-Stream-Extraction-Retry': '1' },
+      json: { error: 'YouTube requested verification.', verificationRetrySeconds: 12 } });
+  });
+  await page.route('**/api/cookies/**', route => { requests.push('cookies'); return route.abort(); });
+  await page.goto('/auth/login?retry=1');
+  await page.clock.install();
+  await page.setContent([
+    '<nav><span id="stream-via"></span><span id="load-timer"></span></nav>',
+    '<main><div class="player-embed" id="player-container">',
+    '<video id="player" class="player-video" muted playsinline></video></div></main>',
+    '<template id="player-bootstrap">', JSON.stringify({
+      videoId: 'PLAYERTEST1', title: 'Verification fixture', cookieOperator: true,
+    }), '</template>',
+  ].join(''));
+  await loadWatchPlayerRuntime(page);
+  await expect(page.locator('.player-error')).toContainText('YouTube requested verification');
+  const retry = page.locator('.player-error button');
+  await expect(retry).toBeDisabled();
+  await page.clock.fastForward(13000);
+  await expect(retry).toBeEnabled();
+  await expect(retry).toHaveText('Retry');
+  await expect(page.locator('iframe, .player-slow-start')).toHaveCount(0);
+  expect(requests).toEqual(['manifest']);
 });
 
 for (const { name, status, timeoutMs, persistent } of [
@@ -9056,7 +9155,7 @@ test('Up next prefetch waits for VOD playback and stays idle during a livestream
       requests.push(url);
       return Promise.resolve(new Response(null, { status: 204 }));
     };
-    function startQueue(live, deferQueuePreload = false) {
+    function startQueue(live, deferQueuePreload = false, autoplayNextEnabled = true) {
       document.body.innerHTML = `
         <video></video><aside id="player-queue">
           <button id="player-queue-collapse"></button><button id="player-queue-clear"></button>
@@ -9070,7 +9169,7 @@ test('Up next prefetch waits for VOD playback and stays idle during a livestream
         ] } },
         videoId: 'PLAYERTEST1', video: document.querySelector('video'),
         container: document.body, nextBtn: document.createElement('button'),
-        preferences: { seamlessPlaybackHandoffAllowed: () => false }, isLivePlayback: () => live,
+        preferences: { autoplayNextEnabled, seamlessPlaybackHandoffAllowed: () => false }, isLivePlayback: () => live,
         setMediaSessionAction: () => {}, setPlayerGlobal: () => {},
         addPlayerCleanup: task => cleanup.push(task),
       });
@@ -9089,7 +9188,8 @@ test('Up next prefetch waits for VOD playback and stays idle during a livestream
       return { beforePlayback, duringPlayback, nearEnd };
     }
     try {
-      return { vod: startQueue(false), live: startQueue(true), small: startQueue(false, true) };
+      return { vod: startQueue(false), live: startQueue(true), small: startQueue(false, true),
+        autoplayOff: startQueue(false, false, false) };
     } finally {
       window.fetch = originalFetch;
     }
@@ -9099,6 +9199,7 @@ test('Up next prefetch waits for VOD playback and stays idle during a livestream
     vod: { beforePlayback: [], duringPlayback: ['/api/stream/QUEUEITEM02/prefetch'], nearEnd: [] },
     live: { beforePlayback: [], duringPlayback: [], nearEnd: [] },
     small: { beforePlayback: [], duringPlayback: [], nearEnd: ['/api/stream/QUEUEITEM02/prefetch'] },
+    autoplayOff: { beforePlayback: [], duringPlayback: [], nearEnd: [] },
   });
 });
 

@@ -268,19 +268,20 @@ router.get('/', ensureAuth, async (req, res) => {
   // them consistently when the manifest is passed as inline data.
   const cachedMpd = mpdCache.get(videoId);
   const origin = req.protocol + '://' + req.get('host');
-  const inlineMPD = (cachedMpd && typeof cachedMpd.data === 'string' && Date.now() < cachedMpd.expires)
+  const manualRetry = Number(req.query.retry) > 0;
+  const inlineMPD = (!manualRetry && cachedMpd && typeof cachedMpd.data === 'string' && Date.now() < cachedMpd.expires)
     ? cachedMpd.data.replace(/<BaseURL>\//g, `<BaseURL>${origin}/`) : '';
   const inlineVia = (inlineMPD && cachedMpd.meta?.via) ? (cachedMpd.meta.via + '/' + cachedMpd.meta.playback) : '';
 
   // Kick off MPD build immediately — yt-dlp starts now instead of waiting
   // for the browser to receive HTML and fire a prefetch request
-  runWithPlaybackTrace(playbackAttemptId, () => buildMPD(videoId)).catch(() => {});
+  if (!manualRetry) runWithPlaybackTrace(playbackAttemptId, () => buildMPD(videoId)).catch(() => {});
 
   const videoP = getInitialPlayerDetails(videoId).catch(() => null);
 
   // Safari issues a second manifest request when it cannot reuse the HTML
   // preload. On single-slot hosts the eager build above is sufficient.
-  const preloadManifest = !inlineMPD && runtimeConfig.streaming.extractionConcurrency !== 1;
+  const preloadManifest = !manualRetry && !inlineMPD && runtimeConfig.streaming.extractionConcurrency !== 1;
   // Flush shell with the native player + preload in head. Runtime asset hashes
   // are captured at process startup, so the dev command watches generated JS
   // and restarts after rebuilds before it can emit stale immutable cache keys.

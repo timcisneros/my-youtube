@@ -206,7 +206,7 @@ export function createWatchQueue({
 
   function prepareCurrentQueueHead() {
     var items = futureQueueItems();
-    if (!items.length) {
+    if (!items.length || preferences.autoplayNextEnabled === false) {
       abandonPlaybackHandoff();
       return;
     }
