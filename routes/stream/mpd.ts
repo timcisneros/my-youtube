@@ -10,7 +10,7 @@ import {
   renewLock,
   type LockHandle,
 } from '../../lib/cache.js';
-import { promoteExtraction } from '../../lib/extraction-queue.js';
+import { hasQueue, promoteExtraction } from '../../lib/extraction-queue.js';
 import {
   sanitizeHeaders,
   formatCache,
@@ -23,6 +23,7 @@ import {
   fetchWithConnTimeout,
   CACHE_TTL,
   selectBestHlsFormat,
+  playbackIdle,
 } from './shared.js';
 import { listDownloadedFormats, recordDownloadedFormatRanges } from '../../lib/download-files.js';
 import { extractFormats, playbackCacheTtl } from './extraction.js';
@@ -30,7 +31,7 @@ import { notifyExtractionStep, notifyExtractionDone } from './status.js';
 import { incrementMetric, observeMetric, setMetricGauge } from '../../lib/performance-metrics.js';
 import { captureStartupBytes, startupSegmentEnd, PREFIX_BYTES } from './startup-bytes.js';
 import { isExpiredResourceStatus } from '../../lib/expiring-resource.js';
-import { recordMediaRejection } from '../../lib/playback-availability.js';
+import { recordMediaRejection, verificationDeadline } from '../../lib/playback-availability.js';
 import { readBodyBounded } from '../../lib/bounded-fetch.js';
 
 function recordManifestBuild(
@@ -91,7 +92,7 @@ function selectProgressiveFormats(formats) {
 }
 
 // Probe MP4 byte ranges (init + index) by walking box headers
-async function probeMP4Ranges(url, headers) {
+async function probeMP4Ranges(url, headers, signal?: AbortSignal) {
   let offset = 0, initEnd = 0, sidxStart = -1, sidxEnd = -1;
   const probeDeadline = Date.now() + 12_000;
 
@@ -104,11 +105,14 @@ async function probeMP4Ranges(url, headers) {
     try {
       const resp = await fetchWithConnTimeout(url, {
         headers: { ...headers, Range: `bytes=${start}-${start + size - 1}` },
-        signal: controller.signal,
+        signal: signal ? AbortSignal.any([signal, controller.signal]) : controller.signal,
         bodyIdleMs: Math.min(8000, remaining),
         outboundPriority: 'interactive',
       }, Math.min(8000, remaining));
-      if (!resp.ok && resp.status !== 206) return null;
+      if (!resp.ok) {
+        await resp.body?.cancel().catch(() => {});
+        return null;
+      }
       return await readBodyBounded(resp, Math.max(64 * 1024, size), 'mp4-probe-response-too-large');
     } finally {
       clearTimeout(timeout);
@@ -170,9 +174,10 @@ function sourceMP4Ranges(format) {
   return initRange && indexRange ? { initRange, indexRange } : null;
 }
 
-async function validateDirectMP4Source(format, warm = false, timeoutMs = 5000) {
+async function validateDirectMP4Source(format, warm = false, timeoutMs = 5000, signal?: AbortSignal) {
   try {
     const response = await fetchWithConnTimeout(format.url, {
+      signal,
       headers: {
         ...sanitizeHeaders(format.http_headers),
         // A metadata-provided box range proves only the MP4 layout. Validate
@@ -505,12 +510,18 @@ function representativeFormats(formats, maxCount) {
   return picked;
 }
 
+function startupVideoFormat(videos) {
+  // Mirror chooseVideoRep's initial 35% of 500 kbps on browsers without
+  // Network Information (including iPhones). Keep the entire validated ladder.
+  const avc = videos.filter(f => /^avc1/i.test(f.vcodec || ''));
+  const candidates = (avc.length ? avc : videos).slice().sort((a, b) => a.height - b.height);
+  return candidates.filter(f => (Number(f.tbr) || 0) <= 175).at(-1) || candidates[0];
+}
+
 function selectStartupProbeFormats(videoFormats, audioFormats, language) {
   const avc = videoFormats.filter(f => /^avc1/i.test(f.vcodec || ''));
   const preferredVideoFamily = avc.length ? avc : videoFormats;
-  // Four probes fit in one concurrency wave. Source-provided ranges make this
-  // a no-network fast path; yt-dlp-only results still avoid making optional
-  // qualities add two more 12-second waves to first playback.
+  // Three video probes and one audio probe fit in a single wave.
   const videos = representativeFormats(preferredVideoFamily, 3);
 
   const preferredAudio = audioFormats.filter(f => /^mp4a/i.test(f.acodec || ''));
@@ -541,6 +552,36 @@ async function mapWithConcurrency(items, concurrency, fn) {
 const mpdInflight = new Map();
 const MANIFEST_LOCK_LEASE_MS = 30_000;
 const MANIFEST_LOCK_WAIT_MS = 15_000;
+let feedPreparation: { videoId: string; controller: AbortController } | null = null;
+let nextFeedPreparation = 0;
+
+// Speculative work is local and preemptible. A shared queue cannot cancel a
+// running job when a viewer picks a different video, so skip it there.
+async function prepareFeedVideo(videoId: string, admit: () => Promise<boolean>) {
+  const available = () => runtimeConfig.cluster.workerCount === 1 && !hasQueue() && !hasRedis()
+    && !verificationDeadline() && playbackIdle()
+    && !mpdInflight.size && !feedPreparation && Date.now() >= nextFeedPreparation
+    && !(mpdCache.get(videoId)?.expires > Date.now());
+  if (!available() || !await admit() || !available()) return;
+  const task = { videoId, controller: new AbortController() };
+  feedPreparation = task;
+  nextFeedPreparation = Date.now() + 60_000;
+  // Only idle predictions have a short deadline. Matching playback takes
+  // ownership of this build and retains its normal recovery budget.
+  const deadline = setTimeout(() => {
+    if (feedPreparation === task) task.controller.abort();
+  }, 15_000);
+  deadline.unref();
+  incrementMetric('feed_preparations_total', { result: 'started' });
+  try {
+    await buildMPD(videoId, { priority: 'prefetch', signal: task.controller.signal });
+  } catch (error) {
+    if (!task.controller.signal.aborted) throw error;
+  } finally {
+    clearTimeout(deadline);
+    if (feedPreparation === task) feedPreparation = null;
+  }
+}
 
 function isCurrentManifestShape(data) {
   if (!data || typeof data !== 'object') return true;
@@ -581,6 +622,7 @@ async function hasCachedPlayback(videoId) {
 
 // Build (or return cached) MPD for a videoId
 async function buildMPD(videoId, options: {
+  signal?: AbortSignal;
   priority?: 'playback' | 'background' | 'prefetch';
   preferLocal?: boolean;
   forceRefresh?: boolean;
@@ -589,6 +631,16 @@ async function buildMPD(videoId, options: {
   avoidProgressive?: boolean;
 } = {}) {
   const priority = options.priority || 'playback';
+  const signal = options.signal;
+  if (priority === 'playback' && feedPreparation) {
+    const task = feedPreparation;
+    feedPreparation = null;
+    // Claim the existing single-flight when the prediction was right.
+    // Never cancel it after a viewer has joined.
+    const matches = task.videoId === videoId && !options.forceRefresh && !options.preferLocal;
+    if (!matches) task.controller.abort();
+    incrementMetric('feed_preparations_total', { result: matches ? 'joined' : 'cancelled' });
+  }
   const preferLocal = options.preferLocal === true;
   const forceRefresh = options.forceRefresh === true;
   const avoidHls = options.avoidHls === true;
@@ -773,12 +825,15 @@ async function buildMPD(videoId, options: {
 
   // Keep the original single-flight and distributed lock across one renewal.
   async function buildRemoteManifest(renew = false) {
+    signal?.throwIfAborted();
     const info = await extractFormats(videoId, {
+      signal,
       priority,
       forceRefresh: forceRefresh || renew,
       renewVod: renew,
       preferRich: !avoidDash && (avoidHls || renew),
     });
+    signal?.throwIfAborted();
     if (info._unavailable) {
       recordManifestBuild(priority, 'none', buildStartedAt, {
         result: info._overloaded ? 'overloaded' : info._pending ? 'pending' : 'unavailable',
@@ -902,16 +957,18 @@ async function buildMPD(videoId, options: {
       // every duplicate codec/height caused dozens of simultaneous CDN range
       // requests and made the slowest optional rendition gate first playback.
       const selected = selectStartupProbeFormats(mp4Video, mp4Audio, info.language);
-      let manifestFormats = [...selected.videos, ...selected.audios];
+      const manifestFormats = [...selected.videos, ...selected.audios];
       const rangeMap = {};
       const probeStartedAt = Date.now();
+      const warmTracks = new Set([startupVideoFormat(selected.videos), selected.audios[0]]);
       const probeFormats = async (formats) => mapWithConcurrency(formats, 4, async (f) => {
+        signal?.throwIfAborted();
         const probeKey = `${videoId}:${f.format_id}`;
         const sourceRanges = sourceMP4Ranges(f) || mp4ProbeCache.get(probeKey);
         if (sourceRanges) {
           probedFormatsCount++;
-          const warm = !isLive && priority !== 'background' && (f === selected.videos[0] || f === selected.audios[0]);
-          if (await validateDirectMP4Source(f, warm) === 'ready') {
+          const warm = !isLive && priority !== 'background' && warmTracks.has(f);
+          if (await validateDirectMP4Source(f, warm, 5000, signal) === 'ready') {
             rangeMap[f.format_id] = sourceRanges;
             mp4ProbeCache.set(probeKey, sourceRanges);
           }
@@ -919,34 +976,40 @@ async function buildMPD(videoId, options: {
         }
         try {
           probedFormatsCount++;
-          const ranges = await probeMP4Ranges(f.url, sanitizeHeaders(f.http_headers));
+          const ranges = await probeMP4Ranges(f.url, sanitizeHeaders(f.http_headers), signal);
           if (ranges) {
             rangeMap[f.format_id] = ranges;
             mp4ProbeCache.set(probeKey, ranges);
           }
         } catch (e) { if (e.name !== 'AbortError') console.warn(`[stream ${videoId}] probe failed for ${f.format_id}:`, e.message); }
       });
-      // Start both tracks before the optional qualities. Keep the original
-      // presentation order and validate every representation as before.
-      await probeFormats([...selected.audios, ...selected.videos]);
-
-      // If the preferred ladder did not produce both tracks, try only a small
-      // bounded reserve set before falling back to HLS/progressive playback.
-      let videoCount = selected.videos.filter(f => rangeMap[f.format_id]).length;
-      let audioCount = selected.audios.filter(f => rangeMap[f.format_id]).length;
-      if (!videoCount || !audioCount) {
-        const selectedIds = new Set(manifestFormats.map(f => f.format_id));
-        const reserve = [
-          ...mp4Video.filter(f => !selectedIds.has(f.format_id)).slice(0, 2),
-          ...mp4Audio.filter(f => !selectedIds.has(f.format_id)).slice(0, 1),
-        ];
+      // An audio rejection can be resolved while video is still validating
+      // and vice versa. Never probe reserves for an already playable track.
+      const selectedIds = new Set(manifestFormats.map(f => f.format_id));
+      const probeTrack = async (first, pool, audio: boolean) => {
+        await probeFormats(first);
+        const valid = first.filter(f => rangeMap[f.format_id]).length;
+        if (valid) return valid;
+        const remaining = pool.filter(f => !selectedIds.has(f.format_id));
+        // Preserve a low and high H.264 option when the original ladder
+        // failed. Keep alternate codecs available for sparse inventories.
+        const avc = remaining.filter(f => /^avc1/i.test(f.vcodec || ''));
+        const reserve = audio ? remaining.slice(0, 1)
+          : avc.length >= 2 ? representativeFormats(avc, 2)
+            : [...new Set([...avc, ...remaining])].slice(0, 2);
+        if (!reserve.length) return 0;
+        warmTracks.add(audio ? reserve[0] : startupVideoFormat(reserve));
+        manifestFormats.push(...reserve);
         await probeFormats(reserve);
-        manifestFormats = [...manifestFormats, ...reserve];
-        videoCount = manifestFormats.filter(f => f.vcodec && f.vcodec !== 'none' && rangeMap[f.format_id]).length;
-        audioCount = manifestFormats.filter(f => f.acodec && f.acodec !== 'none' && rangeMap[f.format_id]).length;
-      }
+        return reserve.filter(f => rangeMap[f.format_id]).length;
+      };
+      const [audioCount, videoCount] = await Promise.all([
+        probeTrack(selected.audios, mp4Audio, true),
+        probeTrack(selected.videos, mp4Video, false),
+      ]);
+      signal?.throwIfAborted();
       if (!isLive && priority !== 'background' && videoCount && audioCount) {
-        for (const f of [selected.videos[0], selected.audios[0]]) {
+        for (const f of warmTracks) {
           const layout = rangeMap[f.format_id];
           if (!layout) continue;
           const startupEnd = startupSegmentEnd(f.url, layout.indexRange);
@@ -1004,7 +1067,8 @@ async function buildMPD(videoId, options: {
       // ranges and catch a rejected URL before sending it to the native player.
       // A timeout is inconclusive, so keep the normal range proxy available.
       if (!isLive && priority !== 'background') {
-        const status = await validateDirectMP4Source(defaultProgressive, true, 1500);
+        const status = await validateDirectMP4Source(defaultProgressive, true, 1500, signal);
+        signal?.throwIfAborted();
         if (status === 'expired') {
           await formatCache.deleteAsync(videoId);
           if (!forceRefresh && !renew) return buildRemoteManifest(true);
@@ -1072,6 +1136,7 @@ async function buildMPD(videoId, options: {
 
 export {
   buildMPD,
+  prepareFeedVideo,
   generateSequenceLiveMPD,
   findEarliestAvailableSequence,
   hasCachedPlayback,

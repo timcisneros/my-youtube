@@ -530,6 +530,11 @@ async function withYtdlpSlot<T>(fn: () => Promise<T>, options: YtdlpSlotOptions 
   return runYtdlpTaskWithAdmission(fn, options, redis);
 }
 
+function playbackIdle() {
+  return !activeLocalYtdlp && !activeRedisYtdlp && !redisYtdlpWaiters && !ytdlpQueue.length
+    && !outboundMediaActive && !outboundMediaQueue.length && !extractionInflight.size;
+}
+
 updateYtdlpMetrics();
 
 // Privacy-safe headers for outbound proxy requests — no Referer, no Cookie, minimal UA
@@ -664,6 +669,7 @@ async function closeStreamInfrastructure() {
 export {
   DOWNLOADS_DIR,
   withYtdlpSlot,
+  playbackIdle,
   runYtdlpTaskWithAdmission,
   YtdlpAdmissionError,
   PROXY_HEADERS,

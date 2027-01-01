@@ -24,7 +24,9 @@ function captureStartupBytes(url: string, response: Response) {
   const reader = response.body.getReader();
   const entry = {
     total, type, buffer: Buffer.alloc(length), received: 0,
-    complete: Promise.resolve(false), expires: Date.now() + 60_000,
+    // A prepared card or queue item may sit idle for a few minutes. Entries
+    // remain capped at 24 prefixes and cannot cross signed URL generations.
+    complete: Promise.resolve(false), expires: Date.now() + 5 * 60_000,
   };
   async function readPrefix() {
     try {

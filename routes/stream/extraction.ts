@@ -161,6 +161,7 @@ function scheduleBasicExtractionEnrichment(videoId: string, info, priority: stri
 }
 
 async function extractFormats(videoId, options: {
+  signal?: AbortSignal;
   priority?: 'playback' | 'background' | 'prefetch';
   forceRefresh?: boolean;
   renewVod?: boolean;
@@ -349,6 +350,7 @@ async function extractFormats(videoId, options: {
       }
 
       const extractedInfo = await extractWithStrategy(videoId, withYtdlpSlot, {
+        signal: options.signal,
         priority,
         renewVod: options.renewVod === true,
         forceRefresh: options.forceRefresh === true,
@@ -357,6 +359,8 @@ async function extractFormats(videoId, options: {
         onStep: (step) => notifyExtractionStep(videoId, step),
         logTag: 'yt-dlp',
       });
+      // A superseded feed prediction is not evidence of playback failure.
+      options.signal?.throwIfAborted();
       const info = compactExtractionResult(extractedInfo);
 
       if (!info) {
@@ -369,7 +373,7 @@ async function extractFormats(videoId, options: {
           _unavailable: msg,
           _retryAt: Date.now() + EXTRACTION_RETRY_DELAY_MS,
         };
-        await setCache(videoId, empty, { captionOnly: options.preferCaptions === true });
+        if (!options.signal) await setCache(videoId, empty, { captionOnly: options.preferCaptions === true });
         return empty;
       }
 

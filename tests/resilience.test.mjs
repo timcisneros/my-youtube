@@ -33,7 +33,8 @@ import { renderPerformanceMetrics } from '../lib/performance-metrics.js';
 import { recordPlayerRejection, verificationDeadline } from '../lib/playback-availability.js';
 import { channelHandleFromEndpoint, channelHandleFromUrl, normalizeChannelHandle } from '../lib/channel-handle.js';
 import { normalizeInnertubePlayerResponse } from '../lib/innertube-player.js';
-import { buildMPD, isCurrentManifestShape, selectProgressiveFormats, sourceMP4Ranges } from '../routes/stream/mpd.js';
+import { buildMPD, isCurrentManifestShape, prepareFeedVideo, selectProgressiveFormats, sourceMP4Ranges } from '../routes/stream/mpd.js';
+import { receivePlayerTelemetry } from '../routes/player-telemetry.js';
 import { startupRange } from '../routes/stream/startup-bytes.js';
 import { getWatchChapters } from '../youtube/chapters.js';
 import { mapExploreCandidateSignalRows } from '../lib/explore-candidate-signals.js';
@@ -253,6 +254,136 @@ describe('Playback availability', () => {
     assert.match(renderPerformanceMetrics(), /playback_verification_pauses_total.*guest/);
     now += 9000;
     assert.equal(verificationDeadline(), 0);
+  });
+});
+
+describe('Prepared playback', () => {
+  it('starts replacement audio while video is pending and warms the phone’s startup quality', async (t) => {
+    const videoId = 'PAIRTEST001';
+    const formats = [
+      ['low', 144, 50], ['mid', 480, 125], ['high', 1080, 800],
+      ['original', 0, 128], ['backup', 0, 96],
+    ].map(([id, height, tbr]) => ({
+      format_id: id, url: 'https://example.test/' + id, height, tbr,
+      ext: height ? 'mp4' : 'm4a', vcodec: height ? 'avc1' : 'none', acodec: height ? 'none' : 'mp4a',
+      init_range: '0-1', index_range: '2-3',
+    }));
+    formatCache.set(videoId, { data: { duration: 20, formats }, expires: Date.now() + 60_000 });
+    const video = Promise.withResolvers();
+    const audio = Promise.withResolvers();
+    const ranges = {};
+    t.after(() => {
+      video.resolve();
+      mpdCache.delete(videoId);
+      formatCache.delete(videoId);
+      for (const f of formats) urlLookup.delete(videoId + ':' + f.format_id);
+    });
+    t.mock.method(globalThis, 'fetch', async (url, init) => {
+      const id = url.split('/').at(-1);
+      ranges[id] = init.headers.Range;
+      if (id === 'original') return new Response(null, { status: 403 });
+      if (id === 'high') await video.promise;
+      if (id === 'backup') audio.resolve();
+      return new Response('data', { status: 206, headers: {
+        'content-type': id === 'backup' ? 'audio/mp4' : 'video/mp4', 'content-range': 'bytes 0-3/40',
+      } });
+    });
+    const building = buildMPD(videoId);
+    const timeout = setTimeout(() => audio.reject(new Error('replacement blocked on video')), 2000);
+    try { await audio.promise; } finally { clearTimeout(timeout); video.resolve(); }
+    const mpd = await building;
+    for (const id of ['low', 'mid', 'high', 'backup']) assert.ok(mpd.includes('id="' + id + '"'));
+    assert.ok(!mpd.includes('id="original"'));
+    assert.equal(ranges.low, 'bytes=0-0');
+    assert.equal(ranges.high, 'bytes=0-0');
+    for (const id of ['mid', 'backup']) {
+      assert.equal(ranges[id], 'bytes=0-262143');
+      assert.equal(await (await startupRange('https://example.test/' + id, 'bytes=0-1')).text(), 'da');
+    }
+  });
+
+  it('retains low and high AVC options if the first video links are rejected', async (t) => {
+    const videoId = 'PAIRTEST002';
+    const formats = [144, 240, 360, 480, 720, 1080].map(height => ({
+      format_id: String(height), url: 'https://example.test/v' + height, height, tbr: height,
+      ext: 'mp4', vcodec: 'avc1', acodec: 'none', init_range: '0-1', index_range: '2-3',
+    }));
+    formats.unshift({ ...formats[0], vcodec: 'av01', format_id: 'av1', url: 'https://example.test/av1' });
+    formats.push({ ...formats[0], vcodec: 'none', acodec: 'mp4a', ext: 'm4a', format_id: 'audio', url: 'https://example.test/audio' });
+    formatCache.set(videoId, { data: { duration: 30, formats }, expires: Date.now() + 60_000 });
+    t.after(() => {
+      mpdCache.delete(videoId);
+      formatCache.delete(videoId);
+      for (const f of formats) urlLookup.delete(videoId + ':' + f.format_id);
+    });
+    const request = t.mock.method(globalThis, 'fetch', async url => {
+      if (/v(144|480|1080)$/.test(url)) return new Response(null, { status: 403 });
+      return new Response('data', { status: 206, headers: {
+        'content-type': url.endsWith('audio') ? 'audio/mp4' : 'video/mp4', 'content-range': 'bytes 0-3/40',
+      } });
+    });
+    const mpd = await buildMPD(videoId);
+    assert.match(mpd, /height="240"/);
+    assert.match(mpd, /height="720"/);
+    assert.doesNotMatch(mpd, /height="144"|height="480"|height="1080"/);
+    assert.equal(request.mock.callCount(), 6);
+  });
+
+  it('gives playback priority, shares a correct prediction and limits speculative starts', async (t) => {
+    let now = Date.now();
+    t.mock.method(Date, 'now', () => now);
+    const first = 'FEEDTEST001', next = 'FEEDTEST002', other = 'FEEDTEST003';
+    const admit = t.mock.fn(async () => true);
+    const started = Promise.withResolvers();
+    const claimed = Promise.withResolvers();
+    const finish = Promise.withResolvers();
+    for (const id of [first, next, other]) {
+      const format = { format_id: '18', url: 'https://example.test/' + id, height: 360, ext: 'mp4', vcodec: 'avc1', acodec: 'mp4a' };
+      formatCache.set(id, { data: { formats: [format], duration: 60 }, expires: now + 600_000 });
+      t.after(() => {
+        finish.resolve();
+        formatCache.delete(id);
+        mpdCache.delete(id);
+        urlLookup.delete(id + ':18');
+      });
+    }
+    const request = t.mock.method(globalThis, 'fetch', async (url, init) => {
+      if (url.endsWith(first)) {
+        started.resolve();
+        return new Promise((_, reject) => init.signal.addEventListener('abort', () => reject(init.signal.reason)));
+      }
+      if (url.endsWith(next)) { claimed.resolve(); await finish.promise; }
+      return new Response('data', { status: 206, headers: { 'content-type': 'video/mp4', 'content-range': 'bytes 0-3/40' } });
+    });
+    const prediction = prepareFeedVideo(first, admit);
+    await started.promise;
+    await prepareFeedVideo(next, admit);
+    await buildMPD(other);
+    await prediction;
+    assert.equal(mpdCache.has(first), false);
+    await prepareFeedVideo(next, admit);
+    assert.equal(admit.mock.callCount(), 1);
+    now += 61_000;
+    const correct = prepareFeedVideo(next, admit);
+    await claimed.promise;
+    const watching = buildMPD(next);
+    await buildMPD(other);
+    finish.resolve();
+    await correct;
+    assert.equal((await watching).source.type, 'progressive');
+    // The unrelated basic manifest can expire during the simulated minute.
+    for (const id of [first, next]) {
+      assert.equal(request.mock.calls.filter(call => call.arguments[0].endsWith(id)).length, 1);
+    }
+    assert.equal(admit.mock.callCount(), 2);
+  });
+
+  it('counts the entire navigation up to the first moving frame against two seconds', () => {
+    const events = [2000, 2001].map(pageToFirstFrameMs => ({
+      type: 'first-frame', provider: 'native-dash', pageToFirstFrameMs, videoStartupMs: 100,
+    }));
+    receivePlayerTelemetry({ body: { events } }, { json() {} });
+    assert.match(renderPerformanceMetrics(), /player_page_to_first_frame_ms_bucket\{provider="native-dash",le="2000"\} 1\n/);
   });
 });
 
@@ -3269,7 +3400,7 @@ describe('Remaining performance coordination', () => {
     assert.match(maintenanceSource, /pruneInBatches/);
     assert.match(maintenanceSource, /claimMaintenanceLease\('database-prune-v1'/);
     assert.match(playerRouteSource, /runtimeAssetUrl\('player-page\.min\.js'\)/);
-    assert.match(playerRouteSource, /const videoP = getInitialPlayerDetails\(videoId\)/);
+    assert.match(playerRouteSource, /const videoP = getCachedVideoDetails\(videoId\)/);
     assert.match(playerRouteSource, /INITIAL_PLAYER_DETAILS_WAIT_MS/);
     assert.match(playerRouteSource, /resolveWithin\(videoP, INITIAL_PLAYER_DETAILS_WAIT_MS\)/);
     assert.match(playerRouteSource, /router\.post\('\/today-next'/);

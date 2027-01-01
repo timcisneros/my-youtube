@@ -3377,7 +3377,72 @@ function initResetRecommendations() {
 }
 
 // Viewport impressions — log only when Explore cards are actually seen
+// Prepare just one likely selection on the server. Do not start a second
+// player, download media to the phone or change watch history while browsing.
+var scheduleFeedPreparation = (function () {
+  var timer = 0;
+  var last = {};
+  var key = 'lastFeedPreparation';
+  var selector = 'main .video-grid a.video-card[data-video-id]';
+  function cancel() {
+    clearTimeout(timer);
+    timer = 0;
+  }
+  function eligible() {
+    var network = navigator.connection;
+    if (_isOffline || !navigator.onLine || document.hidden || document.getElementById('player')
+        || (network && (network.saveData || /^(slow-2g|2g|3g)$/.test(network.effectiveType)))) return false;
+    try { last = JSON.parse(sessionStorage.getItem(key)) || last; } catch (e) {}
+    return !last.at || Date.now() - last.at >= 60000;
+  }
+  function centered() {
+    var el = document.elementFromPoint(window.innerWidth / 2, window.innerHeight / 2);
+    return el && el.closest(selector);
+  }
+  function schedule(target) {
+    cancel();
+    if (!eligible()) return;
+    // A narrow single-column feed has one center card. On larger screens
+    // require a deliberate hover or keyboard focus instead of guessing.
+    if (!target && window.innerWidth > 600) return;
+    var card = target || centered();
+    if (!card) return;
+    timer = setTimeout(function () {
+      if (!eligible() || !card.isConnected || !card.matches(selector)) return;
+      if (target ? !card.matches(':hover, :focus') : centered() !== card) return;
+      var id = card.dataset.videoId;
+      if (!/^[A-Za-z0-9_-]{11}$/.test(id) || (last.id === id && Date.now() - last.at < 600000)) return;
+      var link = new URL(card.href);
+      if (link.origin !== location.origin || link.pathname !== '/watch' || link.searchParams.get('v') !== id
+          || !card.querySelector('.video-duration[data-live-status="not_live"], .video-duration[data-live-status="was_live"]')
+          || card.querySelector('.live, .upcoming')) return;
+      last = { id: id, at: Date.now() };
+      try { sessionStorage.setItem(key, JSON.stringify(last)); } catch (e) {}
+      fetch('/watch/prepare', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ videoId: id }), credentials: 'same-origin', priority: 'low'
+      }).catch(function () {});
+    }, target ? 700 : 1500);
+  }
+  function onInterest(event) {
+    if (event.pointerType === 'touch' || event.target.closest('button')) return;
+    var card = event.target.closest(selector);
+    if (card && !card.contains(event.relatedTarget)) schedule(card);
+  }
+  window.addEventListener('scroll', function () {
+    cancel();
+    if (window.innerWidth <= 600) timer = setTimeout(function () { schedule(); }, 150);
+  }, { passive: true });
+  document.addEventListener('pointerover', onInterest);
+  document.addEventListener('focusin', onInterest);
+  document.addEventListener('pointerdown', cancel, { passive: true });
+  document.addEventListener('visibilitychange', cancel);
+  window.addEventListener('pagehide', cancel);
+  return schedule;
+})();
+
 function initViewportImpressions() {
+  scheduleFeedPreparation();
   var grid = document.querySelector('.video-grid');
   if (!grid || grid.dataset.impBound) return;
   grid.dataset.impBound = '1';

@@ -5,6 +5,7 @@ import { ensureAuth, createStreamToken } from '../auth.js';
 import { canManageYouTubeCookies } from '../lib/cookie-operator.js';
 import {
   enrichFromNext,
+  getCachedVideoDetails,
   getPlaylistDetailsAtItem,
   getSubscriptionFeedRefreshStatus,
   getTodayAutoplayNextVideo,
@@ -16,6 +17,7 @@ import {
   subscriptionFeedRefreshTopic,
 } from '../youtube/index.js';
 import { buildMPD } from './stream/index.js';
+import { prepareFeedVideo } from './stream/mpd.js';
 import { EXTRACTION_WAIT_MS } from './stream/extraction.js';
 import { extractionInflight, mpdCache } from './stream/shared.js';
 import { playbackDatabase as db } from '../lib/database-repositories.js';
@@ -239,11 +241,13 @@ function resolveWithin<T>(promise: Promise<T>, timeoutMs: number): Promise<T | n
   });
 }
 
-async function getInitialPlayerDetails(videoId: string) {
-  // Watch Next is supplemental and already starts after playback. Starting it
-  // here competes with extraction for the same upstream budget and can hold an
-  // otherwise ready player document open.
-  return getVideoDetails(videoId);
+function inlineManifest(videoId: string, origin: string) {
+  const cached = mpdCache.get(videoId);
+  if (typeof cached?.data !== 'string' || !(cached.expires > Date.now())) return null;
+  return {
+    inlineMPD: cached.data.replace(/<BaseURL>\//g, `<BaseURL>${origin}/`),
+    inlineVia: cached.meta?.via ? cached.meta.via + '/' + cached.meta.playback : '',
+  };
 }
 
 router.get('/', ensureAuth, async (req, res) => {
@@ -266,22 +270,21 @@ router.get('/', ensureAuth, async (req, res) => {
   // Check L1 cache for a valid DASH MPD to inline into the HTML (skip manifest fetch).
   // BaseURL paths stay fully qualified so native and fallback parsers resolve
   // them consistently when the manifest is passed as inline data.
-  const cachedMpd = mpdCache.get(videoId);
   const origin = req.protocol + '://' + req.get('host');
   const manualRetry = Number(req.query.retry) > 0;
-  const inlineMPD = (!manualRetry && cachedMpd && typeof cachedMpd.data === 'string' && Date.now() < cachedMpd.expires)
-    ? cachedMpd.data.replace(/<BaseURL>\//g, `<BaseURL>${origin}/`) : '';
-  const inlineVia = (inlineMPD && cachedMpd.meta?.via) ? (cachedMpd.meta.via + '/' + cachedMpd.meta.playback) : '';
 
   // Kick off MPD build immediately — yt-dlp starts now instead of waiting
   // for the browser to receive HTML and fire a prefetch request
   if (!manualRetry) runWithPlaybackTrace(playbackAttemptId, () => buildMPD(videoId)).catch(() => {});
 
-  const videoP = getInitialPlayerDetails(videoId).catch(() => null);
+  // The watch runtime already fills missing identity data. A cold oEmbed
+  // request must not hold the player document open while playback is ready.
+  const videoP = getCachedVideoDetails(videoId).catch(() => null);
 
   // Safari issues a second manifest request when it cannot reuse the HTML
   // preload. On single-slot hosts the eager build above is sufficient.
-  const preloadManifest = !manualRetry && !inlineMPD && runtimeConfig.streaming.extractionConcurrency !== 1;
+  const preloadManifest = !manualRetry && runtimeConfig.streaming.extractionConcurrency !== 1
+    && !inlineManifest(videoId, origin);
   // Flush shell with the native player + preload in head. Runtime asset hashes
   // are captured at process startup, so the dev command watches generated JS
   // and restarts after rebuilds before it can emit stale immutable cache keys.
@@ -428,6 +431,9 @@ router.get('/', ensureAuth, async (req, res) => {
     };
     const playbackQueue = await updatePlaybackQueueSession(req, queueForVideo, playbackAttemptId)
       ?? await queueForVideo(req.session.playbackQueue ?? null);
+    // A prefetch or shared-cache hit may have completed during bootstrap.
+    // Pick up that generation without waiting for a pending build.
+    const ready = !manualRetry ? inlineManifest(videoId, origin) : null;
     await res.streamContent('player-shell', {
       video,
       tags: safeBootstrap.tags,
@@ -442,8 +448,8 @@ router.get('/', ensureAuth, async (req, res) => {
       savedPosition,
       watchTimeServerMs,
       watchHistoryResetRevision: safeBootstrap.watchHistoryResetRevision,
-      inlineMPD,
-      inlineVia,
+      inlineMPD: ready?.inlineMPD || '',
+      inlineVia: ready?.inlineVia || '',
       downloadedHeight,
       playerDrmServers: playerDrmServers(),
       playlist,
@@ -465,6 +471,15 @@ async function filterKnownUpcomingQueueItems(state: PlaybackQueueState, currentV
   const blocked = futureVideoIds.filter(videoId => statuses[videoId] === 'is_upcoming');
   return blocked.length ? filterPlaybackQueueItems(state, currentVideoId, blocked) : state;
 }
+
+// Preparing a card never claims the watch queue or records a view.
+router.post('/prepare', ensureAuth, async (req, res) => {
+  const videoId = String(req.body?.videoId || '');
+  if (!VIDEO_ID_PATTERN.test(videoId)) return res.status(400).end();
+  res.status(204).end();
+  const admit = () => req.app.extractionRateCheck?.(req.ip, videoId) ?? Promise.resolve(true);
+  void prepareFeedVideo(videoId, admit).catch(() => {});
+});
 
 router.get('/queue', ensureAuth, async (req, res) => {
   const currentVideoId = String(req.query.v || '');

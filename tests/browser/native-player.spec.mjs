@@ -9142,6 +9142,54 @@ test('Up next keeps Clear ahead of obsolete queue responses and deferred autopla
   expect(navigations).toEqual([]);
 });
 
+test('phone feed prepares only a settled video, respects data saver and limits repeat requests', async ({ page }) => {
+  const requests = [];
+  await page.setViewportSize({ width: 390, height: 820 });
+  await page.route('**/watch/prepare', route => {
+    requests.push(route.request().postDataJSON().videoId);
+    return route.fulfill({ status: 204 });
+  });
+  await page.goto('/auth/login');
+  await page.clock.install();
+  await page.evaluate(() => {
+    Object.defineProperty(navigator, 'connection', { configurable: true, value: { saveData: true } });
+  });
+  await page.setContent(`<main><div class="video-grid">
+    <a class="video-card" data-video-id="FEEDTEST001" href="/watch?v=FEEDTEST001"
+      style="display:block;height:750px"><span class="video-duration" data-live-status="not_live"></span></a>
+    <a class="video-card" data-video-id="FEEDTEST002" href="/watch?v=FEEDTEST002"
+      style="display:block;height:850px"><span class="video-duration" data-live-status="is_live"></span></a>
+  </div></main>`);
+  await page.addScriptTag({ path: 'public/app.js' });
+  await page.clock.runFor(2000);
+  expect(requests).toEqual([]);
+  await page.evaluate(() => {
+    navigator.connection.saveData = false;
+    window.scrollTo(0, 710);
+    window.dispatchEvent(new Event('scroll'));
+  });
+  await page.clock.runFor(2200);
+  expect(requests).toEqual([]);
+  await page.evaluate(() => {
+    document.querySelectorAll('.video-duration')[1].dataset.liveStatus = 'not_live';
+    window.dispatchEvent(new Event('scroll'));
+  });
+  await page.clock.runFor(1000);
+  await page.evaluate(() => {
+    window.scrollTo(0, 0);
+    window.dispatchEvent(new Event('scroll'));
+  });
+  await page.clock.runFor(2200);
+  await expect.poll(() => requests).toEqual(['FEEDTEST001']);
+  await page.evaluate(() => {
+    window.scrollTo(0, 710);
+    window.dispatchEvent(new Event('scroll'));
+  });
+  await page.clock.runFor(3000);
+  expect(requests).toEqual(['FEEDTEST001']);
+  expect(await page.locator('video').count()).toBe(0);
+});
+
 test('Up next prefetch waits for VOD playback and stays idle during a livestream', async ({ page }) => {
   const bundle = buildSync({
     entryPoints: ['player/watch-page/queue.js'], bundle: true, format: 'iife',

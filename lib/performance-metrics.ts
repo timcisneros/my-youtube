@@ -15,7 +15,7 @@ const gauges = new Map<string, number>();
 const histograms = new Map<string, MetricHistogram>();
 const knownSeries = new Set<string>();
 const pendingClusterCollections = new Map<string, (bodies: string[]) => void>();
-const HISTOGRAM_BUCKETS_MS = [5, 10, 25, 50, 100, 250, 500, 1000, 2500, 5000, 10_000, 30_000];
+const HISTOGRAM_BUCKETS_MS = [5, 10, 25, 50, 100, 250, 500, 1000, 2000, 2500, 5000, 10_000, 30_000];
 const HISTOGRAM_BUCKETS_SECONDS = [0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30];
 const HISTOGRAM_BUCKETS_BYTES = [1024, 4096, 16_384, 65_536, 262_144, 524_288, 1_048_576, 2_097_152, 4_194_304];
 const MAX_METRIC_SERIES = runtimeConfig.metrics.maximumSeries;

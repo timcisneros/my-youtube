@@ -96,6 +96,11 @@ const receivePlayerTelemetry: RequestHandler = (req, res) => {
     if (event!.type === 'first-frame' && event!.videoStartupMs > 0) {
       observeMetric('player_video_startup_ms', event!.videoStartupMs, { provider });
     }
+    // play() can happen after the entire manifest lookup. Measure the full
+    // navigation too, from the browser time origin to a moving video frame.
+    if (event!.type === 'first-frame' && event!.pageToFirstFrameMs > 0) {
+      observeMetric('player_page_to_first_frame_ms', event!.pageToFirstFrameMs, { provider });
+    }
   }
   incrementMetric('player_telemetry_batches_total', {
     diagnostic: diagnosticEvents.length ? 'true' : 'false',
