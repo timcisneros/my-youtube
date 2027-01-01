@@ -298,6 +298,12 @@ runtime = PlaybackRuntime()
 class PlaybackDL(yt_dlp.YoutubeDL):
     """The worker lists tracks. Only the Node media proxy downloads them."""
 
+    def _forceprint(self, key, info_dict):
+        # Even a quiet listing renders command-line tables at every stage
+        # in the pinned package. Our pipe writes its own JSON and has no
+        # output templates. Leave the interactive CLI untouched.
+        return info_dict
+
     def _calc_headers(self, info_dict, load_cookies=False):
         # Skip building per-format download headers and serialized cookies
         # that the proxy discards. Extractor requests use the ordinary jar.

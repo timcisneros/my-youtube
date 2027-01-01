@@ -76,6 +76,7 @@ class LauncherTests(unittest.TestCase):
             with launcher['PlaybackDL'](opts, auto_init=False) as ydl, \
                     patch.object(ydl, 'urlopen', side_effect=AssertionError('unexpected network')), \
                     patch.object(ydl, '_select_formats', side_effect=AssertionError('download selection')), \
+                    patch.object(ydl, 'render_formats_table', side_effect=AssertionError('table rendering')), \
                     patch.object(cls, '_initial_extract', initial), \
                     patch.object(launcher['YoutubeIE'], '_extract_formats_and_subtitles', formats), \
                     patch.object(cls, '_extract_chapters_from_json', side_effect=lambda *_:
