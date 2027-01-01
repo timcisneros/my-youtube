@@ -7,6 +7,7 @@ import { acquireLock, hasCacheRedis, hasRedis, releaseLock, renewLock, type Lock
 import { incrementMetric, observeMetric } from '../lib/performance-metrics.js';
 import { channelHandleFromEndpoint, normalizeChannelHandle } from '../lib/channel-handle.js';
 import { decodeWatchNextRecommendations, type RelatedVideo } from '../lib/watch-next-recommendations.js';
+import { watchPageMarkers, type ChapterMarker } from './chapter-markers.js';
 import { cache, withYtSlot } from './shared.js';
 
 type DescriptionLink = { text: string; channelId: string; channelHandle?: string };
@@ -22,6 +23,7 @@ interface WatchNextSnapshot {
   publishedAt: string;
   description: string;
   descriptionLinks: DescriptionLink[];
+  chapters?: ChapterMarker[];
   channelId: string;
   channelHandle: string;
   channelTitle: string;
@@ -201,7 +203,7 @@ function initialLiveChatState(data): {
   };
 }
 
-function parseWatchNextSnapshot(data): WatchNextSnapshot {
+function parseWatchNextSnapshot(data, videoId?: string): WatchNextSnapshot {
   const commentContinuation = initialCommentContinuation(data);
   const liveChat = initialLiveChatState(data);
   const snapshot: WatchNextSnapshot = {
@@ -227,6 +229,10 @@ function parseWatchNextSnapshot(data): WatchNextSnapshot {
     liveChatContinuation: liveChat.continuation,
     liveChatState: liveChat.state,
   };
+  if (videoId) {
+    const chapters = watchPageMarkers(data, videoId);
+    if (chapters.length) snapshot.chapters = chapters;
+  }
   const contents = data?.contents?.twoColumnWatchNextResults?.results?.results?.contents || [];
   for (const item of contents) {
     const primary = item.videoPrimaryInfoRenderer;
@@ -341,6 +347,7 @@ function mergeWatchNextSnapshots(
       if (fresh.subscriberCount != null) merged.subscriberCount = fresh.subscriberCount;
     }
   }
+  if (fresh.chapters?.length) merged.chapters = fresh.chapters;
   if (fresh.relatedVideosResolved) {
     merged.relatedVideosResolved = true;
     merged.relatedVideos = fresh.relatedVideos.map(video => ({ ...video }));
@@ -369,6 +376,17 @@ async function cachedWatchNextEntry(videoId: string, skipLocal = false) {
   if (local && Date.now() < local.expires) return local;
 }
 
+// The player also requests details, comments and recommendations on startup.
+// Reuse their work without starting a new request or waiting for a slow refresh.
+async function cachedWatchNextChapters(videoId: string) {
+  const entry = await cachedWatchNextEntry(videoId);
+  if (entry?.data.chapters?.length && entry.expires > Date.now()) return entry.data.chapters;
+  const pending = watchNextInflight.get(videoId) ?? watchNextInflight.get(`refresh:${videoId}`);
+  if (pending === undefined) return [];
+  const snapshot = await Promise.race([pending.catch(() => null), delay(600, null, { ref: false })]);
+  return snapshot?.chapters || [];
+}
+
 function watchNextFreshUntil(entry: WatchNextCacheEntry | undefined) {
   // `expires` was the fresh deadline before stale-on-error caching was added.
   return Number(entry?.freshUntil ?? entry?.expires ?? 0);
@@ -395,7 +413,7 @@ async function fetchWatchNextSnapshot(videoId: string) {
       throw new Error(`YouTube Watch Next returned ${response.status}`);
     }
     const data = await readJsonBounded(response, 4 * 1024 * 1024, 'watch-next-response-too-large');
-    return parseWatchNextSnapshot(data);
+    return parseWatchNextSnapshot(data, videoId);
   }), { attempts: 2, baseDelayMs: 200 });
 }
 
@@ -485,6 +503,7 @@ async function getWatchNextSnapshot(videoId: string, options: WatchNextOptions =
 }
 
 export {
+  cachedWatchNextChapters,
   getWatchNextSnapshot,
   mergeWatchNextSnapshots,
   parseWatchNextSnapshot,

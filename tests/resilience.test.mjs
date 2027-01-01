@@ -337,8 +337,7 @@ describe('Progressive rendition discovery', () => {
 });
 
 describe('Watch chapters', () => {
-  it('reads automatic watch-page chapters independently of playback and shares the lookup', async (t) => {
-    const videoId = 'CHAPTERTEST';
+  function chapterData(videoId) {
     const marker = (timeRangeStartMillis, title) => ({ chapterRenderer: { timeRangeStartMillis, title } });
     const markersMap = [
       { key: 'HEATSEEKER', value: {} },
@@ -347,10 +346,15 @@ describe('Watch chapters', () => {
         marker(642240, { simpleText: 'Duplicate' }), marker(-1, { simpleText: 'Invalid' }),
       ] } },
     ];
-    const data = { currentVideoEndpoint: { watchEndpoint: { videoId } },
+    return { currentVideoEndpoint: { watchEndpoint: { videoId } },
       playerOverlays: { playerOverlayRenderer: { decoratedPlayerBarRenderer: {
         decoratedPlayerBarRenderer: { playerBar: { multiMarkersPlayerBarRenderer: { markersMap } } },
       } } } };
+  }
+
+  it('reads automatic watch-page chapters independently of playback and shares the lookup', async (t) => {
+    const videoId = 'CHAPTERTEST';
+    const data = chapterData(videoId);
     const request = t.mock.method(globalThis, 'fetch', async () =>
       new Response('<script>var ytInitialData = ' + JSON.stringify(data) + ';</script>'));
     const [a, b] = await Promise.all([getWatchChapters(videoId, 3027), getWatchChapters(videoId, 3027)]);
@@ -362,6 +366,43 @@ describe('Watch chapters', () => {
     assert.deepStrictEqual(await getWatchChapters(videoId, 3027), a);
     assert.equal(request.mock.callCount(), 1);
     assert.deepStrictEqual(await getWatchChapters('OTHERTEST01', 3027), []);
+  });
+
+  it('reuses pending and cached video details without requesting a watch page', async (t) => {
+    const videoId = 'DETAILSCHAP';
+    t.after(() => youtubeCache.watchNext.deleteLocal(videoId));
+    const request = t.mock.method(globalThis, 'fetch', async () => {
+      await new Promise(resolve => setImmediate(resolve));
+      return Response.json(chapterData(videoId));
+    });
+    const [snapshot, chapters] = await Promise.all([
+      getWatchNextSnapshot(videoId), getWatchChapters(videoId, 3027),
+    ]);
+    assert.equal(chapters.length, 2);
+    assert.deepStrictEqual(chapters[1], { title: 'Second', start_time: 642.24, end_time: 3027 });
+    assert.equal((await getWatchChapters(videoId, 1500))[1].end_time, 1500);
+    assert.equal(request.mock.callCount(), 1);
+    const partial = parseWatchNextSnapshot(chapterData('OTHERTEST01'), videoId);
+    assert.equal(partial.chapters, undefined);
+    assert.deepStrictEqual(mergeWatchNextSnapshots(snapshot, partial).chapters, snapshot.chapters);
+  });
+
+  it('fills an empty chapter lookup from details that arrive during or after the page request', async (t) => {
+    for (const videoId of ['CHAPDURING1', 'CHAPAFTER01']) {
+      t.after(() => youtubeCache.watchNext.deleteLocal(videoId));
+      const snapshot = parseWatchNextSnapshot(chapterData(videoId), videoId);
+      const remember = () => youtubeCache.watchNext.set(videoId, { data: snapshot, expires: Date.now() + 60_000 });
+      const request = t.mock.method(globalThis, 'fetch', async () => {
+        if (videoId === 'CHAPDURING1') remember();
+        return new Response('<script>var ytInitialData = {};</script>');
+      });
+      const first = await getWatchChapters(videoId, 3027);
+      assert.equal(first.length, videoId === 'CHAPDURING1' ? 2 : 0);
+      if (!first.length) remember();
+      assert.equal((await getWatchChapters(videoId, 3027)).length, 2);
+      assert.equal(request.mock.callCount(), 1);
+      request.mock.restore();
+    }
   });
 });
 
