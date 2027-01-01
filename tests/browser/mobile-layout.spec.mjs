@@ -276,7 +276,7 @@ test('explore touch controls are visible without hover, avoid duration badge, an
     newSet: new Set(['EXPLORE0001']),
     boostedSet: new Set(),
     watchLaterSet: new Set(),
-    ratedMap: new Map(),
+    ratedMap: new Map([['EXPLORE0001', -1]]),
     mutedSet: new Set(),
     cardMetadata: {
       durations: { EXPLORE0001: '12:34' },
@@ -336,6 +336,37 @@ test('explore touch controls are visible without hover, avoid duration badge, an
     }
     expect(layout.buttons['mute-btn'].display).toBe('inline-flex');
     expect(layout.buttons['mute-btn'].rect.height).toBeGreaterThanOrEqual(30);
+    await expect(page.locator('.rate-up-btn use:visible')).toHaveAttribute('href', '#thumb-up');
+    await expect(page.locator('.rate-down-btn use:visible')).toHaveAttribute('href', '#thumb-down-filled');
+  } finally {
+    await context.close();
+  }
+});
+
+test('watch ratings show the selected thumb and switch back to outlines when cleared', async ({ browser }) => {
+  const html = await renderAppPage('player/video-container', null, {
+    video: { videoId: 'MOBILETEST1', title: 'Rating test', likeCount: 42 },
+    currentRating: 1,
+    tags: [],
+  }, { mainClass: 'player-page' });
+  const context = await browser.newContext(PHONE_CONTEXT);
+  const page = await context.newPage();
+  try {
+    await page.route('**/api/**', route => route.fulfill({ json: {} }));
+    await mountHtmlWithStyles(page, html);
+    await page.addScriptTag({ path: 'public/app.js' });
+    const up = page.getByRole('button', { name: 'Thumbs up' });
+    const down = page.getByRole('button', { name: 'Thumbs down' });
+    await expect(page.locator('#player-likes use:visible')).toHaveAttribute('href', '#thumb-up-small');
+    await expect(up.locator('use:visible')).toHaveAttribute('href', '#thumb-up-filled');
+    await expect(down.locator('use:visible')).toHaveAttribute('href', '#thumb-down');
+    await down.tap();
+    await expect(up).toHaveAttribute('aria-pressed', 'false');
+    await expect(up.locator('use:visible')).toHaveAttribute('href', '#thumb-up');
+    await expect(down.locator('use:visible')).toHaveAttribute('href', '#thumb-down-filled');
+    await down.tap();
+    await expect(down).toHaveAttribute('aria-pressed', 'false');
+    await expect(down.locator('use:visible')).toHaveAttribute('href', '#thumb-down');
   } finally {
     await context.close();
   }

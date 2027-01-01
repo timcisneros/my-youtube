@@ -72,13 +72,40 @@ async function mount(page, { standalone = true, supported = false, response = 's
   }, { standalone, supported, response });
 }
 
+for (const supported of [false, true]) {
+  test(`Home Screen ${supported ? 'native' : 'Safari'} PiP matches the play button at each phone size`, async ({ page }) => {
+    await mount(page, { supported });
+    const shortcut = page.locator('.player-pip-shortcut:visible');
+    for (const width of [320, 390, 430, 844]) {
+      await page.setViewportSize({ width, height: width === 844 ? 390 : 844 });
+      const icon = await shortcut.evaluate(button => {
+        const play = document.querySelector('.player-play-btn');
+        function size(el) {
+          const { width, height } = el.getBoundingClientRect();
+          return [width, height];
+        }
+        return {
+          pip: [size(button), size(button.querySelector('svg'))],
+          play: [size(play), size(play.querySelector('svg'))],
+        };
+      });
+      expect(icon.pip).toEqual(icon.play);
+    }
+    // A tap just outside the small visible button still hits the 44px target.
+    await page.setViewportSize({ width: 390, height: 844 });
+    const box = await shortcut.boundingBox();
+    await page.touchscreen.tap(box.x + box.width / 2 + 21, box.y + box.height / 2);
+    if (supported) await expect(shortcut).toHaveAttribute('aria-pressed', 'true');
+    else expect(await page.evaluate(() => window.pipTest.opened)).toContain('x-safari-https:');
+  });
+}
+
 test('iPhone Home Screen offers Safari at the current position when WebKit vetoes PiP', async ({ page }) => {
   await mount(page);
   const shortcut = page.getByRole('link', { name: 'Use Safari for Picture in Picture' });
   await expect(shortcut).toBeVisible();
   await expect(shortcut).toHaveText('');
   await expect(shortcut.locator('svg')).toBeVisible();
-  expect(await shortcut.boundingBox()).toMatchObject({ width: 44, height: 44 });
   const base = 'https://watch.test/watch?v=IPHONEPIP01&list=PL123&index=3';
   await page.evaluate(() => { window.pipTest.time = 37.7; });
   await shortcut.tap();

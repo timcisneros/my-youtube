@@ -1,0 +1,13 @@
+<% for (const value of [1, -1]) {
+  const direction = value === 1 ? 'up' : 'down';
+  const size = onCard ? 20 : 24;
+%>
+  <button type="button" class="<%= onCard ? 'rate-' + direction + '-btn' : 'player-rate-btn' %>"
+    data-rate-id="<%= videoId %>" data-rate-value="<%= value %>" aria-pressed="<%= rating === value %>"
+    aria-label="Thumbs <%= direction %>" title="Thumbs <%= direction %>">
+    <svg class="rating-icon" viewBox="0 0 24 24" width="<%= size %>" height="<%= size %>" fill="currentColor" aria-hidden="true" focusable="false">
+      <use href="#thumb-<%= direction %>"/>
+      <use href="#thumb-<%= direction %>-filled"/>
+    </svg>
+  </button>
+<% } %>

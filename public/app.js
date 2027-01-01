@@ -2946,8 +2946,8 @@ function commentMetaHtml(comment) {
   var likeLabel = likeCount + (likeCount === '1' ? ' like' : ' likes');
   return '<div class="comment-meta">' +
     '<span class="comment-like-count" aria-label="' + escapeHtml(likeLabel) + '">' +
-      '<svg class="comment-like-icon" viewBox="0 0 24 24" width="14" height="14" aria-hidden="true" focusable="false">' +
-        '<path d="M1 21h4V9H1v12zm22-11c0-1.1-.9-2-2-2h-6.31l.95-4.57.03-.32c0-.41-.17-.79-.44-1.06L14.17 1 7.59 7.59C7.22 7.95 7 8.45 7 9v10c0 1.1.9 2 2 2h9c.83 0 1.54-.5 1.84-1.22l3.02-7.05c.09-.23.14-.47.14-.73v-2z" fill="none" stroke="currentColor" stroke-width="1.5"/>' +
+      '<svg class="comment-like-icon" viewBox="0 0 18 18" width="14" height="14" fill="currentColor" aria-hidden="true" focusable="false">' +
+        '<use href="#thumb-up-small"/>' +
       '</svg><span>' + escapeHtml(likeCount) + '</span>' +
     '</span>' +
     (publishedLabel
@@ -3302,31 +3302,15 @@ function initRating() {
       e.stopPropagation();
       var videoId = btn.dataset.rateId;
       var value = parseInt(btn.dataset.rateValue, 10);
-      var activeClass = value === 1 ? 'rated-up' : 'rated-down';
-      var isActive = btn.classList.contains(activeClass);
-
-      if (isActive) {
-        fetch('/api/ratings', {
-          method: 'DELETE',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ videoId: videoId })
-        }).catch(function () {});
-        document.querySelectorAll('[data-rate-id="' + videoId + '"]').forEach(function (b) {
-          b.classList.remove('rated-up', 'rated-down');
-        });
-      } else {
-        fetch('/api/ratings', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ videoId: videoId, rating: value })
-        }).catch(function () {});
-        document.querySelectorAll('[data-rate-id="' + videoId + '"]').forEach(function (b) {
-          b.classList.remove('rated-up', 'rated-down');
-          if (parseInt(b.dataset.rateValue, 10) === value) {
-            b.classList.add(activeClass);
-          }
-        });
-      }
+      var isActive = btn.getAttribute('aria-pressed') === 'true';
+      fetch('/api/ratings', {
+        method: isActive ? 'DELETE' : 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(isActive ? { videoId: videoId } : { videoId: videoId, rating: value })
+      }).catch(function () {});
+      document.querySelectorAll('[data-rate-id="' + videoId + '"]').forEach(function (b) {
+        b.setAttribute('aria-pressed', String(!isActive && b.dataset.rateValue === btn.dataset.rateValue));
+      });
     });
   });
 }

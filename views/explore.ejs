@@ -47,6 +47,7 @@
     <% if (videos.length === 0) { %>
       <p class="empty"><%= selectedTopicKey ? 'No recommendations for this topic are available in the current feed.' : selectedCategoryId ? 'No locally known ' + (selectedCategoryTitle || 'upload category') + ' videos are available yet.' : 'Watch some videos first to get personalized recommendations.' %></p>
     <% } else { %>
+      <%- include('partials/rating-icons') %>
       <div class="video-grid" data-session-id="<%= typeof sessionId !== 'undefined' ? sessionId : '' %>" data-recommendation-request-id="<%= typeof recommendationRequestId !== 'undefined' ? recommendationRequestId : '' %>" data-recommendation-surface="explore" data-recommendation-shelf="<%= selectedTopicKey ? 'topic' : selectedCategoryId ? 'upload-category' : 'main' %>" data-recommendation-topic="<%= selectedTopicKey || '' %>">
         <% for (let _ei = 0; _ei < videos.length; _ei++) { const v = videos[_ei]; %>
           <%
@@ -61,8 +62,7 @@
               <button class="dismiss-btn" data-dismiss-id="<%= v.videoId %>" title="Not interested">&times;</button>
               <button class="boost-btn<%= boostedSet && boostedSet.has(v.channelId) ? ' boosted' : '' %>" data-boost-channel="<%= v.channelId %>" title="Boost this channel">&#x2B06;</button>
               <button type="button" class="watch-later-btn<%= watchLaterSet && watchLaterSet.has(v.videoId) ? ' added' : '' %>" data-watch-later-id="<%= v.videoId %>" data-watch-later-title="<%= v.title %>" data-watch-later-channel="<%= v.channelTitle %>" data-watch-later-channel-id="<%= v.channelId %>" aria-pressed="<%= watchLaterSet && watchLaterSet.has(v.videoId) ? 'true' : 'false' %>" title="<%= watchLaterSet && watchLaterSet.has(v.videoId) ? 'Remove from Watch later' : 'Add to Watch later' %>">&#x1F551;</button>
-              <button class="rate-up-btn<%= ratedMap && ratedMap.get(v.videoId) === 1 ? ' rated-up' : '' %>" data-rate-id="<%= v.videoId %>" data-rate-value="1" title="Thumbs up">&#x1F44D;</button>
-              <button class="rate-down-btn<%= ratedMap && ratedMap.get(v.videoId) === -1 ? ' rated-down' : '' %>" data-rate-id="<%= v.videoId %>" data-rate-value="-1" title="Thumbs down">&#x1F44E;</button>
+              <%- include('partials/rating-buttons', { videoId: v.videoId, rating: ratedMap && ratedMap.get(v.videoId), onCard: true }) %>
             </div>
             <div class="video-info">
               <% if (newSet && newSet.has(v.videoId)) { %><span class="new-badge">NEW</span><% } %><% if (v.reason) { %><span class="reason-badge reason-<%= v.reason.replace(/\s+/g, '-') %>"><%= v.reason %></span><% } %>
