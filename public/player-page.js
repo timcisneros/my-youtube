@@ -1901,7 +1901,7 @@
   }
 
   // player/watch-page/picture-in-picture.js
-  function createShortcut(container, tag, label) {
+  function createShortcut(container, tag) {
     const shortcut = document.createElement(tag);
     shortcut.className = "player-pip-shortcut";
     shortcut.innerHTML = `<svg viewBox="0 0 24 24" width="24" height="24" aria-hidden="true">
@@ -1909,7 +1909,6 @@
       d="M8 17H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h13a2 2 0 0 1 2 2v3M6 7l4 4m0-3v3H7"/>
     <rect x="11" y="11" width="12" height="10" rx="2" fill="currentColor"/>
   </svg>`;
-    shortcut.append(label);
     container.appendChild(shortcut);
     return shortcut;
   }
@@ -1922,7 +1921,7 @@
     <div><a rel="noreferrer">Open in Safari \u2197</a><button type="button">Copy link</button></div>
     <span role="status"></span>`;
     const open = panel.querySelector("a");
-    const shortcut = createShortcut(container, "a", "PiP in Safari \u2197");
+    const shortcut = createShortcut(container, "a");
     shortcut.rel = "noreferrer";
     shortcut.setAttribute("aria-label", "Use Safari for Picture in Picture");
     const copy = panel.querySelector("button");
@@ -1974,7 +1973,7 @@
   }) {
     const { button, stateSpan } = row;
     const standalone = navigator.standalone === true && location.protocol === "https:";
-    const shortcut = standalone && createShortcut(container, "button", "PiP");
+    const shortcut = standalone && createShortcut(container, "button");
     if (shortcut) {
       shortcut.type = "button";
       listen(shortcut, "click", () => button.click());

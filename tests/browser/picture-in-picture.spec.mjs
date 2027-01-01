@@ -76,7 +76,9 @@ test('iPhone Home Screen offers Safari at the current position when WebKit vetoe
   await mount(page);
   const shortcut = page.getByRole('link', { name: 'Use Safari for Picture in Picture' });
   await expect(shortcut).toBeVisible();
-  expect((await shortcut.boundingBox()).height).toBeGreaterThanOrEqual(44);
+  await expect(shortcut).toHaveText('');
+  await expect(shortcut.locator('svg')).toBeVisible();
+  expect(await shortcut.boundingBox()).toMatchObject({ width: 44, height: 44 });
   const base = 'https://watch.test/watch?v=IPHONEPIP01&list=PL123&index=3';
   await page.evaluate(() => { window.pipTest.time = 37.7; });
   await shortcut.tap();
@@ -123,7 +125,10 @@ test('Home Screen keeps native PiP when it becomes available after metadata load
     window.pipTest.supported = true;
     document.querySelector('video').dispatchEvent(new Event('loadedmetadata'));
   });
-  await page.getByRole('button', { name: 'Open Picture in Picture' }).tap();
+  const shortcut = page.getByRole('button', { name: 'Open Picture in Picture' });
+  await expect(shortcut).toHaveText('');
+  await expect(shortcut.locator('svg')).toBeVisible();
+  await shortcut.tap();
   const exit = page.getByRole('button', { name: 'Exit Picture in Picture' });
   await expect(exit).toHaveAttribute('aria-pressed', 'true');
   await exit.tap();
