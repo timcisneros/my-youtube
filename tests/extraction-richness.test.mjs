@@ -14,7 +14,7 @@ import {
 import { PlaybackWorker } from '../lib/playback-worker.ts';
 import { verificationDeadline } from '../lib/playback-availability.ts';
 import { captureStartupBytes, startupSegmentEnd, startupRange, PREFIX_BYTES } from '../routes/stream/startup-bytes.ts';
-import { firstUsable } from '../lib/extraction-strategy.ts';
+import { firstUsable, PlaybackModeHistory } from '../lib/extraction-strategy.ts';
 
 function format(overrides = {}) {
   return {
@@ -30,6 +30,30 @@ function format(overrides = {}) {
 }
 
 describe('extraction richness tiers', () => {
+  test('learns only repeated validated rescues across different videos and returns to quick attempts', t => {
+    let now = 1000;
+    t.mock.method(Date, 'now', () => now);
+    const history = new PlaybackModeHistory();
+    history.record('one', 'standard', true);
+    history.record('one', 'standard', true);
+    history.record('second', 'standard', false);
+    assert.equal(history.preferStandard(), false);
+    history.record('second', 'standard', true);
+    for (let i = 0; i < 4; i++) assert.equal(history.preferStandard(), true);
+    assert.equal(history.preferStandard(), false);
+    history.record('a', 'standard', true);
+    now += 300001;
+    history.record('b', 'standard', true);
+    assert.equal(history.preferStandard(), false);
+    history.record('c', 'standard', true);
+    now += 300001;
+    assert.equal(history.preferStandard(), false);
+    history.record('d', 'standard', true);
+    history.record('e', 'standard', true);
+    history.record('f', 'quick', false);
+    assert.equal(history.preferStandard(), false);
+  });
+
   test('unusable results score zero', () => {
     assert.equal(extractionRichness(null), 0);
     assert.equal(extractionRichness(undefined), 0);

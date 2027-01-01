@@ -1,3 +1,4 @@
+import { observeMetric } from './performance-metrics.js';
 import { playbackWorker } from './playback-worker.js';
 import { runtimeConfig } from './runtime-config.js';
 /**
@@ -100,6 +101,7 @@ async function extractViaYtdlp(
   if (verificationDeadline(hasCookieArgs(ytdlpArgs()) ? 'configured' : 'guest')) return null;
   let shouldRefreshCookies = false;
   let usedBrowserCookies = false;
+  let workerMode: 'standard' | 'quick' | undefined;
   const rawResult = await withSlot(async () => {
     let stdout: Buffer | undefined;
     let initialArgs = ytdlpArgs();
@@ -127,11 +129,17 @@ async function extractViaYtdlp(
       const useWorker = initialUsedCookieFile && !options.preferCaptions
         && (options.priority === 'playback' || options.priority === 'prefetch');
       if (playbackWorker && useWorker && (!options.bypassCircuitBreaker || options.renewVod)) {
+        const started = performance.now();
+        const mode = options.renewVod ? 'standard' : 'quick';
         const fast = await withYtdlpCookieSnapshot(initialArgs, args => playbackWorker.extract(
           videoId, args[args.indexOf('--cookies') + 1], Math.min(initialTimeout, options.renewVod ? 25_000 : 12_000),
           options.signal, options.renewVod,
         ));
-        if (fast) return fast;
+        observeMetric('playback_worker_duration_ms', performance.now() - started, { mode, result: fast ? 'success' : 'miss' });
+        if (fast) {
+          workerMode = mode;
+          return fast;
+        }
         if (!canAttempt(options) || verificationDeadline(session)) return null;
       }
       const result = await withYtdlpCookieSnapshot(initialArgs, args => execFileAsync(YTDLP_BIN, [
@@ -238,7 +246,18 @@ async function extractViaYtdlp(
   let result: ExtractionInfo | null;
   if (Buffer.isBuffer(rawResult)) {
     try {
+      const started = performance.now();
       result = await parseExtractionJsonBuffer(rawResult, 'yt-dlp') as ExtractionInfo;
+      if (workerMode && result) {
+        result._playbackMode = workerMode;
+        const profile = result._workerProfile as Record<string, number> | undefined;
+        for (const stage of ['extract', 'open', 'cpu']) {
+          if (profile) observeMetric('playback_worker_stage_ms', profile[stage], { mode: workerMode, stage });
+        }
+        delete result._workerProfile;
+        observeMetric('playback_worker_stage_ms', performance.now() - started, { mode: workerMode, stage: 'parse' });
+        observeMetric('playback_worker_response_bytes', rawResult.length, { mode: workerMode });
+      }
     } catch (error) {
       console.warn(`[${logTag} ${videoId}] failed to parse yt-dlp output:`, (error as Error).message);
       return null;

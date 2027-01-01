@@ -12,7 +12,7 @@ import {
   streamRequestSignal,
 } from './shared.js';
 import { startupRange } from './startup-bytes.js';
-import { buildMPD, hasCachedPlayback } from './mpd.js';
+import { buildMPD, completedQualities, hasCachedPlayback } from './mpd.js';
 import { extractFormats } from './extraction.js';
 import { extractionRichness, RICH_EXTRACTION } from '../../lib/extraction-richness.js';
 import * as segmentCache from '../../lib/segment-cache.js';
@@ -41,6 +41,18 @@ function mountDashRoutes(router) {
   router.head('/:videoId/dash.mpd', (_req, res) => {
     res.set('Cache-Control', 'no-store');
     return res.status(204).end();
+  });
+
+  // Read-only companion to a partial VOD manifest. Never start extraction
+  // or invalidate a newer generation on a stale quality request.
+  router.get('/:videoId/qualities.mpd', async (req, res) => {
+    res.set('Cache-Control', 'no-store');
+    const generation = String(req.query.generation || '');
+    if (!/^[a-f0-9]{24}$/.test(generation)) return res.status(400).end();
+    const data = await completedQualities(req.params.videoId, generation);
+    if (!data) return res.status(204).end();
+    res.set('Content-Type', 'application/dash+xml');
+    return res.send(data);
   });
 
   // GET /api/stream/:videoId/dash.mpd
@@ -137,7 +149,7 @@ function mountDashRoutes(router) {
       }
 
       res.set('Content-Type', 'application/dash+xml');
-      res.set('Cache-Control', 'private, max-age=300');
+      res.set('Cache-Control', result.includes('urn:my-youtube:pending-qualities') ? 'no-store' : 'private, max-age=300');
       res.send(result);
     } catch (err) {
       console.error('MPD generation failed:', err.message);

@@ -102,6 +102,28 @@ player UI.
 Segment data is provided by [SponsorBlock](https://sponsor.ajay.app/) under its
 [database/API license](https://github.com/ajayyy/SponsorBlock/wiki/Database-and-API-License).
 
+### Playback startup
+
+The single-process player can start a video on demand once the server
+validates a compatible audio and video pair. Additional validated resolutions
+join the quality menu without restarting playback. The server ties each update
+to the manifest that requested it. Multiple web workers or a shared Redis
+cache use the complete manifest to keep publication consistent.
+
+To measure the two-second target, use the private `/metrics` endpoint.
+Divide the increase in `player_tap_to_first_frame_ms_bucket{le="2000"}` by
+the increase in `player_tap_to_first_frame_ms_count` over the same interval,
+grouping both by `preparation`. A prepared tap found a valid manifest at
+watch entry. An in-progress lookup counts as unprepared. The metric covers
+same-tab selections that reached a moving frame. Check startup timeouts and
+fatal errors in `player_events_total` alongside it.
+
+`playback_worker_duration_ms` measures the quick and standard worker calls.
+`playback_worker_stage_ms` reports extraction wall time, time opening upstream
+requests, Python CPU time and parsing. Request and CPU timings overlap the
+extraction interval. `playback_early_renewals_total` counts generations that
+skipped redundant media probes after every initial link was rejected.
+
 ## Verification
 
 ```sh

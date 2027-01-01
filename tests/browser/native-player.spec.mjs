@@ -5717,6 +5717,80 @@ test('native telemetry unload summary is one-shot and detached after destroy', a
   expect(shakaRequests).toHaveLength(0);
 });
 
+test('a phone tap measures navigation through the first moving frame once per selection', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  const firstFrame = Promise.withResolvers();
+  await page.route('**/api/player-events', async route => {
+    const event = route.request().postDataJSON().events.find(e => e.type === 'first-frame');
+    if (event) firstFrame.resolve(event);
+    await route.fulfill({ json: { ok: true } });
+  });
+  await page.route('**/watch?v=PLAYERTEST1', route => route.fulfill({
+    contentType: 'text/html',
+    body: [
+      '<main><div id="player-container" class="player-embed"><video id="player" muted playsinline></video></div>',
+      '<template id="player-bootstrap">', JSON.stringify({
+        videoId: 'PLAYERTEST1', startupState: 'unprepared', streamToken: '', duration: 6,
+      }), '</template></main>',
+    ].join(''),
+  }));
+  await page.goto('/auth/login');
+  await page.setContent('<main><a href="/watch?v=PLAYERTEST1">Play fixture</a></main>');
+  await page.addScriptTag({ path: 'public/app.js' });
+  await page.getByRole('link', { name: 'Play fixture' }).click();
+  await page.waitForURL('**/watch?v=PLAYERTEST1');
+  await page.addScriptTag({ path: 'public/player-telemetry.js' });
+  await loadWatchPlayerRuntime(page, { minified: true });
+  await page.waitForFunction(() => document.querySelector('video').currentTime > 0);
+  const event = await firstFrame.promise;
+  expect(event.startupState).toBe('unprepared');
+  expect(event.tapToFirstFrameMs).toBeGreaterThanOrEqual(event.pageToFirstFrameMs);
+  expect(event.tapToFirstFrameMs).toBeGreaterThan(0);
+  expect(await page.evaluate(() => sessionStorage.getItem('watchTap'))).toBeNull();
+});
+
+test('a validated pair plays before delayed HD variants arrive and accepts a manual upgrade', async ({ page }) => {
+  await page.goto('/auth/login');
+  const full = await (await page.request.get('/api/stream/PLAYERTEST1/dash.mpd')).text();
+  const generation = 'abc123'.repeat(4);
+  const partial = full.replace(/<Representation id="v(?:240|720)"[\s\S]*?<\/Representation>/g, '')
+    .replace('<AdaptationSet', '<SupplementalProperty schemeIdUri="urn:my-youtube:pending-qualities" value="' + generation + '"/><AdaptationSet');
+  const release = Promise.withResolvers();
+  let qualityUrl;
+  await page.route('**/api/stream/PLAYERTEST1/dash.mpd*', route => route.fulfill({ body: partial, contentType: 'application/dash+xml' }));
+  await page.route('**/api/stream/PLAYERTEST1/qualities.mpd*', async route => {
+    qualityUrl = new URL(route.request().url());
+    await release.promise;
+    await route.fulfill({ body: full, contentType: 'application/dash+xml' });
+  });
+  await setPlayerContent(page, '<video id="player" playsinline muted></video>');
+  try {
+    await page.evaluate(async () => {
+      const video = document.getElementById('player');
+      const engine = new window.PlayerEngine(video, { videoId: 'PLAYERTEST1', streamToken: 'fixture-token' });
+      window.__player = engine.getPlayer();
+      await engine.init();
+      await window.__player.load('/api/stream/PLAYERTEST1/dash.mpd');
+      await video.play();
+    });
+    await page.waitForFunction(() => document.querySelector('video').currentTime > 0.05);
+    expect(await page.evaluate(() => window.__player.getVariantTracks().map(t => t.height))).toEqual([360]);
+    expect(qualityUrl?.searchParams.get('generation')).toBe(generation);
+    expect(qualityUrl?.searchParams.get('token')).toBe('fixture-token');
+  } finally {
+    release.resolve();
+  }
+  await expect.poll(() => page.evaluate(() => window.__player.getVariantTracks().map(t => t.height).sort())).toEqual([240, 360, 720]);
+  const before = await page.evaluate(() => {
+    const player = window.__player;
+    player.configure({ abr: { enabled: false } });
+    player.selectVariantTrack(player.getVariantTracks().find(t => t.height === 720), true);
+    return document.querySelector('video').currentTime;
+  });
+  await expect.poll(() => page.evaluate(() => window.__player.getActiveVariantTrack()?.height)).toBe(720);
+  await page.waitForFunction(t => document.querySelector('video').currentTime > t + 0.2, before);
+});
+
 test('native telemetry posts compositor-frame startup and seeking-to-seeked latency', async ({ page }) => {
   await page.goto('/auth/login');
   await setPlayerContent(page, '<video id="player"></video>');
@@ -5735,6 +5809,8 @@ test('native telemetry posts compositor-frame startup and seeking-to-seeked late
     video.cancelVideoFrameCallback = function () {};
     const engine = new window.PlayerEngine(video, { videoId: 'TESTVIDEO01', streamToken: '' });
     await engine.init();
+    engine.startupState = 'unprepared';
+    engine.tapLeadMs = 80;
     // Keep events in memory while exercising the browser event boundaries.
     window.__disablePlayerTelemetry = false;
     video.dispatchEvent(new Event('play'));
@@ -5759,6 +5835,8 @@ test('native telemetry posts compositor-frame startup and seeking-to-seeked late
   expect(startup.videoStartupMs).toBe(0);
   expect(firstFrame.videoStartupMs).toBeGreaterThanOrEqual(10);
   expect(firstFrame.pageToFirstFrameMs).toBeGreaterThan(0);
+  expect(firstFrame.startupState).toBe('unprepared');
+  expect(firstFrame.tapToFirstFrameMs).toBe(firstFrame.pageToFirstFrameMs + 80);
   expect(seek.seekLatencyMs).toBeGreaterThanOrEqual(10);
 });
 

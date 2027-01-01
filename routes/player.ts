@@ -275,7 +275,12 @@ router.get('/', ensureAuth, async (req, res) => {
 
   // Kick off MPD build immediately — yt-dlp starts now instead of waiting
   // for the browser to receive HTML and fire a prefetch request
-  if (!manualRetry) runWithPlaybackTrace(playbackAttemptId, () => buildMPD(videoId)).catch(() => {});
+  // Only an existing manifest counts as prepared. A cold build may finish
+  // during page rendering and be inlined, but its time still belongs to this tap.
+  let startupState = manualRetry ? 'retry' : 'unprepared';
+  if (!manualRetry) runWithPlaybackTrace(playbackAttemptId, () => buildMPD(videoId, {
+    onPrepared: () => { startupState = 'prepared'; },
+  })).catch(() => {});
 
   // The watch runtime already fills missing identity data. A cold oEmbed
   // request must not hold the player document open while playback is ready.
@@ -441,6 +446,7 @@ router.get('/', ensureAuth, async (req, res) => {
       streamToken,
       cookieOperator: canManageYouTubeCookies(req),
       playbackAttemptId,
+      startupState,
       manifestRequestTimeoutMs: PLAYER_MANIFEST_REQUEST_TIMEOUT_MS,
       deferQueuePreload: runtimeConfig.streaming.extractionConcurrency === 1,
       exploreSessionId: normalizeExploreSessionId(req.query.exploreSession),

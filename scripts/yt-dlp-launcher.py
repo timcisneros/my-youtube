@@ -295,11 +295,29 @@ def node_provider(ie):
 runtime = PlaybackRuntime()
 
 
-class StartupIE(PlaybackIE):
+class WorkerIE(PlaybackIE):
     # The app only keeps signed WebVTT URLs. Skip building five other
     # representations of each track during the time-critical request.
     _SUBTITLE_FORMATS = ('vtt',)
 
+    def _load_player(self, video_id, player_url, fatal=True):
+        # Share only public, versioned player scripts. Each extractor keeps
+        # its own request data and independent cookie jar.
+        if player_url in runtime.scripts:
+            return runtime.scripts[player_url]
+        code = super()._load_player(video_id, player_url, fatal=fatal)
+        if code and len(code) <= 8 * 1024 * 1024 and PUBLIC_SCRIPT.fullmatch(player_url):
+            runtime.scripts = {player_url: code}
+        return code
+
+    def _real_initialize(self):
+        super()._real_initialize()
+        provider = node_provider(self)
+        if provider:
+            runtime.attach(provider)
+
+
+class StartupIE(WorkerIE):
     def _download_ytcfg(self, client, video_id):
         # This client only reads the public script path before discarding
         # its config. Never retain the config itself or any visitor data.
@@ -317,22 +335,6 @@ class StartupIE(PlaybackIE):
         if url and len(url) < 512 and '..' not in url and PUBLIC_SCRIPT.fullmatch(url):
             runtime.script_hint = url, time.monotonic() + 600
         return cfg
-
-    def _load_player(self, video_id, player_url, fatal=True):
-        # Share only public, versioned player scripts. Each extractor keeps
-        # its own request data and independent cookie jar.
-        if player_url in runtime.scripts:
-            return runtime.scripts[player_url]
-        code = super()._load_player(video_id, player_url, fatal=fatal)
-        if code and len(code) <= 8 * 1024 * 1024 and PUBLIC_SCRIPT.fullmatch(player_url):
-            runtime.scripts = {player_url: code}
-        return code
-
-    def _real_initialize(self):
-        super()._real_initialize()
-        provider = node_provider(self)
-        if provider:
-            runtime.attach(provider)
 
     def _extract_player_responses(self, *args, **kwargs):
         result = super()._extract_player_responses(*args, **kwargs)
@@ -360,7 +362,7 @@ class StartupIE(PlaybackIE):
         return result
 
 
-class RenewalIE(PlaybackIE):
+class RenewalIE(WorkerIE):
     """Keep the standard extractor's full VOD result and its MP4 box ranges."""
     def _extract_player_responses(self, *args, **kwargs):
         result = super()._extract_player_responses(*args, **kwargs)
@@ -390,6 +392,14 @@ def startup_info(ydl, video_id, renew=False):
     if not (audio and video):
         return None
     CompactCaptions().run(info)
+    # Drop duplicate selected formats, thumbnails and extractor internals
+    # before recursive sanitization. Keep every rendition, storyboard,
+    # chapter and text track consumed by compactExtractionResult.
+    for field in ('requested_formats', 'requested_downloads', 'thumbnails', 'heatmap', 'http_headers'):
+        info.pop(field, None)
+    for fmt in info.get('formats') or []:
+        fmt.pop('http_headers', None)
+        fmt.pop('downloader_options', None)
     return ydl.sanitize_info(info, remove_private_keys=True)
 
 
@@ -407,10 +417,39 @@ def worker_options(args, renew=False):
     return opts
 
 
+def timed_startup(ydl, video_id, renew):
+    # Record only durations. Never return request URLs, headers or identities.
+    started, cpu = time.monotonic(), time.process_time()
+    opened = 0.0
+    original = ydl.urlopen
+
+    def timed_open(*args, **kwargs):
+        nonlocal opened
+        before = time.monotonic()
+        try:
+            return original(*args, **kwargs)
+        finally:
+            opened += time.monotonic() - before
+
+    ydl.urlopen = timed_open
+    try:
+        info = startup_info(ydl, video_id, renew)
+    finally:
+        ydl.urlopen = original
+    if info and info.get('formats'):
+        info['_workerProfile'] = {
+            'extract': round((time.monotonic() - started) * 1000),
+            'open': round(opened * 1000),
+            'cpu': round((time.process_time() - cpu) * 1000),
+        }
+    return info
+
+
 def serve(args):
     # The web process owns the pipe. Requests share the compiled public
     # program but get a fresh extractor, cookie snapshot and jar.
     opts = worker_options(args)
+    renewal_opts = worker_options(args, renew=True)
     try:
         runtime.warm(opts)
     except Exception:
@@ -425,13 +464,10 @@ def serve(args):
                 raise ValueError('invalid video id')
             cache = configure_player_cache()
             with contextlib.redirect_stdout(sys.stderr):
-                request_opts = worker_options(args, renew=True) if mode else opts
+                request_opts = renewal_opts if mode else opts
                 with yt_dlp.YoutubeDL({**request_opts, 'cookiefile': cookie_file}, auto_init=False) as ydl:
-                    if mode:
-                        info = startup_info(ydl, video_id, renew=True)
-                    else:
-                        runtime.reuse_player(ydl, cache)
-                        info = startup_info(ydl, video_id)
+                    runtime.reuse_player(ydl, cache)
+                    info = timed_startup(ydl, video_id, bool(mode))
             if cache:
                 prune_players(*cache)
             encoded = json.dumps(info, separators=(',', ':'))

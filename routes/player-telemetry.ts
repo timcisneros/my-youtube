@@ -66,6 +66,9 @@ function sanitizePlayerEvent(event: unknown) {
     firstFrameMs: clampNumber(src.firstFrameMs, 0, 300_000),
     videoStartupMs: clampNumber(src.videoStartupMs, 0, 300_000),
     playToPlayingMs: clampNumber(src.playToPlayingMs, 0, 300_000),
+    startupState: src.startupState === 'prepared' || src.startupState === 'unprepared'
+      || src.startupState === 'retry' ? src.startupState : 'unknown',
+    tapToFirstFrameMs: clampNumber(src.tapToFirstFrameMs, 0, 300_000),
     pageToFirstFrameMs: clampNumber(src.pageToFirstFrameMs, 0, 300_000),
     startupBufferMs: clampNumber(src.startupBufferMs, 0, 300_000),
     seekLatencyMs: clampNumber(src.seekLatencyMs, 0, 300_000),
@@ -93,6 +96,11 @@ const receivePlayerTelemetry: RequestHandler = (req, res) => {
   for (const event of events) {
     const provider = PLAYER_METRIC_PROVIDERS.has(event!.provider) ? event!.provider : 'other';
     incrementMetric('player_events_total', { type: event!.type, provider });
+    if (event!.type === 'first-frame' && event!.tapToFirstFrameMs > 0) {
+      observeMetric('player_tap_to_first_frame_ms', event!.tapToFirstFrameMs, {
+        provider, preparation: event!.startupState,
+      });
+    }
     if (event!.type === 'first-frame' && event!.videoStartupMs > 0) {
       observeMetric('player_video_startup_ms', event!.videoStartupMs, { provider });
     }

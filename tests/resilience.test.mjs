@@ -33,7 +33,7 @@ import { renderPerformanceMetrics } from '../lib/performance-metrics.js';
 import { recordPlayerRejection, verificationDeadline } from '../lib/playback-availability.js';
 import { channelHandleFromEndpoint, channelHandleFromUrl, normalizeChannelHandle } from '../lib/channel-handle.js';
 import { normalizeInnertubePlayerResponse } from '../lib/innertube-player.js';
-import { buildMPD, isCurrentManifestShape, prepareFeedVideo, selectProgressiveFormats, sourceMP4Ranges } from '../routes/stream/mpd.js';
+import { buildMPD, completedQualities, isCurrentManifestShape, prepareFeedVideo, selectProgressiveFormats, sourceMP4Ranges } from '../routes/stream/mpd.js';
 import { receivePlayerTelemetry } from '../routes/player-telemetry.js';
 import { startupRange } from '../routes/stream/startup-bytes.js';
 import { getWatchChapters } from '../youtube/chapters.js';
@@ -258,6 +258,117 @@ describe('Playback availability', () => {
 });
 
 describe('Prepared playback', () => {
+  function vod(mode, origin, heights = [144, 240, 360, 480, 720, 1080]) {
+    const formats = [...heights, 0].map(height => ({
+      format_id: String(height), height, tbr: height || 128,
+      url: 'https://example.test/' + origin + '/' + height, protocol: 'https',
+      ext: height ? 'mp4' : 'm4a', vcodec: height ? 'avc1' : 'none', acodec: height ? 'none' : 'mp4a',
+      init_range: '0-1', index_range: '2-3',
+    }));
+    return { formats, duration: 60, _extractedVia: 'yt-dlp', _playbackMode: mode };
+  }
+
+  function acceptedMedia(url) {
+    return new Response('data', {
+      status: 206, headers: {
+        'content-type': url.endsWith('/0') ? 'audio/mp4' : 'video/mp4',
+        'content-range': 'bytes 0-3/40',
+      },
+    });
+  }
+
+  function seedVod(t, id, data) {
+    formatCache.set(id, { data, expires: Date.now() + 60_000 });
+    t.after(() => {
+      mpdCache.delete(id);
+      formatCache.delete(id);
+      extractionInflight.delete('refresh:rich:' + id);
+      for (const f of data.formats) urlLookup.delete(id + ':' + f.format_id);
+    });
+  }
+
+  it('renews a completely rejected quick generation once without redundant reserves or muxed probes', async t => {
+    const id = 'COLDTEST001';
+    const stale = vod('quick', 'old');
+    stale.formats.push({ ...stale.formats[0], format_id: '18', acodec: 'mp4a', url: 'https://example.test/old/18' });
+    const fresh = vod('standard', 'new');
+    seedVod(t, id, stale);
+    extractionInflight.set('refresh:rich:' + id, Promise.resolve(fresh));
+    const calls = [];
+    t.mock.method(globalThis, 'fetch', async url => {
+      calls.push(url);
+      return url.includes('/old/') ? new Response(null, { status: 403 }) : acceptedMedia(url);
+    });
+    const mpd = await buildMPD(id);
+    assert.match(mpd, /height="1080"/);
+    assert.equal(calls.filter(url => url.includes('/old/')).length, 4);
+    assert.equal(calls.filter(url => url.includes('/new/')).length, 4);
+    assert.equal(urlLookup.get(id + ':1080').url, 'https://example.test/new/1080');
+    assert.equal(verificationDeadline(), 0);
+  });
+
+  it('rejects non-media responses without discarding playable tracks or treating them as expired', async t => {
+    const id = 'COLDTEST004';
+    seedVod(t, id, vod('quick', 'partial'));
+    t.mock.method(globalThis, 'fetch', async url => {
+      if (url.endsWith('/1080')) return new Response('error page', { headers: { 'content-type': 'text/html' } });
+      if (url.endsWith('/144')) return new Response(null, { status: 204 });
+      return acceptedMedia(url);
+    });
+    const mpd = await buildMPD(id);
+    assert.match(mpd, /height="480"/);
+    assert.doesNotMatch(mpd, /height="1080"|height="144"/);
+  });
+
+  for (const replace of [false, true]) {
+    it('publishes the playable pair ahead of slow HD and ' + (replace ? 'discards a superseded upgrade' : 'adds HD without extraction'), { timeout: 3000 }, async t => {
+      const id = replace ? 'COLDTEST002' : 'COLDTEST003';
+      seedVod(t, id, vod('quick', 'first'));
+      const release = Promise.withResolvers();
+      t.after(() => release.resolve());
+      const request = t.mock.method(globalThis, 'fetch', async url => {
+        if (url.endsWith('/1080')) await release.promise;
+        return acceptedMedia(url);
+      });
+      const prepared = t.mock.fn();
+      const first = await buildMPD(id, { onPrepared: prepared });
+      assert.match(first, /height="480"/);
+      assert.doesNotMatch(first, /height="1080"/);
+      assert.equal(prepared.mock.callCount(), 0);
+      assert.equal(await buildMPD(id, { onPrepared: prepared }), first);
+      assert.equal(prepared.mock.callCount(), 1);
+      const generation = /pending-qualities" value="([0-9a-f]+)"/.exec(first)[1];
+      assert.equal(await completedQualities(id, 'wrong'), null);
+      const pending = completedQualities(id, generation);
+      if (replace) mpdCache.set(id, { data: 'newer', expires: Date.now() + 10000 });
+      release.resolve();
+      const final = await pending;
+      if (replace) {
+        assert.equal(final, null);
+        assert.equal(mpdCache.get(id).data, 'newer');
+        assert.equal(urlLookup.get(id + ':1080'), undefined);
+      } else {
+        assert.match(final, /height="1080"/);
+        assert.doesNotMatch(final, /pending-qualities/);
+        assert.equal(await buildMPD(id), final);
+        assert.equal(urlLookup.get(id + ':1080').url, 'https://example.test/first/1080');
+      }
+      assert.equal(request.mock.callCount(), 4);
+    });
+  }
+
+  it('separates actual watch taps by preparation state without counting direct visits', () => {
+    const events = ['prepared', 'unprepared', 'bogus', 'unprepared'].map((startupState, i) => ({
+      type: 'first-frame', provider: 'native-dash', startupState, tapToFirstFrameMs: [1800, 2200, 400, 0][i],
+    }));
+    receivePlayerTelemetry({ body: { events } }, { json() {} });
+    const metrics = renderPerformanceMetrics();
+    assert.match(metrics, /player_tap_to_first_frame_ms_bucket\{preparation="prepared",provider="native-dash",le="2000"\} 1\n/);
+    assert.match(metrics, /player_tap_to_first_frame_ms_bucket\{preparation="unprepared",provider="native-dash",le="2000"\} 0\n/);
+    assert.match(metrics, /player_tap_to_first_frame_ms_count\{preparation="unprepared",provider="native-dash"\} 1\n/);
+    assert.doesNotMatch(metrics, /preparation="bogus"/);
+  });
+
   it('starts replacement audio while video is pending and warms the phone’s startup quality', async (t) => {
     const videoId = 'PAIRTEST001';
     const formats = [

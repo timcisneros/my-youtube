@@ -114,6 +114,21 @@ function extractionSatisfies(info, options: { preferRich?: boolean; preferCaptio
   return true;
 }
 
+// Do not serialize a usable VOD behind channel lookups, topic derivation
+// or database writes. Preserve synchronous publication for live status.
+async function publishDetails(videoId: string, info, priority: string) {
+  if (priority === 'background' || info.is_live || info.live_status === 'is_live') {
+    await cacheVideoDetailsFromInfo(videoId, info);
+  } else {
+    setImmediate(() => {
+      void cacheVideoDetailsFromInfo(videoId, info).catch(() => {
+        incrementMetric('playback_metadata_errors_total');
+      });
+    });
+  }
+  scheduleBasicExtractionEnrichment(videoId, info, priority);
+}
+
 function scheduleBasicExtractionEnrichment(videoId: string, info, priority: string) {
   if (
     priority !== 'playback'
@@ -294,8 +309,7 @@ async function extractFormats(videoId, options: {
             console.log(`[stream ${videoId}] ${fmts.length} formats (${hlsCount} HLS, ${directCount} direct) via extraction-worker (${result._extractedVia || 'unknown'})`);
             await setCache(videoId, result, { captionOnly: options.preferCaptions === true });
             if (!options.preferCaptions) {
-              await cacheVideoDetailsFromInfo(videoId, result);
-              scheduleBasicExtractionEnrichment(videoId, result, priority);
+              await publishDetails(videoId, result, priority);
             }
           } else {
             await setCache(videoId, result, {
@@ -398,8 +412,7 @@ async function extractFormats(videoId, options: {
       console.log(`[stream ${videoId}] ${fmts.length} formats (${hlsCount} HLS, ${directCount} direct), duration=${info.duration}s via ${info._extractedVia || 'yt-dlp'}`);
       await setCache(videoId, info, { captionOnly: options.preferCaptions === true });
       if (!options.preferCaptions) {
-        await cacheVideoDetailsFromInfo(videoId, info);
-        scheduleBasicExtractionEnrichment(videoId, info, priority);
+        await publishDetails(videoId, info, priority);
       }
       metricResult = 'success';
       logger.sampledInfo('extraction-perf', 'extraction-perf', {

@@ -93,6 +93,9 @@ function parseMPD(text, manifestUrl) {
   var mpdList = segmentListChain([], directChild(mpd, 'SegmentList'));
   var mpdSegmentBase = segmentListChain([], directChild(mpd, 'SegmentBase'));
   var periods = periodNodes.length ? periodNodes : [mpd];
+  var pending = directChildren(periods[0], 'SupplementalProperty').find(function (item) {
+    return item.getAttribute('schemeIdUri') === 'urn:my-youtube:pending-qualities';
+  });
   for (var p = 0; p < periods.length; p++) {
     var period = periods[p];
     var periodStart = period.localName === 'Period' ? parseDuration(period.getAttribute('start')) : 0;
@@ -260,6 +263,7 @@ function parseMPD(text, manifestUrl) {
     type: type,
     duration: duration,
     periodCount: periods.length,
+    pendingQualities: pending && pending.getAttribute('value'),
     profile: profile,
     warnings: warnings,
     publishTime: publishTime,

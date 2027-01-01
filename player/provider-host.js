@@ -4,6 +4,7 @@ import { fetchManifest, fetchText, nativeNetworkRequest, stampUri } from './nati
 export function createProviderHost(engine) {
   return Object.freeze({
     video: engine.video,
+    videoId: engine.videoId,
     get abrConfig() { return engine._player?.config?.abr || {}; },
     get streamingConfig() { return engine._player?.config?.streaming || {}; },
     get drmConfig() { return engine._player?.config?.drm || {}; },

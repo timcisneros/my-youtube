@@ -1540,6 +1540,16 @@ function initPageRefresh() {
       || url.pathname.startsWith('/live/');
   }
 
+  function recordWatchTap(url, timestamp) {
+    var videoId = url.searchParams.get('v') || url.pathname.split('/').pop();
+    if (!/^[\w-]{11}$/.test(videoId)) return;
+    var now = performance.now();
+    var elapsed = timestamp > 0 && timestamp <= now ? timestamp : now;
+    try {
+      sessionStorage.setItem('watchTap', JSON.stringify({ id: videoId, at: performance.timeOrigin + elapsed }));
+    } catch (ignore) {}
+  }
+
   function authenticationRedirectUrl(response) {
     if (!response || !response.redirected || !response.url) return '';
     try {
@@ -1797,6 +1807,7 @@ function initPageRefresh() {
       if (isWatchDocumentUrl(url)) {
         startBar();
         if (window._startLoadTimer) window._startLoadTimer();
+        recordWatchTap(url, e.timeStamp);
         return;
       }
     } catch (err) { return; }

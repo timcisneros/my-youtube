@@ -193,6 +193,9 @@
       firstFrameMs: this.firstFrameAt && engine._loadStartedAt ? Math.round(this.firstFrameAt - engine._loadStartedAt) : 0,
       videoStartupMs: this.firstFrameAt && this.playIntentAt ? Math.round(this.firstFrameAt - this.playIntentAt) : 0,
       playToPlayingMs: this.firstPlayingAt && this.playIntentAt ? Math.round(this.firstPlayingAt - this.playIntentAt) : 0,
+      startupState: engine.startupState || 'unknown',
+      tapToFirstFrameMs: this.firstFrameAt && Number.isFinite(engine.tapLeadMs)
+        ? Math.round(this.firstFrameAt + engine.tapLeadMs) : 0,
       pageToFirstFrameMs: this.firstFrameAt ? Math.round(this.firstFrameAt) : 0,
       startupBufferMs: stats.startupBufferMs || 0,
       seekLatencyMs: this.lastSeekLatencyMs || 0,

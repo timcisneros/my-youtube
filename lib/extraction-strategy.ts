@@ -51,6 +51,46 @@ const SOURCE_PREFERENCE_HEDGE_DELAY_MS = Math.max(
 type ExtractionSource = 'yt-dlp' | 'yt-dlp-alt' | 'innertube';
 const sourcePreferenceCache = new LRUMap<string, { source: ExtractionSource; expires: number }>(512);
 
+// The configured worker has two VOD paths within the same session. A
+// standard lookup is more expensive. Prefer it only after it rescued two
+// distinct videos recently, then periodically sample the quick path again.
+export class PlaybackModeHistory {
+  private rescued = new Map<string, number>();
+  private remaining = 0;
+  private until = 0;
+
+  record(videoId: string, mode: unknown, rescued: boolean) {
+    if (mode === 'quick') {
+      this.reset();
+    } else if (mode === 'standard' && rescued) {
+      this.prune();
+      this.rescued.set(videoId, Date.now() + 5 * 60_000);
+      if (this.rescued.size >= 2) {
+        this.remaining = 4;
+        this.until = Date.now() + 5 * 60_000;
+        this.rescued.clear();
+      }
+    }
+  }
+
+  private prune() {
+    for (const [id, expires] of this.rescued) if (expires <= Date.now()) this.rescued.delete(id);
+  }
+
+  reset() {
+    this.rescued.clear();
+    this.remaining = 0;
+  }
+
+  preferStandard() {
+    if (!this.remaining || this.until <= Date.now()) return false;
+    this.remaining--;
+    return true;
+  }
+}
+
+const playbackModes = new PlaybackModeHistory();
+
 interface ExtractionStrategyOptions {
   deadlineMs?: number;
   priority?: 'playback' | 'background' | 'prefetch';
@@ -102,13 +142,29 @@ function rememberExtractionSource(videoId: string, options: ExtractionStrategyOp
     source,
     expires: Date.now() + SOURCE_PREFERENCE_TTL_MS,
   });
-  if (!options.preferCaptions) {
-    sourcePreferenceCache.set(`${videoId}:playback`, {
-      source,
-      expires: Date.now() + SOURCE_PREFERENCE_TTL_MS,
-    });
-  }
   return info;
+}
+
+// Never promote a list of URLs until the media server accepts a pair.
+// Scope the shared preference to anonymous lookups. Configured playback
+// always retains its session and learns the worker mode independently.
+export function recordPlaybackSource(videoId: string, info: ExtractionInfo, rescued = false) {
+  const source = extractionSource(info);
+  if (!source) return;
+  rememberExtractionSource(videoId, {}, info);
+  playbackModes.record(videoId, info._playbackMode, rescued);
+  const args = ytdlpArgs();
+  if (!args.includes('--cookies') && !args.includes('--cookies-from-browser')) {
+    sourcePreferenceCache.set('anonymous', { source, expires: Date.now() + 120_000 });
+  }
+}
+
+export function rejectPlaybackSource(videoId: string, info: ExtractionInfo) {
+  const source = extractionSource(info);
+  for (const key of [videoId + ':playback', 'anonymous']) {
+    if (sourcePreferenceCache.get(key)?.source === source) sourcePreferenceCache.delete(key);
+  }
+  if (info._playbackMode === 'standard') playbackModes.reset();
 }
 
 function requestedExtractionRichness(info: ExtractionInfo | null, options: ExtractionStrategyOptions) {
@@ -253,14 +309,22 @@ async function extractWithStrategy(
     bypassCircuitBreaker: options.forceRefresh === true,
   } as const;
   const logTag = options.logTag || 'extract';
-  const preferredSource = preferredExtractionSource(videoId, options);
+  const sessionArgs = ytdlpArgs();
+  const ordinary = !options.preferCaptions && !options.preferRich && !options.forceRefresh
+    && attemptOptions.priority !== 'background';
+  const anonymous = ordinary && !sessionArgs.includes('--cookies') && !sessionArgs.includes('--cookies-from-browser')
+    ? sourcePreferenceCache.get('anonymous') : null;
+  // A generation-wide media rejection already established the quick
+  // attempt is unusable. Send the single renewal straight to the worker.
+  const preferredSource = options.renewVod ? 'yt-dlp' : preferredExtractionSource(videoId, options)
+    || (anonymous && anonymous.expires > Date.now() ? anonymous.source : null);
 
   try {
     // An explicit player recovery must be independent from the attempt that
     // just failed. Try the lightweight direct-format backend first and bypass
     // its aggregate circuit state; only fall back to the full chain if this
     // video's fresh request is genuinely unusable.
-    if (options.forceRefresh && (!preferredSource || preferredSource === 'innertube')) {
+    if (options.forceRefresh && !options.renewVod && (!preferredSource || preferredSource === 'innertube')) {
       options.onStep?.('innertube');
       const recoveryStartedAt = Date.now();
       const recovery = await extractViaInnertube(videoId, attemptOptions);
@@ -280,7 +344,7 @@ async function extractWithStrategy(
             deadlineMs,
           },
         };
-        return rememberExtractionSource(videoId, options, recovered);
+        return options.preferCaptions ? rememberExtractionSource(videoId, options, recovered) : recovered;
       }
       if (controller.signal.aborted) return null;
     }
@@ -292,7 +356,7 @@ async function extractWithStrategy(
     const queuedPlayback = options.priority === 'prefetch' && runtimeConfig.streaming.extractionConcurrency === 1
       && operationalEnvironment.YTDLP_PLAYBACK_WORKER === '1';
     const configuredSessionFirst = (interactivePlayback || queuedPlayback) && !options.forceRefresh
-      && !options.preferRich && !options.preferCaptions && ytdlpArgs().includes('--cookies');
+      && !options.preferRich && !options.preferCaptions && sessionArgs.includes('--cookies');
     // Give the configured session a head start while reserving time for
     // other backends, even when the signed-in subprocess stalls.
     const configuredFallbackDelayMs = Math.min(CONFIGURED_SESSION_HEAD_START_MS, Math.floor(deadlineMs / 2));
@@ -306,7 +370,10 @@ async function extractWithStrategy(
         ),
         run: (signal: AbortSignal) => {
           options.onStep?.('yt-dlp');
-          return extractViaYtdlp(videoId, withSlot, logTag, { ...attemptOptions, signal });
+          const standard = configuredSessionFirst && playbackModes.preferStandard();
+          return extractViaYtdlp(videoId, withSlot, logTag, {
+            ...attemptOptions, signal, renewVod: standard || attemptOptions.renewVod,
+          });
         },
       },
       {
@@ -375,7 +442,7 @@ async function extractWithStrategy(
         _unavailable: 'YouTube requested verification. Playback requests are paused briefly.',
       };
     }
-    return rememberExtractionSource(videoId, options, result);
+    return options.preferCaptions ? rememberExtractionSource(videoId, options, result) : result;
   } finally {
     clearTimeout(deadlineTimer);
     if (options.signal) options.signal.removeEventListener('abort', abortFromParent);

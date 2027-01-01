@@ -148,6 +148,26 @@ class LauncherTests(unittest.TestCase):
         self.assertNotIn('player_skip', renewal)
         self.assertNotIn('player_client', renewal)
 
+    def test_renewal_reuses_only_public_scripts_and_reports_timings(self):
+        runtime = launcher['runtime']
+        self.addCleanup(setattr, runtime, 'scripts', {})
+        script = 'https://www.youtube.com/s/player/123abc/js/en_US/base.js'
+        runtime.scripts = {script: 'public'}
+        renewal = launcher['RenewalIE']()
+        self.assertEqual(renewal._load_player('oneVID00001', script), 'public')
+        self.assertEqual(renewal._SUBTITLE_FORMATS, ('vtt',))
+        with yt_dlp.YoutubeDL({'quiet': True}, auto_init=False) as ydl:
+            def fake(instance, video_id, renew):
+                self.assertTrue(renew)
+                instance.urlopen('private-url')
+                return {'id': video_id, 'formats': [{'format_id': '137'}]}
+            with patch.object(ydl, 'urlopen', return_value=None) as original, \
+                    patch.dict(launcher['timed_startup'].__globals__, startup_info=fake):
+                info = launcher['timed_startup'](ydl, 'oneVID00001', True)
+                self.assertIs(ydl.urlopen, original)
+                self.assertEqual(set(info['_workerProfile']), {'open', 'cpu', 'extract'})
+                self.assertTrue(all(isinstance(v, int) and v >= 0 for v in info['_workerProfile'].values()))
+
     def test_worker_uses_fresh_jars_and_recovers_from_invalid_requests(self):
         import io
         import json

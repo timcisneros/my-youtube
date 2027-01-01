@@ -7427,10 +7427,22 @@
   function nextTask() {
     return new Promise((resolve) => setTimeout(resolve, 0));
   }
+  function watchTapLead(videoId) {
+    try {
+      const tap = JSON.parse(sessionStorage.getItem("watchTap"));
+      sessionStorage.removeItem("watchTap");
+      const navigation = performance.getEntriesByType("navigation")[0];
+      const lead = performance.timeOrigin - tap?.at;
+      if (tap?.id === videoId && navigation?.type === "navigate" && lead >= 0 && lead < 3e4) return lead;
+    } catch (ignore) {
+    }
+    return null;
+  }
   function mountWatchPage() {
     const bootstrap = readPlayerBootstrap();
     const startupTimeouts = resolveWatchStartupTimeouts(bootstrap);
     const videoId = String(bootstrap.videoId || "");
+    const tapLead = watchTapLead(videoId);
     const initialVideo = document.getElementById("player");
     const adoptedPlaybackHandoff = adoptPlaybackHandoff(bootstrap, videoId, initialVideo);
     function createRuntime(video, scope) {
@@ -7482,6 +7494,10 @@
       runtime || (runtime = createRuntime(video, playerRuntimeScope));
       if (!runtime) throw new Error("player-runtime-unavailable");
       const { engine, player, session: playbackSession } = runtime;
+      if (!adoptedPlaybackHandoff) {
+        engine.startupState = bootstrap.startupState;
+        engine.tapLeadMs = tapLead;
+      }
       const lifetime = createWatchLifecycle();
       runtime.scope.addCleanup(lifetime.dispose);
       if (signal.aborted || lifetime.signal.aborted) return;

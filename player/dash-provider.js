@@ -428,6 +428,7 @@ NativeDashProvider.prototype.load = function () {
   return new Promise(function (resolve, reject) {
     attachMediaSource(self, function () {
       self._open().then(function () {
+        if (parsed.pendingQualities) self._addPendingQualities(parsed.pendingQualities);
         self.host.emitPlayerEvent('loaded');
         self.host.emitPlayerEvent('trackschanged');
         resolve();
@@ -436,6 +437,41 @@ NativeDashProvider.prototype.load = function () {
   });
   });
   });
+};
+
+// Append only newly validated, supported variants from this exact VOD.
+// Keep active representations (including segment state and manual choices)
+// intact. An optional quality lookup must never trigger playback recovery.
+NativeDashProvider.prototype._addPendingQualities = async function (generation) {
+  if (this.live || this.destroyed || !/^[a-f0-9]{24}$/.test(generation)
+    || !/^[a-zA-Z0-9_-]{11}$/.test(this.host.videoId)) return;
+  var original = this.manifestText;
+  var load = this.host.loadGeneration;
+  var url = '/api/stream/' + this.host.videoId + '/qualities.mpd?generation=' + generation;
+  var controller = this.qualityUpdateController = new AbortController();
+  try {
+    var text = await this.host.fetchText(url, null, { signal: controller.signal, timeoutMs: 15000 });
+    if (!text || this.destroyed || this.manifestText !== original) return;
+    var parsed = parseMPD(text, new URL(url, window.location.href).href);
+    if (parsed.type !== 'static' || parsed.pendingQualities || parsed.duration !== this.duration) return;
+    var ids = new Set(this.videoReps.map(function (rep) { return rep.id; }));
+    var additions = parsed.video.filter(function (rep) {
+      return !ids.has(rep.id) && isSupportedRepresentation(rep);
+    });
+    if (!additions.length) return;
+    await this._probeCapabilities(additions);
+    if (this.destroyed || this.host.loadGeneration !== load || this.manifestText !== original
+      || this.manifestRefreshPromise) return;
+    for (var rep of additions) {
+      if (capabilityPlayable(this, rep)) this.videoReps.push(rep);
+    }
+    this.videoReps.sort(compareVideoReps);
+    this.host.emitPlayerEvent('trackschanged');
+  } catch (ignore) {
+    // The initial pair remains playable even when the server has rotated.
+  } finally {
+    this.qualityUpdateController = null;
+  }
 };
 
 NativeDashProvider.prototype._open = function () {
@@ -2994,6 +3030,7 @@ NativeDashProvider.prototype.reportStall = reportDashStall;
 NativeDashProvider.prototype.quiesce = function (reason) {
   if (this._terminalQuiesced) return false;
   this._terminalQuiesced = true;
+  if (this.qualityUpdateController) this.qualityUpdateController.abort();
   this.destroyed = true;
   invalidateSeekOperation(this);
   this.manifestRefreshPromise = null;

@@ -170,6 +170,9 @@
     var mpdList = segmentListChain([], directChild(mpd, "SegmentList"));
     var mpdSegmentBase = segmentListChain([], directChild(mpd, "SegmentBase"));
     var periods = periodNodes.length ? periodNodes : [mpd];
+    var pending = directChildren(periods[0], "SupplementalProperty").find(function(item) {
+      return item.getAttribute("schemeIdUri") === "urn:my-youtube:pending-qualities";
+    });
     for (var p = 0; p < periods.length; p++) {
       var period = periods[p];
       var periodStart = period.localName === "Period" ? parseDuration(period.getAttribute("start")) : 0;
@@ -339,6 +342,7 @@
       type,
       duration,
       periodCount: periods.length,
+      pendingQualities: pending && pending.getAttribute("value"),
       profile,
       warnings,
       publishTime,
@@ -6213,6 +6217,7 @@
         return new Promise(function(resolve, reject) {
           attachMediaSource(self, function() {
             self._open().then(function() {
+              if (parsed.pendingQualities) self._addPendingQualities(parsed.pendingQualities);
               self.host.emitPlayerEvent("loaded");
               self.host.emitPlayerEvent("trackschanged");
               resolve();
@@ -6221,6 +6226,36 @@
         });
       });
     });
+  };
+  NativeDashProvider.prototype._addPendingQualities = async function(generation) {
+    if (this.live || this.destroyed || !/^[a-f0-9]{24}$/.test(generation) || !/^[a-zA-Z0-9_-]{11}$/.test(this.host.videoId)) return;
+    var original = this.manifestText;
+    var load = this.host.loadGeneration;
+    var url = "/api/stream/" + this.host.videoId + "/qualities.mpd?generation=" + generation;
+    var controller = this.qualityUpdateController = new AbortController();
+    try {
+      var text = await this.host.fetchText(url, null, { signal: controller.signal, timeoutMs: 15e3 });
+      if (!text || this.destroyed || this.manifestText !== original) return;
+      var parsed = parseMPD(text, new URL(url, window.location.href).href);
+      if (parsed.type !== "static" || parsed.pendingQualities || parsed.duration !== this.duration) return;
+      var ids = new Set(this.videoReps.map(function(rep2) {
+        return rep2.id;
+      }));
+      var additions = parsed.video.filter(function(rep2) {
+        return !ids.has(rep2.id) && isSupportedRepresentation(rep2);
+      });
+      if (!additions.length) return;
+      await this._probeCapabilities(additions);
+      if (this.destroyed || this.host.loadGeneration !== load || this.manifestText !== original || this.manifestRefreshPromise) return;
+      for (var rep of additions) {
+        if (capabilityPlayable(this, rep)) this.videoReps.push(rep);
+      }
+      this.videoReps.sort(compareVideoReps);
+      this.host.emitPlayerEvent("trackschanged");
+    } catch (ignore) {
+    } finally {
+      this.qualityUpdateController = null;
+    }
   };
   NativeDashProvider.prototype._open = function() {
     var self = this;
@@ -8606,6 +8641,7 @@
   NativeDashProvider.prototype.quiesce = function(reason) {
     if (this._terminalQuiesced) return false;
     this._terminalQuiesced = true;
+    if (this.qualityUpdateController) this.qualityUpdateController.abort();
     this.destroyed = true;
     invalidateSeekOperation(this);
     this.manifestRefreshPromise = null;
@@ -15158,6 +15194,7 @@
   function createProviderHost(engine) {
     return Object.freeze({
       video: engine.video,
+      videoId: engine.videoId,
       get abrConfig() {
         return engine._player?.config?.abr || {};
       },
