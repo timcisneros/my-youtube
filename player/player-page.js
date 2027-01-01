@@ -113,7 +113,7 @@ function mountWatchPage() {
       if (!isActive()) return;
       let queue;
       const controls = createWatchControls({
-        ...feature, queuePreferences, initialAudioOnlyEnabled: audioOnlyEnabled, getQueue: () => queue, playerSeekTo
+        ...feature, isLivePlayback, queuePreferences, initialAudioOnlyEnabled: audioOnlyEnabled, getQueue: () => queue, playerSeekTo
       });
       const timeline = installWatchTimeline({ ...feature, controls, adoptedPlaybackHandoff });
       updateAdoptedLiveChat(adoptedPlaybackHandoff);

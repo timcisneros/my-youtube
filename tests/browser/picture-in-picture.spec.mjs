@@ -1,0 +1,135 @@
+import { test, expect } from '@playwright/test';
+import { buildSync } from 'esbuild';
+
+test.use({ viewport: { width: 320, height: 690 }, hasTouch: true, isMobile: true });
+
+const controls = buildSync({
+  stdin: {
+    contents: `
+      export { createWatchControls } from './player/watch-page/controls.js';
+      export { createWatchLifecycle } from './player/watch-page/lifecycle.js';
+    `,
+    resolveDir: process.cwd(),
+  },
+  bundle: true, format: 'iife', globalName: 'Watch', write: false,
+}).outputFiles[0].text;
+
+async function mount(page, { standalone = true, supported = false, response = 'success' } = {}) {
+  await page.route('https://watch.test/**', route => route.fulfill({
+    contentType: 'text/html',
+    body: `<meta name="viewport" content="width=device-width, initial-scale=1">
+      <div class="player-embed player-ready" id="player-container">
+        <video class="player-video" playsinline></video>
+      </div>`,
+  }));
+  await page.goto('https://watch.test/watch?v=IPHONEPIP01&t=4&token=private#extra');
+  await page.addStyleTag({ path: 'public/style.css' });
+  await page.addScriptTag({ content: controls });
+  await page.evaluate(({ standalone, supported, response }) => {
+    const container = document.getElementById('player-container');
+    const video = container.querySelector('video');
+    const state = window.pipTest = { live: false, supported, time: 17.1, requests: 0 };
+    Object.defineProperty(navigator, 'standalone', { configurable: true, value: standalone });
+    Object.defineProperty(navigator, 'clipboard', { configurable: true, value: {
+      writeText: async url => { state.copied = url; },
+    } });
+    Object.defineProperty(document, 'pictureInPictureEnabled', { configurable: true, value: true });
+    Object.defineProperty(document, 'pictureInPictureElement', { configurable: true, get: () => state.pip });
+    Object.defineProperty(video, 'currentTime', { configurable: true, get: () => state.time });
+    Object.defineProperty(video, 'webkitSupportsFullscreen', { configurable: true, value: true });
+    Object.defineProperty(video, 'webkitPresentationMode', { configurable: true, get: () => state.mode });
+    video.webkitSupportsPresentationMode = () => state.supported;
+    video.requestPictureInPicture = async () => {
+      state.requests++;
+      if (response === 'reject') throw new DOMException('Unavailable', 'NotSupportedError');
+      if (response === 'silent') return;
+      state.pip = video;
+      video.dispatchEvent(new Event('enterpictureinpicture'));
+    };
+    document.exitPictureInPicture = async () => {
+      state.pip = null;
+      video.dispatchEvent(new Event('leavepictureinpicture'));
+    };
+    video.webkitEnterFullscreen = () => {
+      state.mode = 'fullscreen';
+      video.dispatchEvent(new Event('webkitbeginfullscreen'));
+    };
+    container.requestFullscreen = () => { state.containerRequested = true; };
+    const lifetime = Watch.createWatchLifecycle();
+    Watch.createWatchControls({
+      ...lifetime, video, container, player: {}, engine: {}, setPlayerGlobal() {},
+      bootstrap: { videoId: 'IPHONEPIP01', requestedPlaylistId: 'PL123', requestedPlaylistIndex: 3, streamToken: 'secret' },
+      isLivePlayback: () => state.live,
+      queuePreferences: { seamlessHandoffPolicy: 'never' },
+    });
+    document.addEventListener('click', event => {
+      const link = event.target.closest('a');
+      if (!link) return;
+      // Capture the requested external URL without launching another application.
+      event.preventDefault();
+      state.opened = link.getAttribute('href');
+    });
+  }, { standalone, supported, response });
+}
+
+test('iPhone Home Screen offers Safari at the current position when WebKit vetoes PiP', async ({ page }) => {
+  await mount(page);
+  await page.getByRole('button', { name: 'Settings' }).tap();
+  const safari = page.getByRole('link', { name: /Open in Safari/ });
+  await expect(safari).toBeVisible();
+  await expect(page.getByRole('button', { name: /Picture in picture/ })).toHaveCount(0);
+  await page.evaluate(() => { window.pipTest.time = 123.9; });
+  await safari.tap();
+  const base = 'https://watch.test/watch?v=IPHONEPIP01&list=PL123&index=3';
+  expect(await page.evaluate(() => window.pipTest.opened)).toBe('x-safari-' + base + '&t=123');
+  const copy = page.getByRole('button', { name: 'Copy link' });
+  await copy.tap();
+  expect(await page.evaluate(() => window.pipTest.copied)).toBe(base + '&t=123');
+  await page.evaluate(() => { window.pipTest.live = true; });
+  await copy.tap();
+  expect(await page.evaluate(() => window.pipTest.copied)).toBe(base);
+  await page.evaluate(() => { navigator.clipboard.writeText = () => Promise.reject(new Error('Denied')); });
+  await copy.tap();
+  await expect(page.getByRole('status')).toHaveText(base);
+  expect(await page.evaluate(() => window.pipTest.requests)).toBe(0);
+  expect(await page.locator('.player-overflow-menu').evaluate(menu => menu.scrollWidth <= menu.clientWidth)).toBe(true);
+});
+
+test('iPhone fullscreen uses the native video and follows system PiP state', async ({ page }) => {
+  await mount(page, { standalone: false, supported: true });
+  await page.getByRole('button', { name: 'Fullscreen' }).tap();
+  await expect(page.locator('.player-fullscreen-btn')).toHaveAttribute('aria-label', 'Exit fullscreen');
+  expect(await page.evaluate(() => window.pipTest.containerRequested)).toBeUndefined();
+  await page.evaluate(() => {
+    window.pipTest.mode = 'picture-in-picture';
+    document.querySelector('video').dispatchEvent(new Event('webkitpresentationmodechanged'));
+  });
+  await page.getByRole('button', { name: 'Settings' }).tap();
+  await expect(page.getByRole('button', { name: /Picture in picture/ })).toHaveAttribute('aria-pressed', 'true');
+  await expect(page.locator('.player-pip-safari')).toHaveCount(0);
+});
+
+test('Home Screen keeps native PiP when it becomes available after metadata loads', async ({ page }) => {
+  await mount(page);
+  await page.evaluate(() => {
+    window.pipTest.supported = true;
+    document.querySelector('video').dispatchEvent(new Event('loadedmetadata'));
+  });
+  await page.getByRole('button', { name: 'Settings' }).tap();
+  const pip = page.getByRole('button', { name: /Picture in picture/ });
+  await pip.tap();
+  await expect(pip).toHaveAttribute('aria-pressed', 'true');
+  await pip.tap();
+  await expect(pip).toHaveAttribute('aria-pressed', 'false');
+  await expect(page.locator('.player-pip-safari')).toBeHidden();
+});
+
+for (const response of ['reject', 'silent']) {
+  test('Home Screen offers Safari without redirecting when PiP fails (' + response + ')', async ({ page }) => {
+    await mount(page, { supported: true, response });
+    await page.getByRole('button', { name: 'Settings' }).tap();
+    await page.getByRole('button', { name: /Picture in picture/ }).tap();
+    await expect(page.getByRole('link', { name: /Open in Safari/ })).toBeVisible();
+    expect(await page.evaluate(() => window.pipTest.opened)).toBeUndefined();
+  });
+}

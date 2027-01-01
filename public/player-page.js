@@ -1900,6 +1900,140 @@
     return loadChapters;
   }
 
+  // player/watch-page/picture-in-picture.js
+  function createSafariOptions({ video, bootstrap, isLivePlayback, listen, setPlayerTimeout, clearPlayerTimeout }) {
+    const panel = document.createElement("section");
+    panel.className = "player-pip-safari";
+    panel.innerHTML = `
+    <strong>Picture in picture</strong>
+    <p>Play this video fullscreen in Safari, then swipe up to go Home.</p>
+    <div><a rel="noreferrer">Open in Safari \u2197</a><button type="button">Copy link</button></div>
+    <span role="status"></span>`;
+    const open = panel.querySelector("a");
+    const copy = panel.querySelector("button");
+    const status = panel.querySelector('[role="status"]');
+    let clearStatus;
+    function watchUrl() {
+      const url = new URL("/watch", location.origin);
+      url.searchParams.set("v", bootstrap.videoId);
+      if (bootstrap.requestedPlaylistId) {
+        url.searchParams.set("list", bootstrap.requestedPlaylistId);
+        if (bootstrap.requestedPlaylistIndex > 0) url.searchParams.set("index", bootstrap.requestedPlaylistIndex);
+      }
+      if (!isLivePlayback() && !video.ended && Number.isFinite(video.currentTime)) {
+        url.searchParams.set("t", Math.max(0, Math.floor(video.currentTime)));
+      }
+      return url.href;
+    }
+    function refreshLink() {
+      open.href = "x-safari-" + watchUrl();
+    }
+    refreshLink();
+    listen(open, "click", refreshLink);
+    listen(copy, "click", async () => {
+      const url = watchUrl();
+      if (clearStatus) clearPlayerTimeout(clearStatus);
+      try {
+        await navigator.clipboard.writeText(url);
+        status.textContent = "Link copied. Paste it in Safari.";
+        clearStatus = setPlayerTimeout(() => {
+          status.textContent = "";
+        }, 4e3);
+      } catch {
+        status.textContent = url;
+      }
+    });
+    return panel;
+  }
+  function installPictureInPicture({
+    video,
+    bootstrap,
+    isLivePlayback,
+    row,
+    listen,
+    setPlayerTimeout,
+    clearPlayerTimeout
+  }) {
+    const { button, stateSpan } = row;
+    const standalone = navigator.standalone === true && location.protocol === "https:";
+    let safariOptions;
+    let failed = false;
+    let pending = false;
+    let timeout;
+    function supportsStandard() {
+      return document.pictureInPictureEnabled !== false && typeof video.requestPictureInPicture === "function" && typeof document.exitPictureInPicture === "function";
+    }
+    function webkitSupport() {
+      try {
+        return video.webkitSupportsPresentationMode?.("picture-in-picture");
+      } catch {
+        return false;
+      }
+    }
+    function active() {
+      return document.pictureInPictureElement === video || video.webkitPresentationMode === "picture-in-picture";
+    }
+    function update() {
+      const on = active();
+      const webkit = webkitSupport();
+      const supported = !video.disablePictureInPicture && (supportsStandard() || webkit !== false && typeof video.webkitSetPresentationMode === "function");
+      const offerSafari = standalone && !on && (failed || !supported || webkit === false);
+      if (offerSafari && !safariOptions) {
+        safariOptions = createSafariOptions({ video, bootstrap, isLivePlayback, listen, setPlayerTimeout, clearPlayerTimeout });
+        button.after(safariOptions);
+      }
+      if (safariOptions) safariOptions.hidden = !offerSafari;
+      button.hidden = offerSafari;
+      button.disabled = pending || !on && !supported;
+      button.setAttribute("aria-pressed", String(on));
+      stateSpan.textContent = on ? "On" : supported ? "Off" : "Unavailable";
+      button.title = on ? "Exit picture in picture" : supported ? "Open picture in picture" : "Picture in picture is not available in this browser";
+    }
+    function presentationChanged() {
+      if (timeout) clearPlayerTimeout(timeout);
+      pending = false;
+      failed = false;
+      update();
+    }
+    listen(button, "click", async () => {
+      if (button.disabled || button.hidden) return;
+      const entering = !active();
+      pending = true;
+      button.disabled = true;
+      if (standalone && entering) {
+        timeout = setPlayerTimeout(() => {
+          pending = false;
+          failed = !active();
+          update();
+        }, 1500);
+      }
+      try {
+        if (document.pictureInPictureElement === video) {
+          await document.exitPictureInPicture();
+        } else if (entering && supportsStandard()) {
+          await video.requestPictureInPicture();
+        } else {
+          video.webkitSetPresentationMode(entering ? "picture-in-picture" : "inline");
+        }
+      } catch (error) {
+        failed = entering;
+        console.warn("[picture-in-picture]", error.message || error);
+      } finally {
+        if (failed || !standalone || !entering || active()) {
+          if (timeout) clearPlayerTimeout(timeout);
+          pending = false;
+        }
+        update();
+      }
+    });
+    listen(video, "enterpictureinpicture", presentationChanged);
+    listen(video, "leavepictureinpicture", presentationChanged);
+    listen(video, "webkitpresentationmodechanged", presentationChanged);
+    listen(video, "loadedmetadata", presentationChanged);
+    listen(video, "playing", update);
+    update();
+  }
+
   // player/watch-page/settings.js
   function installQualitySettings({
     qualityMenu,
@@ -2280,6 +2414,8 @@
   }
   function createWatchControls({
     video,
+    bootstrap,
+    isLivePlayback,
     player,
     engine,
     container,
@@ -2407,6 +2543,7 @@
     var ccBtn = captionButton.button;
     rightPill.appendChild(ccBtn);
     var settingsBtn = document.createElement("button");
+    settingsBtn.setAttribute("aria-label", "Settings");
     settingsBtn.className = "player-settings-btn yt-hd-badge";
     settingsBtn.appendChild(makeSvg("0 0 36 36", ytIcons.SETTINGS));
     rightPill.appendChild(settingsBtn);
@@ -2468,58 +2605,17 @@
     var captionRow = makeOverflowRow(menuIconPaths.captions, "Subtitles/CC", "Off", true);
     var _captionOverflowStateSpan = captionRow.stateSpan;
     overflowMenu.appendChild(captionRow.button);
-    var pictureInPictureRow = makeOverflowRow(
-      menuIconPaths.pictureInPicture,
-      "Picture in picture",
-      "Off",
-      false
-    );
-    function supportsStandardPictureInPicture() {
-      return !video.disablePictureInPicture && document.pictureInPictureEnabled !== false && typeof video.requestPictureInPicture === "function" && typeof document.exitPictureInPicture === "function";
-    }
-    function supportsWebKitPictureInPicture() {
-      if (typeof video.webkitSetPresentationMode !== "function") return false;
-      if (typeof video.webkitSupportsPresentationMode !== "function") return true;
-      try {
-        return video.webkitSupportsPresentationMode("picture-in-picture");
-      } catch (e) {
-        return false;
-      }
-    }
-    function isPictureInPictureActive() {
-      return document.pictureInPictureElement === video || video.webkitPresentationMode === "picture-in-picture";
-    }
-    function updatePictureInPictureRow() {
-      var supported = supportsStandardPictureInPicture() || supportsWebKitPictureInPicture();
-      var active = supported && isPictureInPictureActive();
-      pictureInPictureRow.button.disabled = !supported;
-      pictureInPictureRow.button.setAttribute("aria-pressed", active ? "true" : "false");
-      pictureInPictureRow.stateSpan.textContent = supported ? active ? "On" : "Off" : "Unavailable";
-      pictureInPictureRow.button.title = supported ? active ? "Exit picture in picture" : "Open picture in picture" : "Picture in picture is not available in this browser";
-    }
-    pictureInPictureRow.button.addEventListener("click", function() {
-      if (pictureInPictureRow.button.disabled) return;
-      var operation;
-      try {
-        if (supportsStandardPictureInPicture()) {
-          operation = document.pictureInPictureElement === video ? document.exitPictureInPicture() : video.requestPictureInPicture();
-        } else {
-          video.webkitSetPresentationMode(isPictureInPictureActive() ? "inline" : "picture-in-picture");
-          operation = Promise.resolve();
-        }
-      } catch (error) {
-        operation = Promise.reject(error);
-      }
-      pictureInPictureRow.button.disabled = true;
-      Promise.resolve(operation).catch(function(error) {
-        console.warn("[picture-in-picture]", error.message || error);
-      }).finally(updatePictureInPictureRow);
-    });
-    listen(video, "enterpictureinpicture", updatePictureInPictureRow);
-    listen(video, "leavepictureinpicture", updatePictureInPictureRow);
-    listen(video, "webkitpresentationmodechanged", updatePictureInPictureRow);
-    updatePictureInPictureRow();
+    var pictureInPictureRow = makeOverflowRow(menuIconPaths.pictureInPicture, "Picture in picture", "Off", false);
     overflowMenu.appendChild(pictureInPictureRow.button);
+    installPictureInPicture({
+      video,
+      bootstrap,
+      isLivePlayback,
+      row: pictureInPictureRow,
+      listen,
+      setPlayerTimeout,
+      clearPlayerTimeout
+    });
     var loopRow = makeOverflowRow(menuIconPaths.loop, "Loop", "Off", false);
     loopRow.button.addEventListener("click", function() {
       video.loop = !video.loop;
@@ -2846,7 +2942,8 @@
     function updateFsIcon() {
       var svg = fullscreenBtn.querySelector("svg");
       if (!svg) return;
-      var isFs = document.fullscreenElement || document.webkitFullscreenElement;
+      var isFs = document.fullscreenElement || document.webkitFullscreenElement || video.webkitPresentationMode === "fullscreen" || video.webkitDisplayingFullscreen;
+      fullscreenBtn.setAttribute("aria-label", isFs ? "Exit fullscreen" : "Fullscreen");
       var vb = isFs ? ytIcons.EXIT_FULLSCREEN_VB : ytIcons.FULLSCREEN_VB;
       var paths = isFs ? ytIcons.EXIT_FULLSCREEN : ytIcons.FULLSCREEN;
       svg.setAttribute("viewBox", vb);
@@ -2859,16 +2956,30 @@
         });
       } else if (document.webkitFullscreenElement && document.webkitExitFullscreen) {
         document.webkitExitFullscreen();
-      } else if (container.requestFullscreen) {
-        var reqPromise = container.requestFullscreen();
-        if (reqPromise && reqPromise.catch) reqPromise.catch(function() {
-        });
-      } else if (container.webkitRequestFullscreen) {
-        container.webkitRequestFullscreen();
-      } else if (video.webkitEnterFullscreen) {
-        video.webkitEnterFullscreen();
+      } else if ((video.webkitDisplayingFullscreen || video.webkitPresentationMode === "fullscreen") && video.webkitExitFullscreen) {
+        video.webkitExitFullscreen();
+      } else {
+        var nativeOnly = !container.requestFullscreen && !container.webkitRequestFullscreen;
+        if ((typeof navigator.standalone === "boolean" || nativeOnly) && video.webkitEnterFullscreen && video.webkitSupportsFullscreen !== false) {
+          try {
+            video.webkitEnterFullscreen();
+            return;
+          } catch {
+          }
+        }
+        if (container.requestFullscreen) {
+          var reqPromise = container.requestFullscreen();
+          if (reqPromise && reqPromise.catch) reqPromise.catch(function() {
+          });
+        } else if (container.webkitRequestFullscreen) {
+          container.webkitRequestFullscreen();
+        }
       }
     });
+    listen(video, "webkitbeginfullscreen", updateFsIcon);
+    listen(video, "webkitendfullscreen", updateFsIcon);
+    listen(video, "webkitpresentationmodechanged", updateFsIcon);
+    updateFsIcon();
     document.addEventListener("fullscreenchange", updateFsIcon);
     document.addEventListener("webkitfullscreenchange", updateFsIcon);
     addPlayerCleanup(function() {
@@ -3048,8 +3159,7 @@
             video.volume = Math.max(0, video.volume - 0.05);
             break;
           case "f":
-            if (document.fullscreenElement) document.exitFullscreen();
-            else container.requestFullscreen();
+            fullscreenBtn.click();
             break;
           case "m":
             video.muted = !video.muted;
@@ -3078,13 +3188,7 @@
             });
             break;
           case "p":
-            if (document.pictureInPictureElement) {
-              document.exitPictureInPicture().catch(function() {
-              });
-            } else if (video.requestPictureInPicture) {
-              video.requestPictureInPicture().catch(function() {
-              });
-            }
+            pictureInPictureRow.button.click();
             break;
           case "0":
           case "1":
@@ -7310,6 +7414,7 @@
         let queue;
         const controls = createWatchControls({
           ...feature,
+          isLivePlayback,
           queuePreferences,
           initialAudioOnlyEnabled: audioOnlyEnabled,
           getQueue: () => queue,
