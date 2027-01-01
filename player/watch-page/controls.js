@@ -239,7 +239,7 @@ export function createWatchControls({
   var pictureInPictureRow = makeOverflowRow(menuIconPaths.pictureInPicture, 'Picture in picture', 'Off', false);
   overflowMenu.appendChild(pictureInPictureRow.button);
   installPictureInPicture({
-    video, bootstrap, isLivePlayback, row: pictureInPictureRow, listen, setPlayerTimeout, clearPlayerTimeout
+    video, container, bootstrap, isLivePlayback, row: pictureInPictureRow, listen, setPlayerTimeout, clearPlayerTimeout
   });
 
   // Loop toggle row
@@ -681,6 +681,7 @@ export function createWatchControls({
   function isControlSurfaceTarget(target) {
     return !!(target && target.closest && (
       target.closest('button')
+      || target.closest('.player-pip-shortcut')
       || target.closest('.player-controls-bar')
       || target.closest('.player-seek-bar-container')
       || target.closest('.player-overflow-menu')

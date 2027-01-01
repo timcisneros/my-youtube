@@ -74,13 +74,20 @@ async function mount(page, { standalone = true, supported = false, response = 's
 
 test('iPhone Home Screen offers Safari at the current position when WebKit vetoes PiP', async ({ page }) => {
   await mount(page);
+  const shortcut = page.getByRole('link', { name: 'Use Safari for Picture in Picture' });
+  await expect(shortcut).toBeVisible();
+  expect((await shortcut.boundingBox()).height).toBeGreaterThanOrEqual(44);
+  const base = 'https://watch.test/watch?v=IPHONEPIP01&list=PL123&index=3';
+  await page.evaluate(() => { window.pipTest.time = 37.7; });
+  await shortcut.tap();
+  expect(await page.evaluate(() => window.pipTest.opened)).toBe('x-safari-' + base + '&t=37');
   await page.getByRole('button', { name: 'Settings' }).tap();
+  await expect(shortcut).toBeHidden();
   const safari = page.getByRole('link', { name: /Open in Safari/ });
   await expect(safari).toBeVisible();
   await expect(page.getByRole('button', { name: /Picture in picture/ })).toHaveCount(0);
   await page.evaluate(() => { window.pipTest.time = 123.9; });
   await safari.tap();
-  const base = 'https://watch.test/watch?v=IPHONEPIP01&list=PL123&index=3';
   expect(await page.evaluate(() => window.pipTest.opened)).toBe('x-safari-' + base + '&t=123');
   const copy = page.getByRole('button', { name: 'Copy link' });
   await copy.tap();
@@ -97,6 +104,7 @@ test('iPhone Home Screen offers Safari at the current position when WebKit vetoe
 
 test('iPhone fullscreen uses the native video and follows system PiP state', async ({ page }) => {
   await mount(page, { standalone: false, supported: true });
+  await expect(page.locator('.player-pip-shortcut')).toHaveCount(0);
   await page.getByRole('button', { name: 'Fullscreen' }).tap();
   await expect(page.locator('.player-fullscreen-btn')).toHaveAttribute('aria-label', 'Exit fullscreen');
   expect(await page.evaluate(() => window.pipTest.containerRequested)).toBeUndefined();
@@ -115,21 +123,25 @@ test('Home Screen keeps native PiP when it becomes available after metadata load
     window.pipTest.supported = true;
     document.querySelector('video').dispatchEvent(new Event('loadedmetadata'));
   });
+  await page.getByRole('button', { name: 'Open Picture in Picture' }).tap();
+  const exit = page.getByRole('button', { name: 'Exit Picture in Picture' });
+  await expect(exit).toHaveAttribute('aria-pressed', 'true');
+  await exit.tap();
+  await expect(page.locator('button.player-pip-shortcut')).toHaveAttribute('aria-pressed', 'false');
+  expect(await page.evaluate(() => window.pipTest.opened)).toBeUndefined();
   await page.getByRole('button', { name: 'Settings' }).tap();
-  const pip = page.getByRole('button', { name: /Picture in picture/ });
-  await pip.tap();
-  await expect(pip).toHaveAttribute('aria-pressed', 'true');
-  await pip.tap();
-  await expect(pip).toHaveAttribute('aria-pressed', 'false');
+  await expect(page.getByRole('button', { name: /Picture in picture/ })).toHaveAttribute('aria-pressed', 'false');
   await expect(page.locator('.player-pip-safari')).toBeHidden();
 });
 
 for (const response of ['reject', 'silent']) {
   test('Home Screen offers Safari without redirecting when PiP fails (' + response + ')', async ({ page }) => {
     await mount(page, { supported: true, response });
-    await page.getByRole('button', { name: 'Settings' }).tap();
-    await page.getByRole('button', { name: /Picture in picture/ }).tap();
-    await expect(page.getByRole('link', { name: /Open in Safari/ })).toBeVisible();
+    await page.getByRole('button', { name: 'Open Picture in Picture' }).tap();
+    const safari = page.getByRole('link', { name: 'Use Safari for Picture in Picture' });
+    await expect(safari).toBeVisible();
     expect(await page.evaluate(() => window.pipTest.opened)).toBeUndefined();
+    await safari.tap();
+    expect(await page.evaluate(() => window.pipTest.opened)).toMatch(/^x-safari-https:\/\/watch\.test\/watch\?v=IPHONEPIP01&list=PL123&index=3&t=17$/);
   });
 }
