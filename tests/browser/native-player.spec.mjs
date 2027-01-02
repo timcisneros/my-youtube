@@ -9225,7 +9225,9 @@ test('phone feed prepares only a settled video, respects data saver and limits r
   await page.setViewportSize({ width: 390, height: 820 });
   await page.route('**/watch/prepare', route => {
     requests.push(route.request().postDataJSON().videoId);
-    return route.fulfill({ status: 204 });
+    return route.fulfill({ status: 204, headers: requests.length === 1
+      ? { 'X-Playback-Preparation':'busy', 'Retry-After':'3' }
+      : { 'X-Playback-Preparation':'started' } });
   });
   await page.goto('/auth/login');
   await page.clock.install();
@@ -9252,19 +9254,30 @@ test('phone feed prepares only a settled video, respects data saver and limits r
     document.querySelectorAll('.video-duration')[1].dataset.liveStatus = 'not_live';
     window.dispatchEvent(new Event('scroll'));
   });
-  await page.clock.runFor(1000);
+  await page.clock.runFor(250);
   await page.evaluate(() => {
     window.scrollTo(0, 0);
     window.dispatchEvent(new Event('scroll'));
   });
-  await page.clock.runFor(2200);
+  const declined = page.waitForResponse('**/watch/prepare');
+  await page.clock.runFor(550);
+  await declined;
   await expect.poll(() => requests).toEqual(['FEEDTEST001']);
+  await page.clock.runFor(2000);
+  expect(requests).toEqual(['FEEDTEST001']);
+  expect(await page.evaluate(() => sessionStorage.getItem('lastFeedPreparation'))).toBeNull();
+  await page.clock.runFor(1300);
+  await expect.poll(() => requests).toEqual(['FEEDTEST001', 'FEEDTEST001']);
+  await expect.poll(() => page.evaluate(() => JSON.parse(sessionStorage.getItem('lastFeedPreparation'))?.id))
+    .toBe('FEEDTEST001');
   await page.evaluate(() => {
     window.scrollTo(0, 710);
     window.dispatchEvent(new Event('scroll'));
   });
   await page.clock.runFor(3000);
-  expect(requests).toEqual(['FEEDTEST001']);
+  expect(requests).toEqual(['FEEDTEST001', 'FEEDTEST001']);
+  await page.clock.runFor(10000);
+  await expect.poll(() => requests).toEqual(['FEEDTEST001', 'FEEDTEST001', 'FEEDTEST002']);
   expect(await page.locator('video').count()).toBe(0);
 });
 
@@ -9278,11 +9291,14 @@ test('Up next prefetch waits for VOD playback and stays idle during a livestream
   const result = await page.evaluate(() => {
     const requests = [];
     const originalFetch = window.fetch;
-    window.fetch = url => {
-      requests.push(url);
+    window.fetch = (url, options) => {
+      requests.push(url === '/watch/prepare' ? JSON.parse(options.body) : url);
       return Promise.resolve(new Response(null, { status: 204 }));
     };
-    function startQueue(live, deferQueuePreload = false, autoplayNextEnabled = true) {
+    let now = 0;
+    const originalNow = performance.now;
+    performance.now = () => now;
+    function startQueue(live, deferQueuePreload = false, autoplayNextEnabled = true, stable = false) {
       document.body.innerHTML = `
         <video></video><aside id="player-queue">
           <button id="player-queue-collapse"></button><button id="player-queue-clear"></button>
@@ -9306,6 +9322,24 @@ test('Up next prefetch waits for VOD playback and stays idle during a livestream
       const duringPlayback = requests.splice(0);
       const video = document.querySelector('video');
       Object.defineProperty(video, 'duration', { value: 90 });
+      if (stable) {
+        let buffer = 2;
+        Object.defineProperties(video, {
+          paused:{ value:false }, readyState:{ value:4 }, currentTime:{ value:20, configurable:true },
+          buffered:{ value:{ length:1, start:() => 10, end:() => 20 + buffer } },
+        });
+        now += 9000;
+        video.dispatchEvent(new Event('timeupdate'));
+        video.dispatchEvent(new Event('waiting'));
+        buffer = 12;
+        now += 7500;
+        video.dispatchEvent(new Event('timeupdate'));
+        if (requests.length) throw new Error('prepared with a low buffer or too soon after waiting');
+        now += 1000;
+        video.dispatchEvent(new Event('timeupdate'));
+        video.dispatchEvent(new Event('timeupdate'));
+        duringPlayback.push(...requests.splice(0));
+      }
       for (const time of [5, 32, 46, 60]) {
         Object.defineProperty(video, 'currentTime', { configurable: true, value: time });
         video.dispatchEvent(new Event('timeupdate'));
@@ -9316,8 +9350,10 @@ test('Up next prefetch waits for VOD playback and stays idle during a livestream
     }
     try {
       return { vod: startQueue(false), live: startQueue(true), small: startQueue(false, true),
-        autoplayOff: startQueue(false, false, false) };
+        stable: startQueue(false, true, true, true), liveSmall: startQueue(true, true, true, true),
+        autoplayOff: startQueue(false, true, false, true), largeOff: startQueue(false, false, false) };
     } finally {
+      performance.now = originalNow;
       window.fetch = originalFetch;
     }
   });
@@ -9326,6 +9362,9 @@ test('Up next prefetch waits for VOD playback and stays idle during a livestream
     vod: { beforePlayback: [], duringPlayback: ['/api/stream/QUEUEITEM02/prefetch'], nearEnd: [] },
     live: { beforePlayback: [], duringPlayback: [], nearEnd: [] },
     small: { beforePlayback: [], duringPlayback: [], nearEnd: ['/api/stream/QUEUEITEM02/prefetch'] },
+    stable: { beforePlayback: [], duringPlayback: [{ videoId:'QUEUEITEM02', source:'queue' }], nearEnd: ['/api/stream/QUEUEITEM02/prefetch'] },
+    liveSmall: { beforePlayback: [], duringPlayback: [], nearEnd: [] },
+    largeOff: { beforePlayback: [], duringPlayback: [], nearEnd: [] },
     autoplayOff: { beforePlayback: [], duringPlayback: [], nearEnd: [] },
   });
 });

@@ -482,9 +482,12 @@ async function filterKnownUpcomingQueueItems(state: PlaybackQueueState, currentV
 router.post('/prepare', ensureAuth, async (req, res) => {
   const videoId = String(req.body?.videoId || '');
   if (!VIDEO_ID_PATTERN.test(videoId)) return res.status(400).end();
+  const admit = () => req.app.extractionRateCheck?.(req.ip, videoId, true) ?? Promise.resolve(true);
+  const decision = await prepareFeedVideo(videoId, admit, req.body.source === 'queue' ? 'queue' : 'feed');
+  res.set('Cache-Control', 'no-store');
+  res.set('X-Playback-Preparation', decision.state);
+  if (decision.retrySeconds) res.set('Retry-After', String(decision.retrySeconds));
   res.status(204).end();
-  const admit = () => req.app.extractionRateCheck?.(req.ip, videoId) ?? Promise.resolve(true);
-  void prepareFeedVideo(videoId, admit).catch(() => {});
 });
 
 router.get('/queue', ensureAuth, async (req, res) => {

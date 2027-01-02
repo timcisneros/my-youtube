@@ -21,7 +21,7 @@ declare global {
     }
 
     interface Application {
-      extractionRateCheck?: (ip: string, videoId?: string) => Promise<boolean>;
+      extractionRateCheck?: (ip: string, videoId?: string, speculative?: boolean) => Promise<boolean>;
     }
 
     interface Response {

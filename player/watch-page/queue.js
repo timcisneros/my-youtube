@@ -189,17 +189,57 @@ export function createWatchQueue({
     });
   }
 
-  // On a single-extractor host, immediate autoplay preloading can occupy the
-  // only slot for a video the viewer skips. Give the current video a runway
-  // and prepare the successor only when an automatic transition is near.
+  // On a small host, only ask for interruptible server-side work while the
+  // current player is stable. Keep the normal prefetch and device handoff
+  // near the end, even after a declined prediction or an expired cache.
   var deferQueuePreload = !!bootstrap.deferQueuePreload;
+  var stableSince = performance.now();
+  var earlyHead = null;
+  function resetQueueStability() { stableSince = performance.now(); }
+  function prepareStableSuccessor() {
+    var head = earlyHead;
+    if (!head || head.attempts >= 3 || performance.now() < head.nextCheck
+        || !currentPlaybackStarted || !preferences.autoplayNextEnabled || isLivePlayback()
+        || document.hidden || !navigator.onLine || video.paused || video.ended || video.seeking
+        || video.readyState < 3 || performance.now() - stableSince < 8000) return;
+    var network = navigator.connection || navigator.mozConnection || navigator.webkitConnection;
+    if (network && (network.saveData || /^(slow-2g|2g|3g)$/.test(network.effectiveType))) return;
+    var ranges = video.buffered;
+    var buffered = false;
+    for (var i = 0; i < ranges.length; i++) {
+      if (ranges.start(i) <= video.currentTime && ranges.end(i) - video.currentTime >= 6 * video.playbackRate) {
+        buffered = true;
+        break;
+      }
+    }
+    if (!buffered) return;
+    head.attempts++;
+    head.nextCheck = Infinity;
+    fetch('/watch/prepare', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ videoId: head.id, source: 'queue' }), credentials: 'same-origin', priority: 'low'
+    }).then(function (response) {
+      var seconds = Number(response.headers.get('Retry-After'));
+      if (response.status === 204 && seconds > 0 && seconds <= 30) {
+        head.nextCheck = performance.now() + seconds * 1000;
+      }
+    }).catch(function () { head.nextCheck = performance.now() + 10000; });
+  }
   function checkQueuePreload() {
-    if (!(video.duration > 0) || video.currentTime < 15 || video.duration - video.currentTime > 45) return;
+    if (!(video.duration > 0) || !isFinite(video.duration)) return;
+    if (video.currentTime < 15 || video.duration - video.currentTime > 45) {
+      prepareStableSuccessor();
+      return;
+    }
     deferQueuePreload = false;
     video.removeEventListener('timeupdate', checkQueuePreload);
     prepareCurrentQueueHead();
   }
   if (deferQueuePreload) {
+    ['waiting', 'seeking', 'pause'].forEach(function (event) {
+      video.addEventListener(event, resetQueueStability);
+      addPlayerCleanup(function () { video.removeEventListener(event, resetQueueStability); });
+    });
     video.addEventListener('timeupdate', checkQueuePreload);
     addPlayerCleanup(function () { video.removeEventListener('timeupdate', checkQueuePreload); });
   }
@@ -207,10 +247,18 @@ export function createWatchQueue({
   function prepareCurrentQueueHead() {
     var items = futureQueueItems();
     if (!items.length || preferences.autoplayNextEnabled === false) {
+      earlyHead = null;
       abandonPlaybackHandoff();
       return;
     }
-    if (deferQueuePreload) return;
+    if (deferQueuePreload) {
+      var item = items[0];
+      if (item.liveStatus === 'is_live' || item.videoId === '' + videoId) earlyHead = null;
+      else if (!earlyHead || earlyHead.id !== item.videoId) {
+        earlyHead = { id: item.videoId, attempts: 0, nextCheck: 0 };
+      }
+      return;
+    }
     // Give the current video the extraction slots until it starts. A live
     // stream has no known transition to prepare for while it is playing.
     if (currentPlaybackStarted && !isLivePlayback()) prefetchPlaybackVideo(items[0]);
@@ -795,6 +843,7 @@ export function createWatchQueue({
   }
 
   function onPlaybackStarted() {
+    resetQueueStability();
     currentPlaybackStarted = true;
     prepareCurrentQueueHead();
   }

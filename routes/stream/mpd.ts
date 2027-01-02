@@ -40,6 +40,8 @@ import { prepareMediaConnection, readBodyBounded } from '../../lib/bounded-fetch
 import { mediaOrigin } from '../../lib/media-preconnect.js';
 import { parseExtractionJsonBuffer } from '../../lib/upstream-parser.js';
 import type { TrackListener } from '../../lib/playback-worker.js';
+import { preparationCapacity } from '../../lib/playback-capacity.js';
+import { warmupRecovery } from '../../lib/playback-warmup.js';
 
 function recordManifestBuild(
   priority: string,
@@ -606,8 +608,11 @@ function mediaAvailableAt(format) {
 
 // Exercise the deployed parser, media transport and DASH builder without
 // populating viewer caches, history, source preferences or playback timings.
-export async function warmPlayback(videoId: string, payload: Buffer) {
-  const finish = (result: string) => incrementMetric('playback_warmup_total', { result });
+export async function warmPlayback(videoId: string, payload: Buffer, cancelled?: AbortSignal) {
+  const finish = (result: string) => {
+    incrementMetric('playback_warmup_total', { result });
+    return result === 'ready';
+  };
   const info = await parseExtractionJsonBuffer(payload, 'yt-dlp');
   if (verificationDeadline() || info.id !== videoId || !['not_live', 'was_live'].includes(info.live_status)
     || !(info.duration > 0) || !Array.isArray(info.formats)) return finish('unsupported');
@@ -618,20 +623,22 @@ export async function warmPlayback(videoId: string, payload: Buffer) {
     direct.filter(f => f.ext === 'm4a' && f.vcodec === 'none' && /^mp4a/i.test(f.acodec)), info.language);
   if (!videos.length || !audios.length) return finish('unsupported');
   const pair = [startupVideoFormat(videos), audios[0]];
-  const signal = AbortSignal.timeout(3500);
+  const timeout = AbortSignal.timeout(3500);
+  const signal = cancelled ? AbortSignal.any([cancelled, timeout]) : timeout;
+  signal.throwIfAborted();
   const availableAt = Math.max(...pair.map(mediaAvailableAt));
   if (availableAt > Date.now()) {
     for (const f of pair) void prepareMediaConnection(mediaOrigin(f.url), signal);
     const wait = Math.ceil(availableAt - Date.now());
     if (wait > 1500) return finish('deferred');
-    await new Promise(resolve => setTimeout(resolve, wait));
+    await delay(wait, undefined, { signal });
     if (availableAt > Date.now() || verificationDeadline()) return finish('deferred');
   }
   const status = await Promise.all(pair.map(f =>
     validateDirectMP4Source(f, MAX_INDEX_BYTES, 3000, signal, 'background', true)));
   if (!status.every(s => s === 'ready')) return finish('unavailable');
   generateMPD(videoId, info.duration, pair, Object.fromEntries(pair.map(f => [f.format_id, sourceMP4Ranges(f)])));
-  finish('ready');
+  return finish('ready');
 }
 
 // A reserve used before the original finishes must be interchangeable.
@@ -666,10 +673,10 @@ function mediaAvailability(signal?: AbortSignal) {
       return false;
     }
     const start = Date.now();
-    if (primary && at - start > 350) {
-      await delay(at - start - 350, undefined, { signal });
+    if (primary) {
+      if (at - start > 350) await delay(at - start - 350, undefined, { signal });
       const origin = mediaOrigin(format.url);
-      if (origin && !verificationDeadline()) void prepareMediaConnection(origin, signal);
+      if (origin && !verificationDeadline()) void prepareMediaConnection(origin, signal, Math.max(1, at - Date.now()));
     }
     while (at > Date.now()) await delay(at - Date.now(), undefined, { signal });
     observeMetric('playback_availability_wait_ms', Date.now() - start, {
@@ -800,19 +807,41 @@ const mpdInflight = new Map();
 const MANIFEST_LOCK_LEASE_MS = 30_000;
 const MANIFEST_LOCK_WAIT_MS = 15_000;
 let feedPreparation: { videoId: string; controller: AbortController } | null = null;
-let nextFeedPreparation = 0;
+let lastPreparation = -Infinity;
+let checkingPreparation = false;
+
+export function preparationIdle() {
+  return runtimeConfig.cluster.workerCount === 1 && !hasQueue() && !hasRedis()
+    && !verificationDeadline() && playbackIdle()
+    && !mpdInflight.size && !feedPreparation;
+}
 
 // Speculative work is local and preemptible. A shared queue cannot cancel a
 // running job when a viewer picks a different video, so skip it there.
-async function prepareFeedVideo(videoId: string, admit: () => Promise<boolean>) {
-  const available = () => runtimeConfig.cluster.workerCount === 1 && !hasQueue() && !hasRedis()
-    && !verificationDeadline() && playbackIdle()
-    && !mpdInflight.size && !feedPreparation && Date.now() >= nextFeedPreparation
-    && !(mpdCache.get(videoId)?.expires > Date.now());
-  if (!available() || !await admit() || !available()) return;
+async function prepareFeedVideo(videoId: string, admit: () => Promise<boolean>,
+  source: 'feed' | 'queue' = 'feed', capacity = preparationCapacity) {
+  function decision(state: string, retrySeconds = 0, completion?: Promise<void>) {
+    incrementMetric('playback_preparation_total', { source, state });
+    return { state, retrySeconds, completion };
+  }
+  if (mpdCache.get(videoId)?.expires > Date.now()) return decision('cached');
+  if (hasQueue() || hasRedis() || runtimeConfig.cluster.workerCount !== 1) return decision('disabled');
+  if (checkingPreparation || !preparationIdle()) return decision('busy', 3);
+  checkingPreparation = true;
+  try {
+    const interval = await capacity();
+    if (!interval) return decision('pressure', 10);
+    const remaining = lastPreparation + interval - Date.now();
+    if (remaining > 0) return decision('cooldown', Math.ceil(remaining / 1000));
+    if (!preparationIdle()) return decision('busy', 3);
+    if (!await admit()) return decision('limited', 30);
+    if (!preparationIdle()) return decision('busy', 3);
+  } finally {
+    checkingPreparation = false;
+  }
   const task = { videoId, controller: new AbortController() };
   feedPreparation = task;
-  nextFeedPreparation = Date.now() + 60_000;
+  lastPreparation = Date.now();
   // Only idle predictions have a short deadline. Matching playback takes
   // ownership of this build and retains its normal recovery budget.
   const deadline = setTimeout(() => {
@@ -820,14 +849,17 @@ async function prepareFeedVideo(videoId: string, admit: () => Promise<boolean>) 
   }, 15_000);
   deadline.unref();
   incrementMetric('feed_preparations_total', { result: 'started' });
-  try {
-    await buildMPD(videoId, { priority: 'prefetch', signal: task.controller.signal });
-  } catch (error) {
-    if (!task.controller.signal.aborted) throw error;
-  } finally {
+  const completion = buildMPD(videoId, { priority: 'prefetch', signal: task.controller.signal }).then(() => {
+    const result = mpdCache.get(videoId)?.expires > Date.now() ? 'ready' : 'miss';
+    incrementMetric('playback_preparation_outcomes_total', { source, result });
+  }).catch(() => {
+    const result = task.controller.signal.aborted ? 'cancelled' : 'failed';
+    incrementMetric('playback_preparation_outcomes_total', { source, result });
+  }).finally(() => {
     clearTimeout(deadline);
     if (feedPreparation === task) feedPreparation = null;
-  }
+  });
+  return decision('started', 0, completion);
 }
 
 function isCurrentManifestShape(data) {
@@ -880,7 +912,8 @@ async function buildMPD(videoId, options: {
 } = {}) {
   const priority = options.priority || 'playback';
   const signal = options.signal;
-  if (priority === 'playback' && feedPreparation) {
+  if (priority === 'playback') warmupRecovery.interrupt();
+  if (feedPreparation && (priority === 'playback' || (priority === 'prefetch' && !signal))) {
     const task = feedPreparation;
     feedPreparation = null;
     // Claim the existing single-flight when the prediction was right.

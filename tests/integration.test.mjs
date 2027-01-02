@@ -427,6 +427,37 @@ function httpRequest(port, method, urlPath, body, headers = {}) {
 }
 
 describe('Manifest extraction responses', () => {
+  it('distinguishes a busy preparation from an existing manifest without charging admission', async () => {
+    const { default: player } = await import('../routes/player.js');
+    const app = express();
+    app.use(express.json());
+    app.use((req, _res, next) => { req.session = { userId:1 }; next(); });
+    app.use('/watch', player);
+    let admissions = 0;
+    app.extractionRateCheck = () => { admissions++; return false; };
+    const server = app.listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    const videoId = 'PREPTEST001';
+    const request = () => httpRequest(server.address().port, 'POST', '/watch/prepare', { videoId, source:'queue' });
+    extractionInflight.set(videoId, Promise.resolve(null));
+    try {
+      const busy = await request();
+      assert.equal(busy.status, 204);
+      assert.equal(busy.headers['x-playback-preparation'], 'busy');
+      assert.equal(busy.headers['retry-after'], '3');
+      mpdCache.set(videoId, { data:'<MPD/>', expires: Date.now() + 60_000 });
+      const cached = await request();
+      assert.equal(cached.status, 204);
+      assert.equal(cached.headers['x-playback-preparation'], 'cached');
+      assert.equal(cached.headers['retry-after'], undefined);
+      assert.equal(admissions, 0);
+    } finally {
+      extractionInflight.delete(videoId);
+      mpdCache.deleteLocal(videoId);
+      await new Promise(resolve => server.close(resolve));
+    }
+  });
+
   it('answers recovery probes without charging admission, evicting data or extracting media', async () => {
     const app = express();
     const router = express.Router();

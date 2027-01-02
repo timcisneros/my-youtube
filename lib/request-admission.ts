@@ -85,11 +85,9 @@ class RequestAdmission {
     return this.consumeLocal(policy, identity, capacity, refillPerSecond);
   }
 
-  private consumeExtractionLocal(identity: string, videoId: string) {
+  private consumeExtractionLocal(identity: string, videoId: string, limit: number) {
     const now = Date.now();
-    const maximum = Math.max(1, Math.ceil(
-      runtimeConfig.admission.extractionBurst / runtimeConfig.cluster.workerCount,
-    ));
+    const maximum = Math.ceil(limit / runtimeConfig.cluster.workerCount);
     let window = this.localExtractionWindows.get(identity);
     if (!window || window.expiresAt <= now) {
       window = { videos: new Set(), expiresAt: now + runtimeConfig.admission.extractionWindowMs };
@@ -101,7 +99,11 @@ class RequestAdmission {
     return true;
   }
 
-  async consumeExtraction(identity: string, videoId: string) {
+  async consumeExtraction(identity: string, videoId: string, speculative = false) {
+    // Predictions share the ordinary window. They cannot spend the last
+    // half of it, and watching an already counted video remains free.
+    const burst = runtimeConfig.admission.extractionBurst;
+    const limit = speculative ? Math.floor(burst / 2) : burst;
     const redis = getRedisClient();
     if (hasRedis() && redis) {
       try {
@@ -109,7 +111,7 @@ class RequestAdmission {
           EXTRACTION_WINDOW_SCRIPT,
           1,
           `admission:extract:${identityDigest(identity)}`,
-          String(runtimeConfig.admission.extractionBurst),
+          String(limit),
           String(runtimeConfig.admission.extractionWindowMs),
           `video:${videoId || 'unknown'}`,
         );
@@ -118,7 +120,7 @@ class RequestAdmission {
         incrementMetric('admission_fallbacks_total', { policy: 'extraction' });
       }
     }
-    return this.consumeExtractionLocal(identity, videoId || 'unknown');
+    return this.consumeExtractionLocal(identity, videoId || 'unknown', limit);
   }
 }
 

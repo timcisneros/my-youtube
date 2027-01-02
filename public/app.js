@@ -3392,10 +3392,14 @@ function initResetRecommendations() {
 // player, download media to the phone or change watch history while browsing.
 var scheduleFeedPreparation = (function () {
   var timer = 0;
+  var generation = 0;
+  var pending = false;
+  var nextCheck = 0;
   var last = {};
   var key = 'lastFeedPreparation';
   var selector = 'main .video-grid a.video-card[data-video-id]';
   function cancel() {
+    generation++;
     clearTimeout(timer);
     timer = 0;
   }
@@ -3404,7 +3408,7 @@ var scheduleFeedPreparation = (function () {
     if (_isOffline || !navigator.onLine || document.hidden || document.getElementById('player')
         || (network && (network.saveData || /^(slow-2g|2g|3g)$/.test(network.effectiveType)))) return false;
     try { last = JSON.parse(sessionStorage.getItem(key)) || last; } catch (e) {}
-    return !last.at || Date.now() - last.at >= 60000;
+    return true;
   }
   function centered() {
     var el = document.elementFromPoint(window.innerWidth / 2, window.innerHeight / 2);
@@ -3418,7 +3422,9 @@ var scheduleFeedPreparation = (function () {
     if (!target && window.innerWidth > 600) return;
     var card = target || centered();
     if (!card) return;
-    timer = setTimeout(function () {
+    var current = generation;
+    function prepare(retry) {
+      if (current !== generation || pending) return;
       if (!eligible() || !card.isConnected || !card.matches(selector)) return;
       if (target ? !card.matches(':hover, :focus') : centered() !== card) return;
       var id = card.dataset.videoId;
@@ -3427,13 +3433,30 @@ var scheduleFeedPreparation = (function () {
       if (link.origin !== location.origin || link.pathname !== '/watch' || link.searchParams.get('v') !== id
           || !card.querySelector('.video-duration[data-live-status="not_live"], .video-duration[data-live-status="was_live"]')
           || card.querySelector('.live, .upcoming')) return;
-      last = { id: id, at: Date.now() };
-      try { sessionStorage.setItem(key, JSON.stringify(last)); } catch (e) {}
+      pending = true;
       fetch('/watch/prepare', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ videoId: id }), credentials: 'same-origin', priority: 'low'
-      }).catch(function () {});
-    }, target ? 700 : 1500);
+      }).then(function (response) {
+        if (response.status !== 204) return;
+        var state = response.headers.get('X-Playback-Preparation');
+        if (!state || state === 'started' || state === 'cached') {
+          last = { id: id, at: Date.now() };
+          try { sessionStorage.setItem(key, JSON.stringify(last)); } catch (e) {}
+          if (state !== 'cached') nextCheck = Date.now() + 12000;
+          return;
+        }
+        // A declined request never counts as a prediction. Re-check the
+        // same settled card once if the server was temporarily occupied.
+        var seconds = Number(response.headers.get('Retry-After'));
+        if (!(seconds > 0 && seconds <= 30)) return;
+        nextCheck = Date.now() + seconds * 1000;
+        if (!retry && current === generation && state !== 'limited') {
+          timer = setTimeout(function () { prepare(true); }, seconds * 1000);
+        }
+      }).catch(function () {}).finally(function () { pending = false; });
+    }
+    timer = setTimeout(function () { prepare(false); }, Math.max(target ? 700 : 400, nextCheck - Date.now()));
   }
   function onInterest(event) {
     if (event.pointerType === 'touch' || event.target.closest('button')) return;
@@ -3442,7 +3465,7 @@ var scheduleFeedPreparation = (function () {
   }
   window.addEventListener('scroll', function () {
     cancel();
-    if (window.innerWidth <= 600) timer = setTimeout(function () { schedule(); }, 150);
+    if (window.innerWidth <= 600) timer = setTimeout(function () { schedule(); }, 75);
   }, { passive: true });
   document.addEventListener('pointerover', onInterest);
   document.addEventListener('focusin', onInterest);

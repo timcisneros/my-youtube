@@ -119,8 +119,8 @@ function mountRequestMiddleware(app: Express, fixtureMode: boolean) {
   // Extraction-specific rate limit — applied within stream routes via middleware export
   // Tracks videoIds with in-flight extractions to avoid double-counting when
   // prefetch + dash.mpd fire for the same video
-  app.extractionRateCheck = function(ip, videoId) {
-    return requestAdmission.consumeExtraction(ip || 'unknown', videoId || 'unknown');
+  app.extractionRateCheck = function(ip, videoId, speculative) {
+    return requestAdmission.consumeExtraction(ip || 'unknown', videoId || 'unknown', speculative);
   };
 
   // Bind control-plane work to the browser playback attempt. AsyncLocalStorage

@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { Agent as UndiciAgent, buildConnector, setGlobalDispatcher } from 'undici';
 import { mediaConnections } from '../../lib/media-preconnect.js';
+import { warmupRecovery } from '../../lib/playback-warmup.js';
 import { isHlsVideoFormat } from '../../lib/extraction-richness.js';
 import LRUMap from '../../lib/lru-map.js';
 import { SharedLRUMap, hasRedis, getRedisClient } from '../../lib/cache.js';
@@ -528,6 +529,7 @@ async function runYtdlpTaskWithAdmission<T>(
 }
 
 async function withYtdlpSlot<T>(fn: () => Promise<T>, options: YtdlpSlotOptions = {}): Promise<T> {
+  if (options.priority !== 'background') warmupRecovery.interrupt();
   const redis = hasRedis() ? getRedisClient() as YtdlpRedisClient | null : null;
   return runYtdlpTaskWithAdmission(fn, options, redis);
 }

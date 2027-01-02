@@ -243,6 +243,33 @@ test('relay shares concurrent lookups only and retries after DNS failure', {time
   assert.equal(calls, 2);
 });
 
+test('timed media connections survive the availability wait but never extend past the hard limit', async t => {
+  const { mediaConnections } = await import('../lib/media-preconnect.ts');
+  t.after(() => mediaConnections.close());
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  let now = 0;
+  t.mock.method(performance, 'now', () => now);
+  const advance = ms => { now += ms; t.mock.timers.tick(ms); };
+  const origin = 'https://video.googlevideo.com';
+  const sockets = [];
+  const dial = async () => {
+    const socket = new Socket();
+    sockets.push(socket);
+    return socket;
+  };
+  await mediaConnections.prepare(origin, dial);
+  advance(3700);
+  mediaConnections.prepare(origin, dial, undefined, 350);
+  advance(400);
+  assert.equal(sockets[0].destroyed, false);
+  assert.equal(sockets.length, 1);
+  advance(850);
+  mediaConnections.prepare(origin, dial, undefined, 350);
+  advance(1051);
+  assert.equal(sockets[0].destroyed, true);
+  assert.equal(sockets.length, 1);
+});
+
 test('a stalled speculative tunnel yields promptly to the ordinary connector', { timeout: 2000 }, async t => {
   const { mediaConnections } = await import('../lib/media-preconnect.ts');
   t.after(() => mediaConnections.close());

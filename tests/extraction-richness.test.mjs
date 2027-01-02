@@ -12,6 +12,7 @@ import {
   mediaExtractionRichness,
 } from '../lib/extraction-richness.ts';
 import { PlaybackWorker } from '../lib/playback-worker.ts';
+import { WarmupRecovery } from '../lib/playback-warmup.ts';
 import { verificationDeadline } from '../lib/playback-availability.ts';
 import { captureStartupBytes, startupSegmentEnd, startupRange, PREFIX_BYTES } from '../routes/stream/startup-bytes.ts';
 import { firstUsable, PlaybackModeHistory } from '../lib/extraction-strategy.ts';
@@ -280,6 +281,53 @@ describe('interactive extraction quality grace', () => {
 });
 
 describe('interactive playback helper', () => {
+  test('warmup recovery waits for idle, yields to playback and stops after success', async t => {
+    t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 1000 });
+    const task = new WarmupRecovery();
+    let idle = false;
+    const requests = [];
+    const tick = async ms => {
+      t.mock.timers.tick(ms);
+      await new Promise(resolve => setImmediate(resolve));
+    };
+    task.schedule(async () => idle, async signal => {
+      requests.push(signal);
+      if (requests.length === 1) {
+        await new Promise(resolve => signal.addEventListener('abort', resolve, { once:true }));
+        return false;
+      }
+      return true;
+    });
+    await tick(45_000);
+    assert.equal(requests.length, 0);
+    idle = true;
+    await tick(15_000);
+    assert.equal(requests.length, 1);
+    task.interrupt();
+    await tick(0);
+    assert.ok(requests[0].aborted);
+    await tick(60_000);
+    await tick(60_000);
+    assert.equal(requests.length, 2);
+    assert.equal(requests[1].aborted, false);
+    task.stop();
+  });
+
+  test('warmup retries are bounded and a stopped standby never retries', async t => {
+    t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 1000 });
+    const failed = new WarmupRecovery();
+    const stopped = new WarmupRecovery();
+    const attempt = t.mock.fn(async () => false);
+    failed.schedule(async () => true, attempt);
+    stopped.schedule(async () => true, attempt);
+    stopped.stop();
+    for (let i = 0; i < 5; i++) {
+      t.mock.timers.tick(60_000);
+      await new Promise(resolve => setImmediate(resolve));
+    }
+    assert.equal(attempt.mock.callCount(), 2);
+  });
+
   test('prepares only the configured probe with a temporary cookie snapshot', async () => {
     const tmp = await mkdtemp(join(tmpdir(), 'playback-warmup-'));
     try {
@@ -299,6 +347,8 @@ describe('interactive playback helper', () => {
       assert.equal(await worker.prepare('bad/id', args), false);
       assert.equal(request, undefined);
       assert.equal(await worker.prepare('PLAYERTEST1', args), true);
+      assert.equal(await worker.prepare('PLAYERTEST1', args, async () => false), false);
+      assert.equal(await worker.prepare('PLAYERTEST1', args, async () => true), true);
       assert.equal(request.id, 'PLAYERTEST1');
       assert.equal(request.timeout, 25_000);
       await assert.rejects(readFile(request.path), { code: 'ENOENT' });

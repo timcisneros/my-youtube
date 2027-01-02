@@ -7,6 +7,8 @@ import { pauseForVerification, verificationDeadline } from './playback-availabil
 import { prepareMediaConnection } from './bounded-fetch.js';
 import { incrementMetric } from './performance-metrics.js';
 import { mediaOrigin } from './media-preconnect.js';
+import { preparationCapacity } from './playback-capacity.js';
+import { warmupRecovery } from './playback-warmup.js';
 
 type Worker = ChildProcessByStdio<Writable, Readable, null>;
 const MAX_BYTES = 4 * 1024 * 1024;
@@ -88,13 +90,14 @@ class PlaybackWorker {
   }
 
   // Never reuse the cookie snapshot for validation or subsequent requests.
-  async prepare(videoId: string, args: string[], validate?: (id: string, data: Buffer) => Promise<void>) {
+  async prepare(videoId: string, args: string[], validate?: (id: string, data: Buffer) => Promise<boolean>,
+    signal?: AbortSignal) {
     if (!/^[A-Za-z0-9_-]{11}$/.test(videoId) || !args.includes('--cookies')) return false;
     const data = await withYtdlpCookieSnapshot(args, snapshot => this.extract(
-      videoId, snapshot[snapshot.indexOf('--cookies') + 1], 25_000,
+      videoId, snapshot[snapshot.indexOf('--cookies') + 1], 25_000, signal,
     ));
-    if (data && validate && !verificationDeadline()) await validate(videoId, data);
-    return Boolean(data);
+    if (!data || signal?.aborted || verificationDeadline()) return false;
+    return validate ? validate(videoId, data) : true;
   }
 
   retireIfIdle() {
@@ -177,24 +180,36 @@ const playbackWorker = operationalEnvironment.YTDLP_PLAYBACK_WORKER === '1'
 
 async function startPlaybackWorker() {
   if (!playbackWorker) return;
-  if (runtimeConfig.environment.production && runtimeConfig.environment.releaseSha) {
+  const deployed = runtimeConfig.environment.production && runtimeConfig.environment.releaseSha;
+  const standby = () => deployed && existsSync('/tmp/my-youtube-standby');
+  if (deployed) {
     // The marker is local to this container. Check again after busy work
     // finishes. A late request can still start the helper immediately.
-    const standby = () => existsSync('/tmp/my-youtube-standby');
     setInterval(() => {
-      if (standby()) playbackWorker.retireIfIdle();
+      if (standby()) {
+        warmupRecovery.stop();
+        playbackWorker.retireIfIdle();
+      }
     }, 15_000).unref();
     if (standby()) return;
   }
   playbackWorker.start();
   const videoId = operationalEnvironment.YTDLP_WARMUP_VIDEO;
-  if (!videoId) return;
-  const ready = await playbackWorker.prepare(videoId, ytdlpArgs(), async (id, data) => {
-    const { warmPlayback } = await import('../routes/stream/mpd.js');
-    await warmPlayback(id, data);
-  }).catch(() => false);
-  if (ready) console.log('[playback] Startup format check passed');
-  else console.warn('[playback] Startup format check unavailable, continuing with normal recovery');
+  if (!videoId || !/^[A-Za-z0-9_-]{11}$/.test(videoId)) return;
+  const { warmPlayback, preparationIdle } = await import('../routes/stream/mpd.js');
+  const { withYtdlpSlot } = await import('../routes/stream/shared.js');
+  const prepare = (signal?: AbortSignal) => playbackWorker.prepare(videoId, ytdlpArgs(),
+    (id, data) => warmPlayback(id, data, signal), signal);
+  const ready = await prepare().catch(() => false);
+  if (ready) {
+    console.log('[playback] Startup playback check passed');
+    return;
+  }
+  console.warn('[playback] Startup playback check unavailable, continuing with normal recovery');
+  incrementMetric('playback_startup_warmup_failures_total');
+  if (!ytdlpArgs().includes('--cookies') || verificationDeadline()) return;
+  warmupRecovery.schedule(async () => Boolean(await preparationCapacity()) && !standby() && preparationIdle(),
+    signal => withYtdlpSlot(() => prepare(signal), { signal, priority: 'background', queueTimeoutMs: 25 }));
 }
 
 export { PlaybackWorker, playbackWorker, startPlaybackWorker };

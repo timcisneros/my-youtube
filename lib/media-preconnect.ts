@@ -9,6 +9,8 @@ type Spare = {
   socket?: Socket;
   claimed?: boolean;
   expire: NodeJS.Timeout;
+  expiresAt: number;
+  hardLimit: number;
 };
 
 export function mediaOrigin(value: string) {
@@ -38,12 +40,26 @@ export function connectMediaTLS(hostname: string, signal: AbortSignal, tunnel?: 
 class MediaConnections {
   private readonly pending = new Map<string, Spare>();
 
-  prepare(origin: string, dial: Dial, signal?: AbortSignal) {
-    if (signal?.aborted || mediaOrigin(origin) !== origin || this.pending.has(origin)
-      || this.pending.size >= 2) return;
+  prepare(origin: string, dial: Dial, signal?: AbortSignal, neededInMs = 0) {
+    if (signal?.aborted || mediaOrigin(origin) !== origin) return;
+    const now = performance.now();
+    const existing = this.pending.get(origin);
+    if (existing) {
+      // A second, timed hint can arrive just before the first socket would
+      // expire. Keep that socket through eligibility and a scheduling margin.
+      const until = Math.min(existing.hardLimit, now + neededInMs + 1000);
+      if (!existing.claimed && neededInMs > 0 && until > existing.expiresAt) {
+        clearTimeout(existing.expire);
+        existing.expiresAt = until;
+        existing.expire = setTimeout(() => existing.controller.abort(), until - now).unref();
+        incrementMetric('playback_preconnect_total', { result: 'extended' });
+      }
+      return;
+    }
+    if (this.pending.size >= 2) return;
     const controller = new AbortController();
     const entry: Spare = {
-      controller, ready: Promise.resolve(null),
+      controller, ready: Promise.resolve(null), expiresAt: now + 4000, hardLimit: now + 6000,
       expire: setTimeout(() => controller.abort(), 4000).unref(),
     };
     const cancel = () => controller.abort();

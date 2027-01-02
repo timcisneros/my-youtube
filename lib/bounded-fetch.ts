@@ -113,8 +113,8 @@ async function openMediaConnection(hostname: string, signal: AbortSignal) {
   }
 }
 
-export function prepareMediaConnection(origin: string, signal?: AbortSignal) {
-  return mediaConnections.prepare(origin, openMediaConnection, signal);
+export function prepareMediaConnection(origin: string, signal?: AbortSignal, neededInMs = 0) {
+  return mediaConnections.prepare(origin, openMediaConnection, signal, neededInMs);
 }
 
 async function fetchUpstream(url: string | URL, init?: RequestInit): Promise<Response> {

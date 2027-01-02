@@ -144,7 +144,9 @@ The helper lists formats without planning a download. HTTP connections are
 pooled within each lookup. As soon as an eligible VOD response identifies
 media hosts, the server can open up to two verified TLS connections through
 the configured route. This sends no media requests or signed paths.
-Unused connections expire after four seconds. A matching request waits at
+Unused connections expire after four seconds. A timed hint just before
+track availability can extend an unclaimed connection up to six seconds
+from when it opened. A matching request waits at
 most 150 ms for a pending connection before connecting normally.
 The helper can send one eligible audio and one
 video track independently before the full selection. The web process can
@@ -173,6 +175,23 @@ If a required track still has no successful response after 400 ms and an
 outbound slot is free, the server can check one equivalent alternative.
 The original continues. This applies to on-demand playback with local
 quality updates. Optional qualities alone never trigger a backup.
+
+On a single worker without Redis, phone feeds can request preparation
+after a card stays centered for 400 ms. Scrolling adds a 75 ms debounce.
+When autoplay is enabled on a single-extractor server, the queue can
+request the next video after eight seconds of stable playback with at
+least six seconds buffered at the current speed. The usual prefetch
+and seamless handoff still run near the end. Data Saver, slow networks,
+hidden pages and live playback disable early queue preparation.
+
+Feed and queue predictions share one interruptible job. The server
+checks extractor and media queues, normalized CPU load, available
+memory and Linux pressure. It spaces starts by 12 seconds when idle
+or 30 seconds under moderate load and declines them under heavy load.
+Predictions may only use the first half of the extraction quota,
+rounded down. The default leaves three of five lookups for normal use.
+`playback_preparation_total` records each decision by source. Check
+`playback_preparation_outcomes_total` for completed or cancelled work.
 
 The relay shares simultaneous lookups of a hostname, then discards the
 DNS result. The application pools verified tunnels. Use
@@ -215,7 +234,12 @@ one eligible audio and video pair, requesting up to 16 KiB per track
 without cookies, and builds a DASH manifest in memory. It discards the
 result without populating viewer caches, playback timings or history.
 Check `playback_warmup_total` for the outcome of media validation.
-An unavailable test video leaves normal playback recovery enabled.
+If warmup fails, a local serving worker can retry twice within five
+minutes. The first idle check runs after 45 seconds. Busy checks
+repeat every 15 seconds and retries are at least a minute apart.
+Foreground playback interrupts recovery. Standby and shutdown cancel it.
+Verification pauses and normal admission limits still apply. Monitor
+`playback_startup_warmup_failures_total` and `playback_warmup_retries_total`.
 Leave the setting empty to skip the check.
 
 ### GitHub production environment

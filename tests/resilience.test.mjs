@@ -30,6 +30,8 @@ import { mountDashRoutes } from '../routes/stream/dash-routes.js';
 import { playbackCacheTtl } from '../routes/stream/extraction.js';
 import { extractWithStrategy } from '../lib/extraction-strategy.js';
 import { renderPerformanceMetrics } from '../lib/performance-metrics.js';
+import { preparationIntervalMs } from '../lib/playback-capacity.js';
+import { requestAdmission } from '../lib/request-admission.js';
 import { recordPlayerRejection, verificationDeadline } from '../lib/playback-availability.js';
 import { channelHandleFromEndpoint, channelHandleFromUrl, normalizeChannelHandle } from '../lib/channel-handle.js';
 import { normalizeInnertubePlayerResponse } from '../lib/innertube-player.js';
@@ -511,11 +513,11 @@ describe('Prepared playback', () => {
     for (const f of data.formats) f.url = f.url.replace('example.test','fixture.googlevideo.com');
     const request = t.mock.method(globalThis, 'fetch', async url => acceptedMedia(url));
     const warm = obj => warmPlayback(id, Buffer.from(JSON.stringify(obj)));
-    await warm({ ...data, live_status:'is_live' });
+    assert.equal(await warm({ ...data, live_status:'is_live' }), false);
     await warm({ ...data, id:'wrong' });
     await warm({ ...data, formats:data.formats.map(f => ({ ...f, has_drm:true })) });
     assert.equal(request.mock.callCount(), 0);
-    await warm(data);
+    assert.equal(await warm(data), true);
     assert.deepEqual(request.mock.calls.map(c => c.arguments[0].split('/').at(-1)), ['144','0']);
     for (const {arguments:[,init]} of request.mock.calls) {
       assert.equal(init.headers.Range, 'bytes=0-16383');
@@ -837,6 +839,22 @@ describe('Prepared playback', () => {
     assert.equal(request.mock.callCount(), 6);
   });
 
+  it('adjusts preparation capacity under CPU, memory and queue pressure and reserves normal lookups', async () => {
+    assert.equal(preparationIntervalMs(0.1, 1, 0, 320), 12000);
+    for (const sample of [[0.6, 0, 0, 320], [0, 9, 0, 320], [0, 0, 2, 300], [0, 0, 0, 210]]) {
+      assert.equal(preparationIntervalMs(...sample), 30000);
+    }
+    for (const sample of [[1, 0, 0, 300], [0, 25, 0, 320], [0, 0, 6, 320], [0, 0, 0, 128]]) {
+      assert.equal(preparationIntervalMs(...sample), 0);
+    }
+    const count = (video, prediction = false) => requestAdmission.consumeExtraction('idle-budget', video, prediction);
+    assert.equal(await count('a', true), true);
+    assert.equal(await count('b', true), true);
+    assert.equal(await count('c', true), false);
+    for (const id of ['a', 'b', 'c', 'd', 'e']) assert.equal(await count(id), true);
+    assert.equal(await count('f'), false);
+  });
+
   it('gives playback priority, shares a correct prediction and limits speculative starts', async (t) => {
     let now = Date.now();
     t.mock.method(Date, 'now', () => now);
@@ -863,23 +881,30 @@ describe('Prepared playback', () => {
       if (url.endsWith(next)) { claimed.resolve(); await finish.promise; }
       return new Response('data', { status: 206, headers: { 'content-type': 'video/mp4', 'content-range': 'bytes 0-3/40' } });
     });
-    const prediction = prepareFeedVideo(first, admit);
+    const prepare = (id, ms = 12000, source = 'feed') => prepareFeedVideo(id, admit, source, async () => ms);
+    assert.equal((await prepare(first, 0)).state, 'pressure');
+    assert.equal(admit.mock.callCount(), 0);
+    const prediction = await prepare(first);
+    assert.equal(prediction.state, 'started');
     await started.promise;
-    await prepareFeedVideo(next, admit);
+    assert.equal((await prepare(next, 12000, 'queue')).state, 'busy');
     await buildMPD(other);
-    await prediction;
+    await prediction.completion;
     assert.equal(mpdCache.has(first), false);
-    await prepareFeedVideo(next, admit);
+    assert.equal((await prepare(next)).retrySeconds, 12);
     assert.equal(admit.mock.callCount(), 1);
-    now += 61_000;
-    const correct = prepareFeedVideo(next, admit);
+    now += 12_000;
+    assert.equal((await prepare(next, 30000)).retrySeconds, 18);
+    assert.equal((await prepareFeedVideo(next, async () => false, 'feed', async () => 12000)).state, 'limited');
+    const correct = await prepare(next, 12000, 'queue');
+    assert.equal(correct.state, 'started');
     await claimed.promise;
     const watching = buildMPD(next);
     await buildMPD(other);
     finish.resolve();
-    await correct;
+    await correct.completion;
     assert.equal((await watching).source.type, 'progressive');
-    // The unrelated basic manifest can expire during the simulated minute.
+    assert.equal((await prepare(next)).state, 'cached');
     for (const id of [first, next]) {
       assert.equal(request.mock.calls.filter(call => call.arguments[0].endsWith(id)).length, 1);
     }

@@ -10,6 +10,7 @@ import {
   stopDownloadStorageMaintenance,
 } from '../download-storage.js';
 import { playbackWorker, startPlaybackWorker } from '../playback-worker.js';
+import { warmupRecovery } from '../playback-warmup.js';
 import { closeQueue, initQueue } from '../extraction-queue.js';
 import { closeLiveChatBrokers } from '../live-chat-broker.js';
 import logger from '../logger.js';
@@ -54,6 +55,7 @@ function registerServerShutdown(server: Server, closeSessionStore: () => Promise
     if (shutdownPromise !== null) return shutdownPromise;
     logger.info('Shutting down gracefully', { signal });
     shutdownPromise = (async () => {
+      warmupRecovery.stop();
       stopDatabaseMaintenance();
       stopDownloadStorageMaintenance();
       closeAllWebSockets();
