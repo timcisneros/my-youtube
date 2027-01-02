@@ -47,7 +47,13 @@ export function createWatchLoadTransactions({
 
   function boundPlayerLoadTransaction(promise, transaction) {
     var timer = 0;
+    var cancel;
     var deadline = new Promise(function (_resolve, reject) {
+      cancel = function () {
+        reject(transaction.timeoutError || playbackSession?.error || playerLoadAbortError());
+      };
+      if (transaction.signal.aborted) return cancel();
+      transaction.signal.addEventListener('abort', cancel, { once: true });
       timer = setPlayerTimeout(function () {
         // A superseded attempt may still be waiting on a provider. Its
         // timeout must never unload the replacement started by Retry.
@@ -68,6 +74,7 @@ export function createWatchLoadTransactions({
       }, sourceLoadTimeoutMs);
     });
     var transactionPromise = Promise.race([promise, deadline]).finally(function () {
+      transaction.signal.removeEventListener('abort', cancel);
       if (timer) clearPlayerTimeout(timer);
     });
     // The transaction budget detects a source that has stopped making

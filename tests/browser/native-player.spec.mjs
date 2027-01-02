@@ -9108,7 +9108,7 @@ test('watch page renders centralized startup playback and event-driven autoplay-
   const runtimeOwner = readFileSync('public/player-runtime.js', 'utf8');
   const appRuntime = readFileSync('public/app.js', 'utf8');
   const dashRoutes = readFileSync('routes/stream/dash-routes.ts', 'utf8');
-  const mpd = readFileSync('routes/stream/mpd.ts', 'utf8');
+  const sourcePlan = readFileSync('routes/stream/source-plan.ts', 'utf8');
   const queueMarkup = readFileSync('views/player/video-container.ejs', 'utf8');
   const playerRoutes = readFileSync('routes/player.ts', 'utf8');
   const styles = readFileSync('public/style.css', 'utf8');
@@ -9124,7 +9124,7 @@ test('watch page renders centralized startup playback and event-driven autoplay-
   expect(captions).toContain("video.addEventListener('timeupdate', updateActiveTranscriptCue);");
   expect(captions).not.toContain('setInterval(updateActiveTranscriptCue');
   expect(player).not.toContain("err.name === 'NotAllowedError' || err.name === 'AbortError'");
-  expect(player).toContain('startupPlaybackRetryTimer = setPlayerTimeout(retry, 250);');
+  expect(player).toContain('playbackSession?.schedulePlayRetry(video,');
   expect(player).toContain('function requestStartupPlayback(reason)');
   expect(player).toContain("requestStartupPlayback('reveal');");
   expect(player).toContain('video.autoplay = false;');
@@ -9216,7 +9216,7 @@ test('watch page renders centralized startup playback and event-driven autoplay-
   expect(player).not.toContain("detail.provider === 'native-url'");
   expect(dashRoutes).toContain("const avoidedSources = new Set(String(req.query.avoid || '')");
   expect(dashRoutes).toContain("const avoidDash = avoidedSources.has('dash');");
-  expect(mpd).toContain('const hlsFmt = avoidHls ? null : selectBestHlsFormat');
+  expect(sourcePlan).toContain('const hlsFmt = exclusions.avoidHls ? null : selectBestHlsFormat');
   expect(playback).toContain('if (attempt === startupAttempt) activateSuccessfulLoad();');
   expect(playback).toContain('if (attempt === startupAttempt) handlePlayerFailure(error);');
   expect(player).toContain("engine._state === 'error'");
@@ -9424,6 +9424,17 @@ test('a stationary phone feed ranks one more choice without looping or repeating
   expect(requests[1].candidates.map(c => c.videoId)).not.toContain(requests[0].videoId);
   await page.clock.runFor(40000);
   expect(requests).toHaveLength(2);
+  // A start acknowledgement need not mean the server completed its
+  // prediction. Returning to the feed must allow a fresh attempt.
+  await page.evaluate(() => {
+    document.querySelectorAll('.video-card').forEach(card => {
+      if (card.dataset.videoId !== JSON.parse(sessionStorage.getItem('lastFeedPreparation')).id) card.remove();
+    });
+    document.dispatchEvent(new Event('visibilitychange'));
+  });
+  await page.clock.runFor(500);
+  await expect.poll(() => requests.length).toBe(3);
+  expect(requests[2].videoId).toBe(requests[1].videoId);
 });
 
 test('phone feed prepares only a settled video, respects data saver and limits repeat requests', async ({ page }) => {

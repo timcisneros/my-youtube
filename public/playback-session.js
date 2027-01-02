@@ -48,6 +48,7 @@
     this.listeners = [];
     this.controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
     this.deadlineTimer = 0;
+    this.cancelPlayRetry = null;
     armDeadline(this, this.deadlineMs);
     this.transition('bootstrap', { deadlineMs: this.deadlineMs });
   }
@@ -91,6 +92,7 @@
 
   PlaybackSession.prototype.beginSource = function (source, detail) {
     if (this.terminal) return this.snapshot();
+    this.clearPlayRetry();
     this.source = String(source || 'unknown');
     this.sourceGeneration += 1;
     return this.transition('source-loading', detail);
@@ -98,6 +100,7 @@
 
   PlaybackSession.prototype.pauseDeadline = function (phase, detail) {
     if (this.terminal || this.ready) return false;
+    this.clearPlayRetry();
     clearTimeout(this.deadlineTimer);
     this.deadlineTimer = 0;
     this.deadlineAt = Infinity;
@@ -113,9 +116,36 @@
   };
 
   PlaybackSession.prototype.markSourceFailed = function (source, reason) {
+    if (this.terminal) return this.snapshot();
+    this.clearPlayRetry();
     var name = String(source || this.source || 'unknown');
     this.failedSources[name] = String(reason || 'failed');
     return this.transition('source-failed', { source: name, reason: this.failedSources[name] });
+  };
+
+  PlaybackSession.prototype.clearPlayRetry = function () {
+    if (this.cancelPlayRetry) this.cancelPlayRetry();
+  };
+
+  // A readiness event and its fallback timer compete for one retry. Always
+  // disarm both before returning control to a provider or starting a new one.
+  PlaybackSession.prototype.schedulePlayRetry = function (video, request) {
+    if (this.terminal || this.cancelPlayRetry) return;
+    var session = this;
+    var events = ['loadedmetadata', 'canplay', 'loadeddata', 'playing'];
+    function clear() {
+      clearTimeout(timer);
+      events.forEach(function (event) { video.removeEventListener(event, retry); });
+      session.cancelPlayRetry = null;
+    }
+    function retry() {
+      if (session.cancelPlayRetry !== clear) return;
+      clear();
+      if (!session.terminal && video.paused) request();
+    }
+    this.cancelPlayRetry = clear;
+    events.forEach(function (event) { video.addEventListener(event, retry, { once: true }); });
+    var timer = setTimeout(retry, 250);
   };
 
   PlaybackSession.prototype.bound = function (promise, phase) {
@@ -152,6 +182,7 @@
     if (this.terminal) return false;
     this.error = error instanceof Error ? error : sessionError(String(error || 'Playback failed.'), 'playback-failed');
     this.terminal = true;
+    this.clearPlayRetry();
     clearTimeout(this.deadlineTimer);
     this.transition('failed', { code: this.error.code || '', message: this.error.message || String(this.error) });
     if (this.controller && !this.controller.signal.aborted) this.controller.abort(this.error);
@@ -161,6 +192,7 @@
   PlaybackSession.prototype.dispose = function (reason) {
     if (this.terminal) return false;
     this.terminal = true;
+    this.clearPlayRetry();
     clearTimeout(this.deadlineTimer);
     this.transition('disposed', { reason: String(reason || 'dispose') });
     if (this.controller && !this.controller.signal.aborted) this.controller.abort();

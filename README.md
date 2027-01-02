@@ -130,6 +130,17 @@ Returning to a visible phone feed starts a fresh ranking. No prediction can
 guarantee advance notice of a tap. Starts that join pending work still
 count as unprepared.
 
+A prediction that has started can be reconsidered after 15 seconds.
+Only a confirmed cache hit suppresses that card for ten minutes. One
+prediction can wait for a future stream timestamp without occupying the
+active preparation slot. A matching tap takes over its work and cancels
+the speculative timeout. Resuming without a tap requires idle capacity.
+
+The watch session owns one pending playback retry. A readiness event or
+the 250 ms fallback timer can trigger it once. Source replacement, failure
+and navigation cancel both the timer and event listeners. Playback blocked
+by browser policy still presents the Play button.
+
 Use `playback_prediction_total` to compare ready hits, joins while still
 loading, unused preparations after five minutes, and cancelled or failed
 attempts. Group by `source` to separate list ranking (`ranked`), settled

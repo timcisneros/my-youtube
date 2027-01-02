@@ -160,8 +160,7 @@ export function createWatchPlayback({
   }
 
   function start({ progress, queue, loadChapters, loadDetails, onPlaybackReady }) {
-    var startupPlaybackRetryAttached = false;
-    var startupPlaybackRetryTimer = 0;
+    var playRequestGeneration = 0;
     var startupPlaybackRequestPending = false;
     var startupPlaybackSettled = false;
     var selection = video._watchSelection;
@@ -238,57 +237,43 @@ export function createWatchPlayback({
       supplementalIdleCallback = 0;
     });
 
+    function resetPlayRequest(settled) {
+      playRequestGeneration++;
+      startupPlaybackSettled = settled;
+      startupPlaybackRequestPending = false;
+      playbackSession?.clearPlayRetry();
+    }
+    addPlayerCleanup(function () { resetPlayRequest(true); });
+
     function scheduleStartupPlaybackRetry() {
-      if (signal.aborted || startupPlaybackSettled || startupPlaybackRetryAttached) return;
-      startupPlaybackRetryAttached = true;
-      var retry = function () {
-        video.removeEventListener('loadedmetadata', retry);
-        video.removeEventListener('canplay', retry);
-        video.removeEventListener('loadeddata', retry);
-        video.removeEventListener('playing', retry);
-        if (startupPlaybackRetryTimer) {
-          clearPlayerTimeout(startupPlaybackRetryTimer);
-          startupPlaybackRetryTimer = 0;
-        }
-        startupPlaybackRetryAttached = false;
-        requestStartupPlayback('media-ready');
-      };
-      video.addEventListener('loadedmetadata', retry, { once: true });
-      video.addEventListener('canplay', retry, { once: true });
-      video.addEventListener('loadeddata', retry, { once: true });
-      video.addEventListener('playing', retry, { once: true });
-      // A play() request can be aborted after all readiness events have
-      // already fired (for example while MSE finishes attaching). Do not
-      // leave autoplay waiting for an event that will never fire.
-      startupPlaybackRetryTimer = setPlayerTimeout(retry, 250);
-      addPlayerCleanup(function () {
-        video.removeEventListener('loadedmetadata', retry);
-        video.removeEventListener('canplay', retry);
-        video.removeEventListener('loadeddata', retry);
-        video.removeEventListener('playing', retry);
-        if (startupPlaybackRetryTimer) {
-          clearPlayerTimeout(startupPlaybackRetryTimer);
-          startupPlaybackRetryTimer = 0;
-        }
-      });
+      if (signal.aborted || startupPlaybackSettled) return;
+      playbackSession?.schedulePlayRetry(video, function () { requestStartupPlayback('media-ready'); });
     }
 
     function requestStartupPlayback(reason) {
-      if (signal.aborted || startupPlaybackSettled || startupPlaybackRequestPending || !video.paused) return Promise.resolve();
+      if (signal.aborted || playbackSession?.terminal || startupPlaybackSettled || startupPlaybackRequestPending || !video.paused) return Promise.resolve();
       if (selection?.outcome === 'blocked' && reason === 'reveal') {
         showPlayPrompt();
         return Promise.resolve();
+      }
+      var generation = ++playRequestGeneration;
+      var source = playbackSession?.sourceGeneration;
+      function current() {
+        return !signal.aborted && !playbackSession?.terminal && generation === playRequestGeneration
+          && source === playbackSession?.sourceGeneration;
       }
       startupPlaybackRequestPending = true;
       engine._telemetry?.record('play-request', { playOrigin: 'ready' });
       try {
         var playPromise = video.play();
         return Promise.resolve(playPromise).then(function () {
+          if (!current()) return;
           startupPlaybackRequestPending = false;
           engine._telemetry?.record('play-result', { playOrigin: 'ready', playResult: 'accepted' });
           if (!video.paused) startupPlaybackSettled = true;
-          else scheduleStartupPlaybackRetry();
+          else if (reason !== 'media-ready') scheduleStartupPlaybackRetry();
         }).catch(function (err) {
+          if (!current()) return;
           startupPlaybackRequestPending = false;
           // AbortError means the media request changed while play() was
           // pending. It is transient, not an autoplay-policy rejection.
@@ -305,7 +290,7 @@ export function createWatchPlayback({
         });
       } catch {
         startupPlaybackRequestPending = false;
-        scheduleStartupPlaybackRetry();
+        if (reason !== 'media-ready') scheduleStartupPlaybackRetry();
         return Promise.resolve();
       }
     }
@@ -412,7 +397,7 @@ export function createWatchPlayback({
     listen(video, 'playing', function () {
       queue.onPlaybackStarted();
       startupPlaybackSettled = true;
-      startupPlaybackRetryAttached = false;
+      playbackSession?.clearPlayRetry();
       recovery.startStallWatch();
       startSupplementalPlayerData();
     });
@@ -470,11 +455,7 @@ export function createWatchPlayback({
           }
         }
         progress.startPeriodicSave();
-        if (options.reconnect) {
-          startupPlaybackSettled = false;
-          startupPlaybackRequestPending = false;
-          startupPlaybackRetryAttached = false;
-        }
+        if (options.reconnect) resetPlayRequest(false);
         requestStartupPlayback('reveal');
         scheduleSupplementalPlayerDataFallback();
         if (typeof options.onReveal === 'function') options.onReveal();
@@ -570,13 +551,7 @@ export function createWatchPlayback({
         }
       }
       if (window._clearVisiblePlayerDeadline) window._clearVisiblePlayerDeadline();
-      startupPlaybackSettled = true;
-      startupPlaybackRequestPending = false;
-      startupPlaybackRetryAttached = false;
-      if (startupPlaybackRetryTimer) {
-        clearPlayerTimeout(startupPlaybackRetryTimer);
-        startupPlaybackRetryTimer = 0;
-      }
+      resetPlayRequest(true);
       console.error('Player load error:', err);
       stopStatusEvents();
       setStreamVia('');

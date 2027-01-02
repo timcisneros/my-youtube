@@ -31,6 +31,11 @@ function mountFixtureRoutes(app: Express) {
     req.session.userId = 'fixture-user';
     res.redirect('/');
   });
+  app.post('/auth/logout', (req, res) => req.session.destroy(() => res.redirect('/auth/login')));
+  app.get('/playlists', (_req, res) => res.type('html').send(
+    '<!doctype html><main><a id="canary-card" href="/watch?v=PLAYERTEST1&fixtureTap=1">Sample</a></main>'
+      + '<script src="/app.js"></script>',
+  ));
   app.get('/', (_req, res) => res.status(200).send('<!doctype html><title>Fixture Home</title>'));
   app.get('/api/live-chat/PLAYERTEST1/stream', (req, res) => {
     res.status(200).set({
@@ -85,6 +90,15 @@ function mountFixtureRoutes(app: Express) {
     req.once('close', () => clearInterval(timer));
   });
   app.get('/watch', (req, res) => {
+    if (req.query.fixtureTap === '1') {
+      const scripts = ['player-runtime-registry', 'player-telemetry.min', 'playback-session',
+        'player-recovery-coordinator', 'player-abr-controller', 'native-player-engine.min', 'player-runtime', 'player-page.min'];
+      return res.type('html').send('<!doctype html><head>'
+        + scripts.map(name => '<script defer src="/' + name + '.js"></script>').join('')
+        + '</head><body><main class="container player-page"><div id="player-container" class="player-embed">'
+        + '<video id="player" playsinline></video></div><template id="player-bootstrap">'
+        + '{"videoId":"PLAYERTEST1","title":"Sample","duration":6,"streamToken":""}</template></main></body>');
+    }
     const fixtureQuality = String(req.query.fixtureQuality || '');
     const fixtureLiveKey = String(req.query.fixtureLiveKey || 'default').slice(0, 120);
     const nonce = String(res.locals.cspNonce || '');

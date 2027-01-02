@@ -439,13 +439,20 @@ const playerView = readText(watchPlaybackSource);
   ['function requestStartupPlayback(reason)', 'player must centralize startup playback and retry handling'],
   ["var blocked = err && err.name === 'NotAllowedError';", 'startup playback must distinguish browser policy rejection from transient media changes'],
   ['if (blocked) {', 'startup playback must settle cleanly when browser policy requires an explicit Play action'],
-  ["video.addEventListener('loadedmetadata', retry, { once: true });", 'startup playback must retry when metadata becomes available after async SPA navigation'],
-  ["video.addEventListener('canplay', retry, { once: true });", 'startup playback must retry when media becomes playable'],
+  ['playbackSession?.schedulePlayRetry(video,', 'the watch player must use the session retry lifecycle'],
   ['if (!video.paused) startupPlaybackSettled = true;', 'startup playback must not settle until playback actually starts'],
   ['if (!isLivePlayback()) {', 'player reveal must use the live helper instead of an undefined isLive flag'],
   ["requestStartupPlayback('reveal');", 'player readiness must request startup playback independently of autoplay-next'],
   ['queue.requestAutoplayAdvance();', 'autoplay-next must advance only after a validated end'],
 ].forEach(([needle, message]) => assertIncludes(watchPlaybackSource, playerView, needle, message));
+const sessionSource = 'public/playback-session.js';
+const playbackSession = readText(sessionSource);
+[
+  ["'loadedmetadata', 'canplay', 'loadeddata', 'playing'", 'metadata and playable events must all wake the pending retry'],
+  ['video.addEventListener(event, retry, { once: true })', 'each readiness event must trigger at most one retry'],
+  ['video.removeEventListener(event, retry)', 'settled retries must detach their readiness listeners'],
+  ['setTimeout(retry, 250)', 'retry if the media events have already fired'],
+].forEach(([needle, message]) => assertIncludes(sessionSource, playbackSession, needle, message));
 const queueSource = 'player/watch-page/queue.js';
 const queue = readText(queueSource);
 [

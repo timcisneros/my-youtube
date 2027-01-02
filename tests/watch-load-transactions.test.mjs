@@ -5,6 +5,22 @@ import { createWatchLifecycle } from '../player/watch-page/lifecycle.js';
 import { createWatchLoadTransactions } from '../player/watch-page/load-transactions.js';
 import { manifestPlaybackError } from '../player/manifest-retry.js';
 
+it('a superseded load settles immediately and cannot unload the replacement on timeout', async () => {
+  let unloads = 0;
+  const timers = new Set();
+  const loads = createWatchLoadTransactions({
+    engine:{}, player:{ unload() { unloads++; } }, video:{ isConnected:true }, container:{ contains:() => true },
+    addPlayerCleanup() {}, setPlayerTimeout(fn) { timers.add(fn); return fn; }, clearPlayerTimeout(fn) { timers.delete(fn); },
+  });
+  const old = loads.beginPlayerLoadTransaction();
+  const pending = loads.boundPlayerLoadTransaction(new Promise(() => {}), old);
+  const current = loads.beginPlayerLoadTransaction();
+  await assert.rejects(pending, { name:'AbortError' });
+  assert.equal(timers.size, 0);
+  assert.equal(current.signal.aborted, false);
+  assert.equal(unloads, 0);
+});
+
 it('leaves long extraction backoffs and all verification retries to the viewer', () => {
   const data = { error: 'Temporarily unavailable' };
   assert.equal(manifestPlaybackError(data, 2000).extractionRetryMs, 2000);

@@ -1,4 +1,4 @@
-import { chromium } from '@playwright/test';
+import { chromium, devices } from '@playwright/test';
 import { mkdirSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { performance } from 'node:perf_hooks';
@@ -14,6 +14,13 @@ and fails when configured latency or reliability budgets are exceeded.
 
 Optional environment:
   PLAYER_CANARY_SAMPLES=2
+  PLAYER_CANARY_TAP=1 (use a phone viewport and real tap, no autoplay override)
+  PLAYER_CANARY_OBSERVE_MS=3000
+  PLAYER_CANARY_SPACING_MS=12000
+  PLAYER_CANARY_MIN_HEIGHT=0
+  PLAYER_CANARY_MAX_REBUFFERS=0
+  PLAYER_CANARY_MAX_RETRIES=2
+  PLAYER_CANARY_MAX_RSS_MIB=0 (requires metrics when set)
   PLAYER_CANARY_TIMEOUT_MS=90000
   PLAYER_CANARY_DOCUMENT_P95_MS=2500
   PLAYER_CANARY_MANIFEST_P95_MS=15000
@@ -165,7 +172,14 @@ if (!videoSpecs.length) throw new Error('Set PLAYER_CANARY_VIDEO_IDS to at least
 
 const samplesPerVideo = Math.floor(finiteNumber('PLAYER_CANARY_SAMPLES', 2, 1, 100));
 const timeoutMs = finiteNumber('PLAYER_CANARY_TIMEOUT_MS', 90_000, 5_000, 300_000);
+const tapMode = process.env.PLAYER_CANARY_TAP === '1';
+const observeMs = finiteNumber('PLAYER_CANARY_OBSERVE_MS', tapMode ? 3000 : 0, 0, 120000);
+const spacingMs = finiteNumber('PLAYER_CANARY_SPACING_MS', tapMode ? 12000 : 0, 0, 300000);
 const budgets = {
+  minHeight: finiteNumber('PLAYER_CANARY_MIN_HEIGHT', 0),
+  maxRebuffers: finiteNumber('PLAYER_CANARY_MAX_REBUFFERS', tapMode ? 0 : Infinity),
+  maxRetries: finiteNumber('PLAYER_CANARY_MAX_RETRIES', tapMode ? 2 : Infinity),
+  maxRssMiB: finiteNumber('PLAYER_CANARY_MAX_RSS_MIB', 0),
   documentP95Ms: finiteNumber('PLAYER_CANARY_DOCUMENT_P95_MS', 2_500, 1),
   manifestP95Ms: finiteNumber('PLAYER_CANARY_MANIFEST_P95_MS', 15_000, 1),
   mediaFirstByteP95Ms: finiteNumber('PLAYER_CANARY_MEDIA_FIRST_BYTE_P95_MS', 20_000, 1),
@@ -192,7 +206,9 @@ async function authenticate(context) {
     await context.addCookies(parseCookieHeader(cookieHeader).map(cookie => ({ ...cookie, url: baseUrl.origin })));
     return;
   }
-  const response = await context.request.post(new URL('/auth/free', baseUrl).href, { maxRedirects: 0 });
+  const response = await context.request.post(new URL('/auth/free', baseUrl).href, {
+    maxRedirects: 0, headers: { Origin: baseUrl.origin, Referer: new URL('/auth/login', baseUrl).href },
+  });
   if (response.status() < 300 || response.status() >= 400) {
     throw new Error(`/auth/free returned HTTP ${response.status()}; provide PLAYER_CANARY_COOKIE or PLAYER_CANARY_STORAGE_STATE`);
   }
@@ -208,12 +224,14 @@ function isMediaPath(pathname) {
 
 async function runSample(browser, spec, sampleNumber) {
   const context = await browser.newContext({
+    ...(tapMode ? devices['iPhone 13'] : {}),
     ...(storageState ? { storageState } : {}),
     serviceWorkers: 'block',
   });
   const result = {
     ...spec,
     sample: sampleNumber,
+    startupState: 'unknown',
     success: false,
     fallback: false,
     documentResponseMs: null,
@@ -231,10 +249,36 @@ async function runSample(browser, spec, sampleNumber) {
     streamErrors: [],
     browserErrors: [],
   };
+  let guest = false;
   try {
     await authenticate(context);
+    guest = !cookieHeader && !storageState;
     const page = await context.newPage();
     page.setDefaultTimeout(timeoutMs);
+    if (tapMode) {
+      // A test must not create a real iPhone measurement or update watch time.
+      await page.addInitScript(() => {
+        Object.defineProperty(navigator, 'standalone', { value: true });
+        const synthetic = url => /^\/api\/(?:player-events|watch-time\/)/.test(new URL(url, location.href).pathname);
+        const beacon = navigator.sendBeacon.bind(navigator);
+        navigator.sendBeacon = (url, data) => synthetic(url) || beacon(url, data);
+        const send = window.fetch.bind(window);
+        window.fetch = (url, init) => synthetic(url?.url || url)
+          ? Promise.resolve(Response.json({ ok: true })) : send(url, init);
+      });
+      const feed = await page.goto(new URL('/playlists', baseUrl).href);
+      if (!feed?.ok() || new URL(page.url()).pathname !== '/playlists') throw new Error('Guest playlist unavailable');
+      await page.evaluate(id => {
+        if (id === 'PLAYERTEST1' && document.getElementById('canary-card')) return;
+        const card = document.createElement('a');
+        card.id = 'canary-card';
+        card.href = '/watch?v=' + id;
+        card.className = 'video-card';
+        card.dataset.videoId = id;
+        card.innerHTML = '<span class="video-title-name">Sample</span><span class="video-duration" data-live-status="not_live"></span>';
+        document.querySelector('main').prepend(card);
+      }, spec.videoId);
+    }
     const startedAt = performance.now();
     page.on('pageerror', error => result.browserErrors.push(String(error.message || error).slice(0, 300)));
     page.on('requestfailed', (request) => {
@@ -248,6 +292,7 @@ async function runSample(browser, spec, sampleNumber) {
       let pathname = '';
       try { pathname = new URL(response.url()).pathname; } catch {}
       const elapsed = Number((performance.now() - startedAt).toFixed(2));
+      if (tapMode && pathname === '/watch') result.documentResponseMs = elapsed;
       if (result.manifestReadyMs === null && isManifestPath(pathname)) result.manifestReadyMs = elapsed;
       if (result.mediaFirstByteMs === null && isMediaPath(pathname)) result.mediaFirstByteMs = elapsed;
       if (pathname.startsWith('/api/stream/') && response.status() >= 400) {
@@ -255,27 +300,35 @@ async function runSample(browser, spec, sampleNumber) {
       }
     });
 
-    const navigationResponse = await page.goto(
-      new URL(`/watch?v=${encodeURIComponent(spec.videoId)}`, baseUrl).href,
-      { waitUntil: 'domcontentloaded', timeout: timeoutMs },
-    );
-    if (!navigationResponse?.ok()) throw new Error(`Watch document returned HTTP ${navigationResponse?.status() || 0}`);
+    if (tapMode) {
+      await page.locator('#canary-card').tap();
+      await page.waitForURL(url => url.pathname === '/watch' && url.searchParams.get('v') === spec.videoId);
+    } else {
+      const navigationResponse = await page.goto(
+        new URL(`/watch?v=${encodeURIComponent(spec.videoId)}`, baseUrl).href,
+        { waitUntil: 'domcontentloaded', timeout: timeoutMs },
+      );
+      if (!navigationResponse?.ok()) throw new Error(`Watch document returned HTTP ${navigationResponse?.status() || 0}`);
+    }
     if (new URL(page.url()).pathname === '/auth/login') {
       throw new Error('Canary authentication did not create a watch-page session');
     }
     await page.locator('video').waitFor({ state: 'attached', timeout: timeoutMs });
-    await page.evaluate(() => {
+    if (!tapMode) await page.evaluate(() => {
       const video = document.querySelector('video');
       if (video) video.play().catch(() => {});
     });
-    await page.waitForFunction(() => {
+    await page.waitForFunction(tap => {
       const engine = window._playerEngine;
       const telemetryFrame = Number(engine?._telemetry?.firstFrameAt) || 0;
       const video = document.querySelector('video');
-      return telemetryFrame > 0 || Boolean(video && video.readyState >= 2 && video.currentTime > 0);
-    }, undefined, { timeout: timeoutMs });
+      return telemetryFrame > 0 || (tap ? Boolean(document.querySelector('.player-start-play'))
+        : Boolean(video && video.readyState >= 2 && video.currentTime > 0));
+    }, tapMode, { timeout: timeoutMs });
 
-    const browserState = await page.evaluate(() => {
+    const initialTime = await page.evaluate(() => document.querySelector('video')?.currentTime);
+    if (observeMs) await page.waitForTimeout(observeMs);
+    const browserState = await page.evaluate(({ tap, responseMs }) => {
       const navigation = performance.getEntriesByType('navigation')[0];
       const engine = window._playerEngine;
       let stats = {};
@@ -285,26 +338,37 @@ async function runSample(browser, spec, sampleNumber) {
       } catch {}
       const telemetryFrame = Number(engine?._telemetry?.firstFrameAt) || 0;
       const active = stats.activeVariant || {};
+      const video = document.querySelector('video');
+      const lead = tap ? engine?.tapLeadMs : 0;
       const inlineManifestReadyMs = Number(window.__inlineMPDConsumedAt) || null;
       return {
-        documentResponseMs: Number(navigation?.responseStart) || 0,
-        domContentLoadedMs: Number(navigation?.domContentLoadedEventEnd) || 0,
-        firstFrameMs: telemetryFrame || performance.now(),
+        documentResponseMs: tap ? responseMs : Number(navigation?.responseStart) || 0,
+        domContentLoadedMs: tap ? null : Number(navigation?.domContentLoadedEventEnd) || 0,
+        firstFrameMs: tap ? (telemetryFrame && Number.isFinite(lead) ? Math.round(telemetryFrame + lead) : null)
+          : telemetryFrame || performance.now(),
+        startupState: engine?.startupState || 'unknown',
+        startupBufferMs: engine?._telemetry?.bufferDuration ?? null,
+        currentTime: video?.currentTime,
+        ended: video?.ended,
+        blocked: Boolean(document.querySelector('.player-start-play')),
         inlineManifest: Boolean(window.__inlineMPD || inlineManifestReadyMs !== null),
-        inlineManifestReadyMs,
+        inlineManifestReadyMs: inlineManifestReadyMs !== null && Number.isFinite(lead)
+          ? Math.max(0, Math.round(inlineManifestReadyMs + lead)) : null,
         provider: String(stats.provider || engine?._providerName || window._playerProvider || ''),
         mode: String(stats.mode || ''),
         fallbackReason: String(stats.fallbackReason || engine?._fallbackReason || ''),
         lastError: String(stats.lastError || ''),
         fatalError: String(stats.fatalError || ''),
-        activeHeight: Number(active.height) || 0,
+        activeHeight: Number(video?.videoHeight || active.height) || 0,
         rebufferCount: Number(stats.rebufferCount) || 0,
         mediaFetchRetryCount: Number(stats.mediaFetchRetryCount) || 0,
       };
-    });
+    }, { tap: tapMode, responseMs: result.documentResponseMs });
     Object.assign(result, browserState);
+    if (tapMode && !result.firstFrameMs) throw new Error(result.blocked ? 'Autoplay blocked' : 'Missing tap timing');
+    if (observeMs && !result.ended && !(result.currentTime > initialTime)) throw new Error('No playback progress');
     if (result.inlineManifest && result.manifestReadyMs === null) {
-      result.manifestReadyMs = result.inlineManifestReadyMs || 0;
+      result.manifestReadyMs = result.inlineManifestReadyMs ?? (tapMode ? result.documentResponseMs : 0);
     }
     result.fallback = Boolean(
       result.fallbackReason
@@ -314,8 +378,14 @@ async function runSample(browser, spec, sampleNumber) {
     if (result.fatalError) throw new Error(result.fatalError);
     result.success = true;
   } catch (error) {
+    if (tapMode) result.startupState = await context.pages()[0]?.evaluate(
+      () => window.__playerBootstrap?.startupState || 'unknown',
+    ).catch(() => 'unknown') || 'unknown';
     result.error = String(error?.message || error).slice(0, 500);
   } finally {
+    if (guest) await context.request.post(new URL('/auth/logout', baseUrl).href, {
+      headers: { Origin: baseUrl.origin }, maxRedirects: 0, timeout: 5000,
+    }).catch(() => {});
     await context.close();
   }
   return result;
@@ -325,17 +395,25 @@ let browser;
 const results = [];
 let metricsBefore = null;
 let metricsAfter = null;
+const rssSamples = [];
+function sampleMemory(rows) {
+  const rss = rows?.find(row => row.name === 'process_resident_memory_bytes')?.value;
+  if (Number.isFinite(rss)) rssSamples.push(Math.round(rss / 1048576));
+}
 try {
   metricsBefore = await readMetrics(baseUrl, metricsToken);
+  sampleMemory(metricsBefore);
   browser = await chromium.launch({
     headless: true,
     ...(executablePath ? { executablePath } : {}),
-    args: ['--autoplay-policy=no-user-gesture-required'],
+    args: tapMode ? [] : ['--autoplay-policy=no-user-gesture-required'],
   });
   for (const spec of videoSpecs) {
     for (let sample = 1; sample <= samplesPerVideo; sample++) {
+      if (results.length && spacingMs) await new Promise(resolve => setTimeout(resolve, spacingMs));
       const result = await runSample(browser, spec, sample);
       results.push(result);
+      if (tapMode && metricsToken) sampleMemory(await readMetrics(baseUrl, metricsToken));
       process.stdout.write(`${result.success ? 'PASS' : 'FAIL'} ${spec.category}:${spec.videoId} sample=${sample}`
         + ` firstFrame=${result.firstFrameMs ?? '-'}ms provider=${result.provider || '-'}\n`);
     }
@@ -348,10 +426,26 @@ try {
       process.stderr.write(`Could not collect final metrics snapshot: ${error.message}\n`);
       return null;
     });
+    sampleMemory(metricsAfter);
   }
 }
 
 const summary = {
+  tapMode, observeMs, spacingMs,
+  maxSampledRssMiB: rssSamples.length ? Math.max(...rssSamples) : null,
+  byPreparation: Object.fromEntries(['unprepared','prepared','unknown'].map(state => {
+    const group = results.filter(result => state === 'unknown'
+      ? !['prepared','unprepared'].includes(result.startupState) : result.startupState === state);
+    return [state, {
+      attempts: group.length, failures: group.filter(r => !r.success).length,
+      withinTwoSeconds: group.filter(r => r.success && r.firstFrameMs > 0 && r.firstFrameMs <= 2000).length,
+      firstFrame: summarize(group.map(r => r.firstFrameMs)),
+      startupBuffer: summarize(group.map(r => r.startupBufferMs)),
+      retries: group.reduce((n,r) => n + (r.mediaFetchRetryCount || 0), 0),
+      rebuffers: group.reduce((n,r) => n + (r.rebufferCount || 0), 0),
+      heights: group.map(r => r.activeHeight ?? null),
+    }];
+  })),
   documentResponse: summarize(results.map(result => result.documentResponseMs)),
   domContentLoaded: summarize(results.map(result => result.domContentLoadedMs)),
   manifestReady: summarize(results.map(result => result.manifestReadyMs)),
@@ -369,6 +463,10 @@ const serverMetrics = Object.fromEntries([
   'player_video_startup_ms',
 ].map(name => [name, histogramDelta(metricsBefore, metricsAfter, name)]));
 const failures = [];
+if (results.some(r => r.success && r.activeHeight < budgets.minHeight)) failures.push('quality');
+if (results.some(r => r.rebufferCount > budgets.maxRebuffers)) failures.push('rebuffer');
+if (results.some(r => r.mediaFetchRetryCount > budgets.maxRetries)) failures.push('retries');
+if (budgets.maxRssMiB && (!rssSamples.length || summary.maxSampledRssMiB > budgets.maxRssMiB)) failures.push('memory');
 if (summary.documentResponse.p95Ms === null || summary.documentResponse.p95Ms > budgets.documentP95Ms) failures.push('documentResponse');
 if (summary.manifestReady.p95Ms === null || summary.manifestReady.p95Ms > budgets.manifestP95Ms) failures.push('manifestReady');
 if (summary.mediaFirstByte.p95Ms === null || summary.mediaFirstByte.p95Ms > budgets.mediaFirstByteP95Ms) failures.push('mediaFirstByte');

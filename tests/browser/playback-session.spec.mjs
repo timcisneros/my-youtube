@@ -1,5 +1,27 @@
 import { test, expect } from './fixtures.mjs';
 
+test('readiness, retry timers and cancellation share a single playback attempt', async ({ page }) => {
+  await page.clock.install();
+  await page.addScriptTag({ path:'public/playback-session.js' });
+  await page.evaluate(() => {
+    window.retries = [];
+    const events = ['loadedmetadata', 'canplay', 'loadeddata', 'playing'];
+    for (const reason of [...events,'timer','source','failed','disposed','paused']) {
+      const session = new window.PlaybackSession();
+      const video = document.createElement('video');
+      session.schedulePlayRetry(video, () => window.retries.push(reason));
+      session.schedulePlayRetry(video, () => window.retries.push('duplicate'));
+      if (reason === 'source') session.beginSource('hls');
+      if (reason === 'failed') session.fail(new Error('terminal'));
+      if (reason === 'disposed') session.dispose();
+      if (reason === 'paused') session.pauseDeadline();
+      if (reason !== 'timer') video.dispatchEvent(new Event(events.includes(reason) ? reason : 'canplay'));
+    }
+  });
+  await page.clock.runFor(600);
+  expect(await page.evaluate(() => window.retries)).toEqual(['loadedmetadata','canplay','loadeddata','playing','timer']);
+});
+
 test('one playback deadline spans source fallback instead of restarting', async ({ page }) => {
   await page.goto('/auth/login');
   await page.addScriptTag({ path: 'public/playback-session.js' });

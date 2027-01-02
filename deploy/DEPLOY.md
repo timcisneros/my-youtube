@@ -182,6 +182,15 @@ video quality requirements. If all three representative video tracks are
 deferred, an already available intermediate AVC resolution can start a
 local VOD session while the original quality choices finish validation.
 
+When an on-demand stream is deferred, the server checks for an immediately
+usable HLS or progressive alternative in the same extraction. To take
+priority, the alternative must match the selected resolutions, codecs,
+frame rates, audio language, channel layout and per-track bitrates. Only
+spare media slots can run these checks, for up to 1.2 seconds within the
+existing delay. The first validated alternative wins. If uncertain, keep
+the usual provider order. Live DVR and excluded providers keep their
+existing rules. See `playback_early_provider_total` for successful switches.
+
 If a required track still has no successful response after 400 ms and an
 outbound slot is free, the server can check one equivalent alternative.
 The original continues. This applies to on-demand playback with local
@@ -203,6 +212,10 @@ Predictions may only use the first half of the extraction quota,
 rounded down. The default leaves three of five lookups for normal use.
 `playback_preparation_total` records each decision by source. Check
 `playback_preparation_outcomes_total` for completed or cancelled work.
+One extra prediction can wait without holding the active slot. Its
+15-second active budget pauses during the wait, which is also capped at
+15 seconds. The server rechecks load before waking the prediction.
+`playback_preparation_waits_total` counts these waits.
 
 The relay shares simultaneous lookups of a hostname, then discards the
 DNS result. The application pools verified tunnels. Use
@@ -1003,6 +1016,28 @@ writes `tmp/player-canary/latest.json` and exits non-zero when the document,
 manifest, first-media-byte, first-frame, failure-rate, fallback-rate, or
 coverage budgets fail. All thresholds can be overridden with the environment
 variables printed by `pnpm run canary:player -- --help`.
+
+For a tap benchmark, add `PLAYER_CANARY_TAP=1` to the command above.
+Chromium uses the iPhone 13 profile, taps a card on the playlists page
+and waits for the first moving frame. The test leaves autoplay policy in
+effect and suppresses synthetic watch-time and player telemetry reports.
+Each tap uses a new browser context. The server cache stays intact. Use
+the same set of videos across releases and compare the prepared and
+unprepared groups separately. Keep failed attempts in the denominator.
+The local `PLAYER_FIXTURES=1` server supports `vod:PLAYERTEST1` as a
+repeatable client-only check. Its preparation state is unknown.
+
+The tap test waits 12 seconds between samples and observes three seconds
+of playback by default. Set `PLAYER_CANARY_SPACING_MS` and
+`PLAYER_CANARY_OBSERVE_MS` to adjust. It fails on a stopped video, any
+rebuffer or more than two media retries per sample by default. Use
+`PLAYER_CANARY_MAX_REBUFFERS`, `PLAYER_CANARY_MAX_RETRIES`,
+`PLAYER_CANARY_MIN_HEIGHT` and `PLAYER_CANARY_MAX_RSS_MIB` for the desired
+limits. The memory check requires metrics access. It samples the web
+process at sample boundaries and does not measure peak container memory.
+The report includes the number of successful starts within two seconds,
+the first-frame and buffer percentiles, and decoded heights. Validate
+autoplay on physical iPhones separately.
 
 The scheduled `.github/workflows/player-canary.yml` job activates when the
 `PLAYER_CANARY_BASE_URL` and `PLAYER_CANARY_VIDEO_IDS` repository variables are

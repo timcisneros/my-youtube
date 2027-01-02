@@ -3582,7 +3582,9 @@ var scheduleFeedPreparation = (function () {
     if (!/^[A-Za-z0-9_-]{11}$/.test(id) || (badge.dataset.videoId && badge.dataset.videoId !== id)) return;
     var url = new URL(link.href, location.href);
     if (url.origin !== location.origin || url.pathname !== '/watch' || url.searchParams.get('v') !== id) return;
-    if (!pressedLink && last.id === id && Date.now() - last.at < 600000) return;
+    // 'started' can still time out or lose its slot. Only an acknowledged
+    // cache hit warrants the long suppression window.
+    if (!pressedLink && last.id === id && Date.now() - last.at < (last.cached ? 600000 : 15000)) return;
     var channel = card.querySelector('.video-channel-name[data-channel-id]');
     return { videoId: id, channelId: card.dataset.channelId || (channel && channel.dataset.channelId) || '' };
   }
@@ -3626,7 +3628,7 @@ var scheduleFeedPreparation = (function () {
         if (response.status !== 204) return;
         var state = response.headers.get('X-Playback-Preparation');
         if (!state || state === 'started' || state === 'cached') {
-          last = { id: response.headers.get('X-Playback-Video') || id, at: Date.now() };
+          last = { id: response.headers.get('X-Playback-Video') || id, at: Date.now(), cached: state === 'cached' };
           try { sessionStorage.setItem(key, JSON.stringify(last)); } catch (e) {}
           if (state !== 'cached') nextCheck = Date.now() + 12000;
           // One more prediction if the viewer keeps browsing this phone

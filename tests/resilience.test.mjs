@@ -32,6 +32,7 @@ import { playbackCacheTtl } from '../routes/stream/extraction.js';
 import { extractWithStrategy } from '../lib/extraction-strategy.js';
 import { renderPerformanceMetrics } from '../lib/performance-metrics.js';
 import { preparationIntervalMs } from '../lib/playback-capacity.js';
+import { createPreparationScheduler } from '../routes/stream/preparation.js';
 import { requestAdmission } from '../lib/request-admission.js';
 import { recordPlayerRejection, verificationDeadline } from '../lib/playback-availability.js';
 import { channelHandleFromEndpoint, channelHandleFromUrl, normalizeChannelHandle } from '../lib/channel-handle.js';
@@ -678,6 +679,94 @@ describe('Prepared playback', () => {
     });
   }
 
+  function deferredAlternatives(id, ms = 900) {
+    const data = vod('quick', id, [360, 720]);
+    const at = (Date.now() + ms) / 1000;
+    for (const f of data.formats) f.available_at = at;
+    const combined = [360, 720].map(height => ({
+      format_id:'mux' + height, height, tbr:height + 128, vbr:height, abr:128, ext:'mp4',
+      url:'https://fixture.googlevideo.com/' + id + '/mux' + height, vcodec:'avc1', acodec:'mp4a',
+    }));
+    data.formats.push(...combined, ...combined.map(f => ({ ...f, format_id:'hls' + f.height, protocol:'m3u8_native',
+      manifest_url:'https://fixture.googlevideo.com/' + id + '/master.m3u8' })));
+    return data;
+  }
+
+  it('checks eligible providers together and only publishes the validated full-quality winner', async t => {
+    const id = 'PLANVALID01';
+    const data = deferredAlternatives(id);
+    seedVod(t, id, data);
+    t.after(() => hlsCache.delete(id));
+    const requested = [];
+    const request = t.mock.method(globalThis, 'fetch', async (url, init) => {
+      requested.push(url);
+      if (url.endsWith('m3u8')) return new Response('#EXTM3U\n#EXT-X-STREAM-INF:RESOLUTION=640x360\n360.m3u8\n'
+        + '#EXT-X-STREAM-INF:RESOLUTION=1280x720\n720.m3u8\n');
+      return new Promise((_, reject) => init.signal.addEventListener('abort', () => reject(init.signal.reason)));
+    });
+    const result = await buildMPD(id);
+    assert.equal(result.source.type, 'hls');
+    assert.equal(requested.length, 2);
+    assert.ok(requested.every(url => url.endsWith('m3u8') || url.endsWith('mux720')));
+    assert.ok(request.mock.calls.find(c => c.arguments[0].endsWith('mux720')).arguments[1].signal.aborted);
+    assert.equal(urlLookup.has(id + ':mux720'), false);
+    assert.equal(mpdCache.get(id).meta.playback, 'hls');
+  });
+
+  it('skips a partial playlist and publishes a validated progressive ladder once', async t => {
+    const id = 'PLANPROGR01';
+    const data = deferredAlternatives(id);
+    seedVod(t, id, data);
+    const request = t.mock.method(globalThis, 'fetch', async url => url.endsWith('m3u8')
+      ? new Response('#EXTM3U\n#EXT-X-STREAM-INF:RESOLUTION=640x360\n360.m3u8\n') : acceptedMedia(url));
+    const result = await buildMPD(id);
+    assert.equal(result.source.type, 'progressive');
+    assert.deepEqual(result.source.variants.map(f => f.height), [720,360]);
+    assert.equal(request.mock.callCount(), 2);
+    assert.equal(hlsCache.has(id), false);
+  });
+
+  it('honors excluded providers, audio, availability and every manual quality when choosing a shortcut', async t => {
+    const id = 'PLANSAFETY1';
+    const data = deferredAlternatives(id, 210);
+    for (const f of data.formats) {
+      if (f.format_id === 'mux720') f.language = 'fr';
+      if (f.format_id === 'hls360') f.abr = 32;
+    }
+    seedVod(t, id, data);
+    const request = t.mock.method(globalThis, 'fetch', async url => acceptedMedia(url));
+    const mpd = await buildMPD(id);
+    assert.match(mpd, /height="360"/);
+    assert.ok(request.mock.calls.every(c => c.arguments[0].startsWith('https://example.test/')));
+    const { planSources } = await import('../routes/stream/source-plan.js');
+    const good = deferredAlternatives(id, 4000).formats;
+    const plan = (formats, avoidHls = false, avoidProgressive = false) => planSources(formats,
+      formats.filter(f => !f.protocol?.startsWith('m3u8')), null, { videos:good.slice(0,2), audios:[good[2]] },
+      false, { avoidHls, avoidProgressive });
+    assert.deepEqual(plan(good, true, true).alternatives, []);
+    assert.deepEqual(plan(good, true).alternatives, ['progressive']);
+    assert.deepEqual(plan(good, false, true).alternatives, ['hls']);
+    for (const change of [{has_drm:true}, {vbr:1}, {available_at:Date.now()/1000 + 30}, {format_note:'DRC'}]) {
+      assert.deepEqual(plan(good.map(f => f.height === 720 ? { ...f, ...change } : f)).alternatives, []);
+    }
+    assert.deepEqual(plan(good.slice(0,4)).alternatives, []);
+  });
+
+  it('keeps DASH available after invalid alternatives and leaves immediate tracks alone', async t => {
+    const id = 'PLANFALLB01';
+    const data = deferredAlternatives(id, 280);
+    seedVod(t, id, data);
+    const request = t.mock.method(globalThis, 'fetch', async url => url.includes('googlevideo')
+      ? new Response('Not a video', { headers:{'content-type':'text/html'} }) : acceptedMedia(url));
+    assert.match(await buildMPD(id), /height="360"/);
+    assert.equal(request.mock.calls.filter(c => c.arguments[0].includes('googlevideo')).length, 2);
+    const next = 'PLANREADY01';
+    seedVod(t, next, deferredAlternatives(next, -1000));
+    assert.match(await buildMPD(next), /height="360"/);
+    assert.equal(request.mock.calls.filter(c => c.arguments[0].includes('googlevideo')).length, 2);
+  });
+
+
   for (const audio of [true, false]) {
     it('starts with one equivalent delayed backup and retains the original ' + (audio ? 'audio' : 'video'), async t => {
       const id = audio ? 'BACKUPAUD01' : 'BACKUPVID01';
@@ -1128,6 +1217,48 @@ describe('Prepared playback', () => {
     await Promise.all([selected.completion, buildMPD(second)]);
     assert.equal(request.mock.callCount(), 2);
     assert.equal(claimPrediction('owner', first, false), 'none');
+  });
+
+  it('releases the preparation slot during a source wait and protects claimed work from a stale deadline', async t => {
+    t.mock.timers.enable({ apis:['setTimeout', 'Date'], now:Date.now() });
+    const finish = Promise.withResolvers();
+    const first = 'SLEEPTEST01', second = 'SLEEPTEST02';
+    const signals = new Map();
+    const scheduler = createPreparationScheduler(async (id, options) => {
+      signals.set(id, options.signal);
+      if (id === first) await scheduler.park(options.signal, Date.now() + 14000);
+      await finish.promise;
+    }, () => 0);
+    const prepare = id => scheduler.prepare(id, async () => true, 'feed', async () => 12000);
+    const a = await prepare(first);
+    assert.equal(a.state, 'started');
+    assert.equal(scheduler.idle(), true);
+    assert.equal((await prepare(first)).state, 'joined');
+    t.mock.timers.tick(12000);
+    const b = await prepare(second);
+    assert.equal(b.state, 'started');
+    assert.equal(scheduler.idle(), false);
+    scheduler.claim(first, true);
+    t.mock.timers.tick(30000);
+    assert.equal(signals.get(first).aborted, false);
+    assert.equal(signals.get(second).aborted, true);
+    finish.resolve();
+    await Promise.all([a.completion, b.completion]);
+    assert.equal(scheduler.idle(), true);
+  });
+
+  it('rechecks server pressure before resuming a sleeping preparation', async () => {
+    const id = 'SLEEPTEST03';
+    let checks = 0, resumed = false;
+    const scheduler = createPreparationScheduler(async (_, { signal }) => {
+      await scheduler.park(signal, Date.now() + 380);
+      resumed = true;
+    }, () => 0);
+    const result = await scheduler.prepare(id, async () => true, 'ranked', async () => ++checks === 1 ? 12000 : 0);
+    await result.completion;
+    assert.equal(checks, 2);
+    assert.equal(resumed, false);
+    assert.equal(scheduler.idle(), true);
   });
 
   it('counts the entire navigation up to the first moving frame against two seconds', () => {
@@ -3566,7 +3697,8 @@ describe('Extraction performance coordination', () => {
     const strategySource = readFileSync(new URL('../lib/extraction-strategy.ts', import.meta.url), 'utf8');
     const extractorsSource = readFileSync(new URL('../extractors.ts', import.meta.url), 'utf8');
     const ytdlpSource = readFileSync(new URL('../ytdlp.ts', import.meta.url), 'utf8');
-    const mpdSource = readFileSync(new URL('../routes/stream/mpd.ts', import.meta.url), 'utf8');
+    const mpdSource = ['mpd', 'media-validation', 'manifest-cache', 'local-dash', 'dash-startup']
+      .map(name => readFileSync(new URL('../routes/stream/' + name + '.ts', import.meta.url), 'utf8')).join('\n');
     const dashSource = readFileSync(new URL('../routes/stream/dash-routes.ts', import.meta.url), 'utf8');
     const hlsSource = readFileSync(new URL('../routes/stream/hls.ts', import.meta.url), 'utf8');
     const proxySource = readFileSync(new URL('../routes/stream/proxy.ts', import.meta.url), 'utf8');
@@ -3843,7 +3975,8 @@ describe('Remaining performance coordination', () => {
     const youtubeSharedSource = readFileSync(new URL('../youtube/shared.ts', import.meta.url), 'utf8');
     const streamSharedSource = readFileSync(new URL('../routes/stream/shared.ts', import.meta.url), 'utf8');
     const dashSource = readFileSync(new URL('../routes/stream/dash-routes.ts', import.meta.url), 'utf8');
-    const mpdSource = readFileSync(new URL('../routes/stream/mpd.ts', import.meta.url), 'utf8');
+    const mpdSource = ['mpd', 'media-validation', 'manifest-cache', 'local-dash', 'dash-startup']
+      .map(name => readFileSync(new URL('../routes/stream/' + name + '.ts', import.meta.url), 'utf8')).join('\n');
     const proxySource = readFileSync(new URL('../routes/stream/proxy.ts', import.meta.url), 'utf8');
     const playlistSource = readFileSync(new URL('../youtube/playlists.ts', import.meta.url), 'utf8');
     const videoDetailsSource = readFileSync(new URL('../youtube/video-details.ts', import.meta.url), 'utf8');
