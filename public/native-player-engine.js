@@ -1293,6 +1293,11 @@
     error.serverError = true;
     const wait2 = Number(data.verificationRetrySeconds);
     const verification = Number.isSafeInteger(wait2) && wait2 > 0;
+    if (!verification && Number.isSafeInteger(data.mediaReadySeconds) && data.mediaReadySeconds > 0 && data.mediaReadySeconds <= 30 && data.mediaReadySeconds * 1e3 === retryMs) {
+      error.mediaRetryMs = retryMs;
+      error.manualRetrySeconds = data.mediaReadySeconds;
+      return error;
+    }
     if (verification || retryMs > 8e3) {
       error.manualRetrySeconds = verification ? wait2 : Math.ceil(retryMs / 1e3);
       return error;

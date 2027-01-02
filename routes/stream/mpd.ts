@@ -218,7 +218,13 @@ export async function buildMPD(videoId, options: {
     const availability = mediaAvailability(signal);
     function pendingMedia() {
       recordManifestBuild(priority, 'none', buildStartedAt, { result: 'pending' });
-      return { unavailable: 'The stream is not available yet.', retryAfterSeconds: availability.retry() };
+      const retryAfterSeconds = availability.retry();
+      // Only a retained VOD generation with a known availability timestamp
+      // can resume without requesting a fresh extraction.
+      const cached = formatCache.get(videoId);
+      const mediaPending = !isLive && retryAfterSeconds > 0 && retryAfterSeconds <= 30
+        && !verificationDeadline() && cached?.expires > Date.now() + retryAfterSeconds * 1000;
+      return { unavailable: 'The stream is not available yet.', retryAfterSeconds, mediaPending };
     }
 
     // YouTube's ordinary HLS media playlists expose only a few seconds around

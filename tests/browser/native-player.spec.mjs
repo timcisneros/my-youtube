@@ -1516,7 +1516,8 @@ test('watch startup waits out verification without auto-retries, session changes
   expect(requests).toEqual(['manifest']);
 });
 
-for (const { name, status, timeoutMs, persistent } of [
+for (const { name, status, timeoutMs, persistent, scheduled } of [
+  { name: 'automatically resumes a scheduled VOD once without refreshing its URLs', status: 503, scheduled: true },
   { name: 'retries temporary live extraction after Retry-After', status: 503 },
   { name: 'offers manual retry when live extraction keeps returning 503', status: 503, persistent: true },
   { name: 'keeps temporary extraction retries within the startup deadline', status: 503, timeoutMs: 1000 },
@@ -1533,8 +1534,8 @@ for (const { name, status, timeoutMs, persistent } of [
       if (requests.length === 1 || persistent || status === 404) {
         return route.fulfill({
           status,
-          headers: status === 503 ? { 'Retry-After': '2', 'X-Stream-Extraction-Retry': '1' } : {},
-          json: { error },
+          headers: status === 503 ? { 'Retry-After': scheduled ? '9' : '2', 'X-Stream-Extraction-Retry': '1' } : {},
+          json: { error, mediaReadySeconds: scheduled ? 9 : undefined },
         });
       }
       return route.fulfill({
@@ -1565,7 +1566,7 @@ for (const { name, status, timeoutMs, persistent } of [
       '<div class="player-loading"><div class="player-spinner"></div></div>',
       '<video id="player" class="player-video" muted playsinline></video></div></main>',
       '<template id="player-bootstrap">', JSON.stringify({
-        videoId: 'PLAYERTEST1', title: 'Extraction retry fixture', liveStatus: 'is_live',
+        videoId: 'PLAYERTEST1', title: 'Extraction retry fixture', liveStatus: scheduled ? 'not_live' : 'is_live',
       }), '</template>',
     ].join(''));
     if (timeoutMs) {
@@ -1597,7 +1598,7 @@ for (const { name, status, timeoutMs, persistent } of [
     await expectNativePlayback(page, { provider: 'native-hls' });
     expect(requests).toHaveLength(2);
     expect(requests.map(request => request.refresh)).toEqual([true, false]);
-    expect(requests[1].at - requests[0].at).toBeGreaterThanOrEqual(1900);
+    expect(requests[1].at - requests[0].at).toBeGreaterThanOrEqual(scheduled ? 8900 : 1900);
     expect(await page.evaluate(() => window._playerEngine.getPlayer().getNetworkingEngine().stats.networkHoldCount)).toBe(0);
   });
 }

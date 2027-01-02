@@ -32,6 +32,16 @@ it('leaves long extraction backoffs and all verification retries to the viewer',
   assert.equal(challenge.extractionRetryMs, undefined);
 });
 
+it('resumes only an explicitly scheduled VOD within its bounded retry window', () => {
+  const scheduled = { error: 'Media pending', mediaReadySeconds: 18 };
+  assert.equal(manifestPlaybackError(scheduled, 18000).mediaRetryMs, 18000);
+  for (const [body, ms] of [[scheduled, 17000], [scheduled, null],
+    [{ ...scheduled, verificationRetrySeconds: 18 }, 18000],
+    [{ ...scheduled, mediaReadySeconds: 40 }, 40000]]) {
+    assert.equal(manifestPlaybackError(body, ms).mediaRetryMs, undefined);
+  }
+});
+
 it('keeps only the current load bound to the playback session and releases it on disposal', () => {
   const previousWindow = globalThis.window;
   globalThis.window = {};

@@ -109,6 +109,7 @@ function mountDashRoutes(router) {
           res.set('Cache-Control', 'no-store');
           return res.status(503).json({
             error: result.unavailable,
+            ...(result.mediaPending ? { mediaReadySeconds: result.retryAfterSeconds } : {}),
             ...(result.verificationRequired ? { verificationRetrySeconds: result.retryAfterSeconds } : {}),
           });
         }

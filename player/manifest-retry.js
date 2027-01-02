@@ -17,6 +17,15 @@ export function manifestPlaybackError(data, retryMs) {
   // or a long backoff should leave the viewer in control of the next try.
   const wait = Number(data.verificationRetrySeconds);
   const verification = Number.isSafeInteger(wait) && wait > 0;
+  // A scheduled VOD is distinct from a generic extractor backoff. Require
+  // the application retry header and the same bounded delay in its JSON.
+  if (!verification && Number.isSafeInteger(data.mediaReadySeconds)
+      && data.mediaReadySeconds > 0 && data.mediaReadySeconds <= 30
+      && data.mediaReadySeconds * 1000 === retryMs) {
+    error.mediaRetryMs = retryMs;
+    error.manualRetrySeconds = data.mediaReadySeconds;
+    return error;
+  }
   if (verification || retryMs > 8000) {
     error.manualRetrySeconds = verification ? wait : Math.ceil(retryMs / 1000);
     return error;

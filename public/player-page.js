@@ -4398,6 +4398,11 @@
     error.serverError = true;
     const wait = Number(data.verificationRetrySeconds);
     const verification = Number.isSafeInteger(wait) && wait > 0;
+    if (!verification && Number.isSafeInteger(data.mediaReadySeconds) && data.mediaReadySeconds > 0 && data.mediaReadySeconds <= 30 && data.mediaReadySeconds * 1e3 === retryMs) {
+      error.mediaRetryMs = retryMs;
+      error.manualRetrySeconds = data.mediaReadySeconds;
+      return error;
+    }
     if (verification || retryMs > 8e3) {
       error.manualRetrySeconds = verification ? wait : Math.ceil(retryMs / 1e3);
       return error;
@@ -5212,10 +5217,11 @@
           if (isPlayerLoadAbort(err, transaction)) throw playerLoadAbortError();
           if (err.permanent) throw err;
           if (isStartupTimeoutError(err)) throw err;
-          if (retries < 2 && err.extractionRetryMs > 0) {
+          var mediaDelay = retries === 0 && err.mediaRetryMs;
+          if (mediaDelay || retries < 2 && err.extractionRetryMs > 0) {
             stopStatusEvents();
-            setStreamVia("retrying extraction...");
-            return waitForPlayerLoadDelay(err.extractionRetryMs, transaction).then(function() {
+            setStreamVia(mediaDelay ? "waiting for media..." : "retrying extraction...");
+            return waitForPlayerLoadDelay(mediaDelay || err.extractionRetryMs, transaction).then(function() {
               return loadVideo(retries + 1, transaction);
             });
           }

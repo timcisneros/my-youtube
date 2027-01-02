@@ -173,7 +173,10 @@ looks for an eligible equivalent with matching quality and language.
 Otherwise it waits outside the media and extractor queues and can
 prepare a connection 350 ms before the track becomes available.
 For delays beyond the 15-second preparation window, the server can
-return `Retry-After` if no other source is usable. The
+return `Retry-After` if no other source is usable. For a retained VOD
+generation due within 30 seconds, a matching `mediaReadySeconds` value
+lets the player retry once in the same load without forcing extraction.
+Verification and ordinary long backoffs keep the manual retry path. The
 `playback_availability_wait_ms` histogram records time spent waiting
 per track. Concurrent waits overlap.
 When multiple equivalent copies are deferred, the earliest eligible copy

@@ -628,6 +628,20 @@ describe('Prepared playback', () => {
     assert.deepEqual(request.mock.calls.map(c => c.arguments[0]), [base.url + '/ready']);
   });
 
+  it('marks only short availability waits backed by retained VOD formats for automatic resume', async t => {
+    const id = 'TIMEDWAIT01';
+    const data = vod('quick', id, [1080]);
+    seedVod(t, id, data);
+    const request = t.mock.method(globalThis, 'fetch', async url => acceptedMedia(url));
+    for (const f of data.formats) f.available_at = Date.now() / 1000 + 20;
+    const result = await buildMPD(id);
+    assert.equal(result.mediaPending, true);
+    assert.ok(result.retryAfterSeconds >= 19 && result.retryAfterSeconds <= 21);
+    formatCache.set(id, { data, expires: Date.now() + 3000 });
+    assert.equal((await buildMPD(id)).mediaPending, false);
+    assert.equal(request.mock.callCount(), 0);
+  });
+
   it('cancels deferred preparation and returns a bounded retry for distant availability', async t => {
     const request = t.mock.method(globalThis, 'fetch', async url => acceptedMedia(url));
     const id = 'LATERTEST01';

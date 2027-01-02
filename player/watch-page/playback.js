@@ -354,10 +354,11 @@ export function createWatchPlayback({
         if (isPlayerLoadAbort(err, transaction)) throw playerLoadAbortError();
         if (err.permanent) throw err;
         if (isStartupTimeoutError(err)) throw err;
-        if (retries < 2 && err.extractionRetryMs > 0) {
+        var mediaDelay = retries === 0 && err.mediaRetryMs;
+        if (mediaDelay || (retries < 2 && err.extractionRetryMs > 0)) {
           stopStatusEvents();
-          setStreamVia('retrying extraction...');
-          return waitForPlayerLoadDelay(err.extractionRetryMs, transaction)
+          setStreamVia(mediaDelay ? 'waiting for media...' : 'retrying extraction...');
+          return waitForPlayerLoadDelay(mediaDelay || err.extractionRetryMs, transaction)
             .then(function () { return loadVideo(retries + 1, transaction); });
         }
         // Only retry player load failures (not server extraction errors)
