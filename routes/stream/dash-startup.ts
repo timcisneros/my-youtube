@@ -4,7 +4,7 @@ import { runtimeConfig } from '../../lib/runtime-config.js';
 import { hasCacheRedis } from '../../lib/cache.js';
 import { recordPlaybackSource, rejectPlaybackSource } from '../../lib/extraction-strategy.js';
 import { verificationDeadline } from '../../lib/playback-availability.js';
-import { incrementMetric } from '../../lib/performance-metrics.js';
+import { incrementMetric, observeMetric } from '../../lib/performance-metrics.js';
 import type { StartupTiming } from '../../lib/startup-timing.js';
 import { getOutboundMediaState, mp4ProbeCache, mpdCache, urlLookup, sanitizeHeaders, selectBestHlsFormat } from './shared.js';
 import { type StreamFormat, selectProgressiveFormats, selectStartupProbeFormats, startupVideoFormat, representativeFormats,
@@ -16,12 +16,25 @@ import { generateMPD } from './dash-xml.js';
 // A VOD startup manifest may be returned while the last optional video
 // probes are running. Only the owning process publishes this upgrade.
 // Bind the follow-up to the exact L1 generation, including after a refresh.
-const qualityUpdates = new Map<string, Promise<void>>();
+function nextChange() {
+  let notify: () => void;
+  const wait = new Promise<void>(resolve => { notify = resolve; });
+  return { wait, notify };
+}
 
-export async function completedQualities(videoId: string, generation: string) {
+const qualityUpdates = new Map<string, {
+  videos: number; next: ReturnType<typeof nextChange>; done: Promise<void>;
+}>();
+
+export async function completedQualities(videoId: string, generation: string, known = 0) {
   const entry = mpdCache.get(videoId);
   if (!generation || entry?.meta?.generation !== generation || entry.expires <= Date.now()) return null;
-  await qualityUpdates.get(generation);
+  const update = qualityUpdates.get(generation);
+  // Older bundles wait for the final list. Newer players can add HD as
+  // soon as it passes validation, even if another resolution is stalled.
+  if (update && (!known || known >= update.videos)) {
+    await (known ? update.next.wait : update.done);
+  }
   const current = mpdCache.get(videoId);
   return current?.meta?.generation === generation && current.expires > Date.now() ? current.data : null;
 }
@@ -33,22 +46,24 @@ export function selectDashTracks(mp4Video, mp4Audio, language, isLive: boolean, 
   const selected = selectStartupProbeFormats(mp4Video, mp4Audio, language);
   const canExtend = !isLive && priority !== 'background' && !hasCacheRedis()
     && runtimeConfig.cluster.workerCount === 1 && qualityUpdates.size < 64;
-  // An omitted intermediate AVC rendition can already be playable when
-  // all three usual representatives are deferred. Keep the full original
-  // selection for later upgrades and never reduce the startup quality.
+  // Compare complete pairs, including copies that will become eligible
+  // before the normal ladder. A faster video cannot help if audio is later.
   const normal = startupVideoFormat(selected.videos);
   const now = Date.now();
-  if (canExtend && normal && selected.videos.every(f => mediaAvailableAt(f) > now)) {
+  const audioAt = Math.max(now, ...selected.audios.map(mediaAvailableAt));
+  const firstAt = Math.min(...selected.videos.map(mediaAvailableAt));
+  if (canExtend && normal && firstAt > audioAt && /^avc1/i.test(normal.vcodec) && !normal.has_drm) {
+    const pairAt = f => Math.max(audioAt, mediaAvailableAt(f));
     const ready = mp4Video.filter(f => f.url?.startsWith('https://') && !f.has_drm
-      && /^avc1/i.test(f.vcodec) && /^avc1/i.test(normal.vcodec)
-      && f.height > normal.height && f.width >= normal.width && f.fps === normal.fps
-      && f.dynamic_range === normal.dynamic_range && f.tbr >= normal.tbr
-      && !/damaged|missing pot/i.test(f.format_note || '') && mediaAvailableAt(f) <= now
-      && !selected.videos.some(other => other.format_id === f.format_id))
-      .sort((a, b) => a.height - b.height || a.tbr - b.tbr)[0];
+      && /^avc1/i.test(f.vcodec) && f.height > normal.height && f.width >= normal.width
+      && f.fps === normal.fps && f.dynamic_range === normal.dynamic_range && f.tbr >= normal.tbr
+      && !/damaged|missing pot/i.test(f.format_note || '') && pairAt(f) < firstAt
+      && !selected.videos.some(other => other.format_id === f.format_id || other.url === f.url))
+      .sort((a, b) => pairAt(a) - pairAt(b) || a.height - b.height || a.tbr - b.tbr)[0];
     if (ready) {
       selected.videos.push(ready);
       incrementMetric('playback_available_renditions_total');
+      observeMetric('playback_opening_lead_ms', firstAt - pairAt(ready), { provider: 'dash' });
     }
   }
   return { ...selected, canExtend };
@@ -72,8 +87,8 @@ export async function validateDash(request: DashRequest) {
   early?.retain(manifestFormats);
   const rangeMap = {};
   const probeStartedAt = Date.now();
-  const readyVideos = selected.videos.filter(f => mediaAvailableAt(f) <= now);
-  const primaryVideo = startupVideoFormat(readyVideos.length ? readyVideos : selected.videos);
+  const earliest = Math.max(now, Math.min(...selected.videos.map(mediaAvailableAt)));
+  const primaryVideo = startupVideoFormat(selected.videos.filter(f => mediaAvailableAt(f) <= earliest));
   const warmTracks = new Set([primaryVideo, selected.audios[0]]);
   const expired = new Set();
   const initial = new Set(manifestFormats.map(f => f.format_id));
@@ -82,6 +97,7 @@ export async function validateDash(request: DashRequest) {
   const pairReady = new Promise<void>(resolve => { wakePair = resolve; });
   let wakeVideo: () => void;
   const videoReady = new Promise<void>(resolve => { wakeVideo = resolve; });
+  let onVideo: (() => void) | undefined;
   const probe = async f => {
     signal?.throwIfAborted();
     if (!isLive && mediaAvailableAt(f) > Date.now()
@@ -96,7 +112,10 @@ export async function validateDash(request: DashRequest) {
     if (!ranges) return;
     rangeMap[f.format_id] = ranges;
     mp4ProbeCache.set(probeKey, ranges);
-    if (f.ext === 'mp4') wakeVideo();
+    if (f.ext === 'mp4') {
+      wakeVideo();
+      onVideo?.();
+    }
     if (canExtend && manifestFormats.some(f => valid(f) && /^avc1/i.test(f.vcodec))
       && manifestFormats.some(f => valid(f) && /^mp4a/i.test(f.acodec))) wakePair();
   };
@@ -195,7 +214,7 @@ export async function validateDash(request: DashRequest) {
   console.log(`[stream ${videoId}] using DASH (${videoCount} video + ${audioCount} audio), duration=${info.duration}s via ${via}`);
   const expires = Date.now() + publishTtlMs;
   const meta = { playback: 'dash', via, generation };
-  const entry = { data: mpd, meta, expires };
+  let entry = { data: mpd, meta, expires };
   await Promise.all([
     ...publishedFormats.map(f => urlLookup.setAsync(`${videoId}:${f.format_id}`, {
       url: f.url,
@@ -205,21 +224,37 @@ export async function validateDash(request: DashRequest) {
     mpdCache.setAsync(videoId, entry),
   ]);
   if (generation) {
-    const update = allProbes.then(() => {
+    const update = { videos: videoCount, next: nextChange(), done: Promise.resolve() };
+    const publish = (final: boolean) => {
       if (signal?.aborted || mpdCache.get(videoId) !== entry || expires <= Date.now()) return;
-      const finalFormats = manifestFormats.filter(valid);
-      for (const f of finalFormats) {
+      const formats = manifestFormats.filter(valid);
+      const count = formats.filter(f => f.ext === 'mp4').length;
+      if (!final && count <= update.videos) return;
+      for (const f of formats) {
         if (publishedFormats.includes(f)) continue;
         urlLookup.set(videoId + ':' + f.format_id, {
           url: f.url, headers: sanitizeHeaders(f.http_headers), expires,
         });
+        publishedFormats.push(f);
       }
-      const data = generateMPD(videoId, info.duration || 0, finalFormats, rangeMap);
-      mpdCache.set(videoId, { data, meta, expires });
-    }).catch(() => {
+      const data = generateMPD(videoId, info.duration || 0, formats, rangeMap, final ? '' : generation);
+      entry = { data, meta, expires };
+      mpdCache.set(videoId, entry);
+      update.videos = count;
+      if (!final) {
+        update.next.notify();
+        update.next = nextChange();
+      }
+    };
+    update.done = allProbes.then(() => publish(true)).catch(() => {
       incrementMetric('playback_quality_update_errors_total');
-    }).finally(() => qualityUpdates.delete(generation));
+    }).finally(() => {
+      qualityUpdates.delete(generation);
+      update.next.notify();
+    });
     qualityUpdates.set(generation, update);
+    onVideo = () => publish(false);
+    onVideo(); // Include probes that finished while publishing the first pair.
   }
   return { renew: false, stats, mpd };
 }

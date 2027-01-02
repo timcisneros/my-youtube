@@ -4,6 +4,7 @@ import contextlib
 import json
 import os
 import re
+import select
 import shutil
 import subprocess
 import urllib.parse
@@ -376,8 +377,8 @@ def media_origins(video_id, responses):
 
 def track_hint(video_id, formats, ranges, media=None, *, partial=False, reasons=None):
     # The web process applies its normal ladder and language selection. Give
-    # it only time-eligible direct MP4s. A partial hint can also start an
-    # index scan, but can never supply authoritative metadata.
+    # it only eligible probes. A complete selection may also describe
+    # future video qualities, with their availability timestamps intact.
     tracks = []
     if reasons is None:
         reasons = set()
@@ -392,9 +393,13 @@ def track_hint(video_id, formats, ranges, media=None, *, partial=False, reasons=
             media = None
             reasons.add('identity')
         ids.add(ident)
+        deferred = (fmt.get('available_at') or 0) > now
+        later_video = (media and not partial and deferred and fmt.get('available_at') <= now + 15
+                       and fmt.get('ext') == 'mp4' and fmt.get('acodec') == 'none'
+                       and (fmt.get('vcodec') or '').startswith('avc1'))
         if (fmt.get('has_drm') or fmt.get('protocol') not in (None, 'https')
                 or not (fmt.get('url') or '').startswith('https://')
-                or (fmt.get('available_at') or 0) > now):
+                or (deferred and not later_video)):
             media = None
             reasons.add('protected' if fmt.get('has_drm') else
                         'deferred' if (fmt.get('available_at') or 0) > now else 'transport')
@@ -411,12 +416,14 @@ def track_hint(video_id, formats, ranges, media=None, *, partial=False, reasons=
             reasons.add('index')
             if not partial:
                 continue
-        video |= is_video
+        video |= is_video and not deferred
         audio |= is_audio
         track = {k: fmt[k] for k in ('url', 'format_id', 'ext', 'width', 'height', 'tbr', 'asr', 'vcodec',
                                       'acodec', 'format_note', 'language', 'audio_channels', 'fps',
                                       'dynamic_range', 'language_preference') if k in fmt}
         track['protocol'] = 'https'
+        if deferred:
+            track['available_at'] = fmt['available_at']
         if ranges.get(key):
             track['init_range'], track['index_range'] = ranges[key]
         tracks.append(track)
@@ -439,6 +446,9 @@ def track_hint(video_id, formats, ranges, media=None, *, partial=False, reasons=
             frame.append(media)
         elif media:
             reasons.add('ambiguous')
+        if len(frame) == 3:
+            # A provisional list carries no future probe permissions.
+            frame[2] = [track for track in tracks if 'available_at' not in track]
         line = json.dumps(frame, separators=(',', ':'))
         if len(line) < 96 * 1024:
             return line
@@ -820,14 +830,17 @@ def serve(args):
     # The web process owns the pipe. Requests share the compiled public
     # program but get a fresh extractor, cookie snapshot and jar.
     opts = worker_options(args)
-    renewal_opts = worker_options(args, renew=True)
+    renewal_opts = None
     try:
-        runtime.warm(opts)
+        # A foreground tap may already be in the pipe after a cancellation.
+        # Do not block it behind a speculative fetch of yesterday's asset.
+        if not select.select([sys.stdin], [], [], 0)[0]:
+            runtime.warm(opts)
     except Exception:
         runtime.close()
     output = sys.stdout
     for line in sys.stdin:
-        info = None
+        info = cache = None
         try:
             video_id, cookie_file, *mode = json.loads(line)
             hints = mode[-1:] == ['tracks']
@@ -837,8 +850,11 @@ def serve(args):
                 raise ValueError('invalid playback mode')
             if not re.fullmatch(r'[a-zA-Z0-9_-]{11}', video_id):
                 raise ValueError('invalid video id')
+            started = time.monotonic()
             cache = configure_player_cache()
             with contextlib.redirect_stdout(sys.stderr):
+                if mode and renewal_opts is None:
+                    renewal_opts = worker_options(args, renew=True)
                 request_opts = renewal_opts if mode else opts
                 with PlaybackDL({**request_opts, 'cookiefile': cookie_file}, auto_init=False) as ydl:
                     if hints:
@@ -846,9 +862,10 @@ def serve(args):
                         ydl.send_partial = lambda data: ydl.send_tracks(data)
                         ydl.send_origins = ydl.send_tracks
                     runtime.reuse_player(ydl, cache)
+                    setup = round((time.monotonic() - started) * 1000)
                     info = timed_startup(ydl, video_id, bool(mode))
-            if cache:
-                prune_players(*cache)
+                    if info and '_workerProfile' in info:
+                        info['_workerProfile']['setup'] = setup
             encoded = json.dumps(info, separators=(',', ':'))
         except Exception as error:
             # Tell the owner to pause this session before it can repeat a
@@ -859,6 +876,9 @@ def serve(args):
             runtime.script_hint = None
         print(encoded, flush=True)
         info = encoded = None
+        if cache:
+            with contextlib.suppress(OSError):
+                prune_players(*cache)
     runtime.close()
 
 

@@ -1,3 +1,4 @@
+import { prepareVisibleFeed } from './feed-preparation.js';
 import { Router } from 'express';
 import { ensureAuth } from '../auth.js';
 import { exploreDatabase as db } from '../lib/database-repositories.js';
@@ -95,6 +96,7 @@ router.get('/', ensureAuth, async (req, res) => {
       // rolling deployment. New snapshots already carry render metadata.
       cardMetadata = await getThumbnailMetadata(allIds);
     }
+    prepareVisibleFeed(req, displayedVideos, cardMetadata.liveStatuses);
     const boostedSet = new Set(boostedChannelIds);
     const watchLaterSet = new Set(watchLaterVideoIds);
     const mutedSet = new Set(mutedChannelIds);

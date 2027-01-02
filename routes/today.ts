@@ -1,3 +1,4 @@
+import { prepareVisibleFeed } from './feed-preparation.js';
 import { Router } from 'express';
 import { ensureAuth } from '../auth.js';
 import { getTodayVideosPage } from '../youtube/index.js';
@@ -40,6 +41,7 @@ router.get('/', ensureAuth, async (req, res) => {
       categoryIds: {},
       categoryTitles: {},
     };
+    prepareVisibleFeed(req, page.videos, cardMetadata.liveStatuses);
     await res.streamContent('today', {
       ...page,
       cardMetadata,

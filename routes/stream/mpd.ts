@@ -3,7 +3,7 @@ import { rejectPlaybackSource } from '../../lib/extraction-strategy.js';
 import logger from '../../lib/logger.js';
 import { hasCacheRedis } from '../../lib/cache.js';
 import { promoteExtraction } from '../../lib/extraction-queue.js';
-import { sanitizeHeaders, formatCache, mpdCache, urlLookup, dedup, CACHE_TTL } from './shared.js';
+import { sanitizeHeaders, formatCache, extractionInflight, mpdCache, urlLookup, dedup, CACHE_TTL } from './shared.js';
 import { extractFormats, playbackCacheTtl } from './extraction.js';
 import { notifyExtractionStep, notifyExtractionDone } from './status.js';
 import { incrementMetric } from '../../lib/performance-metrics.js';
@@ -75,6 +75,7 @@ export const preparationIdle = scheduler.idle;
 // Build (or return cached) MPD for a videoId
 export async function buildMPD(videoId, options: {
   onPrepared?: () => void;
+  onLookup?: (origin: 'fresh' | 'joined' | 'formats' | 'unknown') => void;
   signal?: AbortSignal;
   priority?: 'playback' | 'background' | 'prefetch';
   preferLocal?: boolean;
@@ -120,10 +121,16 @@ export async function buildMPD(videoId, options: {
 
   if (priority === 'playback') void promoteExtraction(videoId);
 
-  const build = dedup(mpdInflight,
-    `${videoId}:${preferLocal ? 'local' : forceRefresh ? 'refresh' : 'default'}:`
-      + `${avoidHls ? 'no-hls' : 'hls'}:${avoidDash ? 'no-dash' : 'dash'}:`
-      + `${avoidProgressive ? 'no-progressive' : 'progressive'}`,
+  const key = `${videoId}:${preferLocal ? 'local' : forceRefresh ? 'refresh' : 'default'}:`
+    + `${avoidHls ? 'no-hls' : 'hls'}:${avoidDash ? 'no-dash' : 'dash'}:`
+    + `${avoidProgressive ? 'no-progressive' : 'progressive'}`;
+  if (options.onLookup) {
+    const joined = mpdInflight.has(key) || ['', 'refresh:', 'rich:', 'refresh:rich:', 'captions:']
+      .some(prefix => extractionInflight.has(prefix + videoId));
+    options.onLookup(joined ? 'joined' : formatCache.get(videoId)?.expires > Date.now() ? 'formats'
+      : hasCacheRedis() ? 'unknown' : 'fresh');
+  }
+  const build = dedup(mpdInflight, key,
     () => withManifestLease(videoId, preferLocal, sourceExclusions, async () => {
       try {
         signal?.throwIfAborted();
@@ -143,7 +150,7 @@ export async function buildMPD(videoId, options: {
   async function buildRemoteManifest(renew = false) {
     signal?.throwIfAborted();
     const early = !avoidDash && priority !== 'background' ? earlyMediaProbes(timing, signal) : null;
-    const info = await timing.measure('extraction', extractFormats(videoId, {
+    const info = await timing.extract(() => extractFormats(videoId, {
       onTracks: early?.start,
       signal,
       priority,
@@ -259,7 +266,7 @@ export async function buildMPD(videoId, options: {
     const selected = !avoidDash && mp4Video.length && mp4Audio.length
       ? selectDashTracks(mp4Video, mp4Audio, info.language, isLive, priority) : null;
     const plan = planSources(info.formats || [], allFmts, info.language, selected, isLive, sourceExclusions);
-    const { hlsFmt, primary, progressive } = plan;
+    const { hlsFmt } = plan;
     // A live master retains priority over ordinary file variants after the
     // sequence-addressed DVR path. Only VOD may switch on availability.
     if (isLive && hlsFmt) {
@@ -297,8 +304,11 @@ export async function buildMPD(videoId, options: {
       return isLive || mediaAvailableAt(format) <= Date.now()
         || timing.measure('availability', availability.wait(format, true));
     }
-    if (hlsFmt && winner !== 'progressive' && await eligible(hlsFmt)) {
-      const result = await publishHls(videoId, info, hlsFmt, publishTtlMs);
+    const playlist = winner === 'hls' ? plan.earlyHls : hlsFmt;
+    const progressive = winner === 'progressive' ? plan.earlyFiles : plan.progressive;
+    const primary = winner === 'progressive' ? progressive[0] : plan.primary;
+    if (playlist && winner !== 'progressive' && await eligible(playlist)) {
+      const result = await publishHls(videoId, info, playlist, publishTtlMs);
       report('hls');
       return result;
     }

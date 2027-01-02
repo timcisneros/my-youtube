@@ -49,7 +49,9 @@ function mountDashRoutes(router) {
     res.set('Cache-Control', 'no-store');
     const generation = String(req.query.generation || '');
     if (!/^[a-f0-9]{24}$/.test(generation)) return res.status(400).end();
-    const data = await completedQualities(req.params.videoId, generation);
+    const known = Number(req.query.known || 0);
+    if (!Number.isSafeInteger(known) || known < 0 || known > 32) return res.status(400).end();
+    const data = await completedQualities(req.params.videoId, generation, known);
     if (!data) return res.status(204).end();
     res.set('Content-Type', 'application/dash+xml');
     return res.send(data);

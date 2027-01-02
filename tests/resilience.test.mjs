@@ -692,6 +692,113 @@ describe('Prepared playback', () => {
     return data;
   }
 
+  it('reports opening-only media without replacing DASH or probing a partial ladder', async t => {
+    const id = 'OPENONLY001';
+    const data = deferredAlternatives(id, 150);
+    data.formats = data.formats.filter(f => !['mux720', 'hls720'].includes(f.format_id));
+    seedVod(t, id, data);
+    const request = t.mock.method(globalThis, 'fetch', async url => acceptedMedia(url));
+    assert.match(await buildMPD(id), /height="720"/);
+    assert.ok(request.mock.calls.every(c => c.arguments[0].startsWith('https://example.test/')));
+    for (const provider of ['hls', 'progressive']) {
+      assert.ok(renderPerformanceMetrics().includes('playback_opening_candidates_total{provider="' + provider + '",state="opening_only"}'));
+    }
+  });
+
+  it('inspects other masters independently and checks muxed copies before collapsing heights', async t => {
+    for (const playlist of [true, false]) {
+      const id = playlist ? 'OPENMAST001' : 'OPENCOPY001';
+      const data = deferredAlternatives(id);
+      data.formats = data.formats.filter(f => !f.format_id.startsWith(playlist ? 'mux' : 'hls'));
+      const original = data.formats.at(-1);
+      data.formats.unshift({ ...original, format_id: 'other', url: original.url + '/other', tbr: 2500,
+        ...(playlist ? {manifest_url: original.manifest_url + '?partial'} : {language: 'de'}) });
+      seedVod(t, id, data);
+      t.after(() => hlsCache.delete(id));
+      const request = t.mock.method(globalThis, 'fetch', async url => playlist
+        ? new Response('#EXTM3U\n#EXT-X-STREAM-INF:RESOLUTION=640x360\n360.m3u8\n'
+          + '#EXT-X-STREAM-INF:RESOLUTION=1280x720\n720.m3u8\n') : acceptedMedia(url));
+      const result = await buildMPD(id);
+      assert.equal(result.source.type, playlist ? 'hls' : 'progressive');
+      assert.equal(request.mock.callCount(), 1);
+      assert.equal(request.mock.calls[0].arguments[0], playlist ? original.manifest_url : original.url);
+      if (!playlist) assert.deepEqual(result.source.variants.map(v => v.id), ['mux720','mux360']);
+      request.mock.restore();
+    }
+  });
+
+  it('waits for the earliest compatible future pair and publishes HD before slower qualities', async t => {
+    const id = 'OPENLATE001';
+    const data = vod('quick', id);
+    const now = Date.now();
+    for (const f of data.formats) {
+      f.width = f.height * 2;
+      f.available_at = (now + (f.height === 360 ? 130 : f.height ? 320 : 50)) / 1000;
+    }
+    const stalled = Promise.withResolvers();
+    t.after(() => stalled.resolve());
+    seedVod(t, id, data);
+    const times = new Map();
+    t.mock.method(globalThis, 'fetch', async url => {
+      times.set(url, Date.now());
+      if (url.endsWith('/144') || url.endsWith('/480')) await stalled.promise;
+      return acceptedMedia(url);
+    });
+    const origins = [];
+    const run = () => buildMPD(id, { onLookup: source => origins.push(source) });
+    const [first, joined] = await Promise.all([run(), run()]);
+    assert.equal(first, joined);
+    assert.deepEqual(origins, ['formats', 'joined']);
+    assert.match(first, /height="360"/);
+    assert.doesNotMatch(first, /height="1080"/);
+    const generation = mpdCache.get(id).meta.generation;
+    const second = await completedQualities(id, generation, 1);
+    assert.match(second, /height="1080"/);
+    assert.match(second, /pending-qualities/);
+    assert.equal(await completedQualities(id, 'stale', 1), null);
+    stalled.resolve();
+    const final = await completedQualities(id, generation);
+    for (const height of [144, 360, 480, 1080]) assert.ok(final.includes('height="' + height + '"'));
+    assert.doesNotMatch(final, /pending-qualities/);
+    for (const f of data.formats) if (times.has(f.url)) assert.ok(times.get(f.url) >= f.available_at * 1000);
+  });
+
+  it('never probes a deferred optional worker track before availability', async t => {
+    const { earlyMediaProbes } = await import('../routes/stream/media-validation.js');
+    const { StartupTiming, recordLookupStage } = await import('../lib/startup-timing.js');
+    const timing = new StartupTiming();
+    const early = earlyMediaProbes(timing);
+    const data = vod('quick', 'PROBEONLY01', [360, 1080]);
+    data.formats[1].available_at = Date.now() / 1000 + 7;
+    const request = t.mock.method(globalThis, 'fetch', async url => acceptedMedia(url));
+    const ready = await timing.extract(async () => {
+      await Promise.resolve();
+      recordLookupStage('open', 30.4);
+      recordLookupStage('open', 10);
+      return early.start(data.formats, { duration: 60, live_status: 'not_live' });
+    });
+    recordLookupStage('open', 100);
+    assert.deepEqual(timing.lookupMs, { open: 40 });
+    assert.equal(ready, true);
+    assert.equal(request.mock.callCount(), 2);
+    assert.ok(!request.mock.calls.some(c => c.arguments[0].endsWith('/1080')));
+    early.retain();
+  });
+
+  it('starts feed prediction only for foreground trusted navigations with a suitable connection', async () => {
+    const { feedNavigation } = await import('../routes/feed-preparation.js');
+    const allowed = extra => feedNavigation(name => ({
+      'Sec-Fetch-Site': 'same-origin', 'Sec-Fetch-Dest': 'document', ...extra,
+    })[name]);
+    assert.equal(allowed({}), true);
+    assert.equal(allowed({ 'Sec-Fetch-Site': 'none' }), true);
+    assert.equal(allowed({ 'Sec-Fetch-Dest': 'empty', 'X-Playback-Feed': 'visible' }), true);
+    for (const headers of [{ 'Sec-Fetch-Site': 'cross-site' }, { 'Sec-Fetch-Dest': 'empty' },
+      { 'Sec-Fetch-Dest': 'iframe' }, { 'Save-Data': 'on' }, { ECT: '3g' }, { 'Sec-Purpose': 'prefetch' }]) {
+      assert.equal(allowed(headers), false);
+    }
+  });
+
   it('checks eligible providers together and only publishes the validated full-quality winner', async t => {
     const id = 'PLANVALID01';
     const data = deferredAlternatives(id);

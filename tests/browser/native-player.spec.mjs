@@ -5882,11 +5882,20 @@ test('a validated pair plays before delayed HD variants arrive and accepts a man
   const partial = full.replace(/<Representation id="v(?:240|720)"[\s\S]*?<\/Representation>/g, '')
     .replace('<AdaptationSet', '<SupplementalProperty schemeIdUri="urn:my-youtube:pending-qualities" value="' + generation + '"/><AdaptationSet');
   const release = Promise.withResolvers();
+  const releaseLast = Promise.withResolvers();
+  const withHD = full.replace(/<Representation id="v240"[\s\S]*?<\/Representation>/g, '')
+    .replace('<AdaptationSet', '<SupplementalProperty schemeIdUri="urn:my-youtube:pending-qualities" value="' + generation + '"/><AdaptationSet');
   let qualityUrl;
+  const counts = [];
   await page.route('**/api/stream/PLAYERTEST1/dash.mpd*', route => route.fulfill({ body: partial, contentType: 'application/dash+xml' }));
   await page.route('**/api/stream/PLAYERTEST1/qualities.mpd*', async route => {
     qualityUrl = new URL(route.request().url());
-    await release.promise;
+    counts.push(qualityUrl.searchParams.get('known'));
+    if (counts.length === 1) {
+      await release.promise;
+      return route.fulfill({ body: withHD, contentType: 'application/dash+xml' });
+    }
+    await releaseLast.promise;
     await route.fulfill({ body: full, contentType: 'application/dash+xml' });
   });
   await setPlayerContent(page, '<video id="player" playsinline muted></video>');
@@ -5906,7 +5915,7 @@ test('a validated pair plays before delayed HD variants arrive and accepts a man
   } finally {
     release.resolve();
   }
-  await expect.poll(() => page.evaluate(() => window.__player.getVariantTracks().map(t => t.height).sort())).toEqual([240, 360, 720]);
+  await expect.poll(() => page.evaluate(() => window.__player.getVariantTracks().map(t => t.height).sort())).toEqual([360, 720]);
   const before = await page.evaluate(() => {
     const player = window.__player;
     player.configure({ abr: { enabled: false } });
@@ -5915,6 +5924,10 @@ test('a validated pair plays before delayed HD variants arrive and accepts a man
   });
   await expect.poll(() => page.evaluate(() => window.__player.getActiveVariantTrack()?.height)).toBe(720);
   await page.waitForFunction(t => document.querySelector('video').currentTime > t + 0.2, before);
+  releaseLast.resolve();
+  await expect.poll(() => page.evaluate(() => window.__player.getVariantTracks().map(t => t.height).sort())).toEqual([240, 360, 720]);
+  expect(counts).toEqual(['1', '2']);
+  expect(await page.evaluate(() => window.__player.getActiveVariantTrack()?.height)).toBe(720);
 });
 
 test('native telemetry posts compositor-frame startup and seeking-to-seeked latency', async ({ page }) => {

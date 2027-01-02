@@ -179,8 +179,13 @@ per track. Concurrent waits overlap.
 When multiple equivalent copies are deferred, the earliest eligible copy
 gets priority. Combined MP4 files must also match the separate audio and
 video quality requirements. If all three representative video tracks are
-deferred, an already available intermediate AVC resolution can start a
-local VOD session while the original quality choices finish validation.
+deferred, an intermediate AVC resolution can start the same VOD session
+if its audio and video become available earlier than the original pair.
+The player requests quality updates for that generation with the number
+of known video tracks. Each partial response must increase that number.
+A delayed resolution cannot hold back a validated HD option. Updates add
+tracks without changing the current playback position or manual selection.
+Older clients requesting the generation alone still receive the final list.
 
 When an on-demand stream is deferred, the server checks for an immediately
 usable HLS or progressive alternative in the same extraction. To take
@@ -189,7 +194,12 @@ frame rates, audio language, channel layout and per-track bitrates. Only
 spare media slots can run these checks, for up to 1.2 seconds within the
 existing delay. The first validated alternative wins. If uncertain, keep
 the usual provider order. Live DVR and excluded providers keep their
-existing rules. See `playback_early_provider_total` for successful switches.
+existing rules. Compare `playback_opening_candidates_total` and
+`playback_opening_lead_ms` with `playback_early_provider_total`. The first
+two describe metadata eligibility. Only the last counts validated switches.
+An `opening_only` match cannot replace the adaptive list across incompatible
+timelines. The server checks HLS masters independently and considers
+matching MP4 copies before collapsing duplicate resolutions.
 
 If a required track still has no successful response after 400 ms and an
 outbound slot is free, the server can check one equivalent alternative.
@@ -1024,6 +1034,20 @@ effect and suppresses synthetic watch-time and player telemetry reports.
 Each tap uses a new browser context. The server cache stays intact. Use
 the same set of videos across releases and compare the prepared and
 unprepared groups separately. Keep failed attempts in the denominator.
+
+Set `PLAYER_CANARY_PAIRED=1` with at least 30 distinct VOD IDs and two
+samples per video to measure immediate taps and repeats. This disables
+synthetic predictions, leaves the cache intact and spaces distinct video
+starts at least 15 seconds apart. The configured delay applies between
+pairs. Four consecutive failures or a stream throttle end the run early.
+The coverage check requires 30 successful pairs with a fresh lookup
+followed by a prepared replay. Check `summary.byOrigin` for fresh lookups,
+joins, cached formats, prepared manifests, local files and unknowns.
+Each group reports first-frame latency, the percentage strictly under
+two seconds including failures in the denominator, heights, blocked
+starts, retries, stalls and fallbacks. Use a real iPhone to confirm PWA
+behavior. The Chromium profile only simulates the device.
+
 The local `PLAYER_FIXTURES=1` server supports `vod:PLAYERTEST1` as a
 repeatable client-only check. Its preparation state is unknown.
 

@@ -281,10 +281,12 @@ router.get('/', ensureAuth, async (req, res) => {
   // Only an existing manifest counts as prepared. A cold build may finish
   // during page rendering and be inlined, but its time still belongs to this tap.
   let startupState = manualRetry ? 'retry' : 'unprepared';
+  let startupOrigin = 'unknown';
   const predictionSource = manualRetry ? 'none'
     : claimPrediction(req.sessionID, videoId, mpdCache.get(videoId)?.expires > Date.now());
   if (!manualRetry) runWithPlaybackTrace(playbackAttemptId, () => buildMPD(videoId, {
-    onPrepared: () => { startupState = 'prepared'; },
+    onPrepared: () => { startupState = 'prepared'; startupOrigin = 'prepared'; },
+    onLookup: origin => { startupOrigin = origin; },
   })).catch(() => {});
 
   // The watch runtime already fills missing identity data. A cold oEmbed
@@ -454,6 +456,7 @@ router.get('/', ensureAuth, async (req, res) => {
       cookieOperator: canManageYouTubeCookies(req),
       playbackAttemptId,
       startupState,
+      startupOrigin: downloadedHeight && startupOrigin === 'fresh' ? 'local' : startupOrigin,
       predictionSource,
       manifestRequestTimeoutMs: PLAYER_MANIFEST_REQUEST_TIMEOUT_MS,
       deferQueuePreload: runtimeConfig.streaming.extractionConcurrency === 1,

@@ -247,9 +247,12 @@ function earlyMediaProbes(timing: StartupTiming, signal?: AbortSignal) {
     );
     if (!videos.length && !audios.length) return;
     startedAt ||= performance.now();
-    const first = startupVideoFormat(videos);
+    // Future optional qualities belong in the final selection, never in
+    // this speculative request wave. validateDash owns their timers.
+    const readyVideos = videos.filter(f => mediaAvailableAt(f) <= Date.now());
+    const first = startupVideoFormat(readyVideos);
     let lead: Promise<unknown>;
-    for (const f of [first, ...audios, ...videos]) {
+    for (const f of [first, ...audios, ...readyVideos]) {
       if (!f || pending.has(f.url)) continue;
       const controller = new AbortController();
       const requestSignal = signal ? AbortSignal.any([signal, controller.signal]) : controller.signal;
@@ -261,12 +264,12 @@ function earlyMediaProbes(timing: StartupTiming, signal?: AbortSignal) {
       pending.set(f.url, { controller, result, layout });
       if (tracks.length === 1) incrementMetric('playback_partial_probes_total', { kind: f.ext === 'mp4' ? 'video' : 'audio' });
     }
-    if (!media || !videos.length || !audios.length || hasRedis() || hasCacheRedis() || runtimeConfig.cluster.workerCount !== 1
+    if (!media || !readyVideos.length || !audios.length || hasRedis() || hasCacheRedis() || runtimeConfig.cluster.workerCount !== 1
       || !tracks.every(sourceMP4Ranges)) return;
     const accepted = (formats: typeof tracks) => Promise.any(formats.map(async f => {
       if ((await get(f))?.status !== 'ready') throw new Error('track-unavailable');
     }));
-    return Promise.all([accepted(audios), accepted(videos)]).then(() => !signal?.aborted, () => false);
+    return Promise.all([accepted(audios), accepted(readyVideos)]).then(() => !signal?.aborted, () => false);
   };
   function get(f) {
     const entry = pending.get(f.url);

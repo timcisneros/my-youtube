@@ -6243,7 +6243,7 @@
         return new Promise(function(resolve, reject) {
           attachMediaSource(self, function() {
             self._open().then(function() {
-              if (parsed.pendingQualities) self._addPendingQualities(parsed.pendingQualities);
+              if (parsed.pendingQualities) self._addPendingQualities(parsed.pendingQualities, parsed.video.length);
               self.host.emitPlayerEvent("loaded");
               self.host.emitPlayerEvent("trackschanged");
               resolve();
@@ -6253,31 +6253,36 @@
       });
     });
   };
-  NativeDashProvider.prototype._addPendingQualities = async function(generation) {
+  NativeDashProvider.prototype._addPendingQualities = async function(generation, known) {
     if (this.live || this.destroyed || !/^[a-f0-9]{24}$/.test(generation) || !/^[a-zA-Z0-9_-]{11}$/.test(this.host.videoId)) return;
     var original = this.manifestText;
     var load = this.host.loadGeneration;
     var url = "/api/stream/" + this.host.videoId + "/qualities.mpd?generation=" + generation;
     var controller = this.qualityUpdateController = new AbortController();
     try {
-      var text = await this.host.fetchText(url, null, { signal: controller.signal, timeoutMs: 15e3 });
-      if (!text || this.destroyed || this.manifestText !== original) return;
-      var parsed = parseMPD(text, new URL(url, window.location.href).href);
-      if (parsed.type !== "static" || parsed.pendingQualities || parsed.duration !== this.duration) return;
-      var ids = new Set(this.videoReps.map(function(rep2) {
-        return rep2.id;
-      }));
-      var additions = parsed.video.filter(function(rep2) {
-        return !ids.has(rep2.id) && isSupportedRepresentation(rep2);
-      });
-      if (!additions.length) return;
-      await this._probeCapabilities(additions);
-      if (this.destroyed || this.host.loadGeneration !== load || this.manifestText !== original || this.manifestRefreshPromise) return;
-      for (var rep of additions) {
-        if (capabilityPlayable(this, rep)) this.videoReps.push(rep);
+      while (known > 0 && known <= 32 && !controller.signal.aborted) {
+        var text = await this.host.fetchText(url + "&known=" + known, null, { signal: controller.signal, timeoutMs: 3e4 });
+        if (!text || this.destroyed || this.manifestText !== original || this.host.loadGeneration !== load) return;
+        var parsed = parseMPD(text, new URL(url, window.location.href).href);
+        if (parsed.type !== "static" || parsed.duration !== this.duration || parsed.video.length <= known || parsed.pendingQualities && parsed.pendingQualities !== generation) return;
+        known = parsed.video.length;
+        var ids = new Set(this.videoReps.map(function(rep2) {
+          return rep2.id;
+        }));
+        var additions = parsed.video.filter(function(rep2) {
+          return !ids.has(rep2.id) && isSupportedRepresentation(rep2);
+        });
+        if (additions.length) {
+          await this._probeCapabilities(additions);
+          if (this.destroyed || this.host.loadGeneration !== load || this.manifestText !== original || this.manifestRefreshPromise) return;
+          for (var rep of additions) {
+            if (capabilityPlayable(this, rep)) this.videoReps.push(rep);
+          }
+          this.videoReps.sort(compareVideoReps);
+          this.host.emitPlayerEvent("trackschanged");
+        }
+        if (!parsed.pendingQualities) return;
       }
-      this.videoReps.sort(compareVideoReps);
-      this.host.emitPlayerEvent("trackschanged");
     } catch (ignore) {
     } finally {
       this.qualityUpdateController = null;

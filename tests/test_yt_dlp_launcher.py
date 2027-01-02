@@ -209,6 +209,22 @@ class LauncherTests(unittest.TestCase):
             frame = launcher['track_hint']('v', [v, a, extra], ranges, {'duration': 45, 'live_status': 'not_live'})
             self.assertEqual(len(json.loads(frame)), 3)
 
+    def test_complete_ready_pair_preserves_deferred_optional_video_without_authorizing_a_partial(self):
+        v = dict(ext='mp4', format_id='137', vcodec='avc1', acodec='none', height=1080,
+                 tbr=2000, filesize=99, url='https://a.googlevideo.com/video')
+        a = dict(ext='m4a', format_id='140', acodec='mp4a', vcodec='none', filesize=50,
+                 tbr=128, language='it', url='https://a.googlevideo.com/audio')
+        later = dict(v, height=720, format_id='136', available_at=time.time() + 9)
+        ranges = {(key, size): ('0-1', '2-3') for key, size in [('137', '99'), ('136', '99'), ('140', '50')]}
+        media = {'duration': 45, 'live_status': 'not_live'}
+        hint = launcher['track_hint']
+        frame = json.loads(hint('v', [v, a, later], ranges, media))
+        self.assertEqual(frame[3], media)
+        self.assertEqual(frame[2][-1]['available_at'], later['available_at'])
+        self.assertIsNone(hint('v', [later], ranges, partial=True))
+        self.assertIsNone(hint('v', [later, a], ranges, media))
+        self.assertEqual(len(json.loads(hint('v', [v, a, later], ranges))[2]), 2)
+
     def test_media_projection_keeps_storyboards_and_fallbacks(self):
         project = launcher['compact_format']
         storyboard = dict(protocol='mhtml', rows=4, columns=6, fragments=[{'url': 'sheet', 'duration': 5}])

@@ -14,6 +14,7 @@ and fails when configured latency or reliability budgets are exceeded.
 
 Optional environment:
   PLAYER_CANARY_SAMPLES=2
+  PLAYER_CANARY_PAIRED=1 (30+ distinct VODs, immediate cold tap and repeat per video)
   PLAYER_CANARY_TAP=1 (use a phone viewport and real tap, no autoplay override)
   PLAYER_CANARY_OBSERVE_MS=3000
   PLAYER_CANARY_SPACING_MS=12000
@@ -78,6 +79,7 @@ function summarize(values) {
   const finite = values.filter(Number.isFinite);
   return {
     count: finite.length,
+    meanMs: finite.length ? Number((finite.reduce((a, b) => a + b, 0) / finite.length).toFixed(2)) : null,
     p50Ms: percentile(finite, 0.5),
     p95Ms: percentile(finite, 0.95),
     maxMs: finite.length ? Number(Math.max(...finite).toFixed(2)) : null,
@@ -172,7 +174,12 @@ if (!videoSpecs.length) throw new Error('Set PLAYER_CANARY_VIDEO_IDS to at least
 
 const samplesPerVideo = Math.floor(finiteNumber('PLAYER_CANARY_SAMPLES', 2, 1, 100));
 const timeoutMs = finiteNumber('PLAYER_CANARY_TIMEOUT_MS', 90_000, 5_000, 300_000);
-const tapMode = process.env.PLAYER_CANARY_TAP === '1';
+const paired = process.env.PLAYER_CANARY_PAIRED === '1';
+const tapMode = paired || process.env.PLAYER_CANARY_TAP === '1';
+if (paired && (samplesPerVideo !== 2 || videoSpecs.length < 30 || videoSpecs.some(v => v.category !== 'vod')
+  || new Set(videoSpecs.map(v => v.videoId)).size !== videoSpecs.length)) {
+  throw new Error('Paired runs require two samples each of at least 30 distinct VODs');
+}
 const observeMs = finiteNumber('PLAYER_CANARY_OBSERVE_MS', tapMode ? 3000 : 0, 0, 120000);
 const spacingMs = finiteNumber('PLAYER_CANARY_SPACING_MS', tapMode ? 12000 : 0, 0, 300000);
 const budgets = {
@@ -257,15 +264,19 @@ async function runSample(browser, spec, sampleNumber) {
     page.setDefaultTimeout(timeoutMs);
     if (tapMode) {
       // A test must not create a real iPhone measurement or update watch time.
-      await page.addInitScript(() => {
+      await page.addInitScript(disablePredictions => {
         Object.defineProperty(navigator, 'standalone', { value: true });
-        const synthetic = url => /^\/api\/(?:player-events|watch-time\/)/.test(new URL(url, location.href).pathname);
+        const synthetic = url => {
+          const pathname = new URL(url, location.href).pathname;
+          return /^\/api\/(?:player-events|watch-time\/)/.test(pathname)
+            || (disablePredictions && pathname === '/watch/prepare');
+        };
         const beacon = navigator.sendBeacon.bind(navigator);
         navigator.sendBeacon = (url, data) => synthetic(url) || beacon(url, data);
         const send = window.fetch.bind(window);
         window.fetch = (url, init) => synthetic(url?.url || url)
           ? Promise.resolve(Response.json({ ok: true })) : send(url, init);
-      });
+      }, paired);
       const feed = await page.goto(new URL('/playlists', baseUrl).href);
       if (!feed?.ok() || new URL(page.url()).pathname !== '/playlists') throw new Error('Guest playlist unavailable');
       await page.evaluate(id => {
@@ -327,6 +338,11 @@ async function runSample(browser, spec, sampleNumber) {
     }, tapMode, { timeout: timeoutMs });
 
     const initialTime = await page.evaluate(() => document.querySelector('video')?.currentTime);
+    const initial = await page.evaluate(() => ({
+      firstHeight: document.querySelector('video')?.videoHeight || 0,
+      blocked: Boolean(document.querySelector('.player-start-play')),
+    }));
+    Object.assign(result, initial);
     if (observeMs) await page.waitForTimeout(observeMs);
     const browserState = await page.evaluate(({ tap, responseMs }) => {
       const navigation = performance.getEntriesByType('navigation')[0];
@@ -378,15 +394,20 @@ async function runSample(browser, spec, sampleNumber) {
     if (result.fatalError) throw new Error(result.fatalError);
     result.success = true;
   } catch (error) {
-    if (tapMode) result.startupState = await context.pages()[0]?.evaluate(
-      () => window.__playerBootstrap?.startupState || 'unknown',
-    ).catch(() => 'unknown') || 'unknown';
     result.error = String(error?.message || error).slice(0, 500);
   } finally {
+    if (tapMode) {
+      const page = context.pages()[0];
+      if (page) Object.assign(result, await page.evaluate(() => ({
+        startupOrigin: window.__playerBootstrap?.startupOrigin || 'unknown',
+        startupState: window.__playerBootstrap?.startupState || 'unknown',
+        predictionSource: window.__playerBootstrap?.predictionSource || 'none',
+      })).catch(() => ({})));
+    }
     if (guest) await context.request.post(new URL('/auth/logout', baseUrl).href, {
       headers: { Origin: baseUrl.origin }, maxRedirects: 0, timeout: 5000,
     }).catch(() => {});
-    await context.close();
+    await context.close().catch(() => {});
   }
   return result;
 }
@@ -408,14 +429,25 @@ try {
     ...(executablePath ? { executablePath } : {}),
     args: tapMode ? [] : ['--autoplay-policy=no-user-gesture-required'],
   });
-  for (const spec of videoSpecs) {
+  let nextPairAt = 0;
+  videos: for (const spec of videoSpecs) {
     for (let sample = 1; sample <= samplesPerVideo; sample++) {
-      if (results.length && spacingMs) await new Promise(resolve => setTimeout(resolve, spacingMs));
+      if (results.length && spacingMs && (!paired || sample === 1)) await new Promise(resolve => setTimeout(resolve, spacingMs));
+      if (paired && sample === 1) {
+        const remaining = nextPairAt - performance.now();
+        if (remaining > 0) await new Promise(resolve => setTimeout(resolve, remaining));
+        nextPairAt = performance.now() + 15_000;
+      }
       const result = await runSample(browser, spec, sample);
       results.push(result);
       if (tapMode && metricsToken) sampleMemory(await readMetrics(baseUrl, metricsToken));
       process.stdout.write(`${result.success ? 'PASS' : 'FAIL'} ${spec.category}:${spec.videoId} sample=${sample}`
-        + ` firstFrame=${result.firstFrameMs ?? '-'}ms provider=${result.provider || '-'}\n`);
+        + ` origin=${result.startupOrigin || result.startupState} firstFrame=${result.firstFrameMs ?? '-'}ms provider=${result.provider || '-'}\n`);
+      if (paired && (result.streamErrors.some(error => error.includes('HTTP 429'))
+        || (results.length >= 4 && results.slice(-4).every(r => !r.success)))) {
+        process.stderr.write('Stopping paired samples after throttling or repeated failures.\n');
+        break videos;
+      }
     }
   }
 } finally {
@@ -430,22 +462,33 @@ try {
   }
 }
 
-const summary = {
-  tapMode, observeMs, spacingMs,
-  maxSampledRssMiB: rssSamples.length ? Math.max(...rssSamples) : null,
-  byPreparation: Object.fromEntries(['unprepared','prepared','unknown'].map(state => {
-    const group = results.filter(result => state === 'unknown'
-      ? !['prepared','unprepared'].includes(result.startupState) : result.startupState === state);
+function groupStarts(results, key, states) {
+  return Object.fromEntries([...states, 'unknown'].map(state => {
+    const group = results.filter(r => state === 'unknown' ? !states.includes(r[key]) : r[key] === state);
+    const under = group.filter(r => r.success && r.firstFrameMs > 0 && r.firstFrameMs < 2000).length;
     return [state, {
       attempts: group.length, failures: group.filter(r => !r.success).length,
       withinTwoSeconds: group.filter(r => r.success && r.firstFrameMs > 0 && r.firstFrameMs <= 2000).length,
-      firstFrame: summarize(group.map(r => r.firstFrameMs)),
+      underTwoSeconds: under, underTwoPercent: group.length ? Number((under * 100 / group.length).toFixed(1)) : null,
+      firstFrame: summarize(group.filter(r => r.success).map(r => r.firstFrameMs)),
       startupBuffer: summarize(group.map(r => r.startupBufferMs)),
       retries: group.reduce((n,r) => n + (r.mediaFetchRetryCount || 0), 0),
       rebuffers: group.reduce((n,r) => n + (r.rebufferCount || 0), 0),
+      blocked: group.filter(r => r.blocked).length, fallbacks: group.filter(r => r.fallback).length,
+      initialHeights: group.map(r => r.firstHeight ?? null),
       heights: group.map(r => r.activeHeight ?? null),
     }];
-  })),
+  }));
+}
+
+const summary = {
+  tapMode, paired, observeMs, spacingMs,
+  maxSampledRssMiB: rssSamples.length ? Math.max(...rssSamples) : null,
+  byPreparation: groupStarts(results, 'startupState', ['unprepared', 'prepared']),
+  byOrigin: groupStarts(results, 'startupOrigin', ['fresh', 'joined', 'formats', 'local', 'prepared']),
+  matchedPairs: videoSpecs.filter(spec => results.some(r => r.videoId === spec.videoId
+    && r.sample === 1 && r.startupOrigin === 'fresh' && r.success)
+    && results.some(r => r.videoId === spec.videoId && r.sample === 2 && r.startupOrigin === 'prepared' && r.success)).length,
   documentResponse: summarize(results.map(result => result.documentResponseMs)),
   domContentLoaded: summarize(results.map(result => result.domContentLoadedMs)),
   manifestReady: summarize(results.map(result => result.manifestReadyMs)),
@@ -463,6 +506,7 @@ const serverMetrics = Object.fromEntries([
   'player_video_startup_ms',
 ].map(name => [name, histogramDelta(metricsBefore, metricsAfter, name)]));
 const failures = [];
+if (paired && summary.matchedPairs < 30) failures.push('pairedCoverage');
 if (results.some(r => r.success && r.activeHeight < budgets.minHeight)) failures.push('quality');
 if (results.some(r => r.rebufferCount > budgets.maxRebuffers)) failures.push('rebuffer');
 if (results.some(r => r.mediaFetchRetryCount > budgets.maxRetries)) failures.push('retries');

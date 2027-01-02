@@ -118,8 +118,13 @@ watch entry. An in-progress lookup counts as unprepared. The metric covers
 same-tab selections that reached a moving frame. Check startup timeouts and
 fatal errors in `player_events_total` alongside it.
 
-On an idle single-worker server, opening a list can prepare one of up to
-eight nearby videos. Resume progress, channel preferences and recent viewing
+On an idle single-worker server, Today and Explore can begin ranking the
+first four displayed cards while the server renders the feed. This uses
+the same interruptible slot and quotas as the browser. A document request
+must be a direct or same-origin navigation without a prefetch, Save-Data
+or slow-network signal. In-app navigation also checks visibility and
+connectivity. Once a list renders, the browser can rank up to eight
+nearby videos. Resume progress, channel preferences and recent viewing
 guide the choice without reordering the list. A press can replace a guess
 from the same session when capacity permits. Preparation uses the existing
 speculative quota and respects Data Saver, network speed and server pressure.
@@ -175,6 +180,12 @@ data with play intent and the first moving frame. Missing measurements remain
 null. Failed starts and early exits have separate outcomes. Associate
 these events only when a client report arrives. The aggregate histograms
 `playback_startup_stage_ms` and `player_startup_stage_ms` omit attempt IDs.
+
+The server log's optional `lookupMs` records extraction slot wait, cold
+or reused worker pipe time, worker setup and the stages completed before
+the manifest was ready. A missing stage may still be running. A pipe
+measurement includes worker processing. A queued tap skips speculative
+worker warmup, and the worker initializes renewal options only on demand.
 
 `playback_worker_duration_ms` measures the full quick and standard calls.
 `playback_worker_stage_ms` includes initialization (`initialize`), page and

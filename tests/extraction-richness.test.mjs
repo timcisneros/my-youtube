@@ -105,6 +105,9 @@ describe('extraction richness tiers', () => {
         if (id === 'invalid') tracks[0].format_id = '../123';
         if (id === 'drm') tracks[1].has_drm = true;
         if (id === 'deferred') tracks[1].available_at = Date.now() / 1000 + 60;
+        if (id === 'onlyLater') tracks[1].available_at = Date.now() / 1000 + 5;
+        if (id === 'optional') tracks.push({ ...tracks[1], format_id: '136', height:720,
+          url:'https://a.googlevideo.com/720', available_at: Date.now() / 1000 + 5 });
         if (id === 'dimensions') tracks[1].width = 'invalid';
         const media = { live_status: id === 'live' ? 'is_live' : 'not_live', duration: id === 'zero' ? 0 : 30 };
         const line = JSON.stringify(['tracks', id, tracks, media]);
@@ -113,13 +116,13 @@ describe('extraction richness tiers', () => {
       });
     `]);
     try {
-      for (const id of ['valid', 'duplicate', 'invalid', 'drm', 'deferred', 'dimensions', 'live', 'zero']) {
+      for (const id of ['valid', 'duplicate', 'invalid', 'drm', 'deferred', 'onlyLater', 'optional', 'dimensions', 'live', 'zero']) {
         const frames = [];
         const data = await worker.extract(id, '', 3000, undefined, true, (_, media) => frames.push(media));
         assert.deepEqual(JSON.parse(data), { id });
         // Ineligible tracks must not trigger even a provisional media request.
-        if (id === 'drm' || id === 'deferred') assert.deepEqual(frames, []);
-        else assert.deepEqual(frames, [id === 'valid' ? { duration: 30, live_status: 'not_live' } : undefined]);
+        if (id === 'drm' || id === 'deferred' || id === 'onlyLater') assert.deepEqual(frames, []);
+        else assert.deepEqual(frames, [id === 'valid' || id === 'optional' ? { duration: 30, live_status: 'not_live' } : undefined]);
       }
     } finally { worker.stop(); }
   });

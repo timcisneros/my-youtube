@@ -1,3 +1,4 @@
+import { recordLookupStage } from './startup-timing.js';
 import { spawn, type ChildProcessByStdio } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import type { Readable, Writable } from 'node:stream';
@@ -27,9 +28,11 @@ function validMedia(media, tracks) {
       && [t.width, t.asr].every(value => value == null || Number.isSafeInteger(value)));
 }
 
-function validHint(track) {
+function validHint(track, allowDeferred: boolean, now: number) {
   if (typeof track?.url !== 'string' || typeof track.format_id !== 'string') return false;
-  if (!mediaOrigin(track.url) || track.has_drm || Number(track.available_at || 0) > Date.now() / 1000) return false;
+  if (!mediaOrigin(track.url) || track.has_drm) return false;
+  if (track.available_at != null && (!Number.isFinite(track.available_at)
+    || (track.available_at > now && (!allowDeferred || track.ext !== 'mp4' || track.available_at > now + 15)))) return false;
   return (track.ext === 'mp4' && track.acodec === 'none' && /^avc1/.test(track.vcodec))
     || (track.ext === 'm4a' && track.vcodec === 'none' && /^mp4a/.test(track.acodec));
 }
@@ -136,8 +139,10 @@ class PlaybackWorker {
   extract(id: string, cookies: string, timeoutMs: number, signal?: AbortSignal, renew = false,
     onTracks?: TrackListener): Promise<Buffer | null> {
     if (this.pending || signal?.aborted || timeoutMs <= 0) return Promise.resolve(null);
+    const cold = !this.child;
+    const before = performance.now();
     this.start();
-    return new Promise(resolve => {
+    return new Promise<Buffer | null>(resolve => {
       const abort = () => this.stop();
       const timer = setTimeout(abort, timeoutMs);
       signal?.addEventListener('abort', abort, { once: true });
@@ -174,11 +179,16 @@ class PlaybackWorker {
             throw new Error('Unexpected partial track');
           }
           if (partial) partials.add(tracks[0]?.ext);
-          if ((partial || kind === 'tracks') && video === id && Array.isArray(tracks)
-              && tracks.length <= 32 && tracks.every(validHint)) {
+          const now = Date.now() / 1000;
+          const bounded = Array.isArray(tracks) && tracks.length <= 32;
+          const publishable = !partial && bounded && tracks.every(Boolean) && validMedia(media, tracks);
+          const allowDeferred = publishable
+            && tracks.some(t => t.ext === 'mp4' && (t.available_at || 0) <= now)
+            && tracks.some(t => t.ext === 'm4a' && (t.available_at || 0) <= now);
+          if ((partial || kind === 'tracks') && video === id && bounded
+              && tracks.every(track => validHint(track, allowDeferred, now))) {
             // Three-element messages are speculative, including all messages
             // from older workers. Only the complete VOD list carries duration.
-            const publishable = !partial && validMedia(media, tracks);
             if (!partial) incrementMetric('playback_selection_total', { result: publishable ? 'complete' : 'provisional' });
             void Promise.resolve(onTracks(tracks, publishable
               ? { duration: media.duration, live_status: media.live_status } : undefined)).catch(() => {});
@@ -186,7 +196,7 @@ class PlaybackWorker {
         };
       }
       this.child!.stdin.write(JSON.stringify(request) + '\n');
-    });
+    }).finally(() => recordLookupStage(cold ? 'coldPipe' : 'warmPipe', performance.now() - before));
   }
 }
 

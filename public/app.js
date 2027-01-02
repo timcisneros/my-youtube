@@ -1862,6 +1862,13 @@ function initPageRefresh() {
     try {
       var fetchOpts = { headers: { 'Accept': 'text/html' } };
       if (controller) fetchOpts.signal = controller.signal;
+      var network = navigator.connection;
+      if (!options.suppressLoadingBar && targetUrl.origin === location.origin
+          && (targetUrl.pathname === '/' || targetUrl.pathname === '/explore')
+          && !document.hidden && navigator.onLine && !document.getElementById('player')
+          && !(network && (network.saveData || /^(slow-2g|2g|3g)$/.test(network.effectiveType)))) {
+        fetchOpts.headers['X-Playback-Feed'] = 'visible';
+      }
       var res = await fetch(href, fetchOpts);
       if (seq !== navigationSeq) return;
       var authRedirect = authenticationRedirectUrl(res);

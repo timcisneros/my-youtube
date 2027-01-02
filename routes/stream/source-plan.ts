@@ -2,8 +2,8 @@ import { isYouTubeCdnUrl } from '../../extractors.js';
 import { isHlsVideoFormat } from '../../lib/extraction-richness.js';
 import { readBodyBounded } from '../../lib/bounded-fetch.js';
 import { verificationDeadline } from '../../lib/playback-availability.js';
-import { incrementMetric } from '../../lib/performance-metrics.js';
-import { type StreamFormat, mediaAvailableAt, earliestCopy, progressiveFormatScore, selectProgressiveFormats } from './stream-selection.js';
+import { incrementMetric, observeMetric } from '../../lib/performance-metrics.js';
+import { type StreamFormat, mediaAvailableAt, earliestCopy, startupVideoFormat, progressiveFormatScore, selectProgressiveFormats } from './stream-selection.js';
 import { validateDirectMP4Source } from './media-validation.js';
 import { fetchWithConnTimeout, getOutboundMediaState, sanitizeHeaders, selectBestHlsFormat } from './shared.js';
 import { PREFIX_BYTES } from './startup-bytes.js';
@@ -19,17 +19,35 @@ function matchesAudio(format: StreamFormat, audio: StreamFormat) {
     && !/dub|description|descriptive|drc|damaged|missing pot/i.test([audio.format_note, format.format_note].join(' '));
 }
 
-// A faster provider may only take priority if it covers the entire selected
-// ladder with the same audio. Unknown per-track bitrates are inconclusive.
-function covers(ladder: Ladder, variants: StreamFormat[], now: number) {
+function matchesVideo(f: StreamFormat, v: StreamFormat) {
+  return !v.has_drm && /^avc1/i.test(v.vcodec) && v.height > 0 && (v.vbr || v.tbr) > 0
+    && f.height === v.height && f.width === v.width && f.fps === v.fps
+    && f.dynamic_range === v.dynamic_range && f.vcodec === v.vcodec && Number(f.vbr) >= Number(v.vbr || v.tbr);
+}
+
+// Measure a single opening rendition separately from the complete replacement.
+// A native URL reload or a switch between independent timelines is not seamless.
+// No probes, URLs or unbounded labels for diagnostic-only candidates.
+function assess(ladder: Ladder, variants: StreamFormat[], now: number) {
   const audio = ladder.audios[0];
-  if (!audio || !variants.length || !ladder.videos.length) return false;
-  if (!variants.every(f => !f.has_drm && f.url?.startsWith('https://')
-    && mediaAvailableAt(f) <= now && matchesAudio(f, audio))) return false;
-  return !audio.has_drm && ladder.videos.every(v => !v.has_drm && /^avc1/i.test(v.vcodec) && v.height > 0
-    && (v.vbr || v.tbr) > 0 && variants.some(f => f.height === v.height && f.width === v.width
-      && f.fps === v.fps && f.dynamic_range === v.dynamic_range && f.vcodec === v.vcodec
-      && Number(f.vbr) >= Number(v.vbr || v.tbr)));
+  const first = startupVideoFormat(ladder.videos);
+  if (!first || !audio || audio.has_drm || !variants.length) return { state: 'absent' };
+  const safe = variants.filter(f => !f.has_drm && f.url?.startsWith('https://')
+    && !/damaged|missing pot/i.test(f.format_note || ''));
+  const matched = safe.filter(f => matchesAudio(f, audio));
+  const opening = matched.filter(f => matchesVideo(f, first));
+  if (!opening.length) return { state: !safe.length ? 'unsafe' : !matched.length ? 'audio' : 'video' };
+  const at = Math.min(...opening.map(mediaAvailableAt));
+  const complete = matched.length === variants.length && matched.every(f => mediaAvailableAt(f) <= now)
+    && ladder.videos.every(v => matched.some(f => matchesVideo(f, v)));
+  return { state: complete ? 'complete' : at <= now ? 'opening_only' : 'deferred', at };
+}
+
+function recordOpening(provider: Provider, result: ReturnType<typeof assess>, now: number, readyAt: number) {
+  incrementMetric('playback_opening_candidates_total', { provider, state: result.state });
+  if (result.at !== undefined) {
+    observeMetric('playback_opening_lead_ms', Math.max(0, readyAt - Math.max(result.at, now)), { provider });
+  }
 }
 
 export function planSources(formats, direct, language, dash: Ladder | null, live: boolean,
@@ -46,19 +64,55 @@ export function planSources(formats, direct, language, dash: Ladder | null, live
   const readyAt = live ? 0 : dash ? Math.max(available(dash.videos), available(dash.audios))
     : mediaAvailableAt(hlsFmt || primary || {});
   const now = Date.now();
+  let earlyHls = hlsFmt;
+  let earlyFiles = progressive;
   if (readyAt > now && !live) {
     const hls = hlsFmt && formats.filter(f => isHlsVideoFormat(f)
       && (f.manifest_url || f.url) === (hlsFmt.manifest_url || hlsFmt.url));
-    if (dash && hls && covers(dash, hls, now)) alternatives.push('hls');
+    if (dash && !exclusions.avoidHls) {
+      // Several independent masters can advertise the same top resolution.
+      // Check each as a unit. Never assemble a playlist across masters.
+      const masters = new Map<string, StreamFormat[]>();
+      for (const f of formats.filter(isHlsVideoFormat)) {
+        const key = f.manifest_url || f.url;
+        if (!masters.has(key)) masters.set(key, []);
+        masters.get(key).push(f);
+      }
+      let best = assess(dash, hls || [], now);
+      for (const group of masters.values()) {
+        if (best.state === 'complete') break;
+        const result = assess(dash, group, now);
+        if (result.state === 'complete') earlyHls = selectBestHlsFormat(group, language);
+        if (result.state === 'complete' || (result.at ?? Infinity) < (best.at ?? Infinity)) best = result;
+      }
+      recordOpening('hls', best, now, readyAt);
+      if (best.state === 'complete') alternatives.push('hls');
+    }
     const preferred = dash || (hls && { videos: hls, audios: [hlsFmt] });
-    if (preferred && progressive.every(f => f.ext === 'mp4')
-      && covers(preferred, progressive, now)) alternatives.push('progressive');
+    if (preferred && !exclusions.avoidProgressive) {
+      // Ranking one file per height can hide a matching original-language
+      // copy behind a larger dub. Filter before collapsing duplicates.
+      const audio = preferred.audios[0];
+      const files = direct.filter(f => f.ext === 'mp4' && f.vcodec && f.vcodec !== 'none'
+        && f.acodec && f.acodec !== 'none');
+      const result = assess(preferred, files, now);
+      const eligible = audio ? selectProgressiveFormats(files.filter(f => !f.has_drm && f.url?.startsWith('https://')
+        && mediaAvailableAt(f) <= now && matchesAudio(f, audio)
+        && preferred.videos.some(v => matchesVideo(f, v)))) : [];
+      const original = progressive.every(f => f.ext === 'mp4') && assess(preferred, progressive, now).state === 'complete';
+      const complete = original || assess(preferred, eligible, now).state === 'complete';
+      if (complete) {
+        earlyFiles = original ? progressive : eligible;
+        alternatives.push('progressive');
+      }
+      recordOpening('progressive', complete ? { state: 'complete', at: now } : result, now, readyAt);
+    }
   }
-  return { readyAt, hlsFmt, progressive, primary, alternatives, dash };
+  return { readyAt, hlsFmt, progressive, primary, alternatives, dash, earlyHls, earlyFiles };
 }
 
 async function validatePlaylist(plan: ReturnType<typeof planSources>, signal: AbortSignal, timeout: number) {
-  const f = plan.hlsFmt;
+  const f = plan.earlyHls;
   const url = f.manifest_url || f.url;
   if (!url.startsWith('https://') || !isYouTubeCdnUrl(url)) return false;
   const response = await fetchWithConnTimeout(url, {
@@ -94,7 +148,7 @@ export async function checkAlternatives(plan: ReturnType<typeof planSources>, si
       const controller = controllers[i];
       const probe = signal ? AbortSignal.any([signal, controller.signal]) : controller.signal;
       const ready = kind === 'hls' ? await validatePlaylist(plan, probe, timeout)
-        : await validateDirectMP4Source(plan.primary, PREFIX_BYTES, timeout, probe) === 'ready';
+        : await validateDirectMP4Source(plan.earlyFiles[0], PREFIX_BYTES, timeout, probe) === 'ready';
       probe.throwIfAborted();
       if (!ready) throw new Error('source-not-validated');
       return kind;

@@ -1,3 +1,4 @@
+import { recordLookupStage } from './startup-timing.js';
 import { incrementMetric, observeMetric } from './performance-metrics.js';
 import { playbackWorker, type TrackListener } from './playback-worker.js';
 import { runtimeConfig } from './runtime-config.js';
@@ -104,7 +105,9 @@ async function extractViaYtdlp(
   let shouldRefreshCookies = false;
   let usedBrowserCookies = false;
   let workerMode: 'standard' | 'quick' | undefined;
+  const queuedAt = performance.now();
   const rawResult = await withSlot(async () => {
+    recordLookupStage('slot', performance.now() - queuedAt);
     let stdout: Buffer | undefined;
     let initialArgs = ytdlpArgs();
     if (browserAuthPreferredUntil > Date.now()) {
@@ -137,6 +140,7 @@ async function extractViaYtdlp(
           videoId, args[args.indexOf('--cookies') + 1], Math.min(initialTimeout, options.renewVod ? 25_000 : 12_000),
           options.signal, options.renewVod, options.onTracks,
         ));
+        recordLookupStage(fast ? mode : 'workerMiss', performance.now() - started);
         observeMetric('playback_worker_duration_ms', performance.now() - started, { mode, result: fast ? 'success' : 'miss' });
         if (fast) {
           workerMode = mode;
@@ -144,6 +148,7 @@ async function extractViaYtdlp(
         }
         if (!canAttempt(options) || verificationDeadline(session)) return null;
       }
+      const cliStarted = performance.now();
       const result = await withYtdlpCookieSnapshot(initialArgs, args => execFileAsync(YTDLP_BIN, [
         ...args, ...requestArgs, ...YOUTUBE_INCOMPLETE_LIVE_FORMAT_ARGS, ...captionArgs, '-j', '--', videoId
       ], {
@@ -153,6 +158,7 @@ async function extractViaYtdlp(
         env: { ...process.env, MY_YOUTUBE_PLAYBACK_JSON: '1' },
         timeout: remainingTimeout(options, initialTimeout), signal: options.signal, maxBuffer: 50 * 1024 * 1024, encoding: 'buffer',
       }));
+      recordLookupStage('cli', performance.now() - cliStarted);
       if (result.stderr.length) console.warn(`[${logTag} ${videoId}]`, result.stderr.toString().trim());
       stdout = result.stdout;
       usedBrowserCookies = initialUsedBrowserCookies;
@@ -260,10 +266,13 @@ async function extractViaYtdlp(
             if (profile.hintReasons.includes(reason)) incrementMetric('playback_hint_reason_total', { reason, mode: workerMode });
           }
         }
-        for (const stage of ['extract', 'open', 'cpu', 'initialize', 'initial', 'player', 'read', 'embedded', 'formats', 'runtime', 'tracks', 'compact']) {
-          if (Number.isFinite(profile?.[stage])) observeMetric('playback_worker_stage_ms', profile[stage], { mode: workerMode, stage });
+        for (const stage of ['setup', 'extract', 'open', 'cpu', 'initialize', 'initial', 'player', 'read', 'embedded', 'formats', 'runtime', 'tracks', 'compact']) {
+          if (!Number.isFinite(profile?.[stage])) continue;
+          recordLookupStage(stage, profile[stage]);
+          observeMetric('playback_worker_stage_ms', profile[stage], { mode: workerMode, stage });
         }
         delete result._workerProfile;
+        recordLookupStage('parse', performance.now() - started);
         observeMetric('playback_worker_stage_ms', performance.now() - started, { mode: workerMode, stage: 'parse' });
         observeMetric('playback_worker_response_bytes', rawResult.length, { mode: workerMode });
       }
