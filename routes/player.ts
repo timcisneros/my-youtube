@@ -502,8 +502,10 @@ router.post('/prepare', ensureAuth, async (req, res) => {
     if (!await requestAdmission.consume('prediction', req.sessionID, 3, 0.25)) {
       return res.set('X-Playback-Preparation', 'limited').status(204).end();
     }
-    // A missing signal store should leave the original center-card strategy usable.
-    videoId = await selectPrediction(db, req.session.userId, cards).catch(() => videoId);
+    // Spend the one speculative slot on a choice that still needs work.
+    // A previously prepared top-ranked card must not hide the next choice.
+    videoId = await selectPrediction(db, req.session.userId, cards,
+      id => mpdCache.get(id)?.expires > Date.now()).catch(() => videoId);
     if (!videoId) return res.set('X-Playback-Preparation', 'skipped').status(204).end();
     res.set('X-Playback-Video', videoId);
   }

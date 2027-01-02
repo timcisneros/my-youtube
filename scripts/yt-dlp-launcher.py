@@ -290,17 +290,17 @@ class PlaybackRuntime:
         provider._run_js_runtime = execute
 
     def warm(self, opts):
+        cache = configure_player_cache()
+        # Use one disposable downloader for both executable discovery and
+        # public player compilation. Request-specific jars are created later.
         with PlaybackDL(dict(opts), auto_init=False) as ydl:
             self.reuse_node_version(ydl)
-        cache = configure_player_cache()
-        if not cache:
-            return
-        directory, section = cache
-        latest = max((directory / section).glob('player,3A*.json'), key=lambda p: p.stat().st_mtime, default=None)
-        if not latest:
-            return
-        with yt_dlp.YoutubeDL(dict(opts), auto_init=False) as ydl:
-            self.reuse_node_version(ydl)
+            if not cache:
+                return
+            directory, section = cache
+            latest = max((directory / section).glob('player,3A*.json'), key=lambda p: p.stat().st_mtime, default=None)
+            if not latest:
+                return
             ie = PlaybackIE()
             ydl.add_info_extractor(ie)
             ie.initialize()

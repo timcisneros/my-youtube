@@ -23,7 +23,8 @@ export function predictionCandidates(input: unknown): Candidate[] {
 
 // Only score cards near this viewport. The feed order and the user's history
 // are read-only. Prefer an explicit intent to resume over channel affinity.
-export async function selectPrediction(db: typeof playbackDatabase, userId: string, cards: Candidate[]) {
+export async function selectPrediction(db: typeof playbackDatabase, userId: string, cards: Candidate[],
+  prepared: (id: string) => boolean = () => false) {
   const ids = cards.map(card => card.videoId);
   const [meta, progress, history] = await Promise.all([
     db.getThumbnailMetadata(ids), db.getWatchTimes(userId, ids), db.getExploreWatchTimes(userId, 90, 32),
@@ -44,6 +45,8 @@ export async function selectPrediction(db: typeof playbackDatabase, userId: stri
   }
   let selected = '';
   let best = -Infinity;
+  let cached = '';
+  let bestCached = -Infinity;
   for (const { videoId, channelId } of candidates) {
     const status = meta.liveStatuses[videoId];
     const watch = progress[videoId];
@@ -61,12 +64,17 @@ export async function selectPrediction(db: typeof playbackDatabase, userId: stri
         (behavior.clicks + 2 * behavior.returns - 2 * behavior.bounces) / behavior.impressions));
     }
     // Preserve the client's center-first order on ties, including new accounts.
-    if (score > best) {
+    if (prepared(videoId)) {
+      if (score > bestCached) {
+        cached = videoId;
+        bestCached = score;
+      }
+    } else if (score > best) {
       selected = videoId;
       best = score;
     }
   }
-  return selected;
+  return selected || cached;
 }
 
 type Prediction = { source: PredictionSource; started: number; timer: NodeJS.Timeout };

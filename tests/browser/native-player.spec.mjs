@@ -5781,7 +5781,11 @@ for (const blocked of [false, true]) {
       .toEqual(blocked ? ['tap','manual'] : ['tap']);
     expect(events.find(e => e.type === 'play-result' && e.playOrigin === 'tap')?.playResult)
       .toBe(blocked ? 'blocked' : 'accepted');
-    expect(events.find(e => e.type === 'first-frame').tapToFirstFrameMs).toBeGreaterThan(0);
+    const firstFrame = events.find(e => e.type === 'first-frame');
+    expect(firstFrame.tapToFirstFrameMs).toBeGreaterThan(0);
+    await expect.poll(() => events.find(e => e.type === 'startup-buffer-ready')?.startupBufferMs).toBeGreaterThanOrEqual(0);
+    expect(firstFrame.readyToFrameMs).toBeGreaterThanOrEqual(0);
+    expect(firstFrame.readyToFrameMs).toBeLessThanOrEqual(firstFrame.tapToFirstFrameMs);
     expect(events.some(e => e.type === 'startup-buffer-ready' && e.tapElapsedMs >= 0)).toBe(true);
     await expect(page.locator('.player-title')).toHaveText('Actual video title');
   });
@@ -9391,6 +9395,35 @@ test('initial prediction ranks nearby Activity, playlist and download cards befo
   await local.dispatchEvent('pointerup', finger);
   expect(await page.evaluate(() => sessionStorage.getItem('watchTap'))).toBeNull();
   expect(await page.locator('video').count()).toBe(0);
+});
+
+test('a stationary phone feed ranks one more choice without looping or repeating the first card', async ({ page }) => {
+  const requests = [];
+  await page.setViewportSize({ width:390, height:820 });
+  await page.route('**/watch/prepare', route => {
+    const body = route.request().postDataJSON();
+    requests.push(body);
+    return route.fulfill({ status:204, headers:{
+      'X-Playback-Preparation':'started', 'X-Playback-Video':body.videoId,
+    } });
+  });
+  await page.goto('/auth/login');
+  await page.clock.install();
+  const cards = ['RANKTEST001','RANKTEST002','RANKTEST003'].map(id =>
+    '<a class="video-card" href="/watch?v=' + id + '" data-video-id="' + id + '" style="display:block;height:240px">'
+    + '<span class="video-duration" data-live-status="not_live"></span></a>');
+  await page.setContent('<main>' + cards.join('') + '</main>');
+  await page.addScriptTag({ path:'public/app.js' });
+  await page.clock.runFor(500);
+  await expect.poll(() => page.evaluate(() => sessionStorage.getItem('lastFeedPreparation'))).toBeTruthy();
+  await page.clock.runFor(10000);
+  expect(requests).toHaveLength(1);
+  await page.clock.runFor(2100);
+  await expect.poll(() => requests.length).toBe(2);
+  expect(requests[1].source).toBe('ranked');
+  expect(requests[1].candidates.map(c => c.videoId)).not.toContain(requests[0].videoId);
+  await page.clock.runFor(40000);
+  expect(requests).toHaveLength(2);
 });
 
 test('phone feed prepares only a settled video, respects data saver and limits repeat requests', async ({ page }) => {

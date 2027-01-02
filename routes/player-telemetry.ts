@@ -67,6 +67,8 @@ function sanitizePlayerEvent(event: unknown) {
     totalFrames: clampNumber(src.totalFrames, 0, 10_000_000),
     startupMs: clampNumber(src.startupMs, 0, 300_000),
     firstFrameMs: clampNumber(src.firstFrameMs, 0, 300_000),
+    startupBufferMs: typeof src.startupBufferMs === 'number' ? clampNumber(src.startupBufferMs, 0, 300_000) : null,
+    readyToFrameMs: typeof src.readyToFrameMs === 'number' ? clampNumber(src.readyToFrameMs, 0, 300_000) : null,
     videoStartupMs: clampNumber(src.videoStartupMs, 0, 300_000),
     playToPlayingMs: clampNumber(src.playToPlayingMs, 0, 300_000),
     startupState: src.startupState === 'prepared' || src.startupState === 'unprepared'
@@ -80,7 +82,6 @@ function sanitizePlayerEvent(event: unknown) {
     playResult: src.playResult === 'accepted' || src.playResult === 'blocked' || src.playResult === 'interrupted'
       ? String(src.playResult) : 'other',
     pageToFirstFrameMs: clampNumber(src.pageToFirstFrameMs, 0, 300_000),
-    startupBufferMs: clampNumber(src.startupBufferMs, 0, 300_000),
     seekLatencyMs: clampNumber(src.seekLatencyMs, 0, 300_000),
     at: clampNumber(src.at, 0, 86_400),
     ts: clampNumber(src.ts, 0, Number.MAX_SAFE_INTEGER),
@@ -108,6 +109,26 @@ const receivePlayerTelemetry: RequestHandler = (req, res) => {
     incrementMetric('player_events_total', { type: event!.type, provider });
     const iphone = /iPhone/i.test(req.headers?.['user-agent'] || '');
     const device = iphone ? (event!.standalone ? 'iphone_pwa' : 'iphone') : 'other';
+    const first = event!.type === 'first-frame';
+    const incomplete = !event!.firstFrameMs && (event!.type === 'startup-load-timeout'
+      || event!.type === 'startup-buffer-timeout' || event!.type === 'fatal-error' || event!.type === 'unload-summary');
+    const buffer = event!.type === 'startup-buffer-ready';
+    if (first || incomplete || buffer) {
+      // No session, video or signed media identifiers. Use the random
+      // per-playback ID to match the server entry, never as a metric label.
+      const { attemptId, startupState, startupBufferMs, readyToFrameMs, tapToFirstFrameMs, firstFrameMs } = event!;
+      if (attemptId) logger.info('playback-startup-client', {
+        playbackAttemptId: attemptId, result: event!.type, device, provider, preparation: startupState,
+        startupBufferMs, readyToFrameMs, firstFrameMs: first ? firstFrameMs : null,
+        tapToFirstFrameMs: tapToFirstFrameMs || null, elapsedMs: event!.tapElapsedMs,
+      });
+      if (buffer && startupBufferMs !== null) {
+        observeMetric('player_startup_stage_ms', startupBufferMs, { stage: 'startupBufferMs', device, preparation: startupState });
+      }
+      if (first && readyToFrameMs !== null) {
+        observeMetric('player_startup_stage_ms', readyToFrameMs, { stage: 'readyToFrameMs', device, preparation: startupState });
+      }
+    }
     if (event!.tapElapsedMs !== null) {
       if (STARTUP_STAGES.has(event!.type)) {
         observeMetric('player_tap_stage_ms', event!.tapElapsedMs, { device, stage: event!.type });

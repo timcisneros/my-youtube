@@ -281,6 +281,24 @@ describe('interactive extraction quality grace', () => {
 });
 
 describe('interactive playback helper', () => {
+  test('a browse can restore the helper once while idle, with no per-video work', async t => {
+    const worker = new PlaybackWorker(process.execPath, ['-e', 'process.stdin.resume()']);
+    t.after(() => worker.stop());
+    const start = t.mock.method(worker, 'start');
+    const capacity = t.mock.fn(async () => 12000);
+    await worker.warmForBrowsing(false, capacity);
+    assert.equal(capacity.mock.callCount(), 0);
+    await Promise.all([worker.warmForBrowsing(true, capacity), worker.warmForBrowsing(true, capacity)]);
+    assert.equal(start.mock.callCount(), 1);
+    assert.equal(capacity.mock.callCount(), 1);
+    assert.equal(worker.retireIfIdle(), true);
+    await worker.warmForBrowsing(true, capacity);
+    assert.equal(start.mock.callCount(), 1);
+    const busy = new PlaybackWorker('unused', []);
+    const blocked = t.mock.method(busy, 'start', () => assert.fail('warmed under pressure'));
+    await busy.warmForBrowsing(true, async () => 30000);
+    assert.equal(blocked.mock.callCount(), 0);
+  });
   test('warmup recovery waits for idle, yields to playback and stops after success', async t => {
     t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 1000 });
     const task = new WarmupRecovery();
@@ -440,6 +458,31 @@ describe('interactive playback helper', () => {
       bytes[base + 8] = 2;
       assert.equal(await hint(), null);
     }
+  });
+
+  test('serves each complete requested range while the rest is in flight and isolates cancelled readers', { timeout: 2500 }, async () => {
+    const url = 'https://example.test/slow-prefix';
+    let body;
+    captureStartupBytes(url, new Response(new ReadableStream({ start(c) { body = c; } }), {
+      status: 206, headers: { 'content-type': 'video/mp4', 'content-range': 'bytes 0-15/80' },
+    }));
+    const abort = new AbortController();
+    const cancelled = startupRange(url, 'bytes=4-9', abort.signal);
+    const init = startupRange(url, 'bytes=0-3');
+    let delivered = false;
+    const index = startupRange(url, 'bytes=4-9').then(r => { delivered = true; return r; });
+    body.enqueue(Buffer.from('abcdef'));
+    assert.equal(await (await init).text(), 'abcd');
+    abort.abort();
+    assert.equal(await cancelled, null);
+    assert.equal(delivered, false);
+    body.enqueue(Buffer.from('ghij'));
+    assert.equal(await (await index).text(), 'efghij');
+    assert.equal(await (await startupRange(url, 'bytes=0-9')).text(), 'abcdefghij');
+    const tail = startupRange(url, 'bytes=10-15');
+    body.error(new Error('upstream closed'));
+    assert.equal(await tail, null);
+    assert.equal(await startupRange(url, 'bytes=0-1'), null);
   });
 
   test('shares only complete, bounded byte ranges from the same signed MP4 generation', async () => {

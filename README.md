@@ -123,6 +123,12 @@ eight nearby videos. Resume progress, channel preferences and recent viewing
 guide the choice without reordering the list. A press can replace a guess
 from the same session when capacity permits. Preparation uses the existing
 speculative quota and respects Data Saver, network speed and server pressure.
+On a stationary phone feed the app can rank the remaining nearby cards
+once more, after six seconds or the server cooldown, whichever is later.
+It skips ready cards when another eligible choice still needs work.
+Returning to a visible phone feed starts a fresh ranking. No prediction can
+guarantee advance notice of a tap. Starts that join pending work still
+count as unprepared.
 
 Use `playback_prediction_total` to compare ready hits, joins while still
 loading, unused preparations after five minutes, and cancelled or failed
@@ -145,6 +151,19 @@ browser's play event and playback start relative to the tap. For
 `result` (requested, accepted, blocked or interrupted). A play event
 can precede buffer readiness. Measure the two-second goal with the first
 moving frame, since waiting for a second tap also affects the viewer.
+
+Match `playback-startup-server` and `playback-startup-client` logs by
+`playbackAttemptId`. The server records each traced watch and manifest
+request, including cache hits and joins. For a join, `buildMs` includes
+work before the tap and `requestMs` measures only the caller's wait.
+The stage clocks count overlapping audio and video work once within
+each stage. Extraction, waiting for eligibility and validation can run
+concurrently, so their times need not add up to the build duration.
+The client reports buffer duration separately from time between playable
+data with play intent and the first moving frame. Missing measurements remain
+null. Failed starts and early exits have separate outcomes. Associate
+these events only when a client report arrives. The aggregate histograms
+`playback_startup_stage_ms` and `player_startup_stage_ms` omit attempt IDs.
 
 `playback_worker_duration_ms` measures the full quick and standard calls.
 `playback_worker_stage_ms` includes initialization (`initialize`), page and

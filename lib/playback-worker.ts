@@ -38,10 +38,27 @@ function validHint(track) {
 // second queue here. If this helper is unavailable the CLI remains authoritative.
 class PlaybackWorker {
   private child: Worker | null = null;
+  private browsingUntil = 0;
+  private nextWarmStart = 0;
   private pending: ((data: Buffer | null) => void) | null = null;
   private hint: ((data: Buffer) => void) | null = null;
 
   constructor(private command: string, private args: string[]) {}
+
+  // A cancelled prediction or a crashed helper can leave the next tap paying
+  // for Python imports and compilation. Start only the existing worker, with
+  // no video ID or cookie snapshot, during a short period of actual browsing.
+  async warmForBrowsing(active: boolean, capacity = preparationCapacity) {
+    const now = performance.now();
+    if (active) this.browsingUntil = now + 45_000;
+    if (this.child || now >= this.browsingUntil || now < this.nextWarmStart || verificationDeadline()) return;
+    this.nextWarmStart = now + 5000;
+    if (await capacity() !== 12_000 || this.child || verificationDeadline()
+      || existsSync('/tmp/my-youtube-standby')) return;
+    this.nextWarmStart = now + 30_000;
+    this.start();
+    incrementMetric('playback_browse_warm_starts_total');
+  }
 
   start() {
     if (this.child) return;
@@ -189,7 +206,7 @@ async function startPlaybackWorker() {
       if (standby()) {
         warmupRecovery.stop();
         playbackWorker.retireIfIdle();
-      }
+      } else void playbackWorker.warmForBrowsing(false).catch(() => {});
     }, 15_000).unref();
     if (standby()) return;
   }

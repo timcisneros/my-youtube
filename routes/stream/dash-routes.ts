@@ -277,7 +277,7 @@ function mountDashRoutes(router) {
         resolve: ({ forceRefresh }) => resolveDashResource(forceRefresh),
         use: async resource => {
           if (!sequence && req.headers.range) {
-            const prefix = await startupRange(resource.url, req.headers.range);
+            const prefix = await startupRange(resource.url, req.headers.range, requestSignal);
             if (prefix) {
               usedPrefix = true;
               return prefix;

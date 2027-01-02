@@ -38,6 +38,8 @@ import { channelHandleFromEndpoint, channelHandleFromUrl, normalizeChannelHandle
 import { normalizeInnertubePlayerResponse } from '../lib/innertube-player.js';
 import { buildMPD, completedQualities, isCurrentManifestShape, prepareFeedVideo, selectProgressiveFormats, sourceMP4Ranges } from '../routes/stream/mpd.js';
 import { receivePlayerTelemetry } from '../routes/player-telemetry.js';
+import { runWithPlaybackTrace } from '../lib/playback-trace.ts';
+import logger from '../lib/logger.ts';
 import { startupRange } from '../routes/stream/startup-bytes.js';
 import { getWatchChapters } from '../youtube/chapters.js';
 import { mapExploreCandidateSignalRows } from '../lib/explore-candidate-signals.js';
@@ -563,6 +565,68 @@ describe('Prepared playback', () => {
     assert.deepEqual(request.mock.calls.map(c => c.arguments[0]).sort(), copies.map(f => f.url).sort());
   });
 
+  it('chooses the earliest matching future tracks and excludes earlier incompatible copies', async t => {
+    const id = 'WAITCOPY001';
+    const data = vod('quick', id, [1080]);
+    const time = Date.now() + 150;
+    for (const f of [...data.formats]) {
+      f.available_at = Date.now() / 1000 + 60;
+      data.formats.push({ ...f, format_id:'early' + f.format_id, url:f.url + '/early', available_at:time / 1000 },
+        { ...f, format_id:'wrong' + f.format_id, url:f.url + '/wrong', available_at:0,
+          ...(f.height ? { fps:60 } : { language:'fr' }) });
+    }
+    seedVod(t, id, data);
+    const calls = [];
+    t.mock.method(globalThis, 'fetch', async url => {
+      calls.push({ url, at:Date.now() });
+      return acceptedMedia(url);
+    });
+    const manifest = await buildMPD(id);
+    assert.match(manifest, /id="early1080"/);
+    assert.match(manifest, /id="early0"/);
+    assert.equal(calls.length, 2);
+    assert.ok(calls.every(c => c.url.endsWith('/early') && c.at >= time));
+  });
+
+  it('can start with a ready intermediate resolution then publish the full original ladder', async t => {
+    const id = 'READYMID001';
+    const data = vod('quick', id);
+    const release = Promise.withResolvers();
+    t.after(() => release.resolve());
+    for (const f of data.formats) {
+      f.width = f.height * 2;
+      if (f.height && f.height !== 360) f.available_at = (Date.now() + 180) / 1000;
+    }
+    seedVod(t, id, data);
+    t.mock.method(globalThis, 'fetch', async url => {
+      if (!url.endsWith('/360') && !url.endsWith('/0')) await release.promise;
+      return acceptedMedia(url);
+    });
+    const first = await buildMPD(id);
+    assert.match(first, /height="360"/);
+    assert.doesNotMatch(first, /height="1080"/);
+    const generation = mpdCache.get(id).meta.generation;
+    release.resolve();
+    const full = await completedQualities(id, generation);
+    for (const h of [144, 360, 480, 1080]) assert.ok(full.includes('height="' + h + '"'));
+  });
+
+  it('can start an equivalent available muxed file with the same audio and video quality', async t => {
+    const id = 'MUXREADY001';
+    const base = { ...vod('quick', id, [720]).formats[0], acodec:'mp4a', vbr:600, abr:120, language:'en' };
+    const formats = [
+      { ...base, available_at:Date.now() / 1000 + 60 },
+      { ...base, format_id:'lower', url:base.url + '/lower', abr:60 },
+      { ...base, format_id:'dub', url:base.url + '/dub', language:'fr' },
+      { ...base, format_id:'ready', url:base.url + '/ready' },
+    ];
+    seedVod(t, id, { duration: 60, formats });
+    const request = t.mock.method(globalThis, 'fetch', async url => acceptedMedia(url));
+    const manifest = await buildMPD(id);
+    assert.equal(manifest.source.selectedVariantId, 'ready');
+    assert.deepEqual(request.mock.calls.map(c => c.arguments[0]), [base.url + '/ready']);
+  });
+
   it('cancels deferred preparation and returns a bounded retry for distant availability', async t => {
     const request = t.mock.method(globalThis, 'fetch', async url => acceptedMedia(url));
     const id = 'LATERTEST01';
@@ -769,6 +833,32 @@ describe('Prepared playback', () => {
     assert.doesNotMatch(metrics, /preparation="bogus"/);
   });
 
+  it('links a joined prediction and a cached watch to their own playback timings without identifier labels', async t => {
+    const id = 'JOINTIME001';
+    const data = vod('quick', id, [480]);
+    for (const f of data.formats) f.available_at = (Date.now() + 120) / 1000;
+    seedVod(t, id, data);
+    const records = t.mock.method(logger, 'info', () => {});
+    t.mock.method(globalThis, 'fetch', async url => acceptedMedia(url));
+    const preparation = buildMPD(id, { priority:'prefetch' });
+    const watch = attempt => runWithPlaybackTrace(attempt, () => buildMPD(id, { onPrepared() {} }));
+    const [, manifest] = await Promise.all([preparation, watch('joined-01')]);
+    assert.equal(await watch('cache-02'), manifest);
+    receivePlayerTelemetry({ body:{ events:[{
+      type:'first-frame', attemptId:'joined-01', tapToFirstFrameMs:1600, startupState:'unprepared',
+      startupBufferMs:252, readyToFrameMs:45, provider:'native-dash',
+    }] } }, { json() {} });
+    const timings = records.mock.calls.filter(c => c.arguments[0].startsWith('playback-startup-')).map(c => c.arguments[1]);
+    assert.deepEqual(timings.map(s => s.playbackAttemptId), ['joined-01','cache-02','joined-01']);
+    assert.equal(timings[0].source, 'joined');
+    assert.ok(timings[0].availabilityMs <= timings[0].buildMs && timings[0].extractionMs >= 0 && timings[0].validationMs >= 0);
+    assert.equal(timings[1].source, 'cached');
+    assert.equal(timings[1].availabilityMs, 0);
+    assert.equal(timings[2].startupBufferMs, 252);
+    assert.equal(timings[2].readyToFrameMs, 45);
+    assert.doesNotMatch(renderPerformanceMetrics(), /cache-02|joined-01|JOINTIME001/);
+  });
+
   it('separates the tap, buffer readiness, browser denial and manual play without raw identifiers', () => {
     const events = [
       { type:'play-request', playOrigin:'tap', tapElapsedMs:9 },
@@ -890,6 +980,8 @@ describe('Prepared playback', () => {
     assert.equal(await choose(), b);
     progress[d] = { last_position:20, duration:60 };
     assert.equal(await choose(), d);
+    assert.equal(await selectPrediction(db, 'account', cards, id => id === d), b);
+    assert.equal(await selectPrediction(db, 'account', cards, () => true), d);
     signals.mutedChannelIdRows.push('d');
     signals.dismissedVideoIds.push(b);
     signals.ratingRows.push({ video_id:c, rating:-1 });

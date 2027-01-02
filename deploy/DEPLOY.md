@@ -140,6 +140,12 @@ and rollback. Every 15 seconds it checks for the container-local
 extraction starts the helper on demand. The controller removes the marker
 on promotion. Older images ignore the marker.
 
+Opening an authenticated list lets the serving slot restart a missing
+helper for the next 45 seconds, with at most one warm start per 30 seconds.
+This requires idle capacity and no verification pause. It reuses the
+ordinary helper and does not extract a video or open a viewer cookie jar.
+`playback_browse_warm_starts_total` counts those starts.
+
 The helper lists formats without planning a download. HTTP connections are
 pooled within each lookup. As soon as an eligible VOD response identifies
 media hosts, the server can open up to two verified TLS connections through
@@ -170,6 +176,11 @@ For delays beyond the 15-second preparation window, the server can
 return `Retry-After` if no other source is usable. The
 `playback_availability_wait_ms` histogram records time spent waiting
 per track. Concurrent waits overlap.
+When multiple equivalent copies are deferred, the earliest eligible copy
+gets priority. Combined MP4 files must also match the separate audio and
+video quality requirements. If all three representative video tracks are
+deferred, an already available intermediate AVC resolution can start a
+local VOD session while the original quality choices finish validation.
 
 If a required track still has no successful response after 400 ms and an
 outbound slot is free, the server can check one equivalent alternative.
@@ -225,6 +236,9 @@ offline playback still use the original ranges.
 For browsers starting at a different resolution, validation also retains
 up to 16 KiB of initialization and index bytes per alternate video track.
 The separate index cache holds at most 16 entries per web process.
+Each range reader can consume a complete requested span as it arrives.
+Cancelling a reader leaves the shared transfer available to others.
+An upstream failure invalidates the entry for all remaining readers.
 
 To exercise the helper before traffic reaches a new web slot, set
 `YTDLP_WARMUP_VIDEO` to the 11-character ID of a public test video. This

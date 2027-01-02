@@ -3613,13 +3613,14 @@ var scheduleFeedPreparation = (function () {
     if (!eligible() || (!initial && !target && window.innerWidth > 600)) return;
     var card = target || (!initial && centered());
     var current = generation;
-    function prepare(retry) {
+    function prepare(retry, followup) {
       if (current !== generation || pending || !eligible()) return;
       if (!initial && (target ? !card.matches(':hover, :focus-within') : centered() !== card)) return;
-      var choices = initial ? nearby() : [candidate(card)];
+      var ranked = initial || followup;
+      var choices = ranked ? nearby() : [candidate(card)];
       if (!choices[0]) return;
       var id = choices[0].videoId;
-      var body = initial ? { videoId: id, source: 'ranked', candidates: choices } : { videoId: id };
+      var body = ranked ? { videoId: id, source: 'ranked', candidates: choices } : { videoId: id };
       pending = true;
       send(body, false).then(function (response) {
         if (response.status !== 204) return;
@@ -3628,6 +3629,11 @@ var scheduleFeedPreparation = (function () {
           last = { id: response.headers.get('X-Playback-Video') || id, at: Date.now() };
           try { sessionStorage.setItem(key, JSON.stringify(last)); } catch (e) {}
           if (state !== 'cached') nextCheck = Date.now() + 12000;
+          // One more prediction if the viewer keeps browsing this phone
+          // viewport. Re-read the cards then, respecting the server spacing.
+          if (!followup && !target && current === generation && window.innerWidth <= 600) {
+            timer = setTimeout(function () { prepare(false, true); }, Math.max(6000, nextCheck - Date.now()));
+          }
           return;
         }
         // Re-check a declined request once, only while the same view is settled.
@@ -3635,7 +3641,7 @@ var scheduleFeedPreparation = (function () {
         if (!(seconds > 0 && seconds <= 30)) return;
         nextCheck = Date.now() + seconds * 1000;
         if (!retry && current === generation && state !== 'limited') {
-          timer = setTimeout(function () { prepare(true); }, seconds * 1000);
+          timer = setTimeout(function () { prepare(true, followup); }, seconds * 1000);
         }
       }).catch(function () {}).finally(function () { pending = false; });
     }
@@ -3706,7 +3712,10 @@ var scheduleFeedPreparation = (function () {
     }
   }, { passive: true });
   document.addEventListener('pointercancel', clearPress);
-  document.addEventListener('visibilitychange', clearPress);
+  document.addEventListener('visibilitychange', function () {
+    clearPress();
+    if (!document.hidden && window.innerWidth <= 600) schedule(null, true);
+  });
   window.addEventListener('pagehide', clearPress);
   function initial() { sentPress = null; schedule(null, true); }
   initial.confirm = confirm;

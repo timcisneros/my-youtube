@@ -26,6 +26,9 @@
     this.firstFrameAt = 0;
     this.playIntentAt = 0;
     this.firstPlayingAt = 0;
+    this.firstDataAt = 0;
+    this.bufferReadyAt = 0;
+    this.bufferDuration = null;
     this.seekStartedAt = 0;
     this.lastSeekLatencyMs = 0;
     this.firstFrameMeasurementStarted = false;
@@ -50,6 +53,7 @@
     var self = this;
     var video = this.engine.video;
     this._onLoadedData = function () {
+      if (!self.firstDataAt) self.firstDataAt = performance.now();
       if (self.playIntentAt) self._startFirstFrameMeasurement();
     };
     this._onPlay = function () {
@@ -144,6 +148,15 @@
     }
     var engine = this.engine;
     if (!engine || engine.destroyed && type !== 'unload-summary') return;
+    if (!this.firstFrameAt && type === 'load-start') {
+      this.firstDataAt = 0;
+      this.bufferReadyAt = 0;
+      this.bufferDuration = null;
+    }
+    if (type === 'startup-buffer-ready' && !this.bufferReadyAt) {
+      this.bufferReadyAt = performance.now();
+      this.bufferDuration = extra?.startupBufferMs ?? null;
+    }
     var stats = {};
     try { stats = engine._player.getStats() || {}; } catch (e) {}
     var active = stats.activeVariant || {};
@@ -151,6 +164,10 @@
     var sessionSnapshot = playbackSession && playbackSession.snapshot
       ? playbackSession.snapshot()
       : null;
+    // An already-playing media element can present a frame before the
+    // provider reaches its full buffer target. Use the browser's first
+    // decodable data in that case, keeping the buffer duration separate.
+    var readyAt = this.firstDataAt || this.bufferReadyAt || this.firstPlayingAt;
     var event = {
       type: type,
       videoId: engine.videoId || '',
@@ -206,7 +223,9 @@
       tapElapsedMs: Number.isFinite(engine.tapLeadMs) ? Math.round(performance.now() + engine.tapLeadMs) : null,
       pageToFirstFrameMs: this.firstFrameAt
         ? Math.round(this.firstFrameAt - (engine.video?._watchSelection?.tapAt || 0)) : 0,
-      startupBufferMs: stats.startupBufferMs || 0,
+      startupBufferMs: this.bufferDuration ?? (stats.startupBufferMs || null),
+      readyToFrameMs: this.firstFrameAt && readyAt && this.playIntentAt
+        ? Math.max(0, Math.round(this.firstFrameAt - Math.max(readyAt, this.playIntentAt))) : null,
       seekLatencyMs: this.lastSeekLatencyMs || 0,
       at: engine.video && isFinite(engine.video.currentTime) ? engine.video.currentTime : 0,
       ts: Date.now()

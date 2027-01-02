@@ -1,4 +1,5 @@
 import type { Express } from 'express';
+import { playbackWorker } from '../playback-worker.js';
 
 async function mountProductionRoutes(app: Express) {
   const [
@@ -54,6 +55,15 @@ async function mountProductionRoutes(app: Express) {
   ]);
 
   // Mount route modules
+  if (playbackWorker) {
+    app.get(['/', '/explore', '/activity', '/channel/:id', '/playlist', '/playlists', '/subscriptions'],
+      (req, _res, next) => {
+        if (req.session?.userId && req.get('Save-Data') !== 'on') {
+          void playbackWorker.warmForBrowsing(true).catch(() => {});
+        }
+        next();
+      });
+  }
   app.use('/downloads', downloadsRouter);
   app.use('/auth', authRouter);
   app.use('/', todayRouter);
