@@ -1,6 +1,7 @@
 import type { RequestHandler } from 'express';
 import logger from '../lib/logger.js';
 import { incrementMetric, observeMetric } from '../lib/performance-metrics.js';
+import { predictionSources } from '../lib/playback-prediction.js';
 import { runtimeConfig } from '../lib/runtime-config.js';
 
 const PLAYER_EVENT_TYPES = new Set([
@@ -68,6 +69,8 @@ function sanitizePlayerEvent(event: unknown) {
     playToPlayingMs: clampNumber(src.playToPlayingMs, 0, 300_000),
     startupState: src.startupState === 'prepared' || src.startupState === 'unprepared'
       || src.startupState === 'retry' ? src.startupState : 'unknown',
+    predictionSource: predictionSources.find(source => source === src.predictionSource) || 'none',
+    standalone: src.standalone === true,
     tapToFirstFrameMs: clampNumber(src.tapToFirstFrameMs, 0, 300_000),
     pageToFirstFrameMs: clampNumber(src.pageToFirstFrameMs, 0, 300_000),
     startupBufferMs: clampNumber(src.startupBufferMs, 0, 300_000),
@@ -100,6 +103,13 @@ const receivePlayerTelemetry: RequestHandler = (req, res) => {
       observeMetric('player_tap_to_first_frame_ms', event!.tapToFirstFrameMs, {
         provider, preparation: event!.startupState,
       });
+      const iphone = /iPhone/i.test(req.headers?.['user-agent'] || '');
+      const device = iphone ? (event!.standalone ? 'iphone_pwa' : 'iphone') : 'other';
+      const source = event!.predictionSource;
+      incrementMetric('player_tap_target_total', {
+        device, source, result: event!.tapToFirstFrameMs <= 2000 ? 'within_2s' : 'over_2s',
+      });
+      if (iphone) observeMetric('player_iphone_tap_to_first_frame_ms', event!.tapToFirstFrameMs, { device, source });
     }
     if (event!.type === 'first-frame' && event!.videoStartupMs > 0) {
       observeMetric('player_video_startup_ms', event!.videoStartupMs, { provider });

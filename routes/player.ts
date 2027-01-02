@@ -17,7 +17,7 @@ import {
   subscriptionFeedRefreshTopic,
 } from '../youtube/index.js';
 import { buildMPD } from './stream/index.js';
-import { prepareFeedVideo } from './stream/mpd.js';
+import { preparationIdle, prepareFeedVideo } from './stream/mpd.js';
 import { EXTRACTION_WAIT_MS } from './stream/extraction.js';
 import { extractionInflight, mpdCache } from './stream/shared.js';
 import { playbackDatabase as db } from '../lib/database-repositories.js';
@@ -25,6 +25,8 @@ import { normalizeExploreSessionId } from '../lib/explore-session.js';
 import { listDownloadedFormats } from '../lib/download-files.js';
 import { runtimeAssetUrl } from '../lib/runtime-assets.js';
 import { runWithPlaybackTrace } from '../lib/playback-trace.js';
+import { claimPrediction, predictionCandidates, selectPrediction } from '../lib/playback-prediction.js';
+import { requestAdmission } from '../lib/request-admission.js';
 import { subscribeTaskEvents } from '../lib/task-events.js';
 import {
   VIDEO_ID_PATTERN,
@@ -278,6 +280,8 @@ router.get('/', ensureAuth, async (req, res) => {
   // Only an existing manifest counts as prepared. A cold build may finish
   // during page rendering and be inlined, but its time still belongs to this tap.
   let startupState = manualRetry ? 'retry' : 'unprepared';
+  const predictionSource = manualRetry ? 'none'
+    : claimPrediction(req.sessionID, videoId, mpdCache.get(videoId)?.expires > Date.now());
   if (!manualRetry) runWithPlaybackTrace(playbackAttemptId, () => buildMPD(videoId, {
     onPrepared: () => { startupState = 'prepared'; },
   })).catch(() => {});
@@ -447,6 +451,7 @@ router.get('/', ensureAuth, async (req, res) => {
       cookieOperator: canManageYouTubeCookies(req),
       playbackAttemptId,
       startupState,
+      predictionSource,
       manifestRequestTimeoutMs: PLAYER_MANIFEST_REQUEST_TIMEOUT_MS,
       deferQueuePreload: runtimeConfig.streaming.extractionConcurrency === 1,
       exploreSessionId: normalizeExploreSessionId(req.query.exploreSession),
@@ -480,11 +485,27 @@ async function filterKnownUpcomingQueueItems(state: PlaybackQueueState, currentV
 
 // Preparing a card never claims the watch queue or records a view.
 router.post('/prepare', ensureAuth, async (req, res) => {
-  const videoId = String(req.body?.videoId || '');
+  let videoId = String(req.body?.videoId || '');
   if (!VIDEO_ID_PATTERN.test(videoId)) return res.status(400).end();
-  const admit = () => req.app.extractionRateCheck?.(req.ip, videoId, true) ?? Promise.resolve(true);
-  const decision = await prepareFeedVideo(videoId, admit, req.body.source === 'queue' ? 'queue' : 'feed');
   res.set('Cache-Control', 'no-store');
+  const source = req.body.source === 'queue' || req.body.source === 'touch'
+    || req.body.source === 'ranked' ? req.body.source : 'feed';
+  if (source === 'ranked') {
+    const cards = predictionCandidates(req.body.candidates);
+    if (cards[0]?.videoId !== videoId) return res.status(400).end();
+    if (!preparationIdle()) {
+      return res.set('X-Playback-Preparation', 'busy').set('Retry-After', '3').status(204).end();
+    }
+    if (!await requestAdmission.consume('prediction', req.sessionID, 3, 0.25)) {
+      return res.set('X-Playback-Preparation', 'limited').status(204).end();
+    }
+    // A missing signal store should leave the original center-card strategy usable.
+    videoId = await selectPrediction(db, req.session.userId, cards).catch(() => videoId);
+    if (!videoId) return res.set('X-Playback-Preparation', 'skipped').status(204).end();
+    res.set('X-Playback-Video', videoId);
+  }
+  const admit = () => req.app.extractionRateCheck?.(req.ip, videoId, true) ?? Promise.resolve(true);
+  const decision = await prepareFeedVideo(videoId, admit, source, undefined, req.sessionID);
   res.set('X-Playback-Preparation', decision.state);
   if (decision.retrySeconds) res.set('Retry-After', String(decision.retrySeconds));
   res.status(204).end();

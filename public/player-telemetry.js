@@ -194,6 +194,8 @@
       videoStartupMs: this.firstFrameAt && this.playIntentAt ? Math.round(this.firstFrameAt - this.playIntentAt) : 0,
       playToPlayingMs: this.firstPlayingAt && this.playIntentAt ? Math.round(this.firstPlayingAt - this.playIntentAt) : 0,
       startupState: engine.startupState || 'unknown',
+      predictionSource: engine.predictionSource || 'none',
+      standalone: window.navigator?.standalone === true || window.matchMedia?.('(display-mode: standalone)')?.matches === true,
       tapToFirstFrameMs: this.firstFrameAt && Number.isFinite(engine.tapLeadMs)
         ? Math.round(this.firstFrameAt + engine.tapLeadMs) : 0,
       pageToFirstFrameMs: this.firstFrameAt ? Math.round(this.firstFrameAt) : 0,

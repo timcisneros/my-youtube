@@ -33,6 +33,7 @@ import { listDownloadedFormats, recordDownloadedFormatRanges } from '../../lib/d
 import { extractFormats, playbackCacheTtl } from './extraction.js';
 import { notifyExtractionStep, notifyExtractionDone } from './status.js';
 import { incrementMetric, observeMetric, setMetricGauge } from '../../lib/performance-metrics.js';
+import { trackPrediction, type PredictionSource } from '../../lib/playback-prediction.js';
 import { captureStartupBytes, startupSegmentEnd, PREFIX_BYTES, MAX_INDEX_BYTES } from './startup-bytes.js';
 import { isExpiredResourceStatus } from '../../lib/expiring-resource.js';
 import { recordMediaRejection, verificationDeadline } from '../../lib/playback-availability.js';
@@ -806,7 +807,11 @@ export async function completedQualities(videoId: string, generation: string) {
 const mpdInflight = new Map();
 const MANIFEST_LOCK_LEASE_MS = 30_000;
 const MANIFEST_LOCK_WAIT_MS = 15_000;
-let feedPreparation: { videoId: string; controller: AbortController } | null = null;
+type Preparation = {
+  videoId: string; controller: AbortController; session?: string;
+  source: PredictionSource; completion?: Promise<void>;
+};
+let feedPreparation: Preparation | null = null;
 let lastPreparation = -Infinity;
 let checkingPreparation = false;
 
@@ -819,29 +824,42 @@ export function preparationIdle() {
 // Speculative work is local and preemptible. A shared queue cannot cancel a
 // running job when a viewer picks a different video, so skip it there.
 async function prepareFeedVideo(videoId: string, admit: () => Promise<boolean>,
-  source: 'feed' | 'queue' = 'feed', capacity = preparationCapacity) {
+  source: PredictionSource = 'feed', capacity = preparationCapacity, session?: string) {
   function decision(state: string, retrySeconds = 0, completion?: Promise<void>) {
     incrementMetric('playback_preparation_total', { source, state });
     return { state, retrySeconds, completion };
   }
   if (mpdCache.get(videoId)?.expires > Date.now()) return decision('cached');
   if (hasQueue() || hasRedis() || runtimeConfig.cluster.workerCount !== 1) return decision('disabled');
-  if (checkingPreparation || !preparationIdle()) return decision('busy', 3);
+  const touch = source === 'touch';
+  if (touch && feedPreparation?.videoId === videoId && !feedPreparation.controller.signal.aborted) {
+    return decision('joined');
+  }
+  // A press can supersede this session's own guess, never another viewer,
+  // an explicit queue selection, or a job already claimed by playback.
+  const previous = touch && session && feedPreparation?.session === session
+    && (feedPreparation.source === 'feed' || feedPreparation.source === 'ranked') ? feedPreparation : null;
+  if (checkingPreparation || (!previous && !preparationIdle())) return decision('busy', 3);
   checkingPreparation = true;
   try {
     const interval = await capacity();
     if (!interval) return decision('pressure', 10);
     const remaining = lastPreparation + interval - Date.now();
-    if (remaining > 0) return decision('cooldown', Math.ceil(remaining / 1000));
-    if (!preparationIdle()) return decision('busy', 3);
+    if (remaining > 0 && (!touch || interval > 12_000)) return decision('cooldown', Math.ceil(remaining / 1000));
+    if (!previous && !preparationIdle()) return decision('busy', 3);
     if (!await admit()) return decision('limited', 30);
+    if (previous && feedPreparation === previous) {
+      previous.controller.abort();
+      await previous.completion;
+    }
     if (!preparationIdle()) return decision('busy', 3);
   } finally {
     checkingPreparation = false;
   }
-  const task = { videoId, controller: new AbortController() };
+  const task: Preparation = { videoId, controller: new AbortController(), session, source };
   feedPreparation = task;
   lastPreparation = Date.now();
+  const outcome = session ? trackPrediction(session, videoId, source) : null;
   // Only idle predictions have a short deadline. Matching playback takes
   // ownership of this build and retains its normal recovery budget.
   const deadline = setTimeout(() => {
@@ -849,17 +867,19 @@ async function prepareFeedVideo(videoId: string, admit: () => Promise<boolean>,
   }, 15_000);
   deadline.unref();
   incrementMetric('feed_preparations_total', { result: 'started' });
-  const completion = buildMPD(videoId, { priority: 'prefetch', signal: task.controller.signal }).then(() => {
+  task.completion = buildMPD(videoId, { priority: 'prefetch', signal: task.controller.signal }).then(() => {
     const result = mpdCache.get(videoId)?.expires > Date.now() ? 'ready' : 'miss';
+    outcome?.(result);
     incrementMetric('playback_preparation_outcomes_total', { source, result });
   }).catch(() => {
     const result = task.controller.signal.aborted ? 'cancelled' : 'failed';
+    outcome?.(result);
     incrementMetric('playback_preparation_outcomes_total', { source, result });
   }).finally(() => {
     clearTimeout(deadline);
     if (feedPreparation === task) feedPreparation = null;
   });
-  return decision('started', 0, completion);
+  return decision('started', 0, task.completion);
 }
 
 function isCurrentManifestShape(data) {

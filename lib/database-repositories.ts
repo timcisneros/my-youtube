@@ -29,11 +29,14 @@ function pickRepository<const Keys extends readonly (keyof DatabaseAPI)[]>(keys:
 // a 100+ method god-interface as an implicit service locator.
 const playbackDatabase = pickRepository([
   'getExploreUserSignals',
+  'getExploreWatchTimes',
   'getLiveStatuses',
   'getLocalPlaylistItemsCursorPage',
   'getLocalPlaylistItems',
   'getPlayerBootstrapData',
   'getSavedPlaylist',
+  'getThumbnailMetadata',
+  'getWatchTimes',
 ] as const);
 
 const playlistDatabase = pickRepository([

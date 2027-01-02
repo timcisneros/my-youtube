@@ -106,6 +106,7 @@ function mountWatchPage() {
     const { engine, player, session: playbackSession } = runtime;
     if (!adoptedPlaybackHandoff) {
       engine.startupState = bootstrap.startupState;
+      engine.predictionSource = bootstrap.predictionSource;
       engine.tapLeadMs = tapLead;
     }
     const lifetime = createWatchLifecycle();

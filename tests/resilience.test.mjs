@@ -9,6 +9,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'nod
 import { fork, spawnSync } from 'node:child_process';
 import Database from 'better-sqlite3';
 import { SharedLRUMap, resolveRedisUrls } from '../lib/cache.js';
+import { claimPrediction, predictionCandidates, selectPrediction, trackPrediction } from '../lib/playback-prediction.js';
 import * as extractionQueue from '../lib/extraction-queue.js';
 import * as rssRefreshQueue from '../lib/rss-refresh-queue.js';
 import * as storage from '../lib/storage.js';
@@ -839,6 +840,72 @@ describe('Prepared playback', () => {
     assert.equal(request.mock.callCount(), 6);
   });
 
+  it('ranks a bounded prediction by progress, channel preference, and viewing behavior', async () => {
+    const cards = predictionCandidates(['a','b','c','d'].map(channelId => ({
+      videoId: 'PREDICT000' + channelId, channelId,
+    })));
+    const [a, b, c, d] = cards.map(card => card.videoId);
+    assert.deepEqual(predictionCandidates([...cards, ...cards, ...cards]), []);
+    assert.deepEqual(predictionCandidates([{ videoId: '../invalid' }]), []);
+    const signals = {
+      dismissedVideoIds: [], ratingRows: [], mutedChannelIdRows: [], boostedChannelIdRows: [],
+      watchLaterVideoIdRows: [], channelBehaviors: {},
+    };
+    const progress = {}, history = [], liveStatuses = {};
+    const db = {
+      getThumbnailMetadata: () => ({ liveStatuses, channelIds: { [b]: 'stored' } }),
+      getWatchTimes: user => { assert.equal(user, 'account'); return progress; },
+      getExploreWatchTimes: (user, days, count) => {
+        assert.deepEqual([user, days, count], ['account', 90, 32]);
+        return history;
+      },
+      getExploreUserSignals: () => signals,
+    };
+    const choose = () => selectPrediction(db, 'account', cards);
+    assert.equal(await choose(), a);
+    signals.channelBehaviors.d = { impressions:5, clicks:2, bounces:0, returns:1 };
+    assert.equal(await choose(), d);
+    history.push({ video_id:'older', channel_id:'c', completion:0.8 });
+    assert.equal(await choose(), c);
+    signals.boostedChannelIdRows.push('stored');
+    assert.equal(await choose(), b);
+    progress[d] = { last_position:20, duration:60 };
+    assert.equal(await choose(), d);
+    signals.mutedChannelIdRows.push('d');
+    signals.dismissedVideoIds.push(b);
+    signals.ratingRows.push({ video_id:c, rating:-1 });
+    assert.equal(await choose(), a);
+    liveStatuses[a] = 'is_upcoming';
+    assert.equal(await choose(), '');
+    liveStatuses[a] = 'not_live';
+    history.push({ video_id:a, completion:1 });
+    assert.equal(await choose(), '');
+  });
+
+  it('attributes one prediction per session, including unused work and actual iPhone PWA taps', t => {
+    t.mock.timers.enable({ apis:['setTimeout', 'Date'], now:10000 });
+    const id = 'PREDICT0001';
+    trackPrediction('one', id, 'ranked')('ready');
+    trackPrediction('two', id, 'ranked')('ready');
+    assert.equal(claimPrediction('three', id, true), 'none');
+    assert.equal(claimPrediction('one', id, true), 'ranked');
+    assert.equal(claimPrediction('one', id, true), 'none');
+    t.mock.timers.tick(300_001);
+    assert.equal(claimPrediction('two', id, true), 'none');
+    const events = [2000, 2001, 0].map((tapToFirstFrameMs, i) => ({
+      type:'first-frame', provider:'native', standalone:true, tapToFirstFrameMs,
+      predictionSource:i ? 'untrusted-source' : 'ranked',
+    }));
+    receivePlayerTelemetry({ body:{ events }, headers:{ 'user-agent':'Mozilla/5.0 (iPhone)' } }, { json() {} });
+    const metrics = renderPerformanceMetrics();
+    assert.match(metrics, /playback_prediction_total\{result="hit",source="ranked"\} 1\n/);
+    assert.match(metrics, /playback_prediction_total\{result="unused",source="ranked"\} 1\n/);
+    assert.match(metrics, /player_tap_target_total\{device="iphone_pwa",result="within_2s",source="ranked"\} 1\n/);
+    assert.match(metrics, /player_tap_target_total\{device="iphone_pwa",result="over_2s",source="none"\} 1\n/);
+    assert.match(metrics, /player_iphone_tap_to_first_frame_ms_sum\{device="iphone_pwa",source="ranked"\} 2000\n/);
+    assert.doesNotMatch(metrics, /untrusted-source|PREDICT0001/);
+  });
+
   it('adjusts preparation capacity under CPU, memory and queue pressure and reserves normal lookups', async () => {
     assert.equal(preparationIntervalMs(0.1, 1, 0, 320), 12000);
     for (const sample of [[0.6, 0, 0, 320], [0, 9, 0, 320], [0, 0, 2, 300], [0, 0, 0, 210]]) {
@@ -909,6 +976,47 @@ describe('Prepared playback', () => {
       assert.equal(request.mock.calls.filter(call => call.arguments[0].endsWith(id)).length, 1);
     }
     assert.equal(admit.mock.callCount(), 2);
+  });
+
+  it('only lets a healthy, admitted touch replace its own unclaimed prediction', async t => {
+    const first = 'TOUCHTEST01', second = 'TOUCHTEST02';
+    const now = Date.now() + 120_000;
+    t.mock.method(Date, 'now', () => now);
+    const started = Promise.withResolvers();
+    for (const id of [first, second]) {
+      const format = { format_id:'18', url:'https://example.test/' + id, height:360, ext:'mp4', vcodec:'avc1', acodec:'mp4a' };
+      formatCache.set(id, { data:{ formats:[format], duration:60 }, expires:now + 600_000 });
+      t.after(() => {
+        formatCache.delete(id);
+        mpdCache.delete(id);
+        urlLookup.delete(id + ':18');
+      });
+    }
+    const request = t.mock.method(globalThis, 'fetch', async (url, init) => {
+      if (url.endsWith(first)) {
+        started.resolve();
+        return new Promise((_, reject) => init.signal.addEventListener('abort', () => reject(init.signal.reason)));
+      }
+      return new Response('data', { status:206, headers:{ 'content-type':'video/mp4', 'content-range':'bytes 0-3/40' } });
+    });
+    const touch = (id, owner, ms = 12000, admitted = true) =>
+      prepareFeedVideo(id, async () => admitted, 'touch', async () => ms, owner);
+    const guess = await prepareFeedVideo(first, async () => true, 'ranked', async () => 12000, 'owner');
+    assert.equal(guess.state, 'started');
+    await started.promise;
+    assert.equal((await touch(first, 'owner')).state, 'joined');
+    assert.equal((await touch(second, 'different')).state, 'busy');
+    assert.equal((await touch(second, 'owner', 0)).state, 'pressure');
+    assert.equal((await touch(second, 'owner', 30000)).state, 'cooldown');
+    assert.equal((await touch(second, 'owner', 12000, false)).state, 'limited');
+    assert.equal(request.mock.calls[0].arguments[1].signal.aborted, false);
+    const selected = await touch(second, 'owner');
+    assert.equal(selected.state, 'started');
+    assert.equal(request.mock.calls[0].arguments[1].signal.aborted, true);
+    assert.equal(claimPrediction('owner', second, false), 'touch');
+    await Promise.all([selected.completion, buildMPD(second)]);
+    assert.equal(request.mock.callCount(), 2);
+    assert.equal(claimPrediction('owner', first, false), 'none');
   });
 
   it('counts the entire navigation up to the first moving frame against two seconds', () => {

@@ -1545,6 +1545,8 @@ function initPageRefresh() {
     if (!/^[\w-]{11}$/.test(videoId)) return;
     var now = performance.now();
     var elapsed = timestamp > 0 && timestamp <= now ? timestamp : now;
+    if (watchPress && watchPress.href === url.href && now - watchPress.at < 2000) elapsed = watchPress.at;
+    watchPress = null;
     try {
       sessionStorage.setItem('watchTap', JSON.stringify({ id: videoId, at: performance.timeOrigin + elapsed }));
     } catch (ignore) {}
@@ -3387,9 +3389,11 @@ function initResetRecommendations() {
   });
 }
 
-// Viewport impressions — log only when Explore cards are actually seen
-// Prepare just one likely selection on the server. Do not start a second
-// player, download media to the phone or change watch history while browsing.
+// Only a click commits a press to the next page's startup measurement.
+var watchPress = null;
+
+// Prepare one likely selection on the server without adding a player, fetching
+// media on the phone, recording a view or changing the displayed feed.
 var scheduleFeedPreparation = (function () {
   var timer = 0;
   var generation = 0;
@@ -3397,7 +3401,7 @@ var scheduleFeedPreparation = (function () {
   var nextCheck = 0;
   var last = {};
   var key = 'lastFeedPreparation';
-  var selector = 'main .video-grid a.video-card[data-video-id]';
+  var selector = 'main .video-card, main .playlist-row';
   function cancel() {
     generation++;
     clearTimeout(timer);
@@ -3414,40 +3418,66 @@ var scheduleFeedPreparation = (function () {
     var el = document.elementFromPoint(window.innerWidth / 2, window.innerHeight / 2);
     return el && el.closest(selector);
   }
-  function schedule(target) {
+  function candidate(card, pressedLink) {
+    if (!card || !card.isConnected || !card.matches(selector)
+        || card.matches('.playlist-row-unavailable') || card.querySelector('.live, .upcoming')) return;
+    var badge = card.querySelector('.video-duration[data-live-status="not_live"], .video-duration[data-live-status="was_live"]');
+    var link = card.matches('a') ? card : card.querySelector('a[href^="/watch?"]');
+    if (!badge || !link || (pressedLink && pressedLink !== link)
+        || link.hasAttribute('download') || (link.target && link.target !== '_self')) return;
+    var id = card.dataset.videoId || badge.dataset.videoId;
+    if (!/^[A-Za-z0-9_-]{11}$/.test(id) || (badge.dataset.videoId && badge.dataset.videoId !== id)) return;
+    var url = new URL(link.href, location.href);
+    if (url.origin !== location.origin || url.pathname !== '/watch' || url.searchParams.get('v') !== id) return;
+    if (!pressedLink && last.id === id && Date.now() - last.at < 600000) return;
+    var channel = card.querySelector('.video-channel-name[data-channel-id]');
+    return { videoId: id, channelId: card.dataset.channelId || (channel && channel.dataset.channelId) || '' };
+  }
+  function nearby() {
+    var cards = document.querySelectorAll(selector);
+    var choices = [];
+    function add(card) {
+      var item = candidate(card);
+      if (item && !choices.some(function (choice) { return choice.videoId === item.videoId; })) choices.push(item);
+    }
+    if (window.innerWidth <= 600) add(centered());
+    for (var i = 0; i < cards.length && choices.length < 8; i++) {
+      var rect = cards[i].getBoundingClientRect();
+      if (rect.top >= window.innerHeight * 2) break;
+      if (rect.width && rect.height && rect.bottom > 0 && rect.left < window.innerWidth && rect.right > 0) add(cards[i]);
+    }
+    return choices;
+  }
+  function send(body, touch) {
+    return fetch('/watch/prepare', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body), credentials: 'same-origin',
+      priority: touch ? 'high' : 'low', keepalive: touch
+    });
+  }
+  function schedule(target, initial) {
     cancel();
-    if (!eligible()) return;
-    // A narrow single-column feed has one center card. On larger screens
-    // require a deliberate hover or keyboard focus instead of guessing.
-    if (!target && window.innerWidth > 600) return;
-    var card = target || centered();
-    if (!card) return;
+    if (!eligible() || (!initial && !target && window.innerWidth > 600)) return;
+    var card = target || (!initial && centered());
     var current = generation;
     function prepare(retry) {
-      if (current !== generation || pending) return;
-      if (!eligible() || !card.isConnected || !card.matches(selector)) return;
-      if (target ? !card.matches(':hover, :focus') : centered() !== card) return;
-      var id = card.dataset.videoId;
-      if (!/^[A-Za-z0-9_-]{11}$/.test(id) || (last.id === id && Date.now() - last.at < 600000)) return;
-      var link = new URL(card.href);
-      if (link.origin !== location.origin || link.pathname !== '/watch' || link.searchParams.get('v') !== id
-          || !card.querySelector('.video-duration[data-live-status="not_live"], .video-duration[data-live-status="was_live"]')
-          || card.querySelector('.live, .upcoming')) return;
+      if (current !== generation || pending || !eligible()) return;
+      if (!initial && (target ? !card.matches(':hover, :focus-within') : centered() !== card)) return;
+      var choices = initial ? nearby() : [candidate(card)];
+      if (!choices[0]) return;
+      var id = choices[0].videoId;
+      var body = initial ? { videoId: id, source: 'ranked', candidates: choices } : { videoId: id };
       pending = true;
-      fetch('/watch/prepare', {
-        method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ videoId: id }), credentials: 'same-origin', priority: 'low'
-      }).then(function (response) {
+      send(body, false).then(function (response) {
         if (response.status !== 204) return;
         var state = response.headers.get('X-Playback-Preparation');
         if (!state || state === 'started' || state === 'cached') {
-          last = { id: id, at: Date.now() };
+          last = { id: response.headers.get('X-Playback-Video') || id, at: Date.now() };
           try { sessionStorage.setItem(key, JSON.stringify(last)); } catch (e) {}
           if (state !== 'cached') nextCheck = Date.now() + 12000;
           return;
         }
-        // A declined request never counts as a prediction. Re-check the
-        // same settled card once if the server was temporarily occupied.
+        // Re-check a declined request once, only while the same view is settled.
         var seconds = Number(response.headers.get('Retry-After'));
         if (!(seconds > 0 && seconds <= 30)) return;
         nextCheck = Date.now() + seconds * 1000;
@@ -3456,25 +3486,65 @@ var scheduleFeedPreparation = (function () {
         }
       }).catch(function () {}).finally(function () { pending = false; });
     }
-    timer = setTimeout(function () { prepare(false); }, Math.max(target ? 700 : 400, nextCheck - Date.now()));
+    var dwell = initial ? 0 : target ? 700 : 400;
+    timer = setTimeout(function () { prepare(false); }, Math.max(dwell, nextCheck - Date.now()));
   }
   function onInterest(event) {
     if (event.pointerType === 'touch' || event.target.closest('button')) return;
     var card = event.target.closest(selector);
-    if (card && !card.contains(event.relatedTarget)) schedule(card);
+    if (card && !card.contains(event.relatedTarget)) schedule(card, false);
+  }
+  function clearPress() {
+    watchPress = null;
+    cancel();
+  }
+  function onPress(event) {
+    clearPress();
+    if (event.button !== 0 || !event.isPrimary || event.defaultPrevented || event.metaKey || event.ctrlKey
+        || event.altKey || event.shiftKey || event.target.closest('button, input, select, [role="button"]')) return;
+    var link = event.target.closest('a');
+    if (!link) return;
+    var now = performance.now();
+    watchPress = { href: link.href, at: event.timeStamp > 0 && event.timeStamp <= now ? event.timeStamp : now,
+      x: event.clientX, y: event.clientY, pointer: event.pointerId };
+    if (!eligible()) return;
+    var card = link.closest(selector);
+    if (!card) return;
+    // A brief movement guard keeps a scroll from spending an extraction.
+    // A quick tap flushes on release, without ever delaying navigation.
+    watchPress.prepare = function () {
+      if (!watchPress || !eligible()) return;
+      watchPress.prepare = null;
+      var item = candidate(card, link);
+      if (item) send({ videoId: item.videoId, source: 'touch' }, true).catch(function () {});
+    };
+    if (event.pointerType === 'touch') timer = setTimeout(watchPress.prepare, 45);
+    else watchPress.prepare();
   }
   window.addEventListener('scroll', function () {
-    cancel();
-    if (window.innerWidth <= 600) timer = setTimeout(function () { schedule(); }, 75);
+    clearPress();
+    if (window.innerWidth <= 600) timer = setTimeout(function () { schedule(null, false); }, 75);
   }, { passive: true });
   document.addEventListener('pointerover', onInterest);
   document.addEventListener('focusin', onInterest);
-  document.addEventListener('pointerdown', cancel, { passive: true });
-  document.addEventListener('visibilitychange', cancel);
-  window.addEventListener('pagehide', cancel);
-  return schedule;
+  document.addEventListener('pointerdown', onPress, { passive: true, capture: true });
+  document.addEventListener('pointermove', function (event) {
+    if (watchPress && event.pointerId === watchPress.pointer
+        && Math.hypot(event.clientX - watchPress.x, event.clientY - watchPress.y) > 10) clearPress();
+  }, { passive: true });
+  document.addEventListener('pointerup', function (event) {
+    if (watchPress && event.pointerId === watchPress.pointer && watchPress.prepare) {
+      clearTimeout(timer);
+      watchPress.prepare();
+    }
+  }, { passive: true });
+  document.addEventListener('pointercancel', clearPress);
+  document.addEventListener('visibilitychange', clearPress);
+  window.addEventListener('pagehide', clearPress);
+  return function () { schedule(null, true); };
 })();
 
+// Viewport impressions — log only when Explore cards are actually seen
 function initViewportImpressions() {
   scheduleFeedPreparation();
   var grid = document.querySelector('.video-grid');

@@ -427,6 +427,37 @@ function httpRequest(port, method, urlPath, body, headers = {}) {
 }
 
 describe('Manifest extraction responses', () => {
+  it('prepares only the signed-in viewer’s highest ranked card without touching history or the queue', async () => {
+    const { default: player } = await import('../routes/player.js');
+    const app = express();
+    app.use(express.json());
+    const session = { userId:'ranked-cards', playbackQueue:{ currentVideoId:'KEEPQUEUE01' } };
+    app.use((req, _res, next) => { req.session = session; req.sessionID = 'test-ranked'; next(); });
+    app.use('/watch', player);
+    const server = app.listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    const first = 'RANKTEST001', resume = 'RANKTEST002';
+    const request = candidates => httpRequest(server.address().port, 'POST', '/watch/prepare',
+      { videoId:first, source:'ranked', candidates, userId:'wrong-account' });
+    try {
+      await db.setWatchTime(session.userId, resume, 42, 300);
+      await db.setWatchTime('wrong-account', first, 53, 300);
+      for (const id of [first, resume]) mpdCache.set(id, { data:'<MPD/>', expires:Date.now() + 60000 });
+      assert.equal((await request([{ videoId:resume }])).status, 400);
+      assert.equal((await request(Array(9).fill({ videoId:first }))).status, 400);
+      const response = await request([{ videoId:first }, { videoId:resume }]);
+      assert.equal(response.status, 204);
+      assert.equal(response.headers['x-playback-preparation'], 'cached');
+      assert.equal(response.headers['x-playback-video'], resume);
+      assert.equal(await db.getWatchTime(session.userId, first), null);
+      assert.equal((await db.getWatchTime(session.userId, resume)).last_position, 42);
+      assert.deepEqual(session.playbackQueue, { currentVideoId:'KEEPQUEUE01' });
+    } finally {
+      for (const id of [first, resume]) mpdCache.deleteLocal(id);
+      await new Promise(resolve => server.close(resolve));
+    }
+  });
+
   it('distinguishes a busy preparation from an existing manifest without charging admission', async () => {
     const { default: player } = await import('../routes/player.js');
     const app = express();

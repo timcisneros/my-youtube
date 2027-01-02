@@ -5719,6 +5719,7 @@ test('native telemetry unload summary is one-shot and detached after destroy', a
 
 test('a phone tap measures navigation through the first moving frame once per selection', async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 844 });
+  await page.addInitScript(() => Object.defineProperty(navigator, 'standalone', { value: true }));
   const firstFrame = Promise.withResolvers();
   await page.route('**/api/player-events', async route => {
     const event = route.request().postDataJSON().events.find(e => e.type === 'first-frame');
@@ -5730,20 +5731,23 @@ test('a phone tap measures navigation through the first moving frame once per se
     body: [
       '<main><div id="player-container" class="player-embed"><video id="player" muted playsinline></video></div>',
       '<template id="player-bootstrap">', JSON.stringify({
-        videoId: 'PLAYERTEST1', startupState: 'unprepared', streamToken: '', duration: 6,
+        videoId: 'PLAYERTEST1', startupState: 'unprepared', predictionSource: 'touch', streamToken: '', duration: 6,
       }), '</template></main>',
     ].join(''),
   }));
   await page.goto('/auth/login');
   await page.setContent('<main><a href="/watch?v=PLAYERTEST1">Play fixture</a></main>');
   await page.addScriptTag({ path: 'public/app.js' });
-  await page.getByRole('link', { name: 'Play fixture' }).click();
+  await page.getByRole('link', { name: 'Play fixture' }).click({ delay: 120 });
   await page.waitForURL('**/watch?v=PLAYERTEST1');
   await page.addScriptTag({ path: 'public/player-telemetry.js' });
   await loadWatchPlayerRuntime(page, { minified: true });
   await page.waitForFunction(() => document.querySelector('video').currentTime > 0);
   const event = await firstFrame.promise;
   expect(event.startupState).toBe('unprepared');
+  expect(event.standalone).toBe(true);
+  expect(event.predictionSource).toBe('touch');
+  expect(event.tapToFirstFrameMs - event.pageToFirstFrameMs).toBeGreaterThan(80);
   expect(event.tapToFirstFrameMs).toBeGreaterThanOrEqual(event.pageToFirstFrameMs);
   expect(event.tapToFirstFrameMs).toBeGreaterThan(0);
   expect(await page.evaluate(() => sessionStorage.getItem('watchTap'))).toBeNull();
@@ -9218,6 +9222,57 @@ test('Up next keeps Clear ahead of obsolete queue responses and deferred autopla
   await expect(rows).toHaveCount(0);
   await expect(page.locator('.player-next-btn')).toBeHidden();
   expect(navigations).toEqual([]);
+});
+
+test('initial prediction ranks nearby Activity, playlist and download cards before scrolling', async ({ page }) => {
+  const requests = [];
+  await page.setViewportSize({ width: 390, height: 820 });
+  await page.route('**/watch/prepare', route => {
+    requests.push(route.request().postDataJSON());
+    return route.fulfill({ status: 204, headers: {
+      'X-Playback-Preparation': 'started', 'X-Playback-Video': 'LISTTEST002',
+    } });
+  });
+  await page.goto('/auth/login');
+  await page.setContent(`<main>
+    <div class="activity-list"><a class="video-card" data-video-id="LISTTEST001" href="/watch?v=LISTTEST001">
+      <span class="video-duration" data-live-status="not_live">123</span>
+      <span class="video-channel-name" data-channel-id="channel-a"></span></a></div>
+    <a class="playlist-row" href="/watch?v=LISTTEST002&list=1&index=2">
+      <span class="video-duration" data-video-id="LISTTEST002" data-live-status="was_live">1:23</span></a>
+    <div class="playlist-row playlist-row-local">
+      <span class="video-duration" data-video-id="LISTTEST003" data-live-status="not_live">1:23</span>
+      <a href="/watch?v=LISTTEST003&list=2&index=3">Local</a><button>Move</button></div>
+    <div class="video-card download-card" data-video-id="LISTTEST004">
+      <a href="/watch?v=LISTTEST004"><span class="video-duration" data-live-status="not_live">Offline</span></a></div>
+    <a class="video-card" data-video-id="LISTTEST005" href="/watch?v=LISTTEST005">
+      <span class="video-duration" data-live-status="is_live">Live</span></a>
+    <a class="video-card" data-video-id="LISTTEST006" href="https://example.org/watch?v=LISTTEST006">
+      <span class="video-duration" data-live-status="not_live">Other site</span></a>
+  </main>`);
+  await page.addScriptTag({ path: 'public/app.js' });
+  await expect.poll(() => page.evaluate(() => JSON.parse(sessionStorage.getItem('lastFeedPreparation'))?.id))
+    .toBe('LISTTEST002');
+  expect(requests).toEqual([{ videoId:'LISTTEST001', source:'ranked', candidates:[
+    { videoId:'LISTTEST001', channelId:'channel-a' }, { videoId:'LISTTEST002', channelId:'' },
+    { videoId:'LISTTEST003', channelId:'' }, { videoId:'LISTTEST004', channelId:'' },
+  ] }]);
+  const local = page.getByText('Local', { exact:true });
+  const finger = { pointerType:'touch', isPrimary:true, pointerId:2, button:0 };
+  await page.getByRole('button', { name:'Move' }).dispatchEvent('pointerdown', finger);
+  await page.getByText('Live', { exact:true }).dispatchEvent('pointerdown', finger);
+  await page.getByText('Other site').dispatchEvent('pointerdown', finger);
+  await local.evaluate((link, options) => {
+    link.dispatchEvent(new PointerEvent('pointerdown', { bubbles:true, ...options }));
+    link.dispatchEvent(new PointerEvent('pointercancel', { bubbles:true, ...options }));
+  }, finger);
+  await page.waitForTimeout(100);
+  expect(requests).toHaveLength(1);
+  await local.dispatchEvent('pointerdown', finger);
+  await expect.poll(() => requests.slice(1)).toEqual([{ videoId:'LISTTEST003', source:'touch' }]);
+  await local.dispatchEvent('pointerup', finger);
+  expect(await page.evaluate(() => sessionStorage.getItem('watchTap'))).toBeNull();
+  expect(await page.locator('video').count()).toBe(0);
 });
 
 test('phone feed prepares only a settled video, respects data saver and limits repeat requests', async ({ page }) => {

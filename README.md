@@ -118,6 +118,22 @@ watch entry. An in-progress lookup counts as unprepared. The metric covers
 same-tab selections that reached a moving frame. Check startup timeouts and
 fatal errors in `player_events_total` alongside it.
 
+On an idle single-worker server, opening a list can prepare one of up to
+eight nearby videos. Resume progress, channel preferences and recent viewing
+guide the choice without reordering the list. A press can replace a guess
+from the same session when capacity permits. Preparation uses the existing
+speculative quota and respects Data Saver, network speed and server pressure.
+
+Use `playback_prediction_total` to compare ready hits, joins while still
+loading, unused preparations after five minutes, and cancelled or failed
+attempts. Group by `source` to separate list ranking (`ranked`), settled
+cards (`feed`), queue entries (`queue`) and explicit presses (`touch`).
+For the installed iPhone app, filter `player_tap_target_total` and
+`player_iphone_tap_to_first_frame_ms` by `device="iphone_pwa"`. Divide
+the increase for `result="within_2s"` by the increase for both results.
+The timer starts on press for a confirmed tap, or click for keyboard
+navigation. Direct visits and automatic transitions have no tap time.
+
 `playback_worker_duration_ms` measures the full quick and standard calls.
 `playback_worker_stage_ms` includes initialization (`initialize`), page and
 player lookup (`initial`), response reads (`read`), embedded JSON decoding
