@@ -4,11 +4,13 @@
  * lets a stalled JSON/image body pin a request indefinitely.
  */
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { Client, Pool, fetch as undiciFetch, ProxyAgent, type buildConnector, type RequestInit as UndiciRequestInit } from 'undici';
+import type { Socket } from 'node:net';
+import { Client, Pool, fetch as undiciFetch, ProxyAgent, type buildConnector, type Dispatcher, type RequestInit as UndiciRequestInit } from 'undici';
 import { incrementMetric, observeMetric } from './performance-metrics.js';
 import { runtimeConfig } from './runtime-config.js';
 import { parseJsonBuffer } from './upstream-parser.js';
 import { isYouTubeUpstream } from './youtube-upstream.js';
+import { connectMediaTLS, mediaConnections } from './media-preconnect.js';
 
 interface BoundedFetchOptions {
   headerTimeoutMs?: number;
@@ -25,6 +27,7 @@ interface TransientRetryOptions {
 // Only the private relay sees DNS/TCP. The web process negotiates TLS and
 // may send many requests over the resulting connection.
 const dialing = new AsyncLocalStorage<{ host: string; established?: number }>();
+let relay: Dispatcher;
 function relayTime(host: string, stage: string, elapsed: number) {
   observeMetric('upstream_relay_stage_ms', elapsed, { host, stage });
 }
@@ -38,7 +41,7 @@ const youtubeProxy = runtimeConfig.streaming.youtubeProxyUrl
       keepAliveTimeout: 30_000,
       keepAliveMaxTimeout: 50_000,
       clientFactory(origin, options) {
-        return new Pool(origin, options).compose(dispatch => (params, handler) => {
+        relay = new Pool(origin, options).compose(dispatch => (params, handler) => {
           const attempt = dialing.getStore();
           const upgrade = handler.onRequestUpgrade;
           if (attempt && upgrade) handler.onRequestUpgrade = function (controller, status, headers, socket) {
@@ -55,6 +58,7 @@ const youtubeProxy = runtimeConfig.streaming.youtubeProxyUrl
           };
           return dispatch(params, handler);
         });
+        return relay;
       },
       factory(origin, options) {
         const opts = options as Pool.Options;
@@ -67,8 +71,9 @@ const youtubeProxy = runtimeConfig.streaming.youtubeProxyUrl
             done(...args);
           }));
         };
-        return opts.connections === 1 ? new Client(origin, { ...opts, connect: timed })
-          : new Pool(origin, { ...opts, connect: timed });
+        const connector = mediaConnections.connector(timed);
+        return opts.connections === 1 ? new Client(origin, { ...opts, connect: connector })
+          : new Pool(origin, { ...opts, connect: connector });
       },
     }).compose(dispatch => (options, handler) => {
       // Check each origin, including redirects, before opening a tunnel.
@@ -90,6 +95,28 @@ const youtubeProxy = runtimeConfig.streaming.youtubeProxyUrl
     })
   : null;
 
+async function openMediaConnection(hostname: string, signal: AbortSignal) {
+  if (!youtubeProxy) return connectMediaTLS(hostname, signal);
+  const attempt = { host: 'youtube_media', established: 0 };
+  const { socket, statusCode } = await dialing.run(attempt, () => relay.connect({
+    origin: runtimeConfig.streaming.youtubeProxyUrl, path: hostname + ':443', signal,
+    headers: { host: hostname, 'proxy-connection': 'keep-alive' },
+  }));
+  try {
+    if (statusCode !== 200) throw new Error('media-tunnel-unavailable');
+    const connected = await connectMediaTLS(hostname, signal, socket as Socket);
+    if (attempt.established) relayTime(attempt.host, 'tls', performance.now() - attempt.established);
+    return connected;
+  } catch (error) {
+    socket.destroy();
+    throw error;
+  }
+}
+
+export function prepareMediaConnection(origin: string, signal?: AbortSignal) {
+  return mediaConnections.prepare(origin, openMediaConnection, signal);
+}
+
 async function fetchUpstream(url: string | URL, init?: RequestInit): Promise<Response> {
   if (!youtubeProxy || !isYouTubeUpstream(new URL(url))) return fetch(url, init);
   // Use the matching npm Undici fetch and dispatcher. Node's bundled fetch
@@ -103,6 +130,7 @@ async function fetchUpstream(url: string | URL, init?: RequestInit): Promise<Res
 }
 
 async function closeYouTubeUpstream() {
+  mediaConnections.close();
   await youtubeProxy?.close();
 }
 

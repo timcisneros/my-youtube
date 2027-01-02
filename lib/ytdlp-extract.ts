@@ -1,4 +1,4 @@
-import { observeMetric } from './performance-metrics.js';
+import { incrementMetric, observeMetric } from './performance-metrics.js';
 import { playbackWorker, type TrackListener } from './playback-worker.js';
 import { runtimeConfig } from './runtime-config.js';
 /**
@@ -252,7 +252,14 @@ async function extractViaYtdlp(
       result = await parseExtractionJsonBuffer(rawResult, 'yt-dlp') as ExtractionInfo;
       if (workerMode && result) {
         result._playbackMode = workerMode;
-        const profile = result._workerProfile as Record<string, number> | undefined;
+        const profile = result._workerProfile as Record<string, number> & { hintReasons?: string[] };
+        if (Array.isArray(profile?.hintReasons)) {
+          for (const reason of ['identity', 'protected', 'deferred', 'transport', 'index', 'ambiguous',
+            'limit', 'no_video', 'no_audio', 'duration', 'live', 'no_direct', 'no_origin', 'unconfirmed',
+            'before_io', 'not_enumerated']) {
+            if (profile.hintReasons.includes(reason)) incrementMetric('playback_hint_reason_total', { reason, mode: workerMode });
+          }
+        }
         for (const stage of ['extract', 'open', 'cpu', 'initialize', 'initial', 'player', 'read', 'embedded', 'formats', 'runtime', 'tracks', 'compact']) {
           if (Number.isFinite(profile?.[stage])) observeMetric('playback_worker_stage_ms', profile[stage], { mode: workerMode, stage });
         }

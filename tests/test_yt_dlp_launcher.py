@@ -14,6 +14,65 @@ launcher = runpy.run_path('/opt/yt-dlp/__main__.py')
 
 
 class LauncherTests(unittest.TestCase):
+    def test_origins_precede_format_work_and_never_include_signed_paths(self):
+        from types import SimpleNamespace
+        video_id = 'oneVID00001'
+        events = []
+        response = {'playabilityStatus': {'status': 'OK'}, 'videoDetails': {'videoId': video_id},
+                    'streamingData': {'adaptiveFormats': [
+                        {'mimeType': 'video/mp4; codecs="avc1"', 'url': 'https://evil.googlevideo.com.invalid/v'},
+                        {'mimeType': 'video/mp4; codecs="avc1"', 'url': 'https://locked.googlevideo.com/v',
+                         'drmFamilies': ['widevine']},
+                        {'mimeType': 'video/mp4; codecs="avc1"', 'url': 'https://v.googlevideo.com/v?private'},
+                        {'mimeType': 'audio/mp4; codecs="mp4a"', 'url': 'https://a.googlevideo.com/a?private'},
+                    ]}}
+
+        def formats(*args):
+            events.append('enumerate')
+            yield dict(format_id='137', ext='mp4', vcodec='avc1', acodec='none', filesize=99,
+                       available_at=time.time() + 60, url='https://v.googlevideo.com/v?private')
+            yield {}
+
+        ydl = SimpleNamespace(send_tracks=events.append, send_partial=events.append,
+                              send_origins=lambda data: events.append(json.loads(data)))
+        ie = launcher['StartupIE'](ydl)
+        ie.ranges = {}
+        with patch.object(launcher['YoutubeIE'], '_extract_formats_and_subtitles', formats):
+            list(ie._extract_formats_and_subtitles(video_id, [response], {}, 'not_live', 55))
+            self.assertEqual(events, [['origins', video_id, [
+                'https://v.googlevideo.com', 'https://a.googlevideo.com']], 'enumerate'])
+            self.assertIn('deferred', ydl.hint_reasons)
+            self.assertIn('no_audio', ydl.hint_reasons)
+            events.clear()
+            list(ie._extract_formats_and_subtitles(video_id, [response], {}, 'is_live', 55))
+            self.assertEqual(events, ['enumerate'])
+            events.clear()
+            list(ie._extract_formats_and_subtitles(video_id, [dict(response, streamingData={})], {}, 'not_live', 55))
+            self.assertEqual(events, ['enumerate', ['origins', video_id, ['https://v.googlevideo.com']]])
+            self.assertIn('no_origin', ydl.hint_reasons)
+        self.assertEqual(launcher['media_origins']('another', [response]), [])
+        response['playabilityStatus']['status'] = 'ERROR'
+        self.assertEqual(launcher['media_origins'](video_id, [response]), [])
+
+    def test_partial_rechecks_availability_at_end_of_enumeration(self):
+        from types import SimpleNamespace
+        events = []
+        def formats(*args):
+            yield dict(format_id='137', ext='mp4', vcodec='avc1', acodec='none', filesize=99,
+                       available_at=101, url='https://v.googlevideo.com/v')
+            self.assertFalse(events)
+            clock.return_value = 102
+            yield {}
+
+        ydl = SimpleNamespace(send_tracks=events.append, send_partial=lambda line: events.append(json.loads(line)))
+        ie = launcher['StartupIE'](ydl)
+        ie.ranges = {}
+        with patch.object(launcher['YoutubeIE'], '_extract_formats_and_subtitles', formats), \
+                patch.object(time, 'time', return_value=100) as clock:
+            list(ie._extract_formats_and_subtitles('oneVID00001', [], {}, 'not_live', 55))
+        self.assertEqual([e[0] for e in events], ['partial'])
+        self.assertIn('index', ydl.hint_reasons)
+
     def test_worker_arguments_match_pinned_extractor_and_keep_fresh_lists(self):
         opts = launcher['worker_options'](['--js-runtimes', 'node'])
         with launcher['PlaybackDL'](opts, auto_init=False) as ydl:

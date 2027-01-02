@@ -137,8 +137,16 @@ test('production release records healthy revisions and supports manual rollback'
   assert.equal(harness.state('current'), second);
   assert.equal(harness.state('previous'), first);
   assert.equal(harness.state('active-slot'), 'green');
+  const before = harness.log();
+  assert.ok(before.indexOf('health|' + second) < before.indexOf('touch /tmp/my-youtube-standby'));
+  assert.match(before, /update --memory-reservation 256m web_green/);
+  assert.match(before, /update --memory-reservation 32m web_blue/);
 
   assert.match(harness.run('rollback', second), new RegExp(`rolled back to ${first}`));
+  const swapped = harness.log().slice(before.length);
+  assert.match(swapped, /web_blue rm -f \/tmp\/my-youtube-standby/);
+  assert.match(swapped, /update --memory-reservation 256m web_blue/);
+  assert.match(swapped, /update --memory-reservation 32m web_green/);
   assert.equal(harness.state('current'), first);
   assert.equal(harness.state('previous'), second);
   assert.equal(harness.state('active-slot'), 'blue');
@@ -235,15 +243,35 @@ test('relay shares concurrent lookups only and retries after DNS failure', {time
   assert.equal(calls, 2);
 });
 
-test('two HTTPS media requests reuse a verified tunnel and measure each phase', async t => {
+test('a stalled speculative tunnel yields promptly to the ordinary connector', { timeout: 2000 }, async t => {
+  const { mediaConnections } = await import('../lib/media-preconnect.ts');
+  t.after(() => mediaConnections.close());
+  const origin = 'https://slow.googlevideo.com';
+  let cancelled = false;
+  const pending = mediaConnections.prepare(origin, (_, signal) => new Promise((_, reject) => {
+    signal.addEventListener('abort', () => { cancelled = true; reject(signal.reason); });
+  }));
+  const normal = new Socket();
+  t.after(() => normal.destroy());
+  const dial = mediaConnections.connector((params, done) => done(null, normal));
+  const result = await new Promise(resolve => dial({
+    hostname: 'slow.googlevideo.com', port: '443', protocol: 'https:',
+  }, (_, socket) => resolve(socket)));
+  assert.equal(result, normal);
+  assert.equal(cancelled, true);
+  assert.equal(await pending, false);
+});
+
+for (const preconnect of [false, true]) test('two HTTPS media requests reuse a verified tunnel, preconnect=' + preconnect, async t => {
   const dir = mkdtempSync(join(tmpdir(), 'relay-tls-'));
   t.after(() => rmSync(dir, { recursive:true, force:true }));
   const key = join(dir, 'key.pem'), cert = join(dir, 'cert.pem');
   execFileSync('openssl', ['req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-keyout', key, '-out', cert,
     '-days', '1', '-subj', '/CN=fixture.googlevideo.com', '-addext', 'subjectAltName=DNS:fixture.googlevideo.com'],
   { stdio:'ignore' });
+  const requests = [];
   const origin = await listenLocally(t, httpsServer({ key:readFileSync(key), cert:readFileSync(cert) },
-    (_, response) => response.end('media')));
+    (req, response) => { requests.push(req.method); response.end('media'); }));
   let tunnels = 0;
   const port = await listenLocally(t, createYouTubeIpv6Relay(options => {
     assert.equal(options.host, 'fixture.googlevideo.com');
@@ -251,8 +279,16 @@ test('two HTTPS media requests reuse a verified tunnel and measure each phase', 
     return connect({ port:origin, host:'127.0.0.1' });
   }));
   const { stdout } = await promisify(execFile)(process.execPath, ['--import', 'tsx', '--eval', `
-    const {fetchUpstream, closeYouTubeUpstream} = await import('./lib/bounded-fetch.ts');
+    const {fetchUpstream, closeYouTubeUpstream, prepareMediaConnection} = await import('./lib/bounded-fetch.ts');
     const {renderPerformanceMetrics} = await import('./lib/performance-metrics.ts');
+    if (${preconnect}) {
+      for (const invalid of ['https://fixture.googlevideo.com.fake', 'http://fixture.googlevideo.com',
+        'https://fixture.googlevideo.com:8443', 'https://u@fixture.googlevideo.com', 'https://fixture.googlevideo.com/x']) {
+        if (prepareMediaConnection(invalid) !== undefined) throw Error('invalid origin accepted');
+      }
+      if (!await prepareMediaConnection('https://fixture.googlevideo.com')) throw Error('TLS preconnect failed');
+      if (prepareMediaConnection('https://fixture.googlevideo.com')) throw Error('duplicate preconnect');
+    }
     for (let i = 0; i < 2; i++) {
       const response = await fetchUpstream('https://fixture.googlevideo.com/v?private-test');
       if (await response.text() !== 'media') throw Error('empty');
@@ -262,6 +298,8 @@ test('two HTTPS media requests reuse a verified tunnel and measure each phase', 
   `], {cwd:repositoryRoot, timeout:15000, env:{ ...process.env, NODE_EXTRA_CA_CERTS:cert,
     YOUTUBE_UPSTREAM_PROXY_URL:'http://127.0.0.1:' + port, UNDICI_CONNECTIONS:'1' }});
   assert.equal(tunnels, 1);
+  assert.deepEqual(requests, ['GET', 'GET']);
+  if (preconnect) assert.match(stdout, /playback_preconnect_total\{result="used"\} 1/);
   for (const stage of ['dns', 'tcp', 'tls', 'response']) {
     assert.ok(stdout.includes('upstream_relay_stage_ms_count{host="youtube_media",stage="' + stage + '"} '
       + (stage === 'response' ? 2 : 1)), stage);
@@ -295,6 +333,7 @@ test('production release rejects a healthy response from the previous slot', t =
     assert.match(error.stderr, /rollback completed/);
     return true;
   });
+  assert.doesNotMatch(harness.log(), /touch \/tmp\/my-youtube-standby/);
   assert.equal(harness.state('current'), previous);
   assert.equal(harness.state('active-slot'), 'blue');
   assert.match(harness.state('nginx/active-upstream.conf'), /server web_blue:3000/);

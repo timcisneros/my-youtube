@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
-import { Agent as UndiciAgent, setGlobalDispatcher } from 'undici';
+import { Agent as UndiciAgent, buildConnector, setGlobalDispatcher } from 'undici';
+import { mediaConnections } from '../../lib/media-preconnect.js';
 import { isHlsVideoFormat } from '../../lib/extraction-richness.js';
 import LRUMap from '../../lib/lru-map.js';
 import { SharedLRUMap, hasRedis, getRedisClient } from '../../lib/cache.js';
@@ -23,6 +24,7 @@ const dispatcherConnections = Math.max(1, Math.min(
   runtimeConfig.streaming.originConnections,
 ));
 const mediaDispatcher = new UndiciAgent({
+  ...(!runtimeConfig.streaming.youtubeProxyUrl && { connect: mediaConnections.connector(buildConnector({})) }),
   keepAliveTimeout: 60_000,
   keepAliveMaxTimeout: 120_000,
   connections: dispatcherConnections,

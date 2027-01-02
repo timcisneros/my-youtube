@@ -344,11 +344,43 @@ class PlaybackDL(yt_dlp.YoutubeDL):
         return {}
 
 
-def track_hint(video_id, formats, ranges, media=None, *, partial=False):
+def media_origin(url):
+    if isinstance(url, str):
+        match = re.match(r'^https://((?:[a-zA-Z0-9-]+[.])+googlevideo[.]com)/', url)
+        if match and len(match[1]) <= 253:
+            return 'https://' + match[1].lower()
+
+
+def media_origins(video_id, responses):
+    """At most two verified VOD origins. Never transmit a media path here."""
+    hosts = {}
+    for response in responses:
+        if (not isinstance(response, dict) or (response.get('videoDetails') or {}).get('videoId') != video_id
+                or (response.get('playabilityStatus') or {}).get('status') != 'OK'):
+            continue
+        for fmt in (response.get('streamingData') or {}).get('adaptiveFormats') or []:
+            if not isinstance(fmt, dict):
+                continue
+            mime = str(fmt.get('mimeType') or '')
+            kind = 'video' if mime.startswith('video/mp4') and 'avc1' in mime else (
+                'audio' if mime.startswith('audio/mp4') and 'mp4a' in mime else None)
+            if not kind or kind in hosts or fmt.get('drmFamilies') or fmt.get('licenseInfos'):
+                continue
+            origin = media_origin(fmt.get('url'))
+            if origin:
+                hosts[kind] = origin
+            if len(hosts) == 2:
+                break
+    return list(dict.fromkeys(hosts.values()))
+
+
+def track_hint(video_id, formats, ranges, media=None, *, partial=False, reasons=None):
     # The web process applies its normal ladder and language selection. Give
     # it only time-eligible direct MP4s. A partial hint can also start an
     # index scan, but can never supply authoritative metadata.
     tracks = []
+    if reasons is None:
+        reasons = set()
     ids = set()
     now = time.time()
     video = audio = False
@@ -358,11 +390,14 @@ def track_hint(video_id, formats, ranges, media=None, *, partial=False):
         ident = fmt.get('format_id')
         if not isinstance(ident, str) or ident in ids or not re.fullmatch(r'[0-9]+(?:-[a-zA-Z0-9_-]+)?', ident):
             media = None
+            reasons.add('identity')
         ids.add(ident)
         if (fmt.get('has_drm') or fmt.get('protocol') not in (None, 'https')
                 or not (fmt.get('url') or '').startswith('https://')
                 or (fmt.get('available_at') or 0) > now):
             media = None
+            reasons.add('protected' if fmt.get('has_drm') else
+                        'deferred' if (fmt.get('available_at') or 0) > now else 'transport')
             continue
         is_video = (fmt.get('ext') == 'mp4' and fmt.get('acodec') == 'none'
                     and (fmt.get('vcodec') or '').startswith('avc1'))
@@ -373,6 +408,7 @@ def track_hint(video_id, formats, ranges, media=None, *, partial=False):
         key = media_key(str(fmt.get('format_id')).split('-')[0], fmt.get('filesize'))
         if not ranges.get(key):
             media = None
+            reasons.add('index')
             if not partial:
                 continue
         video |= is_video
@@ -385,6 +421,7 @@ def track_hint(video_id, formats, ranges, media=None, *, partial=False):
             track['init_range'], track['index_range'] = ranges[key]
         tracks.append(track)
         if len(tracks) > 32:
+            reasons.add('limit')
             return None
     if partial and len(tracks) == 1:
         line = json.dumps(['partial', video_id, tracks], separators=(',', ':'))
@@ -400,9 +437,17 @@ def track_hint(video_id, formats, ranges, media=None, *, partial=False):
                 and len(set(heights)) == len(heights)
                 and all(heights) and all(f.get('tbr') for f in tracks)):
             frame.append(media)
+        elif media:
+            reasons.add('ambiguous')
         line = json.dumps(frame, separators=(',', ':'))
         if len(line) < 96 * 1024:
             return line
+        reasons.add('limit')
+    elif not partial:
+        if not video:
+            reasons.add('no_video')
+        if not audio:
+            reasons.add('no_audio')
 
 
 class WorkerIE(PlaybackIE):
@@ -460,9 +505,28 @@ class WorkerIE(PlaybackIE):
         source = super()._extract_formats_and_subtitles(
             video_id, player_responses, player_url_map, live_status, duration)
         ydl = self._downloader
-        if not getattr(ydl, 'send_tracks', None) or not duration or live_status not in ('not_live', 'was_live'):
+        if not getattr(ydl, 'send_tracks', None):
             yield from source
             return
+        reasons = ydl.hint_reasons = set()
+        if not duration or live_status not in ('not_live', 'was_live'):
+            reasons.add('duration' if not duration else 'live')
+            yield from source
+            return
+
+        # The library collects all HTTPS formats before yielding any of
+        # them. Connect while it does that work. This frame cannot authorize
+        # a media request, even when a track has a future availability time.
+        confirmed = any(isinstance(p, dict) and (p.get('videoDetails') or {}).get('videoId') == video_id
+                        and (p.get('playabilityStatus') or {}).get('status') == 'OK' for p in player_responses)
+        send_origins = confirmed and getattr(ydl, 'send_origins', None)
+        if send_origins:
+            origins = media_origins(video_id, player_responses)
+            if origins:
+                send_origins(json.dumps(['origins', video_id, origins]))
+                send_origins = None
+            else:
+                reasons.add('no_origin')
 
         # The pinned extractor yields a batch of direct formats, then may
         # open optional manifests. Start one eligible track of each kind as
@@ -473,18 +537,21 @@ class WorkerIE(PlaybackIE):
 
         def offer(complete=False):
             if not direct or not ydl.send_tracks:
+                if complete and not direct and ydl.send_tracks:
+                    reasons.add('no_direct')
                 return
             media = None
-            if complete and any(
-                    (p.get('videoDetails') or {}).get('videoId') == video_id
-                    and (p.get('playabilityStatus') or {}).get('status') == 'OK'
-                    for p in player_responses):
+            if complete and confirmed:
                 media = {'duration': duration, 'live_status': live_status}
-            hint = track_hint(video_id, direct, self.ranges, media)
+            elif complete:
+                reasons.add('unconfirmed')
+            hint = track_hint(video_id, direct, self.ranges, media, reasons=reasons)
             if hint:
                 ydl.send_tracks(hint)
                 ydl.send_tracks = None
                 direct.clear()
+                if not complete:
+                    reasons.add('before_io')
 
         ydl.before_open = offer
         self._format_defaults = {}
@@ -493,6 +560,15 @@ class WorkerIE(PlaybackIE):
                 if ydl.send_tracks and item.get('url'):
                     direct.append(item)
                     kind = item.get('ext')
+                    # Some origins only become known in the completed formats.
+                    # A future availability time still prevents a track probe.
+                    if (send_origins and not item.get('has_drm') and item.get('protocol') in (None, 'https')
+                            and ((kind == 'mp4' and (item.get('vcodec') or '').startswith('avc1'))
+                                 or (kind == 'm4a' and (item.get('acodec') or '').startswith('mp4a')))):
+                        origin = media_origin(item['url'])
+                        if origin:
+                            send_origins(json.dumps(['origins', video_id, [origin]]))
+                            send_origins = None
                     if partial and kind in ('mp4', 'm4a') and kind not in offered:
                         hint = track_hint(video_id, [item], self.ranges, partial=True)
                         if hint:
@@ -500,6 +576,17 @@ class WorkerIE(PlaybackIE):
                             partial(hint)
                 yield item
             offer(complete=True)
+            # A track can become eligible during enumeration. If the complete
+            # batch lacks a pair, recheck just the missing partials once.
+            if partial and ydl.send_tracks and len(offered) < 2:
+                for item in direct:
+                    kind = item.get('ext')
+                    if kind not in ('mp4', 'm4a') or kind in offered:
+                        continue
+                    hint = track_hint(video_id, [item], self.ranges, partial=True)
+                    if hint:
+                        offered.add(kind)
+                        partial(hint)
         finally:
             ydl.before_open = None
             self._format_defaults = None
@@ -724,6 +811,8 @@ def timed_startup(ydl, video_id, renew):
             'open': round(opened * 1000),
             'cpu': round((time.process_time() - cpu) * 1000),
         }
+        if send:
+            info['_workerProfile']['hintReasons'] = sorted(getattr(ydl, 'hint_reasons', {'not_enumerated'}))
     return info
 
 
@@ -755,6 +844,7 @@ def serve(args):
                     if hints:
                         ydl.send_tracks = lambda data: print(data, file=output, flush=True)
                         ydl.send_partial = lambda data: ydl.send_tracks(data)
+                        ydl.send_origins = ydl.send_tracks
                     runtime.reuse_player(ydl, cache)
                     info = timed_startup(ydl, video_id, bool(mode))
             if cache:

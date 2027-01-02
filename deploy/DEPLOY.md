@@ -131,12 +131,22 @@ The single-extractor production profile keeps a playback helper running.
 It compiles the shared public player program and opens a fresh cookie jar for
 each video. It reuses the public script URL for up to ten minutes and
 discards that hint if extraction fails. Set `YTDLP_PLAYBACK_WORKER=0` to use
-the ordinary command line. Each production web slot requests a soft memory
-reservation of 208 MiB to reduce paging under pressure. The existing 640 MiB
-limit still applies.
+the ordinary command line. Each slot starts with a 208 MiB soft reservation.
+After gateway readiness confirms a deployment or rollback, the controller
+assigns 256 MiB to the serving slot and 32 MiB to standby. Both retain
+the 640 MiB hard limit. Standby keeps its web server running for draining
+and rollback. Every 15 seconds it checks for the container-local
+`/tmp/my-youtube-standby` marker and stops its helper if idle. The next
+extraction starts the helper on demand. The controller removes the marker
+on promotion. Older images ignore the marker.
 
 The helper lists formats without planning a download. HTTP connections are
-pooled within each lookup. The helper can send one eligible audio and one
+pooled within each lookup. As soon as an eligible VOD response identifies
+media hosts, the server can open up to two verified TLS connections through
+the configured route. This sends no media requests or signed paths.
+Unused connections expire after four seconds. A matching request waits at
+most 150 ms for a pending connection before connecting normally.
+The helper can send one eligible audio and one
 video track independently before the full selection. The web process can
 start bounded range checks or read a missing MP4 index while extraction
 finishes. A provisional probe can be reused only for the exact signed URL
@@ -147,6 +157,9 @@ retains its slot and finishes all metadata. Only its full result goes into
 the extraction cache. Chapters and captions can join that pending lookup.
 Live playback, ambiguous audio and shared caches keep the full response path.
 
+For interactive VOD with quality updates, the initial audio and video
+checks get first access to connections. The other selected qualities
+start in parallel as soon as either check finishes or after 100 ms.
 If a required track still has no successful response after 400 ms and an
 outbound slot is free, the server can check one equivalent alternative.
 The original continues. This applies to on-demand playback with local
@@ -159,6 +172,12 @@ TLS negotiation in the app and the wait for response headers. Reused
 tunnels incur only the last stage. Use `playback_partial_probes_total`,
 `playback_track_check_ms` and `playback_backup_checks_total` to see which
 audio and video checks started early, took time or needed an alternative.
+`playback_preconnect_total` counts connections opened and used.
+`playback_selection_total` distinguishes complete, provisional and invalid
+selections. `playback_hint_reason_total` counts reasons such as deferred
+availability, missing indexes or ambiguous selections. A single lookup
+can record multiple reasons. `playback_discarded_probes_total` counts
+probes that did not match the final selection.
 
 When every initial track expires and a standard lookup succeeds, the next
 lookup within one minute starts with that method. Recoveries on two different
@@ -181,11 +200,14 @@ The separate index cache holds at most 16 entries per web process.
 
 To exercise the helper before traffic reaches a new web slot, set
 `YTDLP_WARMUP_VIDEO` to the 11-character ID of a public test video. This
-optional startup check requests format metadata through your configured
-YouTube session. It discards the response without streaming media or writing
-to a viewer's history. The helper gets up to 25 seconds. An unavailable
-test video leaves normal playback recovery enabled. Leave the setting empty
-to skip the check.
+optional startup check allows 25 seconds for format discovery using your
+configured YouTube session. It then allows up to 3.5 seconds to validate
+one eligible audio and video pair, requesting up to 16 KiB per track
+without cookies, and builds a DASH manifest in memory. It discards the
+result without populating viewer caches, playback timings or history.
+Check `playback_warmup_total` for the outcome of media validation.
+An unavailable test video leaves normal playback recovery enabled.
+Leave the setting empty to skip the check.
 
 ### GitHub production environment
 

@@ -68,6 +68,7 @@ describe('extraction richness tiers', () => {
         const video = id === 'wrong' ? 'other' : id;
         const hint = JSON.stringify(['tracks', video, [{url, format_id:'137', ext:'mp4', vcodec:'avc1', acodec:'none'}]]) + '\\n';
         const result = JSON.stringify({id, mode, opt}) + '\\n';
+        process.stdout.write(JSON.stringify(['origins', video, ['https://media.googlevideo.com.fake.test']]) + '\\n');
         if (id === 'split') {
           process.stdout.write(hint.slice(0,10));
           setTimeout(() => process.stdout.write(hint.slice(10) + result), 10);
@@ -102,6 +103,7 @@ describe('extraction richness tiers', () => {
         if (id === 'duplicate') tracks[1].format_id = '140';
         if (id === 'invalid') tracks[0].format_id = '../123';
         if (id === 'drm') tracks[1].has_drm = true;
+        if (id === 'deferred') tracks[1].available_at = Date.now() / 1000 + 60;
         if (id === 'dimensions') tracks[1].width = 'invalid';
         const media = { live_status: id === 'live' ? 'is_live' : 'not_live', duration: id === 'zero' ? 0 : 30 };
         const line = JSON.stringify(['tracks', id, tracks, media]);
@@ -110,11 +112,13 @@ describe('extraction richness tiers', () => {
       });
     `]);
     try {
-      for (const id of ['valid', 'duplicate', 'invalid', 'drm', 'dimensions', 'live', 'zero']) {
+      for (const id of ['valid', 'duplicate', 'invalid', 'drm', 'deferred', 'dimensions', 'live', 'zero']) {
         const frames = [];
         const data = await worker.extract(id, '', 3000, undefined, true, (_, media) => frames.push(media));
         assert.deepEqual(JSON.parse(data), { id });
-        assert.deepEqual(frames, [id === 'valid' ? { duration: 30, live_status: 'not_live' } : undefined]);
+        // Ineligible tracks must not trigger even a provisional media request.
+        if (id === 'drm' || id === 'deferred') assert.deepEqual(frames, []);
+        else assert.deepEqual(frames, [id === 'valid' ? { duration: 30, live_status: 'not_live' } : undefined]);
       }
     } finally { worker.stop(); }
   });
@@ -321,8 +325,11 @@ describe('interactive playback helper', () => {
     try {
       const call = (id, signal) => child.extract(id, 'snapshot-' + id, 5000, signal);
       const first = call('first');
+      assert.equal(child.retireIfIdle(), false);
       assert.equal(await call('busy'), null);
       assert.deepEqual(JSON.parse(await first), { id: 'first', snapshot: 'snapshot-first' });
+      assert.equal(child.retireIfIdle(), true);
+      assert.equal(child.retireIfIdle(), false);
       assert.equal(await call('unsupported'), null);
       assert.deepEqual(JSON.parse(await call('second')), { id: 'second', snapshot: 'snapshot-second' });
       const controller = new AbortController();

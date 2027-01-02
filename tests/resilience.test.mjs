@@ -345,7 +345,7 @@ describe('Prepared playback', () => {
             chapters:[{start_time:0,end_time:45,title:'Start'}],
             subtitles:{es:[{ext:'vtt',url:'https://example.org/es'}]},
             automatic_captions:{'en-orig':[{ext:'vtt',url:'https://example.org/en'}]},
-            _workerProfile:{initial:65,tracks:95,runtime:4,other:99}}));
+            _workerProfile:{initial:65,tracks:95,runtime:4,other:99,hintReasons:['deferred','private-identifier']}}));
         };
         const [first, joined] = await Promise.all([buildMPD(videoId), buildMPD(videoId)]);
         assert.equal(joined,first);
@@ -377,6 +377,8 @@ describe('Prepared playback', () => {
         assert.ok(metrics.includes('playback_early_media_total{mode="standard"} 1'));
         assert.ok(metrics.includes('stage="tracks"'));
         assert.ok(!metrics.includes('stage="other"'));
+        assert.ok(metrics.includes('playback_hint_reason_total{mode="standard",reason="deferred"} 1'));
+        assert.ok(!metrics.includes('private-identifier'));
       `], {
         cwd: new URL('..', import.meta.url),
         env: { ...process.env, APP_ROOT: directory, REDIS_URL: '', QUEUE_REDIS_URL: '', CACHE_REDIS_URL: '',
@@ -501,6 +503,49 @@ describe('Prepared playback', () => {
       },
     });
   }
+
+  it('warms just the selected audio and video indexes without publishing the fixture', async t => {
+    const { warmPlayback } = await import('../routes/stream/mpd.js');
+    const id = 'WARMTEST001';
+    const data = { ...vod('quick','warm'), id, live_status:'not_live' };
+    for (const f of data.formats) f.url = f.url.replace('example.test','fixture.googlevideo.com');
+    const request = t.mock.method(globalThis, 'fetch', async url => acceptedMedia(url));
+    const warm = obj => warmPlayback(id, Buffer.from(JSON.stringify(obj)));
+    await warm({ ...data, live_status:'is_live' });
+    await warm({ ...data, id:'wrong' });
+    await warm({ ...data, formats:data.formats.map(f => ({ ...f, has_drm:true })) });
+    assert.equal(request.mock.callCount(), 0);
+    await warm(data);
+    assert.deepEqual(request.mock.calls.map(c => c.arguments[0].split('/').at(-1)), ['144','0']);
+    for (const {arguments:[,init]} of request.mock.calls) {
+      assert.equal(init.headers.Range, 'bytes=0-16383');
+      assert.equal(init.headers.Cookie, '');
+    }
+    assert.match(renderPerformanceMetrics(), /playback_warmup_total\{result="ready"\} 1/);
+    assert.equal(formatCache.has(id) || mpdCache.has(id) || urlLookup.has(id + ':144'), false);
+    assert.equal(await startupRange(data.formats[0].url, 'bytes=0-1'), null);
+  });
+
+  it('starts the phone pair first and releases HD even if both are still pending', { timeout:3000 }, async t => {
+    const id = 'LEADTEST001';
+    seedVod(t, id, vod('quick', 'primary'));
+    const pair = Promise.withResolvers(), hd = Promise.withResolvers();
+    t.after(() => pair.resolve());
+    const calls = [];
+    t.mock.method(globalThis, 'fetch', async url => {
+      const track = url.split('/').at(-1);
+      calls.push(track);
+      if (track === '144' || track === '0') await pair.promise;
+      if (track === '1080') hd.resolve();
+      return acceptedMedia(url);
+    });
+    const building = buildMPD(id);
+    await hd.promise;
+    assert.deepEqual(calls, ['0','144','480','1080']);
+    assert.equal(getOutboundMediaState().activeByPriority.interactive, 2);
+    pair.resolve();
+    assert.match(await building, /height="1080"/);
+  });
 
   function seedVod(t, id, data) {
     formatCache.set(id, { data, expires: Date.now() + 60_000 });

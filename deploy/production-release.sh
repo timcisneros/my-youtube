@@ -203,6 +203,28 @@ start_slot() {
   wait_for_service "web_$slot"
 }
 
+# Both slots retain the same hard limit. The old web server stays up for
+# draining and rollback. Its helper can retire after the last extraction.
+slot_memory() (
+  slot=$1
+  container=$(compose ps --quiet "web_$slot") || return 1
+  [ -n "$container" ] || return 1
+  if [ "$2" = active ]; then
+    compose exec -T "web_$slot" rm -f /tmp/my-youtube-standby || return 1
+    docker update --memory-reservation 256m "$container" >/dev/null
+  else
+    compose exec -T "web_$slot" touch /tmp/my-youtube-standby || return 1
+    docker update --memory-reservation 32m "$container" >/dev/null
+  fi
+)
+
+prioritize_serving_slot() {
+  slot_memory "$1" active || printf 'could not prioritize serving slot\n' >&2
+  if [ -n "$2" ]; then
+    slot_memory "$2" standby || printf 'could not trim standby slot\n' >&2
+  fi
+}
+
 start_upstream_relay() {
   services=$(compose config --services) || return 1
   if printf '%s\n' "$services" | grep -qx youtube_ipv6; then
@@ -285,8 +307,9 @@ deploy_release() {
   printf '%s\n' "$EDGE_IMAGE" >"$edge_image_file"
   [ -z "${PUBLIC_HEALTH_URL:-}" ] || printf '%s\n' "$PUBLIC_HEALTH_URL" >"$public_health_file"
   deploying=0
-  active_slot=$target_slot
   trap - EXIT INT TERM
+  prioritize_serving_slot "$target_slot" "$active_slot"
+  active_slot=$target_slot
   printf '%s\n' "release $RELEASE_SHA is healthy; backup: $backup_name"
 }
 
@@ -310,6 +333,7 @@ manual_rollback() {
   printf '%s\n' "$rollback_slot" >"$active_slot_file"
   deploying=0
   trap - EXIT INT TERM
+  prioritize_serving_slot "$rollback_slot" "$active_slot"
   printf '%s\n' "rolled back to $previous_release on slot $rollback_slot"
 }
 
@@ -329,6 +353,7 @@ finalize_schema() {
   printf '%s\n' "$blue_release" >"$blue_release_file"
   printf '%s\n' "$green_release" >"$green_release_file"
   wait_for_service "web_$active_slot" || fail "active slot failed after schema finalization"
+  prioritize_serving_slot "$active_slot" "$inactive"
   printf '%s\n' "schema contracts finalized; both slots run $current_release"
 }
 

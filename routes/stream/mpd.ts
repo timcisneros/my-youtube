@@ -35,7 +35,9 @@ import { incrementMetric, observeMetric, setMetricGauge } from '../../lib/perfor
 import { captureStartupBytes, startupSegmentEnd, PREFIX_BYTES, MAX_INDEX_BYTES } from './startup-bytes.js';
 import { isExpiredResourceStatus } from '../../lib/expiring-resource.js';
 import { recordMediaRejection, verificationDeadline } from '../../lib/playback-availability.js';
-import { readBodyBounded } from '../../lib/bounded-fetch.js';
+import { prepareMediaConnection, readBodyBounded } from '../../lib/bounded-fetch.js';
+import { mediaOrigin } from '../../lib/media-preconnect.js';
+import { parseExtractionJsonBuffer } from '../../lib/upstream-parser.js';
 import type { TrackListener } from '../../lib/playback-worker.js';
 
 function recordManifestBuild(
@@ -96,7 +98,10 @@ function selectProgressiveFormats(formats) {
 }
 
 // Probe MP4 byte ranges (init + index) by walking box headers
-async function probeMP4Ranges(url, headers, signal?: AbortSignal, onExpired?: () => void) {
+type ProbePriority = 'interactive' | 'background';
+
+async function probeMP4Ranges(url, headers, signal?: AbortSignal, onExpired?: () => void,
+  outboundPriority: ProbePriority = 'interactive') {
   let offset = 0, initEnd = 0, sidxStart = -1, sidxEnd = -1;
   const probeDeadline = Date.now() + 12_000;
 
@@ -111,7 +116,7 @@ async function probeMP4Ranges(url, headers, signal?: AbortSignal, onExpired?: ()
         headers: { ...headers, Range: `bytes=${start}-${start + size - 1}` },
         signal: signal ? AbortSignal.any([signal, controller.signal]) : controller.signal,
         bodyIdleMs: Math.min(8000, remaining),
-        outboundPriority: 'interactive',
+        outboundPriority,
       }, Math.min(8000, remaining));
       if (!resp.ok) {
         if (isExpiredResourceStatus(resp.status)) {
@@ -197,7 +202,8 @@ function validationPrefix(format, warm: boolean) {
     ? end + 1 : 0;
 }
 
-async function validateDirectMP4Source(format, prefixBytes = 0, timeoutMs = 5000, signal?: AbortSignal) {
+async function validateDirectMP4Source(format, prefixBytes = 0, timeoutMs = 5000, signal?: AbortSignal,
+  outboundPriority: ProbePriority = 'interactive', discard = false) {
   try {
     const response = await fetchWithConnTimeout(format.url, {
       signal,
@@ -208,7 +214,7 @@ async function validateDirectMP4Source(format, prefixBytes = 0, timeoutMs = 5000
         ...(prefixBytes ? { Range: `bytes=0-${prefixBytes - 1}` } : { Range: 'bytes=0-0' }),
       },
       bodyIdleMs: timeoutMs,
-      outboundPriority: 'interactive',
+      outboundPriority,
       outboundQueueTimeoutMs: timeoutMs,
     }, timeoutMs);
     // A successful HTML error page or an empty response is not media.
@@ -216,6 +222,17 @@ async function validateDirectMP4Source(format, prefixBytes = 0, timeoutMs = 5000
     const type = response.headers.get('content-type') || '';
     const available = (response.status === 200 || response.status === 206) && response.body !== null
       && (!type || /^(?:(?:video|audio)\/mp4|application\/octet-stream)\b/i.test(type));
+    if (discard) {
+      // Consume a bounded index on the configured startup fixture only.
+      // Drain the response so its tunnel can return to the connection pool.
+      const range = /^bytes 0-(\d+)\/(?:\d+|\*)$/i.exec(response.headers.get('content-range') || '');
+      if (!available || response.status !== 206 || !range || Number(range[1]) >= prefixBytes) {
+        await response.body?.cancel().catch(() => {});
+        return 'unknown';
+      }
+      const data = await readBodyBounded(response, prefixBytes);
+      return data.length === Number(range[1]) + 1 ? 'ready' : 'unknown';
+    }
     if (prefixBytes && available) captureStartupBytes(format.url, response, prefixBytes);
     else {
       // Cancelling a one-byte probe aborts the underlying connection. Drain
@@ -574,6 +591,36 @@ function selectStartupProbeFormats(videoFormats, audioFormats, language) {
   return { videos, audios };
 }
 
+// Exercise the deployed parser, media transport and DASH builder without
+// populating viewer caches, history, source preferences or playback timings.
+export async function warmPlayback(videoId: string, payload: Buffer) {
+  const finish = (result: string) => incrementMetric('playback_warmup_total', { result });
+  const info = await parseExtractionJsonBuffer(payload, 'yt-dlp');
+  if (verificationDeadline() || info.id !== videoId || !['not_live', 'was_live'].includes(info.live_status)
+    || !(info.duration > 0) || !Array.isArray(info.formats)) return finish('unsupported');
+  const direct = info.formats.filter(f => typeof f.url === 'string' && mediaOrigin(f.url)
+    && !f.has_drm && f.protocol === 'https' && sourceMP4Ranges(f));
+  const { videos, audios } = selectStartupProbeFormats(
+    direct.filter(f => f.ext === 'mp4' && f.acodec === 'none' && /^avc1/i.test(f.vcodec)),
+    direct.filter(f => f.ext === 'm4a' && f.vcodec === 'none' && /^mp4a/i.test(f.acodec)), info.language);
+  if (!videos.length || !audios.length) return finish('unsupported');
+  const pair = [startupVideoFormat(videos), audios[0]];
+  const signal = AbortSignal.timeout(3500);
+  const availableAt = Math.max(...pair.map(f => Number(f.available_at || 0) * 1000));
+  if (availableAt > Date.now()) {
+    for (const f of pair) void prepareMediaConnection(mediaOrigin(f.url), signal);
+    const wait = Math.ceil(availableAt - Date.now());
+    if (wait > 1500) return finish('deferred');
+    await new Promise(resolve => setTimeout(resolve, wait));
+    if (availableAt > Date.now() || verificationDeadline()) return finish('deferred');
+  }
+  const status = await Promise.all(pair.map(f =>
+    validateDirectMP4Source(f, MAX_INDEX_BYTES, 3000, signal, 'background', true)));
+  if (!status.every(s => s === 'ready')) return finish('unavailable');
+  generateMPD(videoId, info.duration, pair, Object.fromEntries(pair.map(f => [f.format_id, sourceMP4Ranges(f)])));
+  finish('ready');
+}
+
 // A reserve used before the original finishes must be interchangeable.
 // Never switch to a dub, descriptive audio, DRC or a smaller video.
 function equivalentTrack(primary, candidate) {
@@ -596,13 +643,14 @@ function equivalentTrack(primary, candidate) {
 async function checkTrack(f, layout, warm: boolean | undefined, signal?: AbortSignal) {
   const started = performance.now();
   const kind = f.ext === 'mp4' ? 'video' : 'audio';
+  const priority = warm === false ? 'background' : 'interactive';
   try {
     if (layout) {
-      const status = await validateDirectMP4Source(f, warm === undefined ? 0 : validationPrefix(f, warm), 5000, signal);
+      const status = await validateDirectMP4Source(f, warm === undefined ? 0 : validationPrefix(f, warm), 5000, signal, priority);
       return { status, ranges: status === 'ready' ? layout : null };
     }
     let expired = false;
-    const ranges = await probeMP4Ranges(f.url, sanitizeHeaders(f.http_headers), signal, () => { expired = true; });
+    const ranges = await probeMP4Ranges(f.url, sanitizeHeaders(f.http_headers), signal, () => { expired = true; }, priority);
     return { status: ranges ? 'ready' : expired ? 'expired' : 'unknown', ranges };
   } catch (error) {
     if (!signal?.aborted && error?.name !== 'AbortError') incrementMetric('playback_track_errors_total', { kind });
@@ -610,6 +658,15 @@ async function checkTrack(f, layout, warm: boolean | undefined, signal?: AbortSi
   } finally {
     observeMetric('playback_track_check_ms', performance.now() - started, { kind, mode: layout ? 'direct' : 'index' });
   }
+}
+
+// Let the pair claim the first connections. Release the rest on the first
+// response (including failures) or after a short head start, whichever
+// happens first. A slow primary can never block the other qualities.
+function pairHeadStart(pair: Promise<unknown>[]) {
+  let timer: NodeJS.Timeout;
+  const timeout = new Promise<void>(resolve => { timer = setTimeout(resolve, 100); });
+  return Promise.race([...pair, timeout]).finally(() => clearTimeout(timer));
 }
 
 // A provisional hint can only warm matching URLs. After the worker finishes
@@ -630,12 +687,16 @@ function earlyMediaProbes(signal?: AbortSignal) {
     if (!videos.length && !audios.length) return;
     startedAt ||= performance.now();
     const first = startupVideoFormat(videos);
+    let lead: Promise<unknown>;
     for (const f of [first, ...audios, ...videos]) {
       if (!f || pending.has(f.url)) continue;
       const controller = new AbortController();
       const requestSignal = signal ? AbortSignal.any([signal, controller.signal]) : controller.signal;
       const layout = sourceMP4Ranges(f);
-      const result = checkTrack(f, layout, f === first || f === audios[0], requestSignal);
+      const primary = f === first || f === audios[0];
+      if (!primary && lead === undefined) lead = pairHeadStart([...pending.values()].map(probe => probe.result));
+      const result = primary ? checkTrack(f, layout, true, requestSignal)
+        : lead.then(() => checkTrack(f, layout, false, requestSignal));
       pending.set(f.url, { controller, result, layout });
       if (tracks.length === 1) incrementMetric('playback_partial_probes_total', { kind: f.ext === 'mp4' ? 'video' : 'audio' });
     }
@@ -659,6 +720,7 @@ function earlyMediaProbes(signal?: AbortSignal) {
       if (formats.some(f => f.url === url && get(f) !== undefined)) continue;
       probe.controller.abort();
       pending.delete(url);
+      incrementMetric('playback_discarded_probes_total');
     }
     if (pending.size) observeMetric('playback_media_head_start_ms', performance.now() - startedAt);
   }
@@ -1141,8 +1203,14 @@ async function buildMPD(videoId, options: {
       // One failed track may have a valid replacement. Only skip reserves
       // when every primary audio and video response explicitly expired.
       const probeFormats = formats => mapWithConcurrency(formats, 4, probe);
-      const initialVideos = probeFormats(selected.videos);
+      const primaryVideo = startupVideoFormat(selected.videos);
       const initialAudio = probeFormats(selected.audios);
+      const firstVideo = probe(primaryVideo);
+      const optional = selected.videos.filter(f => f !== primaryVideo);
+      const rest = canExtend && optional.length
+        ? pairHeadStart([initialAudio, firstVideo]).then(() => probeFormats(optional))
+        : probeFormats(optional);
+      const initialVideos = Promise.all([firstVideo, rest]);
       // One extra request at most per stalled VOD selection. The original
       // continues, so it can still win or join the completed quality list.
       let backup: { audio: boolean; format: typeof manifestFormats[number]; done: Promise<void> };

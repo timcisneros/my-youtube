@@ -1,8 +1,12 @@
 import { spawn, type ChildProcessByStdio } from 'node:child_process';
+import { existsSync } from 'node:fs';
 import type { Readable, Writable } from 'node:stream';
 import { operationalEnvironment, runtimeConfig } from './runtime-config.js';
 import { YTDLP_BIN, ytdlpArgs, ytdlpBaseArgs, withYtdlpCookieSnapshot } from '../ytdlp.js';
-import { pauseForVerification } from './playback-availability.js';
+import { pauseForVerification, verificationDeadline } from './playback-availability.js';
+import { prepareMediaConnection } from './bounded-fetch.js';
+import { incrementMetric } from './performance-metrics.js';
+import { mediaOrigin } from './media-preconnect.js';
 
 type Worker = ChildProcessByStdio<Writable, Readable, null>;
 const MAX_BYTES = 4 * 1024 * 1024;
@@ -23,9 +27,7 @@ function validMedia(media, tracks) {
 
 function validHint(track) {
   if (typeof track?.url !== 'string' || typeof track.format_id !== 'string') return false;
-  const url = URL.parse(track.url);
-  if (!url || url.protocol !== 'https:' || url.username || url.password || url.port
-    || !url.hostname.endsWith('.googlevideo.com')) return false;
+  if (!mediaOrigin(track.url) || track.has_drm || Number(track.available_at || 0) > Date.now() / 1000) return false;
   return (track.ext === 'mp4' && track.acodec === 'none' && /^avc1/.test(track.vcodec))
     || (track.ext === 'm4a' && track.vcodec === 'none' && /^mp4a/.test(track.acodec));
 }
@@ -60,7 +62,7 @@ class PlaybackWorker {
     let size = 0;
     child.stdout.on('data', (chunk: Buffer) => {
       if (this.child !== child) return;
-      // Up to one partial per track kind and one selection can precede
+      // One origin list, one partial per kind and one selection can precede
       // the authoritative object. A pipe read can split or combine frames.
       while (chunk.length) {
         const end = chunk.indexOf(10);
@@ -85,13 +87,20 @@ class PlaybackWorker {
     });
   }
 
-  // Optional deployment check. Exercise the real interpreter and discard
-  // the manifest metadata before the new server starts accepting viewers.
-  async prepare(videoId: string, args: string[]) {
+  // Never reuse the cookie snapshot for validation or subsequent requests.
+  async prepare(videoId: string, args: string[], validate?: (id: string, data: Buffer) => Promise<void>) {
     if (!/^[A-Za-z0-9_-]{11}$/.test(videoId) || !args.includes('--cookies')) return false;
-    return withYtdlpCookieSnapshot(args, async snapshot => Boolean(await this.extract(
+    const data = await withYtdlpCookieSnapshot(args, snapshot => this.extract(
       videoId, snapshot[snapshot.indexOf('--cookies') + 1], 25_000,
-    )));
+    ));
+    if (data && validate && !verificationDeadline()) await validate(videoId, data);
+    return Boolean(data);
+  }
+
+  retireIfIdle() {
+    if (this.pending || !this.child) return false;
+    this.stop();
+    return true;
   }
 
   stop() {
@@ -123,8 +132,21 @@ class PlaybackWorker {
       if (onTracks) {
         request.push('tracks');
         const partials = new Set<string>();
+        let originsReceived = false;
         this.hint = data => {
           const [kind, video, tracks, media] = JSON.parse(data.toString('utf8'));
+          if (kind === 'origins') {
+            if (originsReceived) throw new Error('Unexpected duplicate origins');
+            originsReceived = true;
+            if (video === id && Array.isArray(tracks) && tracks.length <= 2 && !verificationDeadline()) {
+              for (const origin of tracks) {
+                if (typeof origin === 'string' && mediaOrigin(origin) === origin) {
+                  void prepareMediaConnection(origin, signal);
+                }
+              }
+            }
+            return;
+          }
           const partial = kind === 'partial';
           if (!partial) this.hint = null;
           if (partial && (partials.size >= 2 || !Array.isArray(tracks) || tracks.length !== 1
@@ -136,9 +158,11 @@ class PlaybackWorker {
               && tracks.length <= 32 && tracks.every(validHint)) {
             // Three-element messages are speculative, including all messages
             // from older workers. Only the complete VOD list carries duration.
-            void Promise.resolve(onTracks(tracks, !partial && validMedia(media, tracks)
+            const publishable = !partial && validMedia(media, tracks);
+            if (!partial) incrementMetric('playback_selection_total', { result: publishable ? 'complete' : 'provisional' });
+            void Promise.resolve(onTracks(tracks, publishable
               ? { duration: media.duration, live_status: media.live_status } : undefined)).catch(() => {});
-          }
+          } else incrementMetric('playback_selection_total', { result: 'invalid' });
         };
       }
       this.child!.stdin.write(JSON.stringify(request) + '\n');
@@ -153,10 +177,22 @@ const playbackWorker = operationalEnvironment.YTDLP_PLAYBACK_WORKER === '1'
 
 async function startPlaybackWorker() {
   if (!playbackWorker) return;
+  if (runtimeConfig.environment.production && runtimeConfig.environment.releaseSha) {
+    // The marker is local to this container. Check again after busy work
+    // finishes. A late request can still start the helper immediately.
+    const standby = () => existsSync('/tmp/my-youtube-standby');
+    setInterval(() => {
+      if (standby()) playbackWorker.retireIfIdle();
+    }, 15_000).unref();
+    if (standby()) return;
+  }
   playbackWorker.start();
   const videoId = operationalEnvironment.YTDLP_WARMUP_VIDEO;
   if (!videoId) return;
-  const ready = await playbackWorker.prepare(videoId, ytdlpArgs()).catch(() => false);
+  const ready = await playbackWorker.prepare(videoId, ytdlpArgs(), async (id, data) => {
+    const { warmPlayback } = await import('../routes/stream/mpd.js');
+    await warmPlayback(id, data);
+  }).catch(() => false);
   if (ready) console.log('[playback] Startup format check passed');
   else console.warn('[playback] Startup format check unavailable, continuing with normal recovery');
 }
