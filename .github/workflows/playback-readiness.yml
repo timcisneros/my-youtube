@@ -1,29 +1,59 @@
-name: Playback release readiness check
+name: Paired guest playback check
 on:
   push:
     branches: [diagnostics/playback-ready-831e4e6]
-permissions: {}
+permissions:
+  contents: read
 jobs:
-  readiness:
+  playback:
     runs-on: ubuntu-latest
-    timeout-minutes: 3
+    timeout-minutes: 34
     environment:
       name: production
       deployment: false
     steps:
-      - name: Verify production readiness and player files
+      - uses: actions/checkout@v4
+        with:
+          ref: 831e4e65622dda498bfa674940275c798ed517f2
+          persist-credentials: false
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile --ignore-scripts
+      - run: pnpm exec playwright install --with-deps chromium
+      - name: Collect guest VOD starts without recording watch history
         shell: bash
         env:
-          BASE: ${{ vars.PRODUCTION_HEALTH_URL }}
+          PLAYER_CANARY_BASE_URL: ${{ vars.PRODUCTION_HEALTH_URL }}
+          PLAYER_CANARY_PAIRED: 1
+          PLAYER_CANARY_SPACING_MS: 3500
+          PLAYER_CANARY_TIMEOUT_MS: 45000
+          PLAYER_CANARY_VIDEO_IDS: HfACrKJ_Y2w,a-LF8VhwMeA,WUvTyaaNkzM,PkZNo7MFNFg,HXV3zeQKqGY,pQN-pnXPaVg,RBSGKlAvoiM,vLnPwxZdW4Y,mU6anWqZJcc,eIrMbAQSU34,KJgsSFOSQv0,qz0aGYrrlhU,kqtD5dpn9C8,G3e-cpL7ofc,EerdGm-ehJQ,8jLOx1hD3_o,OXGznpKZ_sA,kUMe1FH4CHE,nu_pCVPKzTk,VywxIQ2ZXw4,UB1O30fR-EE,yfoY53QXEnI,hdI2bqOjy3c,Ke90Tje7VS0,Dorf8i6lCuk,7S_tz1z_5bA,8JJ101D3knE,SWYqp7iY_Tc,RGOj5yH7evk,YS4e4q9oBaU,GoXwIVyNvX0,A74TOX803D0,t_ispmWmdjY,ua-CiDNNj30,8PopR3x-VMY,rAUn1Lom6dw,HGOBQPFzWKo
         run: |
           set -euo pipefail
-          test -n "$BASE"
-          echo "::add-mask::$BASE"
-          curl --silent --max-time 15 --connect-timeout 10 --retry 2 --retry-delay 4 --fail --dump-header "$RUNNER_TEMP/headers" --output /dev/null --write-out 'Response code %{response_code}, connection %{time_connect}s, total %{time_total}s\n' "${BASE%/}/health/ready"
-          grep -qi '^X-My-YouTube-Release: 831e4e65622dda498bfa674940275c798ed517f2' "$RUNNER_TEMP/headers"
-          echo 'Serving 831e4e6'
-          for file in b3fcc9435bf8753e/app.js 1d5f508a686d93a4/player-page.min.js a31cb4ea374d232e/native-player-engine.min.js; do
-            curl --silent --fail --max-time 20 --compressed "${BASE%/}/assets/$file" --output "$RUNNER_TEMP/asset"
-            test "$(sha256sum "$RUNNER_TEMP/asset" | cut -c1-16)" = "${file%%/*}"
-            echo "Verified ${file#*/}"
-          done
+          test -n "$PLAYER_CANARY_BASE_URL"
+          echo "::add-mask::$PLAYER_CANARY_BASE_URL"
+          base="${PLAYER_CANARY_BASE_URL%/}"
+          check_release() {
+            curl --silent --max-time 12 --fail --dump-header "$RUNNER_TEMP/headers" --output /dev/null "$base/health/ready"
+            grep -qi '^X-My-YouTube-Release: 831e4e65622dda498bfa674940275c798ed517f2' "$RUNNER_TEMP/headers"
+            echo "Serving 831e4e6"
+          }
+          check_release
+          export PLAYER_CANARY_OUTPUT="$RUNNER_TEMP/guest-check.json"
+          result=0
+          node scripts/player-production-canary.mjs > "$RUNNER_TEMP/playback.log" 2>&1 || result=$?
+          node - <<'NODE'
+          const report = require(process.env.PLAYER_CANARY_OUTPUT);
+          const {generatedAt, failures, budgets, summary: {matchedPairs,manifestReady,mediaFirstByte}} = report;
+          console.log('METADATA ', JSON.stringify({generatedAt,failures,budgets,matchedPairs,manifestReady,mediaFirstByte}));
+          for (const [index,r] of report.results.entries()) {
+            const {sample, startupState, startupOrigin, success, fallback, documentResponseMs, manifestReadyMs, mediaFirstByteMs, firstFrameMs, firstHeight, activeHeight, blocked, mediaFetchRetryCount, rebufferCount, startupBufferMs, provider} = r;
+            const http = r.streamErrors.map(e=>e.match(/HTTP (\d{3})/)).filter(Boolean).map(m=>Number(m[1]));
+            console.log('START ',JSON.stringify({number:1+Math.floor(index/2),sample,startupState,startupOrigin,success,fallback,documentResponseMs,manifestReadyMs,mediaFirstByteMs,firstFrameMs,firstHeight,activeHeight,blocked,mediaFetchRetryCount,rebufferCount,startupBufferMs,provider,http,browserErrors:r.browserErrors.length}));
+          }
+          NODE
+          check_release
+          exit "$result"
