@@ -16,6 +16,17 @@ export function attachMediaSource(provider, onOpen) {
   var Source = mediaSourceClass();
   if (!Source) throw new Error('mse-unavailable');
   var video = provider.video;
+  var selection = video._watchSelection;
+  if (selection?.source && video.src === selection.objectUrl && selection.source instanceof Source) {
+    provider.mediaSource = selection.source;
+    provider.objectUrl = selection.objectUrl;
+    provider.restoreRemotePlayback = selection.managed;
+    selection.source = null;
+    selection.objectUrl = null;
+    if (provider.mediaSource.readyState === 'open') onOpen();
+    else provider.mediaSource.addEventListener('sourceopen', onOpen, { once: true });
+    return;
+  }
   // WebKit requires an AirPlay alternative or disabled remote playback
   // before attaching a managed source. Keep this local to the media element.
   if (Source !== window.MediaSource && !video.disableRemotePlayback && !video.hasAttribute('disableremoteplayback')) {

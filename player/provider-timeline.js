@@ -227,7 +227,7 @@ function startupMediaAvailability(provider, target) {
   return available === Infinity ? null : Math.max(0, available);
 }
 
-function startupBufferRequirement(provider, goal) {
+function startupBufferRequirement(provider, goal, bufferedAhead) {
   var bufferGoal = provider && provider._bufferAheadGoal ? provider._bufferAheadGoal() : goal;
   var required = Math.max(0, Math.min(Number(goal) || 0, Number(bufferGoal) || 0));
   if (!provider) return required;
@@ -243,6 +243,20 @@ function startupBufferRequirement(provider, goal) {
     var liveMediaAvailable = startupMediaAvailability(provider, liveTarget);
     if (liveMediaAvailable != null) required = Math.min(required, liveMediaAvailable);
     return liveAvailable > 0 ? Math.min(required, liveAvailable) : required;
+  }
+  // Use the actual overlapping, playable range and its delivery time. A
+  // short first segment suffices when both tracks arrived at twice playback
+  // speed. Keep fetching toward the normal goal while the decoder starts.
+  if (!provider.startupBufferComplete && !provider.seekBufferPending
+      && goal === STARTUP_BUFFER_GOAL && provider.startupBufferStartedAt > 0
+      && !provider.mediaFetchRetryCount && !provider.host?.background) {
+    var network = window.navigator.connection;
+    var constrained = network && (network.saveData || /^(slow-2g|2g|3g)$/.test(network.effectiveType));
+    var elapsed = (performance.now() - provider.startupBufferStartedAt) / 1000;
+    var rate = Math.max(1, Number(provider.video?.playbackRate) || 1);
+    if (!constrained && elapsed >= 0 && bufferedAhead >= rate * Math.max(1, 2 * elapsed)) {
+      required = Math.min(required, rate);
+    }
   }
   var duration = 0;
   var durationCandidates = [
@@ -516,7 +530,16 @@ function scheduleStallRecoveryVerification(provider, minimumStage, delayMs, conf
   }, delayMs);
 }
 
-var automaticAbrSwitchHasRunway = AbrController.automaticSwitchHasRunway;
+function automaticAbrSwitchHasRunway(provider) {
+  // Do not replace the first viable VOD track on a speculative bandwidth
+  // estimate. A retry or a stalled initial segment can still downgrade.
+  if (!provider.live && !provider.mediaFetchRetryCount && provider.startupBufferStartedAt > 0) {
+    if (!provider.startupBufferComplete && performance.now() - provider.startupBufferStartedAt < 2000) return false;
+    if (provider.host?.waitingForFirstFrame && provider.startupBufferReadyAt
+        && performance.now() - provider.startupBufferReadyAt < 1500) return false;
+  }
+  return AbrController.automaticSwitchHasRunway(provider);
+}
 var abrUpgradeIsSafe = AbrController.upgradeIsSafe;
 
 export {

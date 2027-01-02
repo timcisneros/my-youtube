@@ -769,6 +769,25 @@ describe('Prepared playback', () => {
     assert.doesNotMatch(metrics, /preparation="bogus"/);
   });
 
+  it('separates the tap, buffer readiness, browser denial and manual play without raw identifiers', () => {
+    const events = [
+      { type:'play-request', playOrigin:'tap', tapElapsedMs:9 },
+      { type:'play-result', playOrigin:'tap', playResult:'blocked', tapElapsedMs:90 },
+      { type:'startup-buffer-ready', tapElapsedMs:1700 },
+      { type:'play-request', playOrigin:'manual', tapElapsedMs:2900 },
+      { type:'play-result', playOrigin:'manual', playResult:'accepted', tapElapsedMs:3012 },
+      { type:'play-result', playOrigin:'unsafe-label', playResult:'unsafe-label', tapElapsedMs:910 },
+      { type:'play-request', playOrigin:'tap', tapElapsedMs:null },
+    ].map(e => ({ ...e, standalone:true }));
+    receivePlayerTelemetry({ headers:{ 'user-agent':'iPhone' }, body:{ events } }, { json() {} });
+    const metrics = renderPerformanceMetrics();
+    assert.match(metrics, /player_tap_play_ms_count\{device="iphone_pwa",origin="tap",result="requested"\} 1\n/);
+    assert.match(metrics, /player_tap_play_ms_sum\{device="iphone_pwa",origin="tap",result="blocked"\} 90\n/);
+    assert.match(metrics, /player_tap_stage_ms_sum\{device="iphone_pwa",stage="startup-buffer-ready"\} 1700\n/);
+    assert.match(metrics, /player_tap_play_ms_sum\{device="iphone_pwa",origin="manual",result="accepted"\} 3012\n/);
+    assert.doesNotMatch(metrics, /unsafe-label/);
+  });
+
   it('starts replacement audio while video is pending and warms the phone’s startup quality', async (t) => {
     const videoId = 'PAIRTEST001';
     const formats = [
@@ -2415,6 +2434,18 @@ describe('SharedLRUMap with failed Redis', () => {
 });
 
 describe('Video detail enrichment retry policy', () => {
+  it('discards generated YouTube titles from either cache without hiding legitimate titles', () => {
+    const videoId = 'TESTTITLE01';
+    const generated = { videoId, title:'youtube video #' + videoId, detailsComplete:true };
+    const real = { videoId, title:'The complete video title' };
+    assert.equal(mergeVideoDetailSources(generated, real).title, real.title);
+    assert.equal(mergeVideoDetailSources(real, generated).title, real.title);
+    assert.equal(mergeVideoDetailSources(null, generated).title, '');
+    assert.equal(mergeVideoDetailSources({ videoId, title:videoId }, null).title, '');
+    const valid = { videoId, title:'YouTube video #1' };
+    assert.equal(mergeVideoDetailSources(valid, generated).title, valid.title);
+    assert.equal(generated.title, 'youtube video #' + videoId);
+  });
   it('merges independent extraction and Watch Next envelopes without last-writer field loss', () => {
     const merged = mergeVideoDetailSources({
       videoId: 'dQw4w9WgXcQ',
@@ -3949,7 +3980,7 @@ describe('Remaining performance coordination', () => {
     assert.doesNotMatch(styleSource, /player-title\.metadata-pending/);
     assert.match(styleSource, /\.player-title:empty \{ display: none; \}/);
     assert.doesNotMatch(playerRouteSource, /title: videoId/);
-    assert.match(playerRouteSource, /if \(video\.title === videoId\) video = \{ \.\.\.video, title: '' \}/);
+    assert.match(playerRouteSource, /videoTitle\(video\.title, videoId\)/);
     assert.match(playerShellSource, /title: video\.title \|\| ''/);
     assert.match(playerRuntimeSource, /fetch\('\/watch\/identity\?v='/);
     assert.match(playerRuntimeSource, /if \(bootstrap\.title \|\| !bootstrap\.videoId\) return/);

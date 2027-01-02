@@ -98,6 +98,8 @@ NativeUrlProvider.prototype.load = function () {
   var self = this;
   if (this.mode === 'hls' && !canPlayNativeHls(this.video)) return Promise.reject(new Error('hls-unsupported'));
   this.assetUri = this.host.stampUri(this.url);
+  // A progressive or native HLS response replaces the provisional MSE URL.
+  if (this.video._watchSelection?.objectUrl) this.video._watchSelection.release();
   this.video.src = this.assetUri;
   this.video.load();
   return new Promise(function (resolve, reject) {

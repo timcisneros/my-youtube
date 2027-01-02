@@ -117,10 +117,8 @@ export function createWatchPlayback({
   }
 
   function prepareVideo() {
-    // Startup has one owner: activateSuccessfulLoad() requests playback only
-    // after the final load generation has a playable audio/video range.
-    // Native autoplay can fire as soon as an audio buffer exists, which is
-    // earlier than video readiness and can fire again across source retries.
+    // Keep browser autoplay off. The initiating gesture may already own a
+    // pending play request, otherwise the ready handler makes the request.
     video.autoplay = false;
     video.removeAttribute('autoplay');
     video.playsInline = true;
@@ -166,6 +164,36 @@ export function createWatchPlayback({
     var startupPlaybackRetryTimer = 0;
     var startupPlaybackRequestPending = false;
     var startupPlaybackSettled = false;
+    var selection = video._watchSelection;
+    var playPrompt;
+    function showPlayPrompt() {
+      if (signal.aborted || !_playerReady || !video.paused || playPrompt) return;
+      playPrompt = document.createElement('button');
+      playPrompt.type = 'button';
+      playPrompt.className = 'player-start-play';
+      playPrompt.setAttribute('aria-label', 'Play video');
+      playPrompt.addEventListener('click', function () {
+        container.querySelector('.player-play-btn')?.click();
+      });
+      container.classList.remove('player-buffering');
+      container.appendChild(playPrompt);
+    }
+    function removePlayPrompt() {
+      playPrompt?.remove();
+      playPrompt = null;
+    }
+    listen(video, 'playing', removePlayPrompt);
+    addPlayerCleanup(removePlayPrompt);
+    if (selection) {
+      engine._telemetry?.record('play-request', { playOrigin: 'tap', tapElapsedMs: selection.requestAt - selection.tapAt });
+      selection.result.then(function (result) {
+        if (signal.aborted) return;
+        engine._telemetry?.record('play-result', {
+          playOrigin: 'tap', playResult: result, tapElapsedMs: selection.resultAt - selection.tapAt
+        });
+        if (result === 'blocked') showPlayPrompt();
+      });
+    }
     var handledPlayerFailureGeneration = -1;
 
     var playerLoadStartTime = progress.playerLoadStartTime;
@@ -247,11 +275,17 @@ export function createWatchPlayback({
 
     function requestStartupPlayback(reason) {
       if (signal.aborted || startupPlaybackSettled || startupPlaybackRequestPending || !video.paused) return Promise.resolve();
+      if (selection?.outcome === 'blocked' && reason === 'reveal') {
+        showPlayPrompt();
+        return Promise.resolve();
+      }
       startupPlaybackRequestPending = true;
+      engine._telemetry?.record('play-request', { playOrigin: 'ready' });
       try {
         var playPromise = video.play();
         return Promise.resolve(playPromise).then(function () {
           startupPlaybackRequestPending = false;
+          engine._telemetry?.record('play-result', { playOrigin: 'ready', playResult: 'accepted' });
           if (!video.paused) startupPlaybackSettled = true;
           else scheduleStartupPlaybackRetry();
         }).catch(function (err) {
@@ -259,10 +293,12 @@ export function createWatchPlayback({
           // AbortError means the media request changed while play() was
           // pending. It is transient, not an autoplay-policy rejection.
           var blocked = err && err.name === 'NotAllowedError';
+          engine._telemetry?.record('play-result', { playOrigin: 'ready', playResult: blocked ? 'blocked' : 'interrupted' });
           if (blocked) {
             // Respect browser policy and leave the selected video paused for
             // an explicit Play action. Never force a hidden policy mute.
             startupPlaybackSettled = true;
+            showPlayPrompt();
             return;
           }
           if (reason !== 'media-ready') scheduleStartupPlaybackRetry();

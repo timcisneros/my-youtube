@@ -35,6 +35,8 @@ export function createProviderHost(engine) {
     get loadGeneration() { return engine._loadGeneration ?? -1; },
     get pendingStartTime() { return engine._pendingLoadStartTime; },
     get startupPending() { return !!engine._startupTransaction; },
+    get background() { return !!engine.background; },
+    get waitingForFirstFrame() { return Number.isFinite(engine.tapLeadMs) && !engine._telemetry?.firstFrameAt; },
     markStartupAttached(provider) { engine._markStartupAttached?.(provider); },
     markStartupReady(provider, generation) {
       if (engine._markStartupReady) return engine._markStartupReady(provider, generation);

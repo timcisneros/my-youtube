@@ -15,6 +15,17 @@
     var Source = mediaSourceClass();
     if (!Source) throw new Error("mse-unavailable");
     var video = provider.video;
+    var selection = video._watchSelection;
+    if (selection?.source && video.src === selection.objectUrl && selection.source instanceof Source) {
+      provider.mediaSource = selection.source;
+      provider.objectUrl = selection.objectUrl;
+      provider.restoreRemotePlayback = selection.managed;
+      selection.source = null;
+      selection.objectUrl = null;
+      if (provider.mediaSource.readyState === "open") onOpen();
+      else provider.mediaSource.addEventListener("sourceopen", onOpen, { once: true });
+      return;
+    }
     if (Source !== window.MediaSource && !video.disableRemotePlayback && !video.hasAttribute("disableremoteplayback")) {
       video.disableRemotePlayback = true;
       video.setAttribute("disableremoteplayback", "");
@@ -2123,7 +2134,7 @@
     }
     return available === Infinity ? null : Math.max(0, available);
   }
-  function startupBufferRequirement(provider, goal) {
+  function startupBufferRequirement(provider, goal, bufferedAhead) {
     var bufferGoal = provider && provider._bufferAheadGoal ? provider._bufferAheadGoal() : goal;
     var required = Math.max(0, Math.min(Number(goal) || 0, Number(bufferGoal) || 0));
     if (!provider) return required;
@@ -2137,6 +2148,15 @@
       var liveMediaAvailable = startupMediaAvailability(provider, liveTarget);
       if (liveMediaAvailable != null) required = Math.min(required, liveMediaAvailable);
       return liveAvailable > 0 ? Math.min(required, liveAvailable) : required;
+    }
+    if (!provider.startupBufferComplete && !provider.seekBufferPending && goal === STARTUP_BUFFER_GOAL && provider.startupBufferStartedAt > 0 && !provider.mediaFetchRetryCount && !provider.host?.background) {
+      var network = window.navigator.connection;
+      var constrained = network && (network.saveData || /^(slow-2g|2g|3g)$/.test(network.effectiveType));
+      var elapsed = (performance.now() - provider.startupBufferStartedAt) / 1e3;
+      var rate = Math.max(1, Number(provider.video?.playbackRate) || 1);
+      if (!constrained && elapsed >= 0 && bufferedAhead >= rate * Math.max(1, 2 * elapsed)) {
+        required = Math.min(required, rate);
+      }
     }
     var duration = 0;
     var durationCandidates = [
@@ -2367,7 +2387,13 @@
       provider.reportStall(confirmedNoProgress ? { confirmedNoProgress: true } : void 0);
     }, delayMs);
   }
-  var automaticAbrSwitchHasRunway = AbrController.automaticSwitchHasRunway;
+  function automaticAbrSwitchHasRunway(provider) {
+    if (!provider.live && !provider.mediaFetchRetryCount && provider.startupBufferStartedAt > 0) {
+      if (!provider.startupBufferComplete && performance.now() - provider.startupBufferStartedAt < 2e3) return false;
+      if (provider.host?.waitingForFirstFrame && provider.startupBufferReadyAt && performance.now() - provider.startupBufferReadyAt < 1500) return false;
+    }
+    return AbrController.automaticSwitchHasRunway(provider);
+  }
   var abrUpgradeIsSafe = AbrController.upgradeIsSafe;
 
   // player/source-buffer.js
@@ -8497,7 +8523,7 @@
     var readyGoal = this.seekBufferPending ? this._seekBufferGoal ? this._seekBufferGoal() : STARTUP_BUFFER_GOAL : this._startupBufferGoal ? this._startupBufferGoal() : STARTUP_BUFFER_GOAL;
     var readinessTarget = startupReadinessTarget(this);
     var bufferedAhead = getBufferAheadAt(this.video, readinessTarget, 0.5);
-    var ready = bufferedAhead > 0 && bufferedAhead + 0.05 >= startupBufferRequirement(this, readyGoal);
+    var ready = bufferedAhead > 0 && bufferedAhead + 0.05 >= startupBufferRequirement(this, readyGoal, bufferedAhead);
     if (ready && !this.startupBufferComplete) {
       markStartupBufferReady(this);
     }
@@ -13144,7 +13170,7 @@
     var goal = this.seekBufferPending ? this._seekBufferGoal() : this._startupBufferGoal();
     var readinessTarget = startupReadinessTarget(this);
     var bufferedAhead = hlsBufferAheadAt(this, readinessTarget, 0.5);
-    var ready = bufferedAhead > 0 && bufferedAhead + 0.05 >= startupBufferRequirement(this, goal);
+    var ready = bufferedAhead > 0 && bufferedAhead + 0.05 >= startupBufferRequirement(this, goal, bufferedAhead);
     if (ready && !this.startupBufferComplete) {
       markStartupBufferReady(this);
     }
@@ -14810,6 +14836,7 @@
     var self = this;
     if (this.mode === "hls" && !canPlayNativeHls(this.video)) return Promise.reject(new Error("hls-unsupported"));
     this.assetUri = this.host.stampUri(this.url);
+    if (this.video._watchSelection?.objectUrl) this.video._watchSelection.release();
     this.video.src = this.assetUri;
     this.video.load();
     return new Promise(function(resolve, reject) {
@@ -15259,6 +15286,12 @@
       },
       get startupPending() {
         return !!engine._startupTransaction;
+      },
+      get background() {
+        return !!engine.background;
+      },
+      get waitingForFirstFrame() {
+        return Number.isFinite(engine.tapLeadMs) && !engine._telemetry?.firstFrameAt;
       },
       markStartupAttached(provider) {
         engine._markStartupAttached?.(provider);

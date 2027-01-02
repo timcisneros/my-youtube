@@ -2858,7 +2858,7 @@ NativeDashProvider.prototype._checkBufferMilestones = function () {
     : (this._startupBufferGoal ? this._startupBufferGoal() : STARTUP_BUFFER_GOAL);
   var readinessTarget = startupReadinessTarget(this);
   var bufferedAhead = getBufferAheadAt(this.video, readinessTarget, 0.5);
-  var ready = bufferedAhead > 0 && bufferedAhead + 0.05 >= startupBufferRequirement(this, readyGoal);
+  var ready = bufferedAhead > 0 && bufferedAhead + 0.05 >= startupBufferRequirement(this, readyGoal, bufferedAhead);
   if (ready && !this.startupBufferComplete) {
     markStartupBufferReady(this);
   }

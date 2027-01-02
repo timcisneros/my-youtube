@@ -18,6 +18,7 @@ import {
   deriveVideoTopics,
   extractUpstreamVideoTopics,
 } from '../lib/video-topics.js';
+import { videoTitle } from '../lib/video-title.js';
 
 const inFlightVideoDetails = new Map<string, ReturnType<typeof fetchInitialVideoDetails>>();
 const inFlightEnrichment = new Map<string, Promise<unknown>>();
@@ -29,6 +30,8 @@ const LIVE_VIDEO_DETAILS_TTL_MS = Math.max(30_000,
   Number(operationalEnvironment.LIVE_VIDEO_DETAILS_TTL_MS) || 2 * 60_000);
 
 function mergeVideoDetailSources(primary, extraction) {
+  if (primary) primary = { ...primary, title: videoTitle(primary.title, primary.videoId) };
+  if (extraction) extraction = { ...extraction, title: videoTitle(extraction.title, extraction.videoId) };
   if (!primary) return extraction ? { ...extraction } : null;
   if (!extraction) return { ...primary };
   const merged = { ...extraction, ...primary };
@@ -126,7 +129,7 @@ async function fetchInitialVideoDetails(videoId) {
       }
     });
     if (oembed) {
-      title = oembed.title || '';
+      title = videoTitle(oembed.title, videoId);
       channelTitle = oembed.author_name || '';
     }
   } catch {
@@ -148,7 +151,7 @@ async function fetchInitialVideoDetails(videoId) {
 // Populate video details cache from a yt-dlp info object (avoids a second yt-dlp call)
 async function cacheVideoDetailsFromInfo(videoId, info) {
   const primary = await cache.videoDetails.getAsync(videoId);
-  const title = info.title || primary?.data?.title || '';
+  const title = videoTitle(info.title, videoId) || videoTitle(primary?.data?.title, videoId);
   const channelTitle = info.uploader || primary?.data?.channelTitle || '';
   const channelId = info.channel_id || '';
   const channelHandle = channelHandleFromUrl(info.uploader_id)
@@ -281,7 +284,8 @@ function shouldEnrichVideoDetails(videoData, now = Date.now()) {
   const subscriberCountResolved = videoData.subscriberCountResolved === true
     || videoData.subscriberCount != null;
   const publishedAtResolved = Number.isFinite(Date.parse(String(videoData.publishedAt || '')));
-  if (videoData.detailsComplete === true && channelIdentityResolved && handleResolved
+  const titleResolved = videoData.title === undefined || videoTitle(videoData.title, videoData.videoId);
+  if (videoData.detailsComplete === true && titleResolved && channelIdentityResolved && handleResolved
     && subscriberCountResolved && publishedAtResolved) return false;
   const attemptedAt = Number(videoData.enrichmentAttemptedAt) || 0;
   return attemptedAt === 0 || now - attemptedAt >= VIDEO_ENRICHMENT_RETRY_MS;
@@ -336,7 +340,7 @@ function mergeRefreshedVideoDetails(cachedVideo, snapshot, metadata) {
   const video = { ...cachedVideo };
   const wasLive = cachedVideo.liveStatus === 'is_live' || cachedVideo.liveStatus === 'is_upcoming';
   if (snapshot.primaryFound) {
-    if (snapshot.title) video.title = snapshot.title;
+    video.title = videoTitle(snapshot.title, video.videoId) || videoTitle(video.title, video.videoId);
     if (snapshot.viewCount != null) {
       video.viewCount = snapshot.viewCount;
       video.viewCountKind = snapshot.viewCountKind || (wasLive ? 'concurrent' : 'lifetime');
@@ -373,7 +377,7 @@ function mergeRefreshedVideoDetails(cachedVideo, snapshot, metadata) {
       video.viewCountKind = 'concurrent';
     }
     if (!video.publishedAt && metadata.publishedAt) video.publishedAt = metadata.publishedAt;
-    if (!video.title && metadata.title) video.title = metadata.title;
+    if (!video.title && metadata.title) video.title = videoTitle(metadata.title, video.videoId);
     if (!video.channelTitle && metadata.channelTitle) video.channelTitle = metadata.channelTitle;
     if (!video.channelId && metadata.channelId) video.channelId = metadata.channelId;
     if (!video.categoryId && metadata.categoryId) video.categoryId = metadata.categoryId;
@@ -384,7 +388,7 @@ function mergeRefreshedVideoDetails(cachedVideo, snapshot, metadata) {
 async function _enrichFromNextInner(videoData, forceRefresh = false) {
   try {
     const snapshot = await getWatchNextSnapshot(videoData.videoId, { forceRefresh });
-    if (!videoData.title) videoData.title = snapshot.title;
+    videoData.title = videoTitle(videoData.title, videoData.videoId) || videoTitle(snapshot.title, videoData.videoId);
     if (videoData.likeCount == null) videoData.likeCount = snapshot.likeCount;
     if (videoData.viewCount == null) videoData.viewCount = snapshot.viewCount;
     if (!videoData.publishedAt) videoData.publishedAt = snapshot.publishedAt;

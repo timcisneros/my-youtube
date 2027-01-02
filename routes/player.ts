@@ -27,6 +27,7 @@ import { runtimeAssetUrl } from '../lib/runtime-assets.js';
 import { runWithPlaybackTrace } from '../lib/playback-trace.js';
 import { claimPrediction, predictionCandidates, selectPrediction } from '../lib/playback-prediction.js';
 import { requestAdmission } from '../lib/request-admission.js';
+import { videoTitle } from '../lib/video-title.js';
 import { subscribeTaskEvents } from '../lib/task-events.js';
 import {
   VIDEO_ID_PATTERN,
@@ -408,7 +409,9 @@ router.get('/', ensureAuth, async (req, res) => {
     // The ID is an internal routing key, not user-facing metadata. Older
     // caches may contain it as a title fallback; keep the title pending until
     // playlist context or authoritative details supplies a real value.
-    if (video.title === videoId) video = { ...video, title: '' };
+    const title = videoTitle(video.title, videoId) || videoTitle(safeBootstrap.display?.title, videoId)
+      || videoTitle(safeBootstrap.download?.title, videoId);
+    if (title !== video.title) video = { ...video, title };
     // Pass saved watch position so the player can seek before buffering starts
     const savedPosition = startTime === 0
       ? (safeBootstrap.watchTime?.last_position || 0)
@@ -659,9 +662,9 @@ router.get('/identity', ensureAuth, async (req, res) => {
     }
 
     const video = await getVideoDetails(videoId);
-    if (!video.title || video.title === videoId) await enrichFromNext(video);
+    if (!videoTitle(video.title, videoId)) await enrichFromNext(video);
     return res.json({
-      title: video.title && video.title !== videoId ? video.title : '',
+      title: videoTitle(video.title, videoId),
       channelTitle: video.channelTitle || '',
       channelId: video.channelId || '',
       channelHandle: video.channelHandle || '',

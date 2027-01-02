@@ -2921,6 +2921,19 @@
     addPlayerCleanup(function() {
       document.removeEventListener("click", onPlayerDocumentClick);
     });
+    function playByViewer() {
+      var telemetry = engine._telemetry;
+      var startup = telemetry && !telemetry.firstFrameAt && Number.isFinite(engine.tapLeadMs);
+      if (startup) telemetry.record("play-request", { playOrigin: "manual" });
+      Promise.resolve(video.play()).then(function() {
+        if (startup) telemetry.record("play-result", { playOrigin: "manual", playResult: "accepted" });
+      }, function(error) {
+        if (startup) telemetry.record("play-result", {
+          playOrigin: "manual",
+          playResult: error?.name === "NotAllowedError" ? "blocked" : "interrupted"
+        });
+      });
+    }
     function updatePlayIcon() {
       var svg = playBtn.querySelector("svg");
       if (!svg) return;
@@ -2932,7 +2945,7 @@
       playBtn.title = actionLabel;
     }
     playBtn.addEventListener("click", function() {
-      if (video.paused) video.play();
+      if (video.paused) playByViewer();
       else video.pause();
     });
     listen(video, "play", updatePlayIcon);
@@ -3134,12 +3147,12 @@
           hideControls();
           return;
         }
-        video.play();
+        playByViewer();
         showFlash(playSvg);
         return;
       }
       if (video.paused) {
-        video.play();
+        playByViewer();
         showFlash(playSvg);
       } else {
         video.pause();
@@ -3175,7 +3188,7 @@
           case "k":
             e.preventDefault();
             if (video.paused) {
-              video.play();
+              playByViewer();
               showFlash(playSvg);
             } else {
               video.pause();
@@ -3292,6 +3305,14 @@
     };
   }
 
+  // lib/video-title.ts
+  function videoTitle(value, videoId) {
+    const title = typeof value === "string" ? value.trim() : "";
+    if (!title || title === videoId) return "";
+    const placeholder = /^youtube\s+video\s*#\s*([\w-]{11})$/i.exec(title);
+    return placeholder && placeholder[1] === videoId ? "" : title;
+  }
+
   // player/watch-page/details.js
   function updateAdoptedLiveChat(adoptedPlaybackHandoff) {
     if (adoptedPlaybackHandoff?.isLive) {
@@ -3347,8 +3368,12 @@
         }
       }
       setPlayerGlobal("__applyPlayerIdentity", applyIdentity);
-      setResolvedPlayerTitle(bootstrap.title);
+      bootstrap.title = videoTitle(bootstrap.title, videoId);
+      var titleEl = document.querySelector(".player-title");
+      if (titleEl && !videoTitle(titleEl.textContent, videoId)) titleEl.textContent = "";
+      if (bootstrap.title) setResolvedPlayerTitle(bootstrap.title);
       if (bootstrap.title || !bootstrap.videoId) return;
+      setResolvedPlayerTitle(bootstrap.cardTitle);
       fetch("/watch/identity?v=" + encodeURIComponent(bootstrap.videoId), {
         headers: { Accept: "application/json" },
         signal
@@ -3394,8 +3419,8 @@
       el.appendChild(frag);
     }
     function setResolvedPlayerTitle(value) {
-      var resolvedTitle = String(value || "").trim();
-      if (!resolvedTitle || resolvedTitle === "" + videoId) return;
+      var resolvedTitle = videoTitle(value, videoId);
+      if (!resolvedTitle) return;
       var titleEl = document.querySelector(".player-title");
       if (titleEl) titleEl.textContent = resolvedTitle;
       document.title = resolvedTitle;
@@ -3418,7 +3443,7 @@
       if ("mediaSession" in navigator && typeof window.MediaMetadata === "function" && (d.title || d.channelTitle)) {
         try {
           navigator.mediaSession.metadata = new MediaMetadata({
-            title: d.title && d.title !== "" + videoId ? d.title : titleEl && titleEl.textContent || "",
+            title: videoTitle(d.title, videoId) || titleEl && titleEl.textContent || "",
             artist: d.channelTitle || channelEl && channelEl.textContent || "",
             artwork: [
               { src: "/api/stream/" + videoId + "/poster", sizes: "1280x720", type: "image/jpeg" },
@@ -4998,6 +5023,38 @@
       var startupPlaybackRetryTimer = 0;
       var startupPlaybackRequestPending = false;
       var startupPlaybackSettled = false;
+      var selection = video._watchSelection;
+      var playPrompt;
+      function showPlayPrompt() {
+        if (signal.aborted || !_playerReady || !video.paused || playPrompt) return;
+        playPrompt = document.createElement("button");
+        playPrompt.type = "button";
+        playPrompt.className = "player-start-play";
+        playPrompt.setAttribute("aria-label", "Play video");
+        playPrompt.addEventListener("click", function() {
+          container.querySelector(".player-play-btn")?.click();
+        });
+        container.classList.remove("player-buffering");
+        container.appendChild(playPrompt);
+      }
+      function removePlayPrompt() {
+        playPrompt?.remove();
+        playPrompt = null;
+      }
+      listen(video, "playing", removePlayPrompt);
+      addPlayerCleanup(removePlayPrompt);
+      if (selection) {
+        engine._telemetry?.record("play-request", { playOrigin: "tap", tapElapsedMs: selection.requestAt - selection.tapAt });
+        selection.result.then(function(result) {
+          if (signal.aborted) return;
+          engine._telemetry?.record("play-result", {
+            playOrigin: "tap",
+            playResult: result,
+            tapElapsedMs: selection.resultAt - selection.tapAt
+          });
+          if (result === "blocked") showPlayPrompt();
+        });
+      }
       var handledPlayerFailureGeneration = -1;
       var playerLoadStartTime = progress.playerLoadStartTime;
       var supplementalLoadStarted = false;
@@ -5071,18 +5128,26 @@
       }
       function requestStartupPlayback(reason) {
         if (signal.aborted || startupPlaybackSettled || startupPlaybackRequestPending || !video.paused) return Promise.resolve();
+        if (selection?.outcome === "blocked" && reason === "reveal") {
+          showPlayPrompt();
+          return Promise.resolve();
+        }
         startupPlaybackRequestPending = true;
+        engine._telemetry?.record("play-request", { playOrigin: "ready" });
         try {
           var playPromise = video.play();
           return Promise.resolve(playPromise).then(function() {
             startupPlaybackRequestPending = false;
+            engine._telemetry?.record("play-result", { playOrigin: "ready", playResult: "accepted" });
             if (!video.paused) startupPlaybackSettled = true;
             else scheduleStartupPlaybackRetry();
           }).catch(function(err) {
             startupPlaybackRequestPending = false;
             var blocked = err && err.name === "NotAllowedError";
+            engine._telemetry?.record("play-result", { playOrigin: "ready", playResult: blocked ? "blocked" : "interrupted" });
             if (blocked) {
               startupPlaybackSettled = true;
+              showPlayPrompt();
               return;
             }
             if (reason !== "media-ready") scheduleStartupPlaybackRetry();
@@ -7482,10 +7547,11 @@
   function nextTask() {
     return new Promise((resolve) => setTimeout(resolve, 0));
   }
-  function watchTapLead(videoId) {
+  function watchTapLead(videoId, bootstrap) {
     try {
       const tap = JSON.parse(sessionStorage.getItem("watchTap"));
       sessionStorage.removeItem("watchTap");
+      if (tap?.id === videoId && Date.now() - tap.at < 3e4) bootstrap.cardTitle = tap.title;
       const navigation = performance.getEntriesByType("navigation")[0];
       const lead = performance.timeOrigin - tap?.at;
       if (tap?.id === videoId && navigation?.type === "navigate" && lead >= 0 && lead < 3e4) return lead;
@@ -7497,8 +7563,10 @@
     const bootstrap = readPlayerBootstrap();
     const startupTimeouts = resolveWatchStartupTimeouts(bootstrap);
     const videoId = String(bootstrap.videoId || "");
-    const tapLead = watchTapLead(videoId);
     const initialVideo = document.getElementById("player");
+    const selection = initialVideo?._watchSelection;
+    const documentLead = watchTapLead(videoId, bootstrap);
+    const tapLead = selection ? -selection.tapAt : documentLead;
     const adoptedPlaybackHandoff = adoptPlaybackHandoff(bootstrap, videoId, initialVideo);
     function createRuntime(video, scope) {
       return video && window.PlayerRuntime?.create({
@@ -7517,6 +7585,13 @@
     const playerRuntimeScope = runtime?.scope || window.PlayerRuntimeRegistry?.begin("watch-player");
     const pageLifetime = createWatchLifecycle();
     playerRuntimeScope?.addCleanup(pageLifetime.dispose);
+    if (selection) {
+      selection.adopted = true;
+      pageLifetime.addPlayerCleanup(() => {
+        if (selection.objectUrl) selection.release();
+        delete initialVideo._watchSelection;
+      });
+    }
     function setPlayerGlobal(name, value) {
       if (playerRuntimeScope) return playerRuntimeScope.setGlobal(name, value);
       window[name] = value;

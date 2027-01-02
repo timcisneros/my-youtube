@@ -2384,7 +2384,7 @@ NativeHlsProvider.prototype._checkBufferMilestones = function () {
   // startup does not remain pinned to the first live segment forever.
   var readinessTarget = startupReadinessTarget(this);
   var bufferedAhead = hlsBufferAheadAt(this, readinessTarget, 0.5);
-  var ready = bufferedAhead > 0 && bufferedAhead + 0.05 >= startupBufferRequirement(this, goal);
+  var ready = bufferedAhead > 0 && bufferedAhead + 0.05 >= startupBufferRequirement(this, goal, bufferedAhead);
   if (ready && !this.startupBufferComplete) {
     markStartupBufferReady(this);
   }

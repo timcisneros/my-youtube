@@ -9,6 +9,7 @@ const PLAYER_EVENT_TYPES = new Set([
   'first-frame', 'gap-jump', 'load-start', 'loaded', 'manifest-refresh',
   'media-fetch-complete', 'native-unsupported', 'playback-rate-change',
   'playback-started', 'quality-switch', 'rebuffer-end', 'rebuffer-start',
+  'play-request', 'play-result', 'play-event',
   'recovery', 'request-cancel', 'scheduler-backpressure', 'scheduler-drain',
   'recovery-exhausted', 'source-failover',
   'seek-buffer-ready', 'seek-complete', 'server-down', 'server-up',
@@ -21,6 +22,7 @@ const PLAYER_DIAGNOSTIC_EVENT_TYPES = new Set([
   'startup-load-timeout', 'video-error',
 ]);
 const PLAYER_METRIC_PROVIDERS = new Set(['', 'native-dash', 'native-hls', 'native-url']);
+const STARTUP_STAGES = new Set(['load-start', 'loaded', 'startup-buffer-ready', 'play-event', 'playback-started']);
 const PLAYER_EVENT_LOG_SAMPLE_RATE = runtimeConfig.telemetry.playerEventLogSampleRate;
 
 function sanitizePlayerEvent(event: unknown) {
@@ -72,6 +74,11 @@ function sanitizePlayerEvent(event: unknown) {
     predictionSource: predictionSources.find(source => source === src.predictionSource) || 'none',
     standalone: src.standalone === true,
     tapToFirstFrameMs: clampNumber(src.tapToFirstFrameMs, 0, 300_000),
+    tapElapsedMs: typeof src.tapElapsedMs === 'number' ? clampNumber(src.tapElapsedMs, 0, 300_000) : null,
+    playOrigin: src.playOrigin === 'tap' || src.playOrigin === 'ready' || src.playOrigin === 'manual'
+      ? String(src.playOrigin) : 'other',
+    playResult: src.playResult === 'accepted' || src.playResult === 'blocked' || src.playResult === 'interrupted'
+      ? String(src.playResult) : 'other',
     pageToFirstFrameMs: clampNumber(src.pageToFirstFrameMs, 0, 300_000),
     startupBufferMs: clampNumber(src.startupBufferMs, 0, 300_000),
     seekLatencyMs: clampNumber(src.seekLatencyMs, 0, 300_000),
@@ -99,12 +106,20 @@ const receivePlayerTelemetry: RequestHandler = (req, res) => {
   for (const event of events) {
     const provider = PLAYER_METRIC_PROVIDERS.has(event!.provider) ? event!.provider : 'other';
     incrementMetric('player_events_total', { type: event!.type, provider });
+    const iphone = /iPhone/i.test(req.headers?.['user-agent'] || '');
+    const device = iphone ? (event!.standalone ? 'iphone_pwa' : 'iphone') : 'other';
+    if (event!.tapElapsedMs !== null) {
+      if (STARTUP_STAGES.has(event!.type)) {
+        observeMetric('player_tap_stage_ms', event!.tapElapsedMs, { device, stage: event!.type });
+      } else if (event!.type === 'play-request' || event!.type === 'play-result') {
+        const result = event!.type === 'play-request' ? 'requested' : event!.playResult;
+        observeMetric('player_tap_play_ms', event!.tapElapsedMs, { device, origin: event!.playOrigin, result });
+      }
+    }
     if (event!.type === 'first-frame' && event!.tapToFirstFrameMs > 0) {
       observeMetric('player_tap_to_first_frame_ms', event!.tapToFirstFrameMs, {
         provider, preparation: event!.startupState,
       });
-      const iphone = /iPhone/i.test(req.headers?.['user-agent'] || '');
-      const device = iphone ? (event!.standalone ? 'iphone_pwa' : 'iphone') : 'other';
       const source = event!.predictionSource;
       incrementMetric('player_tap_target_total', {
         device, source, result: event!.tapToFirstFrameMs <= 2000 ? 'within_2s' : 'over_2s',

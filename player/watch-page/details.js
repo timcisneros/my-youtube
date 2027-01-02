@@ -1,3 +1,5 @@
+import { videoTitle } from '../../lib/video-title.js';
+
 export function updateAdoptedLiveChat(adoptedPlaybackHandoff) {
   if (adoptedPlaybackHandoff?.isLive) {
     var adoptedChat = document.getElementById('player-live-chat');
@@ -47,8 +49,12 @@ export function createWatchDetails({
       }
     }
     setPlayerGlobal('__applyPlayerIdentity', applyIdentity);
-    setResolvedPlayerTitle(bootstrap.title);
+    bootstrap.title = videoTitle(bootstrap.title, videoId);
+    var titleEl = document.querySelector('.player-title');
+    if (titleEl && !videoTitle(titleEl.textContent, videoId)) titleEl.textContent = '';
+    if (bootstrap.title) setResolvedPlayerTitle(bootstrap.title);
     if (bootstrap.title || !bootstrap.videoId) return;
+    setResolvedPlayerTitle(bootstrap.cardTitle);
     fetch('/watch/identity?v=' + encodeURIComponent(bootstrap.videoId), {
       headers: { Accept: 'application/json' },
       signal
@@ -97,8 +103,8 @@ export function createWatchDetails({
   }
 
   function setResolvedPlayerTitle(value) {
-    var resolvedTitle = String(value || '').trim();
-    if (!resolvedTitle || resolvedTitle === '' + videoId + '') return;
+    var resolvedTitle = videoTitle(value, videoId);
+    if (!resolvedTitle) return;
     var titleEl = document.querySelector('.player-title');
     if (titleEl) titleEl.textContent = resolvedTitle;
     document.title = resolvedTitle;
@@ -122,7 +128,7 @@ export function createWatchDetails({
     if ('mediaSession' in navigator && typeof window.MediaMetadata === 'function' && (d.title || d.channelTitle)) {
       try {
         navigator.mediaSession.metadata = new MediaMetadata({
-          title: d.title && d.title !== '' + videoId + '' ? d.title : titleEl && titleEl.textContent || '',
+          title: videoTitle(d.title, videoId) || titleEl && titleEl.textContent || '',
           artist: d.channelTitle || channelEl && channelEl.textContent || '',
           artwork: [
             { src: '/api/stream/' + videoId + '/poster', sizes: '1280x720', type: 'image/jpeg' },

@@ -557,6 +557,18 @@ export function createWatchControls({
   });
 
   // --- Play/pause button ---
+  function playByViewer() {
+    var telemetry = engine._telemetry;
+    var startup = telemetry && !telemetry.firstFrameAt && Number.isFinite(engine.tapLeadMs);
+    if (startup) telemetry.record('play-request', { playOrigin: 'manual' });
+    Promise.resolve(video.play()).then(function () {
+      if (startup) telemetry.record('play-result', { playOrigin: 'manual', playResult: 'accepted' });
+    }, function (error) {
+      if (startup) telemetry.record('play-result', {
+        playOrigin: 'manual', playResult: error?.name === 'NotAllowedError' ? 'blocked' : 'interrupted'
+      });
+    });
+  }
   function updatePlayIcon() {
     var svg = playBtn.querySelector('svg');
     if (!svg) return;
@@ -568,7 +580,7 @@ export function createWatchControls({
     playBtn.title = actionLabel;
   }
   playBtn.addEventListener('click', function () {
-    if (video.paused) video.play();
+    if (video.paused) playByViewer();
     else video.pause();
   });
   listen(video, 'play', updatePlayIcon);
@@ -797,12 +809,12 @@ export function createWatchControls({
         hideControls();
         return;
       }
-      video.play();
+      playByViewer();
       showFlash(playSvg);
       return;
     }
     if (video.paused) {
-      video.play();
+      playByViewer();
       showFlash(playSvg);
     } else {
       video.pause();
@@ -832,7 +844,7 @@ export function createWatchControls({
         case ' ':
         case 'k':
           e.preventDefault();
-          if (video.paused) { video.play(); showFlash(playSvg); }
+          if (video.paused) { playByViewer(); showFlash(playSvg); }
           else { video.pause(); showFlash(pauseSvg); }
           break;
         case 'ArrowLeft':

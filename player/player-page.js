@@ -35,10 +35,11 @@ function nextTask() {
 
 // Consume a same-tab selection once. Direct links, reloads and automatic
 // queue handoffs do not have a measured tap.
-function watchTapLead(videoId) {
+function watchTapLead(videoId, bootstrap) {
   try {
     const tap = JSON.parse(sessionStorage.getItem('watchTap'));
     sessionStorage.removeItem('watchTap');
+    if (tap?.id === videoId && Date.now() - tap.at < 30000) bootstrap.cardTitle = tap.title;
     const navigation = performance.getEntriesByType('navigation')[0];
     const lead = performance.timeOrigin - tap?.at;
     if (tap?.id === videoId && navigation?.type === 'navigate' && lead >= 0 && lead < 30000) return lead;
@@ -50,8 +51,12 @@ function mountWatchPage() {
   const bootstrap = readPlayerBootstrap();
   const startupTimeouts = resolveWatchStartupTimeouts(bootstrap);
   const videoId = String(bootstrap.videoId || '');
-  const tapLead = watchTapLead(videoId);
   const initialVideo = document.getElementById('player');
+  const selection = initialVideo?._watchSelection;
+  const documentLead = watchTapLead(videoId, bootstrap);
+  // Same-document selections use this page's monotonic clock. The time the
+  // viewer spent browsing the feed must never be included in startup.
+  const tapLead = selection ? -selection.tapAt : documentLead;
   const adoptedPlaybackHandoff = adoptPlaybackHandoff(bootstrap, videoId, initialVideo);
 
   function createRuntime(video, scope) {
@@ -72,6 +77,13 @@ function mountWatchPage() {
   const playerRuntimeScope = runtime?.scope || window.PlayerRuntimeRegistry?.begin('watch-player');
   const pageLifetime = createWatchLifecycle();
   playerRuntimeScope?.addCleanup(pageLifetime.dispose);
+  if (selection) {
+    selection.adopted = true;
+    pageLifetime.addPlayerCleanup(() => {
+      if (selection.objectUrl) selection.release();
+      delete initialVideo._watchSelection;
+    });
+  }
 
   function setPlayerGlobal(name, value) {
     if (playerRuntimeScope) return playerRuntimeScope.setGlobal(name, value);

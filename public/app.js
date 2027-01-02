@@ -4,6 +4,7 @@
 // authorized this runtime so trusted same-origin page scripts can be replayed
 // after an in-place navigation without being blocked by the current policy.
 var _documentScriptNonce = document.currentScript && document.currentScript.nonce || '';
+var _appScriptPath = document.currentScript && document.currentScript.getAttribute('src');
 
 var _isOffline = !navigator.onLine;
 
@@ -1540,16 +1541,19 @@ function initPageRefresh() {
       || url.pathname.startsWith('/live/');
   }
 
-  function recordWatchTap(url, timestamp) {
+  function recordWatchTap(url, timestamp, link) {
     var videoId = url.searchParams.get('v') || url.pathname.split('/').pop();
     if (!/^[\w-]{11}$/.test(videoId)) return;
     var now = performance.now();
     var elapsed = timestamp > 0 && timestamp <= now ? timestamp : now;
     if (watchPress && watchPress.href === url.href && now - watchPress.at < 2000) elapsed = watchPress.at;
     watchPress = null;
+    var title = link.querySelector('.video-title-name');
     try {
-      sessionStorage.setItem('watchTap', JSON.stringify({ id: videoId, at: performance.timeOrigin + elapsed }));
+      sessionStorage.setItem('watchTap', JSON.stringify({ id: videoId, at: performance.timeOrigin + elapsed,
+        title: title ? title.textContent.trim().slice(0, 300) : '' }));
     } catch (ignore) {}
+    return elapsed;
   }
 
   function authenticationRedirectUrl(response) {
@@ -1566,12 +1570,22 @@ function initPageRefresh() {
   function swapContent(html, seq, options) {
     options = options || {};
     var playbackHandoff = options.playbackHandoff || null;
+    var selection = options.selection;
     if (seq && seq !== navigationSeq) return Promise.resolve(false);
     if (!playbackHandoff) destroyPlayer();
     var doc = new DOMParser().parseFromString(html, 'text/html');
-    var playerRuntimeScript = playbackHandoff
+    var playerRuntimeScript = playbackHandoff || selection
       ? doc.querySelector('head script[src*="player-page"]')
       : null;
+    if (selection) {
+      var bootstrap = doc.querySelector('main #player-bootstrap');
+      var app = doc.querySelector('head script[src*="/app.js"]');
+      if (!playerRuntimeScript || !bootstrap || !doc.querySelector('main video#player')
+          || JSON.parse(bootstrap.content.textContent).videoId !== selection.id
+          || (app && _appScriptPath && app.getAttribute('src') !== _appScriptPath)) {
+        throw new Error('Watch document requires a full navigation');
+      }
+    }
     // The watch runtime must execute only after the buffered video is installed
     // in the new main. A rolling deploy may give it a new asset URL, so remove
     // it from generic head injection and run it explicitly below.
@@ -1599,7 +1613,22 @@ function initPageRefresh() {
       }
       var currentMain = document.querySelector('main');
       if (!currentMain) throw new Error('Current page did not contain <main>');
+      if (selection) {
+        history.pushState({}, '', selection.href);
+        selection.pushed = true;
+      }
+      currentMain.className = newMain.className;
       currentMain.innerHTML = newMain.innerHTML;
+      if (selection) {
+        var slot = currentMain.querySelector('video#player');
+        selection.video.removeAttribute('style');
+        Array.from(slot.attributes).forEach(function (attr) {
+          if (attr.name !== 'src') selection.video.setAttribute(attr.name, attr.value);
+        });
+        slot.replaceWith(selection.video);
+        window.scrollTo(0, 0);
+        armVisiblePlayerDeadline();
+      }
       if (playbackHandoff && playbackHandoff.video) {
         var placeholderVideo = currentMain.querySelector('#player');
         if (!placeholderVideo) throw new Error('Prepared watch response did not contain a player');
@@ -1635,12 +1664,12 @@ function initPageRefresh() {
         ns.textContent = s.textContent;
         s.parentNode.replaceChild(ns, s);
       });
-      if (!playbackHandoff || !playerRuntimeScript) return true;
+      if (!playerRuntimeScript) return true;
       return new Promise(function (resolve, reject) {
         var script = document.createElement('script');
         if (_documentScriptNonce) script.nonce = _documentScriptNonce;
         var source = playerRuntimeScript.getAttribute('src') || '';
-        script.src = source + (source.indexOf('?') === -1 ? '?' : '&')
+        script.src = selection ? source : source + (source.indexOf('?') === -1 ? '?' : '&')
           + 'handoff=' + encodeURIComponent(String(seq || Date.now()));
         script.async = false;
         script.onload = function () { script.remove(); resolve(true); };
@@ -1651,6 +1680,117 @@ function initPageRefresh() {
         document.head.appendChild(script);
       });
     });
+  }
+
+  // WebKit needs play() in the original click handler. Start the actual media
+  // element and source here, then give both to the watch runtime on this page.
+  function startTappedWatch(link, url, event) {
+    var ios = /iPhone|iPad|iPod/.test(navigator.userAgent)
+      || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+    if (!ios || !event.isTrusted || _isOffline || !navigator.onLine || document.hidden
+        || document.getElementById('player') || url.pathname !== '/watch'
+        || !link.closest('main') || !window.AbortController) return false;
+    var id = url.searchParams.get('v');
+    if (!/^[\w-]{11}$/.test(id || '')) return false;
+    var Source = [window.MediaSource, window.ManagedMediaSource].find(function (item) {
+      return typeof item === 'function' && typeof item.isTypeSupported === 'function';
+    });
+    if (!Source) return false;
+    var video = document.createElement('video');
+    var selection = { video: video, id: id, href: url.href, managed: Source !== window.MediaSource };
+    selection.release = function () {
+      if (selection.objectUrl) URL.revokeObjectURL(selection.objectUrl);
+      selection.objectUrl = null;
+      selection.source = null;
+      if (selection.managed) {
+        video.disableRemotePlayback = false;
+        video.removeAttribute('disableremoteplayback');
+      }
+    };
+    function discard(cancelled) {
+      if (selection.adopted || selection.discarded) return;
+      selection.discarded = true;
+      if (cancelled) {
+        try {
+          var tap = JSON.parse(sessionStorage.getItem('watchTap'));
+          if (tap && tap.id === id && tap.at === performance.timeOrigin + selection.tapAt) {
+            sessionStorage.removeItem('watchTap');
+          }
+        } catch (ignore) {}
+      }
+      selection.release();
+      video.pause();
+      video.removeAttribute('src');
+      video.load();
+      video.remove();
+    }
+    try {
+      video.playsInline = true;
+      video.preload = 'auto';
+      try { video.muted = localStorage.getItem('player-muted-v2') === '1'; } catch (ignore) {}
+      if (selection.managed) {
+        video.disableRemotePlayback = true;
+        video.setAttribute('disableremoteplayback', '');
+      }
+      selection.source = new Source();
+      selection.objectUrl = URL.createObjectURL(selection.source);
+      var thumb = link.querySelector('img');
+      var rect = (thumb || link).getBoundingClientRect();
+      if (thumb && thumb.currentSrc) video.poster = thumb.currentSrc;
+      Object.assign(video.style, { position: 'fixed', pointerEvents: 'none', objectFit: 'cover',
+        top: rect.top + 'px', left: rect.left + 'px', width: rect.width + 'px', height: rect.height + 'px' });
+      document.body.appendChild(video);
+      video._watchSelection = selection;
+      video.src = selection.objectUrl;
+      video.addEventListener('play', function () { selection.playAt = performance.now(); }, { once: true });
+      selection.requestAt = performance.now();
+      selection.result = Promise.resolve(video.play()).then(function () { return 'accepted'; }, function (error) {
+        return error && error.name === 'NotAllowedError' ? 'blocked' : 'interrupted';
+      }).then(function (result) {
+        selection.outcome = result;
+        selection.resultAt = performance.now();
+        return result;
+      });
+    } catch (error) {
+      discard();
+      return false;
+    }
+    event.preventDefault();
+    if (window._pageRefreshCleanup) window._pageRefreshCleanup();
+    startBar();
+    if (window._startLoadTimer) window._startLoadTimer();
+    selection.tapAt = recordWatchTap(url, event.timeStamp, link);
+    abortNavigationRequest();
+    var seq = ++navigationSeq;
+    var controller = navigationController = new AbortController();
+    var timedOut = false;
+    controller.signal.addEventListener('abort', function () { discard(!timedOut); }, { once: true });
+    var timeout = navigationTimeoutId = setTimeout(function () {
+      timedOut = true;
+      controller.abort();
+    }, navigationTimeoutMs);
+    fetch(url.href, { headers: { Accept: 'text/html' }, signal: controller.signal, priority: 'high' })
+      .then(function (response) {
+        if (!response.ok || response.redirected || response.headers.get('X-SW-Fallback') === '1') {
+          throw new Error('Watch document unavailable');
+        }
+        return response.text();
+      }).then(function (html) {
+        if (seq !== navigationSeq) return;
+        clearTimeout(timeout);
+        return swapContent(html, seq, { selection: selection });
+      }).then(function () {
+        if (seq !== navigationSeq) return;
+        if (!selection.adopted) throw new Error('Watch runtime unavailable');
+        clearNavigationRequest(controller, timeout);
+      }).catch(function () {
+        discard();
+        if (seq !== navigationSeq) return;
+        clearNavigationRequest(controller, timeout);
+        if (selection.pushed) window.location.replace(url.href);
+        else window.location.assign(url.href);
+      });
+    return true;
   }
 
   // Promote an already-buffered queue successor while its watch document is
@@ -1803,13 +1943,16 @@ function initPageRefresh() {
       var url = new URL(href, window.location.origin);
       if (url.origin !== window.location.origin) return;
       if (url.pathname.startsWith('/auth/')) return;
-      // Watch responses are deliberately streamed. Let the browser own these
-      // navigations so it can parse the shell and load the player runtime as
-      // chunks arrive instead of buffering the whole document through PJAX.
+      if (url.pathname === '/watch') {
+        scheduleFeedPreparation.confirm(a);
+        if (startTappedWatch(a, url, e)) return;
+      }
+      // Retain streamed document navigation for other platforms, unsupported
+      // sources, offline playback and links from an existing player.
       if (isWatchDocumentUrl(url)) {
         startBar();
         if (window._startLoadTimer) window._startLoadTimer();
-        recordWatchTap(url, e.timeStamp);
+        recordWatchTap(url, e.timeStamp, a);
         return;
       }
     } catch (err) { return; }
@@ -3402,6 +3545,16 @@ var scheduleFeedPreparation = (function () {
   var last = {};
   var key = 'lastFeedPreparation';
   var selector = 'main .video-card, main .playlist-row';
+  var sentPress = null;
+  var pressTimer = 0;
+  function confirm(link) {
+    clearTimeout(pressTimer);
+    if (sentPress && sentPress.link === link && performance.now() - sentPress.at < 2000) return;
+    var item = candidate(link.closest(selector), link);
+    if (!item || !eligible()) return;
+    sentPress = { link: link, at: performance.now() };
+    send({ videoId: item.videoId, source: 'touch' }, true).catch(function () {});
+  }
   function cancel() {
     generation++;
     clearTimeout(timer);
@@ -3495,11 +3648,13 @@ var scheduleFeedPreparation = (function () {
     if (card && !card.contains(event.relatedTarget)) schedule(card, false);
   }
   function clearPress() {
+    clearTimeout(pressTimer);
     watchPress = null;
     cancel();
   }
   function onPress(event) {
     clearPress();
+    sentPress = null;
     if (event.button !== 0 || !event.isPrimary || event.defaultPrevented || event.metaKey || event.ctrlKey
         || event.altKey || event.shiftKey || event.target.closest('button, input, select, [role="button"]')) return;
     var link = event.target.closest('a');
@@ -3515,10 +3670,9 @@ var scheduleFeedPreparation = (function () {
     watchPress.prepare = function () {
       if (!watchPress || !eligible()) return;
       watchPress.prepare = null;
-      var item = candidate(card, link);
-      if (item) send({ videoId: item.videoId, source: 'touch' }, true).catch(function () {});
+      confirm(link);
     };
-    if (event.pointerType === 'touch') timer = setTimeout(watchPress.prepare, 45);
+    if (event.pointerType === 'touch') pressTimer = setTimeout(watchPress.prepare, 45);
     else watchPress.prepare();
   }
   window.addEventListener('scroll', function () {
@@ -3528,20 +3682,35 @@ var scheduleFeedPreparation = (function () {
   document.addEventListener('pointerover', onInterest);
   document.addEventListener('focusin', onInterest);
   document.addEventListener('pointerdown', onPress, { passive: true, capture: true });
+  // Some WebKit versions deliver a touch sequence without pointer events.
+  document.addEventListener('touchstart', function (event) {
+    if (event.touches.length !== 1) { clearPress(); return; }
+    if (watchPress) return;
+    var finger = event.touches[0];
+    onPress({ target: event.target, button: 0, isPrimary: true, pointerType: 'touch',
+      timeStamp: event.timeStamp, clientX: finger.clientX, clientY: finger.clientY });
+  }, { passive: true, capture: true });
+  document.addEventListener('touchmove', function (event) {
+    var finger = event.touches[0];
+    if (finger && watchPress && Math.hypot(finger.clientX - watchPress.x, finger.clientY - watchPress.y) > 10) clearPress();
+  }, { passive: true });
+  document.addEventListener('touchcancel', clearPress);
   document.addEventListener('pointermove', function (event) {
     if (watchPress && event.pointerId === watchPress.pointer
         && Math.hypot(event.clientX - watchPress.x, event.clientY - watchPress.y) > 10) clearPress();
   }, { passive: true });
   document.addEventListener('pointerup', function (event) {
     if (watchPress && event.pointerId === watchPress.pointer && watchPress.prepare) {
-      clearTimeout(timer);
+      clearTimeout(pressTimer);
       watchPress.prepare();
     }
   }, { passive: true });
   document.addEventListener('pointercancel', clearPress);
   document.addEventListener('visibilitychange', clearPress);
   window.addEventListener('pagehide', clearPress);
-  return function () { schedule(null, true); };
+  function initial() { sentPress = null; schedule(null, true); }
+  initial.confirm = confirm;
+  return initial;
 })();
 
 // Viewport impressions — log only when Explore cards are actually seen

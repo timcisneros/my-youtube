@@ -402,7 +402,7 @@ const appJs = readText('public/app.js');
   ['if (!result) {\n          finishShellLoad();\n          window.location.reload();', 'popstate reload fallback must finish shell loading state before leaving'],
   ["setNavStreamVia('offline');", 'offline watch fallback must publish a current stream notification'],
   ["function isWatchDocumentUrl(url)", 'watch destinations must have an explicit full-document navigation boundary'],
-  ["if (isWatchDocumentUrl(url)) {\n        startBar();\n        if (window._startLoadTimer) window._startLoadTimer();\n        recordWatchTap(url, e.timeStamp);\n        return;", 'watch links must retain immediate loading feedback without being intercepted by PJAX'],
+  ["if (isWatchDocumentUrl(url)) {\n        startBar();\n        if (window._startLoadTimer) window._startLoadTimer();\n        recordWatchTap(url, e.timeStamp, a);\n        return;", 'watch links must retain immediate loading feedback without being intercepted by PJAX'],
   ["if (isWatchDocumentUrl(new URL(window.location.href))) {\n      window.location.reload();", 'watch popstate destinations must reload as streamed documents'],
   ['window._startLoadTimer = function ()', 'must expose a global load-timer starter'],
   ['window._stopLoadTimer = function ()', 'must expose a global load-timer stopper'],

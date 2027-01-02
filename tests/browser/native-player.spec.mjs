@@ -5717,6 +5717,124 @@ test('native telemetry unload summary is one-shot and detached after destroy', a
   expect(shakaRequests).toHaveLength(0);
 });
 
+for (const blocked of [false, true]) {
+  test('iPhone one-tap playback ' + (blocked ? 'surfaces blocked sound and records manual play' : 'keeps the original media and repairs a placeholder title'), async ({ page }) => {
+    const hints = [], events = [];
+    const placeholder = 'youtube video #PLAYERTEST1';
+    await page.route('**/watch/prepare', route => {
+      hints.push(route.request().postDataJSON());
+      return route.fulfill({ status:204 });
+    });
+    await page.route('**/api/player-events', route => {
+      events.push(...route.request().postDataJSON().events);
+      return route.fulfill({ json:{ ok:true } });
+    });
+    await page.route('**/watch/identity?*', route => route.fulfill({ json:{ title:'Actual video title' } }));
+    await page.route('**/watch/details?*', route => route.fulfill({ json:{ title:placeholder, detailsComplete:true } }));
+    const scripts = ['player-runtime-registry', 'player-telemetry.min', 'playback-session',
+      'player-recovery-coordinator', 'player-abr-controller', 'native-player-engine.min', 'player-runtime', 'player-page.min'];
+    await page.route('**/watch?v=PLAYERTEST1', route => route.fulfill({
+      contentType:'text/html',
+      body:'<html><head>' + scripts.map(name => '<script defer src="/' + name + '.js"></script>').join('')
+        + '</head><body><main class="container player-page"><div id="player-container" class="player-embed">'
+        + '<video id="player" playsinline></video></div><h1 class="player-title">' + placeholder + '</h1>'
+        + '<template id="player-bootstrap">' + JSON.stringify({
+          videoId:'PLAYERTEST1', title:placeholder, startupState:'unprepared', duration:6, streamToken:'',
+        }) + '</template></main></body></html>',
+    }));
+    await page.goto('/auth/login');
+    await page.setContent('<main><a class="video-card" data-video-id="PLAYERTEST1" href="/watch?v=PLAYERTEST1">'
+      + '<span class="video-title-name">Feed title</span><span class="video-duration" data-live-status="not_live"></span></a></main>');
+    await page.evaluate(block => {
+      // WebKit's request interception omits beacon blobs. Exercise the
+      // same collector through its keepalive fetch transport here.
+      Object.defineProperty(navigator, 'sendBeacon', { value: () => false });
+      Object.defineProperty(navigator, 'userAgent', { value:'iPhone' });
+      Object.defineProperty(navigator, 'standalone', { value:true });
+      window.calls = [];
+      const play = HTMLMediaElement.prototype.play;
+      HTMLMediaElement.prototype.play = function () {
+        window.calls.push({ video:this, url:this.src, muted:this.muted, path:location.pathname });
+        if (block && window.calls.length === 1) return Promise.reject(new DOMException('Tap required', 'NotAllowedError'));
+        return play.call(this);
+      };
+    }, blocked);
+    await page.addScriptTag({ path:'public/app.js' });
+    await page.getByText('Feed title').click();
+    await expect(page.locator('main')).toHaveClass(/player-page/);
+    await expect(page.locator('.player-title')).toHaveText('Actual video title');
+    if (blocked) {
+      await page.getByRole('button', { name:'Play video', exact:true }).click({timeout:9000});
+      await expect(page.locator('.player-start-play')).toHaveCount(0);
+    }
+    await page.waitForFunction(() => document.querySelector('video#player')?.currentTime > 0, undefined, {timeout:9000});
+    const state = await page.evaluate(() => ({
+      original:window.calls[0].video === document.querySelector('#player'),
+      sameSource:window.calls[0].url === document.querySelector('#player').src,
+      muted:window.calls[0].muted, path:window.calls[0].path, calls:window.calls.length,
+      stored:sessionStorage.getItem('watchTap'),
+    }));
+    expect(state).toEqual({ original:true, sameSource:true, muted:false, path:'/auth/login', calls:blocked ? 2 : 1, stored:null });
+    expect(hints.filter(hint => hint.source === 'touch')).toHaveLength(1);
+    await expect.poll(() => events.some(e => e.type === 'first-frame')).toBe(true);
+    expect(events.filter(e => e.type === 'play-request').map(e => e.playOrigin))
+      .toEqual(blocked ? ['tap','manual'] : ['tap']);
+    expect(events.find(e => e.type === 'play-result' && e.playOrigin === 'tap')?.playResult)
+      .toBe(blocked ? 'blocked' : 'accepted');
+    expect(events.find(e => e.type === 'first-frame').tapToFirstFrameMs).toBeGreaterThan(0);
+    expect(events.some(e => e.type === 'startup-buffer-ready' && e.tapElapsedMs >= 0)).toBe(true);
+    await expect(page.locator('.player-title')).toHaveText('Actual video title');
+  });
+}
+
+test('a cancelled one-tap navigation releases the original source and never starts a second player', async ({ page }) => {
+  const pending = Promise.withResolvers();
+  await page.route('**/watch?v=PLAYERTEST1', route => pending.resolve(route));
+  await page.route('**/explore', route => route.fulfill({ contentType:'text/html', body:'<main>Explore loaded</main>' }));
+  await page.goto('/auth/login');
+  await page.setContent('<main><a href="/watch?v=PLAYERTEST1">Watch</a><a href="/explore">Explore</a></main>');
+  await page.evaluate(() => {
+    Object.defineProperty(navigator, 'userAgent', { value:'iPhone' });
+    const revoke = URL.revokeObjectURL;
+    window.revoked = [];
+    URL.revokeObjectURL = url => { window.revoked.push(url); revoke(url); };
+  });
+  await page.addScriptTag({ path:'public/app.js' });
+  await page.getByText('Watch').click();
+  const request = await pending.promise;
+  const src = await page.locator('video').getAttribute('src');
+  await page.getByText('Explore').click();
+  await request.abort().catch(() => {});
+  await expect(page.getByText('Explore loaded')).toBeVisible();
+  await expect(page.locator('video')).toHaveCount(0);
+  expect(await page.evaluate(() => window.revoked)).toContain(src);
+  expect(await page.evaluate(() => sessionStorage.getItem('watchTap'))).toBeNull();
+});
+
+test('adaptive startup shortens a fast playable range and protects slow connections and early quality', async ({ page }) => {
+  await page.goto('/auth/login');
+  await setPlayerContent(page, '<video id="player"></video>');
+  const state = await page.evaluate(() => {
+    const video = document.querySelector('video');
+    Object.defineProperty(video, 'buffered', { get: () => ({ length:1, start:() => 0, end:() => 1.4 }) });
+    const dash = window.NativeDashProviderForTest;
+    function check(elapsed, saveData = false, live = false) {
+      Object.defineProperty(navigator, 'connection', { configurable:true, value:{ saveData } });
+      const provider = { video, live, duration:30, startupBufferComplete:false,
+        startupBufferStartedAt:performance.now() - elapsed, host:{ markStartupReady() {}, recordTelemetry() {} },
+        _startupBufferGoal:() => 4, _bufferAheadGoal:() => 30 };
+      dash._checkBufferMilestones.call(provider);
+      return provider.startupBufferComplete;
+    }
+    const provider = { video, live:false, startupBufferComplete:false, startupBufferStartedAt:performance.now() };
+    const before = dash.automaticAbrSwitchHasRunway(provider);
+    provider.startupBufferComplete = true;
+    const after = dash.automaticAbrSwitchHasRunway(provider);
+    return { before, after, fast:check(1), slow:check(1500), dataSaver:check(1, true), live:check(1, false, true) };
+  });
+  expect(state).toEqual({ before:false, after:true, fast:true, slow:false, dataSaver:false, live:false });
+});
+
 test('a phone tap measures navigation through the first moving frame once per selection', async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 844 });
   await page.addInitScript(() => Object.defineProperty(navigator, 'standalone', { value: true }));

@@ -1331,6 +1331,27 @@ a { color: #3ea6ff; text-decoration: none; }
 }
 
 /* Player loading spinner */
+.player-start-play {
+  position: absolute;
+  z-index: 7;
+  inset: 50% auto auto 50%;
+  transform: translate(-50%, -50%);
+  width: 62px;
+  height: 62px;
+  border-radius: 50%;
+  border: none;
+  background: rgba(0, 0, 0, .76);
+  display: grid;
+  place-items: center;
+  cursor: pointer;
+}
+.player-start-play::before {
+  content: "";
+  border: 12px solid transparent;
+  border-right: 0;
+  border-left: 20px solid white;
+  margin-left: 4px;
+}
 .player-loading {
   position: absolute;
   top: 0; left: 0;

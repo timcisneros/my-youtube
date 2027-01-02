@@ -53,7 +53,10 @@
       if (self.playIntentAt) self._startFirstFrameMeasurement();
     };
     this._onPlay = function () {
-      if (!self.playIntentAt) self.playIntentAt = performance.now();
+      if (!self.playIntentAt) {
+        self.playIntentAt = video._watchSelection?.playAt || performance.now();
+        self.record('play-event', { tapElapsedMs: self.playIntentAt + self.engine.tapLeadMs });
+      }
       self._startFirstFrameMeasurement();
     };
     this._onPlaying = function () {
@@ -81,6 +84,8 @@
     };
     video.addEventListener('loadeddata', this._onLoadedData);
     video.addEventListener('play', this._onPlay);
+    // WebKit may dispatch play before the watch document finishes loading.
+    if (video._watchSelection?.playAt && !video.paused) this._onPlay();
     video.addEventListener('playing', this._onPlaying);
     video.addEventListener('seeking', this._onSeeking);
     video.addEventListener('seeked', this._onSeeked);
@@ -198,7 +203,9 @@
       standalone: window.navigator?.standalone === true || window.matchMedia?.('(display-mode: standalone)')?.matches === true,
       tapToFirstFrameMs: this.firstFrameAt && Number.isFinite(engine.tapLeadMs)
         ? Math.round(this.firstFrameAt + engine.tapLeadMs) : 0,
-      pageToFirstFrameMs: this.firstFrameAt ? Math.round(this.firstFrameAt) : 0,
+      tapElapsedMs: Number.isFinite(engine.tapLeadMs) ? Math.round(performance.now() + engine.tapLeadMs) : null,
+      pageToFirstFrameMs: this.firstFrameAt
+        ? Math.round(this.firstFrameAt - (engine.video?._watchSelection?.tapAt || 0)) : 0,
       startupBufferMs: stats.startupBufferMs || 0,
       seekLatencyMs: this.lastSeekLatencyMs || 0,
       at: engine.video && isFinite(engine.video.currentTime) ? engine.video.currentTime : 0,

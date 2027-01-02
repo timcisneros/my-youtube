@@ -134,6 +134,18 @@ the increase for `result="within_2s"` by the increase for both results.
 The timer starts on press for a confirmed tap, or click for keyboard
 navigation. Direct visits and automatic transitions have no tap time.
 
+On iPhone and iPad a supported watch link starts the media element during
+the original gesture. The watch page adopts that element and its media source.
+The player's saved mute preference still applies. If the browser refuses
+playback, a centered Play button appears when the stream is ready.
+
+Use `player_tap_stage_ms` to locate load start, buffer readiness, the
+browser's play event and playback start relative to the tap. For
+`player_tap_play_ms`, group by `origin` (tap, ready or manual) and
+`result` (requested, accepted, blocked or interrupted). A play event
+can precede buffer readiness. Measure the two-second goal with the first
+moving frame, since waiting for a second tap also affects the viewer.
+
 `playback_worker_duration_ms` measures the full quick and standard calls.
 `playback_worker_stage_ms` includes initialization (`initialize`), page and
 player lookup (`initial`), response reads (`read`), embedded JSON decoding
