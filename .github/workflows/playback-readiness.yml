@@ -1,0 +1,29 @@
+name: Playback release readiness check
+on:
+  push:
+    branches: [diagnostics/playback-ready-831e4e6]
+permissions: {}
+jobs:
+  readiness:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    environment:
+      name: production
+      deployment: false
+    steps:
+      - name: Verify production readiness and player files
+        shell: bash
+        env:
+          BASE: ${{ vars.PRODUCTION_HEALTH_URL }}
+        run: |
+          set -euo pipefail
+          test -n "$BASE"
+          echo "::add-mask::$BASE"
+          curl --silent --max-time 15 --connect-timeout 10 --retry 2 --retry-delay 4 --fail --dump-header "$RUNNER_TEMP/headers" --output /dev/null --write-out 'Response code %{response_code}, connection %{time_connect}s, total %{time_total}s\n' "${BASE%/}/health/ready"
+          grep -qi '^X-My-YouTube-Release: 831e4e65622dda498bfa674940275c798ed517f2' "$RUNNER_TEMP/headers"
+          echo 'Serving 831e4e6'
+          for file in b3fcc9435bf8753e/app.js 1d5f508a686d93a4/player-page.min.js a31cb4ea374d232e/native-player-engine.min.js; do
+            curl --silent --fail --max-time 20 --compressed "${BASE%/}/assets/$file" --output "$RUNNER_TEMP/asset"
+            test "$(sha256sum "$RUNNER_TEMP/asset" | cut -c1-16)" = "${file%%/*}"
+            echo "Verified ${file#*/}"
+          done
