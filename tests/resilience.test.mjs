@@ -526,6 +526,60 @@ describe('Prepared playback', () => {
     assert.equal(await startupRange(data.formats[0].url, 'bytes=0-1'), null);
   });
 
+  it('waits for the advertised availability without using media slots or renewing a valid generation', async t => {
+    const id = 'WAITTEST001';
+    const data = vod('quick', id, [144, 1080]);
+    const at = Date.now() + 180;
+    for (const f of data.formats) f.available_at = at / 1000;
+    seedVod(t, id, data);
+    const starts = [];
+    t.mock.method(globalThis, 'fetch', async url => {
+      starts.push(Date.now());
+      return Date.now() < at ? new Response(null, { status:403 }) : acceptedMedia(url);
+    });
+    const pending = buildMPD(id);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(getOutboundMediaState().active, 0);
+    const manifest = await pending;
+    assert.match(manifest, /height="144"/);
+    const generation = mpdCache.get(id).meta.generation;
+    assert.match(generation ? await completedQualities(id, generation) : manifest, /height="1080"/);
+    assert.equal(starts.length, 3);
+    assert.ok(starts.every(time => time >= at));
+  });
+
+  it('uses an eligible equivalent without waiting for a deferred copy or losing quality', async t => {
+    const id = 'COPYTEST001';
+    const data = vod('quick', id, [1080]);
+    const copies = data.formats.map(f => ({ ...f, format_id:'ready' + f.format_id, url:f.url + '/ready' }));
+    for (const f of data.formats) f.available_at = Date.now() / 1000 + 60;
+    data.formats.push(...copies);
+    seedVod(t, id, data);
+    const request = t.mock.method(globalThis, 'fetch', async url => acceptedMedia(url));
+    assert.match(await buildMPD(id), /height="1080"/);
+    assert.deepEqual(request.mock.calls.map(c => c.arguments[0]).sort(), copies.map(f => f.url).sort());
+  });
+
+  it('cancels deferred preparation and returns a bounded retry for distant availability', async t => {
+    const request = t.mock.method(globalThis, 'fetch', async url => acceptedMedia(url));
+    const id = 'LATERTEST01';
+    const data = vod('quick', id, [1080]);
+    for (const f of data.formats) f.available_at = Date.now() / 1000 + 60;
+    seedVod(t, id, data);
+    const retry = await buildMPD(id);
+    assert.ok(retry.retryAfterSeconds >= 59 && retry.retryAfterSeconds <= 61);
+    const next = 'LATERTEST02';
+    const deferred = vod('quick', next);
+    for (const f of deferred.formats) f.available_at = Date.now() / 1000 + 5;
+    seedVod(t, next, deferred);
+    const controller = new AbortController();
+    const building = buildMPD(next, { signal:controller.signal, priority:'prefetch' });
+    setTimeout(() => controller.abort(), 50);
+    await assert.rejects(building, { name:'AbortError' });
+    assert.equal(request.mock.callCount(), 0);
+    assert.equal(mpdCache.has(id) || mpdCache.has(next), false);
+  });
+
   it('starts the phone pair first and releases HD even if both are still pending', { timeout:3000 }, async t => {
     const id = 'LEADTEST001';
     seedVod(t, id, vod('quick', 'primary'));

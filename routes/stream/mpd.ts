@@ -1,5 +1,6 @@
 import { operationalEnvironment, runtimeConfig } from '../../lib/runtime-config.js';
 import { randomBytes } from 'node:crypto';
+import { setTimeout as delay } from 'node:timers/promises';
 import { recordPlaybackSource, rejectPlaybackSource } from '../../lib/extraction-strategy.js';
 import fs from 'fs';
 import { mediaMetadataDatabase as db } from '../../lib/database-repositories.js';
@@ -588,7 +589,19 @@ function selectStartupProbeFormats(videoFormats, audioFormats, language) {
       return bOriginal - aOriginal || (Number(b.tbr) || 0) - (Number(a.tbr) || 0);
     })
     .slice(0, 1);
-  return { videos, audios };
+  // An equally good, already eligible copy may be present in a different
+  // response. Preserve the chosen quality, codec and audio language.
+  const readyCopy = (f, pool) => mediaAvailableAt(f) > Date.now()
+    ? pool.find(candidate => equivalentTrack(f, candidate)) || f : f;
+  return {
+    videos: videos.map(f => readyCopy(f, preferredVideoFamily)),
+    audios: audios.map(f => readyCopy(f, audioPool)),
+  };
+}
+
+function mediaAvailableAt(format) {
+  const time = Math.ceil(Number(format.available_at) * 1000);
+  return Number.isSafeInteger(time) && time > 0 ? time : 0;
 }
 
 // Exercise the deployed parser, media transport and DASH builder without
@@ -606,7 +619,7 @@ export async function warmPlayback(videoId: string, payload: Buffer) {
   if (!videos.length || !audios.length) return finish('unsupported');
   const pair = [startupVideoFormat(videos), audios[0]];
   const signal = AbortSignal.timeout(3500);
-  const availableAt = Math.max(...pair.map(f => Number(f.available_at || 0) * 1000));
+  const availableAt = Math.max(...pair.map(mediaAvailableAt));
   if (availableAt > Date.now()) {
     for (const f of pair) void prepareMediaConnection(mediaOrigin(f.url), signal);
     const wait = Math.ceil(availableAt - Date.now());
@@ -625,7 +638,7 @@ export async function warmPlayback(videoId: string, payload: Buffer) {
 // Never switch to a dub, descriptive audio, DRC or a smaller video.
 function equivalentTrack(primary, candidate) {
   if (!candidate.url?.startsWith('https://') || candidate.url === primary.url
-    || [primary, candidate].some(f => f.has_drm || Number(f.available_at || 0) > Date.now() / 1000)
+    || primary.has_drm || candidate.has_drm || mediaAvailableAt(candidate) > Date.now()
     || candidate.ext !== primary.ext || candidate.vcodec !== primary.vcodec || candidate.acodec !== primary.acodec
     || !(Number(candidate.tbr) >= Number(primary.tbr) && Number(primary.tbr) > 0)
     || /damaged|missing pot/i.test(candidate.format_note || '')) return false;
@@ -638,6 +651,36 @@ function equivalentTrack(primary, candidate) {
     && candidate.language_preference === primary.language_preference
     && candidate.audio_channels === primary.audio_channels && candidate.asr === primary.asr
     && candidate.format_note === primary.format_note;
+}
+
+// The extractor can return a valid URL before it is usable. Wait outside
+// the extractor and media queues. An early 403 would discard the whole
+// generation and start a second lookup with a new availability time.
+function mediaAvailability(signal?: AbortSignal) {
+  const deadline = Date.now() + 15_000;
+  let retryAt = Infinity;
+  async function wait(format, primary: boolean) {
+    const at = mediaAvailableAt(format);
+    if (at > deadline) {
+      retryAt = Math.min(retryAt, at);
+      return false;
+    }
+    const start = Date.now();
+    if (primary && at - start > 350) {
+      await delay(at - start - 350, undefined, { signal });
+      const origin = mediaOrigin(format.url);
+      if (origin && !verificationDeadline()) void prepareMediaConnection(origin, signal);
+    }
+    while (at > Date.now()) await delay(at - Date.now(), undefined, { signal });
+    observeMetric('playback_availability_wait_ms', Date.now() - start, {
+      kind: format.acodec === 'none' ? 'video' : format.vcodec === 'none' ? 'audio' : 'progressive',
+    });
+    return true;
+  }
+  return {
+    wait,
+    retry: () => Number.isFinite(retryAt) ? Math.max(1, Math.ceil((retryAt - Date.now()) / 1000)) : 0,
+  };
 }
 
 async function checkTrack(f, layout, warm: boolean | undefined, signal?: AbortSignal) {
@@ -663,9 +706,10 @@ async function checkTrack(f, layout, warm: boolean | undefined, signal?: AbortSi
 // Let the pair claim the first connections. Release the rest on the first
 // response (including failures) or after a short head start, whichever
 // happens first. A slow primary can never block the other qualities.
-function pairHeadStart(pair: Promise<unknown>[]) {
+function pairHeadStart(pair: Promise<unknown>[], availableAt = 0) {
   let timer: NodeJS.Timeout;
-  const timeout = new Promise<void>(resolve => { timer = setTimeout(resolve, 100); });
+  const lead = 100 + Math.min(15_000, Math.max(0, availableAt - Date.now()));
+  const timeout = new Promise<void>(resolve => { timer = setTimeout(resolve, lead); });
   return Promise.race([...pair, timeout]).finally(() => clearTimeout(timer));
 }
 
@@ -1118,6 +1162,11 @@ async function buildMPD(videoId, options: {
     };
 
     const isLive = info.live_status === 'is_live' || info.is_live === true;
+    const availability = mediaAvailability(signal);
+    function pendingMedia() {
+      recordManifestBuild(priority, 'none', buildStartedAt, { result: 'pending' });
+      return { unavailable: 'The stream is not available yet.', retryAfterSeconds: availability.retry() };
+    }
 
     // YouTube's ordinary HLS media playlists expose only a few seconds around
     // the edge. Independent live formats expose the authoritative fragment
@@ -1187,6 +1236,7 @@ async function buildMPD(videoId, options: {
       const videoReady = new Promise<void>(resolve => { wakeVideo = resolve; });
       const probe = async f => {
         signal?.throwIfAborted();
+        if (!isLive && mediaAvailableAt(f) > Date.now() && !await availability.wait(f, warmTracks.has(f))) return;
         const probeKey = videoId + ':' + f.format_id;
         const sourceRanges = sourceMP4Ranges(f) || mp4ProbeCache.get(probeKey);
         probedFormatsCount++;
@@ -1208,7 +1258,8 @@ async function buildMPD(videoId, options: {
       const firstVideo = probe(primaryVideo);
       const optional = selected.videos.filter(f => f !== primaryVideo);
       const rest = canExtend && optional.length
-        ? pairHeadStart([initialAudio, firstVideo]).then(() => probeFormats(optional))
+        ? pairHeadStart([initialAudio, firstVideo], Math.min(...manifestFormats.map(mediaAvailableAt)))
+          .then(() => probeFormats(optional))
         : probeFormats(optional);
       const initialVideos = Promise.all([firstVideo, rest]);
       // One extra request at most per stalled VOD selection. The original
@@ -1359,6 +1410,8 @@ async function buildMPD(videoId, options: {
       || (Number(b.height) || 0) - (Number(a.height) || 0)
       || (Number(b.tbr) || 0) - (Number(a.tbr) || 0))[0];
     if (defaultProgressive && !avoidProgressive) {
+      if (!isLive && mediaAvailableAt(defaultProgressive) > Date.now()
+        && !await availability.wait(defaultProgressive, true)) return pendingMedia();
       // WebKit probes bytes 0-1 before requesting MP4 metadata. Warm those
       // ranges and catch a rejected URL before sending it to the native player.
       // A timeout is inconclusive, so keep the normal range proxy available.
@@ -1427,6 +1480,7 @@ async function buildMPD(videoId, options: {
       return result;
     }
 
+    if (availability.retry()) return pendingMedia();
     recordManifestBuild(priority, 'none', buildStartedAt, { result: 'no_formats' });
     return null;
   }

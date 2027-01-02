@@ -160,6 +160,15 @@ Live playback, ambiguous audio and shared caches keep the full response path.
 For interactive VOD with quality updates, the initial audio and video
 checks get first access to connections. The other selected qualities
 start in parallel as soon as either check finishes or after 100 ms.
+When a direct track has a future availability time, the server first
+looks for an eligible equivalent with matching quality and language.
+Otherwise it waits outside the media and extractor queues and can
+prepare a connection 350 ms before the track becomes available.
+For delays beyond the 15-second preparation window, the server can
+return `Retry-After` if no other source is usable. The
+`playback_availability_wait_ms` histogram records time spent waiting
+per track. Concurrent waits overlap.
+
 If a required track still has no successful response after 400 ms and an
 outbound slot is free, the server can check one equivalent alternative.
 The original continues. This applies to on-demand playback with local
